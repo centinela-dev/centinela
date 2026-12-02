@@ -54,7 +54,7 @@ A maintainer applies the `centinela: ai-review` label to a pull request, or comm
 - Only maintainers can ask for it, and it runs once per commit, so its cost stays in your hands.
 - The diff and description are passed as untrusted data, the model has no tools, and its findings never change the Centinela status.
 - It reads the files in `ai.rules` (`AGENTS.md` and `CLAUDE.md` by default) from the base branch as project rules.
-- Full files are added up to `ai.maxFileTokens` (60,000 by default); a diff above `ai.maxInputTokens` (150,000) is not sent. A review of a mid-sized pull request costs a few tens of cents.
+- Full files are added up to `ai.maxFileTokens` (60,000 by default); a diff above `ai.maxInputTokens` (180,000) is not sent. A review of a mid-sized pull request costs a few tens of cents.
 - A later review never repeats an inline comment it already posted.
 
 It authenticates with [workload identity federation](https://platform.claude.com/docs/en/manage-claude/wif-providers/github-actions), so no API key is stored. In the Claude Console, connect a GitHub Actions workload whose rule matches `ref` `refs/heads/main`, the `Centinela` workflow and the `pull_request_target` and `issue_comment` events, then set the four IDs as repository variables and add `id-token: write` to the job, as in [examples/centinela.yml](./examples/centinela.yml):

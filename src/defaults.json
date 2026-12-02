@@ -110,7 +110,7 @@
     "maxToolSteps": 6,
     "verify": true,
     "promptCaching": true,
-    "maxInputTokens": 150000,
+    "maxInputTokens": 180000,
     "maxFileTokens": 60000,
     "maxRelatedTokens": 20000,
     "rules": ["AGENTS.md", "CLAUDE.md"],

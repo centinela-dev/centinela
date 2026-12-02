@@ -2160,3 +2160,104 @@ test('the daily run reviews open contributions Centinela never saw', async () =>
     ['status', 'h1', 'success']
   );
 });
+
+test('runAiReview verifies oversized heuristic prompts with countTokens before skipping', async () => {
+  const pr = {
+    number: 12,
+    state: 'open',
+    title: 'feat(payments): large diff',
+    body: BODY,
+    user: { login: 'ana' },
+    head: { sha: 'abc999' },
+    base: { sha: 'b1' },
+  };
+  const tightConfig = resolveConfig({
+    ai: { maxInputTokens: 100, agentic: false, verify: false },
+  });
+  const baseOptions = client => ({
+    client,
+    config: tightConfig,
+    number: 12,
+    dryRun: false,
+    repo: 'o/r',
+    version: 'v1',
+    botLogin: null,
+    log: () => {},
+  });
+
+  let streamed = 0;
+  let counted = 0;
+  const underLimitModel = {
+    messages: {
+      countTokens: async () => {
+        counted++;
+        return { input_tokens: 80 };
+      },
+    },
+    beta: {
+      messages: {
+        stream: () => {
+          streamed++;
+          return {
+            finalMessage: async () => ({
+              model: 'claude-opus-5-5',
+              stop_reason: 'end_turn',
+              usage: { input_tokens: 80, output_tokens: 20 },
+              content: [{ type: 'text', text: JSON.stringify({ summary: 'Clean.', findings: [] }) }],
+            }),
+          };
+        },
+      },
+    },
+  };
+  const clientOk = fakeClient({ pr });
+  clientOk.reviewComments = async () => [];
+  const resOk = await runAiReview({ options: baseOptions(clientOk), model: underLimitModel });
+  assert.equal(counted, 1);
+  assert.equal(streamed, 1);
+  assert.equal(resOk.outcome.result.summary, 'Clean.');
+
+  let streamedOver = 0;
+  const overLimitModel = {
+    messages: {
+      countTokens: async () => ({ input_tokens: 150 }),
+    },
+    beta: {
+      messages: {
+        stream: () => {
+          streamedOver++;
+          throw new Error('should not stream');
+        },
+      },
+    },
+  };
+  const clientOver = fakeClient({ pr });
+  clientOver.reviewComments = async () => [];
+  const resOver = await runAiReview({ options: baseOptions(clientOver), model: overLimitModel });
+  assert.equal(streamedOver, 0);
+  assert.equal(resOver.outcome.tooLarge, true);
+  const overComment = clientOver.writes.find(w => w[0] === 'comment')[2];
+  assert.match(overComment, /150 tokens, above the limit/);
+
+  const failingCountModel = {
+    messages: {
+      countTokens: async () => {
+        throw new Error('network timeout');
+      },
+    },
+    beta: {
+      messages: {
+        stream: () => {
+          throw new Error('should not stream');
+        },
+      },
+    },
+  };
+  const clientFallback = fakeClient({ pr });
+  clientFallback.reviewComments = async () => [];
+  const resFallback = await runAiReview({
+    options: baseOptions(clientFallback),
+    model: failingCountModel,
+  });
+  assert.equal(resFallback.outcome.tooLarge, true);
+});

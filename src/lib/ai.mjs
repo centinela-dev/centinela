@@ -622,6 +622,18 @@ export async function verifyFindings({ model, prompt, findings = [], config }) {
   }
 }
 
+/** Exact input token count from the Anthropic API, or null when unsupported by the client. */
+export async function countPromptTokens({ model, prompt, config, tier = 'deep' }) {
+  if (typeof model?.messages?.countTokens !== 'function') return null;
+  const chosenModel = tier === 'fast' ? (config.ai.fastModel || config.ai.model) : config.ai.model;
+  const response = await model.messages.countTokens({
+    model: chosenModel,
+    system: prompt.system,
+    messages: [{ role: 'user', content: prompt.user }],
+  });
+  return Number.isInteger(response?.input_tokens) ? response.input_tokens : null;
+}
+
 /** One review call, streamed so deep thinking never hits a request timeout. */
 export async function askClaude({ model, prompt, config, tier = 'deep' }) {
   const chosenModel = tier === 'fast' ? (config.ai.fastModel || config.ai.model) : config.ai.model;

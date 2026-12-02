@@ -33,6 +33,7 @@ import {
   aiConfigured,
   askClaude,
   buildPrompt,
+  countPromptTokens,
   createModel,
   exploreContext,
   inlineComment,
@@ -1049,7 +1050,23 @@ export async function runAiReview({
     log('the Claude API is not configured; set the federation variables or ANTHROPIC_API_KEY');
     return false;
   }
-  const activeModel = prompt.tooLarge ? null : (model ?? (await createModel(env)));
+  const activeModel = model ?? (aiConfigured(env) ? await createModel(env) : null);
+
+  const verifyPromptLimit = async current => {
+    if (!current.tooLarge || !activeModel) return current;
+    const exact = await countPromptTokens({ model: activeModel, prompt: current, config, tier }).catch(
+      error => {
+        log(`#${number} token count fell back to estimate: ${error.message}`);
+        return null;
+      }
+    );
+    if (exact === null) return current;
+    const tooLarge = exact > config.ai.maxInputTokens;
+    log(`#${number} AI review (${tier}) exact tokens: ${exact} (limit ${config.ai.maxInputTokens})`);
+    return { ...current, tokens: exact, tooLarge };
+  };
+
+  prompt = await verifyPromptLimit(prompt);
 
   // Phase 1: Agentic read-only exploration for cross-package callers, policies and contracts.
   if (!prompt.tooLarge && activeModel) {
@@ -1064,21 +1081,23 @@ export async function runAiReview({
     });
     if (explored.context) {
       log(`agentic exploration: ${explored.steps} tool call(s)`);
-      prompt = buildPrompt({
-        pr,
-        files,
-        rules,
-        learnings: selectedLearnings,
-        glossary: learned.glossary?.[language] ?? [],
-        existingReviews,
-        ciFailures,
-        exploredContext: explored.context,
-        contents,
-        related,
-        stack: stack.packs,
-        language,
-        config,
-      });
+      prompt = await verifyPromptLimit(
+        buildPrompt({
+          pr,
+          files,
+          rules,
+          learnings: selectedLearnings,
+          glossary: learned.glossary?.[language] ?? [],
+          existingReviews,
+          ciFailures,
+          exploredContext: explored.context,
+          contents,
+          related,
+          stack: stack.packs,
+          language,
+          config,
+        })
+      );
     }
   }
 
