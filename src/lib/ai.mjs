@@ -11,6 +11,7 @@ import {
 export const AI_MARKER = '<!-- centinela-ai';
 export const AI_BLOBS_MARKER = '<!-- centinela-ai-blobs ';
 export const AI_RUNS_MARKER = '<!-- centinela-ai-runs ';
+export const AI_FINDINGS_MARKER = '<!-- centinela-ai-findings ';
 const FINDING_MARKER = '<!-- centinela-ai-finding fp=';
 // Measured on real pull requests: code and Spanish run about 2.4 characters per token.
 const CHARS_PER_TOKEN = 2.3;
@@ -25,6 +26,8 @@ const MAX_FINDINGS = 30;
 const MAX_TOOL_OUTPUT_CHARS = 14_000;
 const MAX_BLOB_ENTRIES = 200;
 const MAX_RUN_TIMESTAMPS = 20;
+const MAX_CARRIED_DETAIL = 400;
+const MAX_HEADER_CHARS = 64_000;
 const CATEGORIES = [
   'freeze',
   'memory',
@@ -427,7 +430,7 @@ const VALID_BLOB_VALUE = /^(?:[a-f0-9]{12}|removed)$/;
 
 /** Reads the authenticated per-file blob map anchored directly beneath Centinela's top AI marker. */
 export function readAiBlobs(body = '') {
-  const header = String(body ?? '').slice(0, 8000);
+  const header = String(body ?? '').slice(0, MAX_HEADER_CHARS);
   const match = header.match(
     /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?<!-- centinela-ai-blobs ([A-Za-z0-9_-]+) -->/
   );
@@ -447,6 +450,38 @@ export function readAiBlobs(body = '') {
     return count ? clean : null;
   } catch {
     return null;
+  }
+}
+
+/** Encodes the findings a summary shows so an incremental review can keep those on unchanged files. */
+export function serializeFindings(findings = []) {
+  const compact = findings.slice(0, MAX_FINDINGS).map(f => ({
+    file: f.file,
+    line: f.line,
+    ...(Number.isInteger(f.startLine) ? { startLine: f.startLine } : {}),
+    category: f.category,
+    severity: f.severity,
+    title: String(f.title ?? '').slice(0, 140),
+    detail: String(f.detail ?? '').slice(0, MAX_CARRIED_DETAIL),
+  }));
+  return compact.length ? toBase64Url(JSON.stringify(compact)) : null;
+}
+
+/** Reads the findings marker anchored in Centinela's AI comment header; callers still run validFindings. */
+export function readAiFindings(body = '') {
+  const match = String(body ?? '')
+    .slice(0, MAX_HEADER_CHARS)
+    .match(
+      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-blobs [A-Za-z0-9_-]+ -->\r?\n)?<!-- centinela-ai-findings ([A-Za-z0-9_-]+) -->/
+    );
+  if (!match) return [];
+  try {
+    const parsed = JSON.parse(fromBase64Url(match[1]));
+    return Array.isArray(parsed)
+      ? parsed.filter(f => f && typeof f.title === 'string' && typeof f.detail === 'string')
+      : [];
+  } catch {
+    return [];
   }
 }
 
@@ -1284,12 +1319,14 @@ export function renderAiComment({
   runTimestamps = [],
   tokens = 0,
   inline = [],
+  findingsMarker = null,
 }) {
   const text = TEXT[language];
   const out = [aiMarker(head)];
   const recentRuns = runTimestamps.filter(ts => Number.isFinite(ts) && ts > 0).slice(-MAX_RUN_TIMESTAMPS);
   if (recentRuns.length) out.push(`${AI_RUNS_MARKER}${recentRuns.join(',')} -->`);
   if (blobs) out.push(`${AI_BLOBS_MARKER}${blobs} -->`);
+  if (findingsMarker) out.push(`${AI_FINDINGS_MARKER}${findingsMarker} -->`);
   out.push(text.heading(model, head.slice(0, 7)), '');
   if (outcome.tooLarge) out.push(text.tooLarge(tokens));
   else if (outcome.error) out.push(text.error[outcome.error]);

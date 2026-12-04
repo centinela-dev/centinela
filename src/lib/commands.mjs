@@ -8,7 +8,7 @@ export function parseCommand(body = '') {
   const match = body
     .slice(0, 200)
     .trimStart()
-    .match(/^\/centinela(?:[ \t]+([a-z][a-z-]*)(?:[ \t]+--(?:again|full))*)?[ \t]*(?:\r?\n|$)/i);
+    .match(/^\/centinela(?:[ \t]+([a-z][a-z-]*)(?:[ \t]+(?:--(?:again|full)|[0-9a-f]{40}))*)?[ \t]*(?:\r?\n|$)/i);
   if (!match) return null;
   return (match[1] ?? 'help').toLowerCase();
 }
@@ -62,7 +62,7 @@ const HELP = {
     '- `/centinela triage` runs AI issue triage for duplicates, already-fixed checks and direction (maintainers only).',
     '- `/centinela learn` harvests recent maintainer reviews and updates learned rules (maintainers only).',
     '- `/centinela draft-pr` opens a Draft PR from an issue via Tier 2 execution (maintainers only).',
-    '- `/centinela fix-nits` applies mechanical review fixes on a pull request via Tier 2 (maintainers only).',
+    '- `/centinela fix-nits <sha>` applies mechanical review fixes at the head commit you reviewed via Tier 2 (maintainers only).',
     '- `/centinela help` shows this list.',
   ],
   es: [
@@ -73,7 +73,7 @@ const HELP = {
     '- `/centinela triage` ejecuta triage con IA en el issue: duplicados, ya resuelto en main y guía (solo mantenedores).',
     '- `/centinela learn` cosecha revisiones recientes y propone actualizar los aprendizajes (solo mantenedores).',
     '- `/centinela draft-pr` abre un Draft PR desde un issue con Tier 2 (solo mantenedores).',
-    '- `/centinela fix-nits` aplica correcciones mecánicas en una pull request con Tier 2 (solo mantenedores).',
+    '- `/centinela fix-nits <sha>` aplica correcciones mecánicas en el commit head que revisó con Tier 2 (solo mantenedores).',
     '- `/centinela help` muestra esta lista.',
   ],
 };

@@ -46,7 +46,9 @@ import {
   loadProjectRules,
   planInline,
   postedFingerprints,
+  findingFingerprint,
   readAiBlobs,
+  readAiFindings,
   readAiHead,
   readAiRunTimestamps,
   renderAiComment,
@@ -55,6 +57,7 @@ import {
   selectIncrementalFiles,
   selectReviewTier,
   serializeBlobMap,
+  serializeFindings,
   validFindings,
   verifyFindings,
 } from './lib/ai.mjs';
@@ -1278,16 +1281,24 @@ export async function runAiReview({
   const runTimestamps = outcome.result || outcome.error
     ? [...readAiRunTimestamps(existing?.body), Date.now()]
     : readAiRunTimestamps(existing?.body);
+  // An incremental summary keeps earlier findings on files whose blob did not change.
+  const carried =
+    delta.incremental && outcome.result
+      ? validFindings({ findings: readAiFindings(existing?.body) }, unchangedFiles.map(f => f.filename))
+      : [];
+  const posted = dryRun ? new Set() : postedFingerprints(rawReviewComments, botLogin);
+  const shown = outcome.result ? [...validFindings(outcome.result, prompt.files), ...carried] : [];
   const body = renderAiComment({
     head: pr.head.sha,
     language,
     model: outcome.model ?? config.ai.model,
-    outcome,
-    files: prompt.files,
+    outcome: carried.length ? { ...outcome, result: { ...outcome.result, findings: shown } } : outcome,
+    files: [...prompt.files, ...new Set(carried.map(f => f.file))],
     blobs,
     runTimestamps,
     tokens: prompt.tokens,
-    inline,
+    inline: [...inline, ...carried.filter(f => posted.has(findingFingerprint(f)))],
+    findingsMarker: serializeFindings(shown),
   });
   if (dryRun) {
     log(body);

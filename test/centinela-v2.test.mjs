@@ -28,6 +28,7 @@ import {
   exploreContext,
   formatUsageTelemetry,
   readAiBlobs,
+  readAiFindings,
   readAiRunTimestamps,
   selectIncrementalFiles,
   selectReviewTier,
@@ -1428,6 +1429,8 @@ test('runConversation blocks bystanders, caps author replies, and prevents non-m
 
 test('incremental blobSha tracking, deterministic thread pre-filter, and auto-review quotas prevent wasted LLM calls', async () => {
   assert.equal(parseCommand('/centinela review --full'), 'review');
+  assert.equal(parseCommand(`/centinela fix-nits ${'a1'.repeat(20)}`), 'fix-nits');
+  assert.equal(parseCommand('/centinela fix-nits abc1234'), null);
   assert.equal(wantsFull('/centinela review --full'), true);
 
   const filesV1 = [
@@ -1445,6 +1448,13 @@ test('incremental blobSha tracking, deterministic thread pre-filter, and auto-re
   assert.deepEqual(
     { ...readAiBlobs(`<!-- centinela-ai head=aaa -->\n<!-- centinela-ai-blobs ${oddEncoded} -->`) },
     { [odd]: 'abcdef012345' }
+  );
+
+  // A large map still decodes from the comment header.
+  const many = Array.from({ length: 200 }, (_, i) => ({ filename: `packages/module-${i}/src/components/feature-file-${i}.tsx`, sha: 'abcdef0123456789' }));
+  assert.equal(
+    Object.keys(readAiBlobs(`<!-- centinela-ai head=aaa -->\n<!-- centinela-ai-blobs ${serializeBlobMap(many)} -->`) ?? {}).length,
+    200
   );
 
   // Only src/b.ts changed on push; src/a.ts stays unchanged even after rebase or merge-from-main.
@@ -1948,4 +1958,49 @@ test('a truncated AI review still counts toward the auto-review quota', async ()
   });
   assert.equal(writes.length, 1);
   assert.equal(readAiRunTimestamps(writes[0]).length, 1);
+});
+
+test('an incremental AI review keeps earlier summary findings on unchanged files', async () => {
+  const writes = [];
+  let pr = { number: 32, state: 'open', title: 'feat: x', body: 'Body.', user: { login: 'dev' }, head: { sha: 'aaa111' }, base: { sha: 'b32', ref: 'main' } };
+  let files = [
+    { filename: 'src/a.ts', status: 'modified', sha: '111111111111aaaa', patch: '@@ -1 +1 @@\n+const a = 1;' },
+    { filename: 'src/b.ts', status: 'modified', sha: '222222222222bbbb', patch: '@@ -1 +1 @@\n+const b = 1;' },
+  ];
+  const comments = [];
+  const client = {
+    pull: async () => pr,
+    comments: async () => comments,
+    pullFiles: async () => files,
+    reviewComments: async () => [],
+    fileAt: async () => null,
+    tree: async () => [],
+    createReview: async () => {},
+    upsertComment: async (n, existing, body) => {
+      writes.push(body);
+      comments.splice(0, comments.length, { id: 1, user: { type: 'Bot', login: 'centinela[bot]' }, body });
+    },
+  };
+  const finding = (file, title) => ({ file, line: 50, category: 'tests', severity: 'maintainer', title, detail: 'Detail.' });
+  let reply = { summary: 'First pass.', findings: [finding('src/a.ts', 'Unchecked input in a'), finding('src/b.ts', 'Race in b')] };
+  const model = {
+    beta: {
+      messages: {
+        stream: () => ({
+          finalMessage: async () => ({ stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 10 }, content: [{ type: 'text', text: JSON.stringify(reply) }] }),
+        }),
+      },
+    },
+  };
+  const options = { client, config: defaults, number: 32, dryRun: false, repo: 'o/r', version: 'v1', botLogin: null, log: () => {} };
+  await runAiReview({ options, model });
+  assert.match(writes[0], /Unchecked input in a/);
+
+  pr = { ...pr, head: { sha: 'bbb222' } };
+  files = [files[0], { ...files[1], sha: '333333333333cccc', patch: '@@ -1 +1 @@\n+const b = 2;' }];
+  reply = { summary: 'Second pass.', findings: [] };
+  await runAiReview({ options, model });
+  assert.match(writes[1], /Unchecked input in a/, 'finding on the unchanged file is kept');
+  assert.doesNotMatch(writes[1], /Race in b/, 'finding on the re-reviewed file is dropped');
+  assert.equal(readAiFindings(writes[1]).length, 1);
 });
