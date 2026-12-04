@@ -610,7 +610,7 @@ export async function triagePullRequest({
       changedDeltaPaths = [...deltaFiles.map(f => f.filename), ...revertedPaths, ...renamedFrom];
     }
     // A maintainer thread whose last reply is Centinela's "looks addressed" note waits on a human.
-    const awaiting = new Set(ownOpen.filter(isAwaitingMaintainer).map(t => t.id));
+    const awaiting = new Set(ownOpen.filter(t => isAwaitingMaintainer(t, botLogin)).map(t => t.id));
     remainingOwn = ownOpen.map(t => (awaiting.has(t.id) ? { ...t, pendingMaintainer: true } : t));
     const candidateThreads = filterThreadsForDelta({
       threads: ownOpen.filter(t => !awaiting.has(t.id)),

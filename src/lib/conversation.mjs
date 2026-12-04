@@ -158,10 +158,15 @@ export function threadRootComment(comments = [], startComment = null) {
 
 const PENDING_MAINTAINER_REPLY = /^(Looks addressed in|Parece resuelto en) `/;
 
-/** True when a maintainer thread's last reply is Centinela's note asking a maintainer to confirm. */
-export function isAwaitingMaintainer(thread) {
+/** True when a maintainer thread's last reply is Centinela's own note asking a maintainer to confirm. */
+export function isAwaitingMaintainer(thread, botLogin = null) {
   const last = thread?.replies?.at(-1);
-  return thread?.severity === 'maintainer' && PENDING_MAINTAINER_REPLY.test(String(last?.body ?? ''));
+  return (
+    thread?.severity === 'maintainer' &&
+    Boolean(botLogin) &&
+    normalizeLogin(last?.author) === normalizeLogin(botLogin) &&
+    PENDING_MAINTAINER_REPLY.test(String(last?.body ?? ''))
+  );
 }
 
 /** Counts prior Centinela conversational replies on an item to enforce non-maintainer reply caps. */
