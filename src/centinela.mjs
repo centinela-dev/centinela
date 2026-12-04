@@ -1015,6 +1015,7 @@ export async function triageIssue({
         result: outcome.result,
         closed: shouldClose,
         language,
+        formality: config.language?.formality,
       });
       if (dryRun) {
         log(commentBody);
@@ -1075,8 +1076,8 @@ export async function runCommand({ command, options, kind, env = process.env }) 
   if (!knownCommand(command.name) || command.name === 'help') {
     await react(knownCommand(command.name) ? 'eyes' : 'confused');
     return dryRun
-      ? log(helpText(command.language))
-      : client.comment(options.number, helpText(command.language));
+      ? log(helpText(command.language, config.language?.formality))
+      : client.comment(options.number, helpText(command.language, config.language?.formality));
   }
   await react('eyes');
   if (command.name === 'review') {
@@ -1391,6 +1392,7 @@ export async function runAiReview({
   const body = renderAiComment({
     head: pr.head.sha,
     language,
+    formality: config.language?.formality,
     model: outcome.model ?? config.ai.model,
     outcome: carried.length ? { ...outcome, result: { ...outcome.result, findings: shown } } : outcome,
     files: [...prompt.files, ...new Set(carried.map(f => f.file))],

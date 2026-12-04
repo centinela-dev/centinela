@@ -1293,6 +1293,19 @@ const TEXT = {
   },
 };
 
+const TEXT_ES_TU = {
+  ...TEXT.es,
+  error: {
+    ...TEXT.es.error,
+    truncated:
+      'La revisión se quedó sin espacio antes de terminar. Inténtalo de nuevo después de dividir la pull request.',
+    unreadable:
+      'La revisión volvió con un formato inesperado. Pídela de nuevo con `/centinela review --again`.',
+  },
+  footer:
+    'Pedida por un mantenedor. Ayuda a quien revisa y nunca cambia el estado de Centinela. Tras un commit nuevo, aplica otra vez la etiqueta `centinela: ai-review` o comenta `/centinela review`.',
+};
+
 const MAX_SUGGESTION_LINES = 40;
 
 /** The replacement code for a one-click suggestion, or null when it cannot be shown safely. */
@@ -1376,8 +1389,9 @@ export function renderAiComment({
   tokens = 0,
   inline = [],
   findingsMarker = null,
+  formality = 'usted',
 }) {
-  const text = TEXT[language];
+  const text = language === 'es' && formality === 'tu' ? TEXT_ES_TU : TEXT[language];
   const out = [aiMarker(head)];
   const recentRuns = runTimestamps.filter(ts => Number.isFinite(ts) && ts > 0).slice(-MAX_RUN_TIMESTAMPS);
   if (recentRuns.length) out.push(`${AI_RUNS_MARKER}${recentRuns.join(',')} -->`);
