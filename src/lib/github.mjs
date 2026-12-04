@@ -126,6 +126,12 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
         100
       ),
     commitTree: sha => request('GET', `/{repo}/git/commits/${sha}`).then(r => r.data.tree.sha),
+    collaboratorPermission: login =>
+      request(
+        'GET',
+        `/{repo}/collaborators/${encodeURIComponent(login)}/permission`,
+        { allow: [403, 404] }
+      ).then(r => r.data?.permission ?? null),
     repository: () => request('GET', '/{repo}').then(r => r.data),
     compare: (base, head) =>
       request(

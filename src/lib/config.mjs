@@ -66,6 +66,13 @@ export function resolveConfig(project = {}) {
     );
   }
   config.rules.custom = (config.rules.custom ?? []).map(validateRule);
+  if (
+    !['auto', 'anthropic', 'openai', 'gemini', 'github-models'].includes(
+      config.ai.provider ?? 'auto'
+    )
+  ) {
+    throw new Error('centinela: ai.provider must be auto, anthropic, openai, gemini or github-models');
+  }
   for (const key of ['effort', 'fastEffort']) {
     if (config.ai[key] && !['low', 'medium', 'high', 'xhigh', 'max'].includes(config.ai[key]))
       throw new Error(`centinela: ai.${key} must be low, medium, high, xhigh or max`);
@@ -74,6 +81,14 @@ export function resolveConfig(project = {}) {
     throw new Error('centinela: ai.autoReview must be off, tiered or always');
   if (!(Number.isInteger(config.ai.maxToolSteps) && config.ai.maxToolSteps >= 0))
     throw new Error('centinela: ai.maxToolSteps must be zero or a positive number');
+  for (const key of ['maxAutoReviewsPerHour', 'maxAutoReviewsPerPr']) {
+    if (
+      config.ai[key] !== null &&
+      !(Number.isInteger(config.ai[key]) && config.ai[key] >= 0)
+    ) {
+      throw new Error(`centinela: ai.${key} must be zero, a positive number or null`);
+    }
+  }
   if (!(Number.isInteger(config.ai.maxInputTokens) && config.ai.maxInputTokens > 0))
     throw new Error('centinela: ai.maxInputTokens must be a positive number');
   for (const key of ['maxFileTokens', 'maxRelatedTokens']) {
@@ -84,6 +99,20 @@ export function resolveConfig(project = {}) {
     throw new Error('centinela: ai.rules must be a list of repository paths');
   if (!['public-only', 'all', 'off'].includes(config.learnings.shareScope))
     throw new Error('centinela: learnings.shareScope must be public-only, all or off');
+  if (
+    config.learnings.privatePatterns !== undefined &&
+    (!Array.isArray(config.learnings.privatePatterns) ||
+      !config.learnings.privatePatterns.every(p => typeof p === 'string' && p.trim().length > 0))
+  ) {
+    throw new Error('centinela: learnings.privatePatterns must be a list of non-empty strings');
+  }
+  if (
+    config.conversation?.maxAuthorReplies !== undefined &&
+    config.conversation.maxAuthorReplies !== null &&
+    !(Number.isInteger(config.conversation.maxAuthorReplies) && config.conversation.maxAuthorReplies >= 0)
+  ) {
+    throw new Error('centinela: conversation.maxAuthorReplies must be zero, a positive number or null');
+  }
   if (config.learnings.shared && !parseRemoteRef(config.learnings.shared))
     throw new Error('centinela: learnings.shared must look like owner/repo[@ref]');
   if (config.extends && !parseRemoteRef(config.extends))

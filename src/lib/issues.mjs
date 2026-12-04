@@ -184,10 +184,7 @@ export async function triageIssueWithAi({
   const response = await model.messages.create({
     model: chosenModel,
     max_tokens: 8192,
-    system:
-      config.ai?.promptCaching !== false
-        ? [{ type: 'text', text: SYSTEM, cache_control: { type: 'ephemeral' } }]
-        : SYSTEM,
+    system: SYSTEM,
     output_config: {
       effort: 'low',
       format: { type: 'json_schema', schema: ISSUE_TRIAGE_SCHEMA },

@@ -98,8 +98,9 @@
     "blockedLicenses": ["GPL", "AGPL", "LGPL", "SSPL"]
   },
   "ai": {
+    "provider": "auto",
     "model": "claude-opus-5-5",
-    "effort": "xhigh",
+    "effort": "high",
     "fastModel": "claude-sonnet-5-5",
     "fastEffort": "medium",
     "verifierModel": "claude-sonnet-5-5",
@@ -110,6 +111,9 @@
     "maxToolSteps": 6,
     "verify": true,
     "promptCaching": true,
+    "incremental": true,
+    "maxAutoReviewsPerHour": 4,
+    "maxAutoReviewsPerPr": 8,
     "maxInputTokens": 180000,
     "maxFileTokens": 60000,
     "maxRelatedTokens": 20000,
@@ -121,13 +125,15 @@
     "localPath": ".github/centinela/learnings.json",
     "shared": null,
     "shareScope": "public-only",
+    "privatePatterns": [],
     "retireThreshold": 0.4,
     "retireMinSamples": 5,
     "weeklyPr": false
   },
   "conversation": {
     "enabled": true,
-    "model": "claude-sonnet-5-5"
+    "model": "claude-sonnet-5-5",
+    "maxAuthorReplies": 5
   },
   "lifecycle": {
     "remindAfterDays": 14,

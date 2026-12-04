@@ -68,7 +68,7 @@ export async function answerThread({
   config,
 }) {
   const parentFp =
-    parentComment?.body?.match(/<!-- centinela-ai-finding fp=([a-f0-9]+) -->/)?.[1] ?? null;
+    parentComment?.body?.match(/<!-- centinela-ai-finding fp=([a-f0-9]+)\b/)?.[1] ?? null;
 
   const user = [
     `<item number="${item.number}">\nTitle: ${item.title}\n</item>`,
@@ -89,10 +89,7 @@ export async function answerThread({
   const response = await model.messages.create({
     model: chosenModel,
     max_tokens: 4096,
-    system:
-      config.ai?.promptCaching !== false
-        ? [{ type: 'text', text: SYSTEM, cache_control: { type: 'ephemeral' } }]
-        : SYSTEM,
+    system: SYSTEM,
     output_config: {
       effort: 'low',
       format: { type: 'json_schema', schema: THREAD_REPLY_SCHEMA },
@@ -137,6 +134,48 @@ export function isCentinelaThread(thread, botLogin = null) {
   return normalizeLogin(root.author?.login) === normalizeLogin(botLogin);
 }
 
+/** True when a Centinela comment represents a maintainer-severity finding. */
+export function isMaintainerFindingBody(body = '') {
+  const explicit = String(body ?? '').match(/<!--\s*centinela-ai-finding\b[^>]*\bsev=(maintainer|suggestion)\b/);
+  if (explicit) return explicit[1] === 'maintainer';
+  return /\b(For a maintainer|Para un mantenedor)\b/i.test(String(body ?? ''));
+}
+
+/** Walks `in_reply_to_id` back to the root review comment of a thread. */
+export function threadRootComment(comments = [], startComment = null) {
+  if (!startComment) return null;
+  const byId = new Map(comments.map(c => [c.id, c]));
+  let current = startComment;
+  const seen = new Set([current.id]);
+  while (current?.in_reply_to_id && !seen.has(current.in_reply_to_id)) {
+    const parent = byId.get(current.in_reply_to_id);
+    if (!parent) break;
+    seen.add(parent.id);
+    current = parent;
+  }
+  return current;
+}
+
+/** Counts prior Centinela conversational replies on an item to enforce non-maintainer reply caps. */
+export function countBotReplies(comments = [], botLogin = null) {
+  return comments.filter(
+    c =>
+      c?.user?.type === 'Bot' &&
+      (!botLogin || c.user.login === botLogin) &&
+      String(c.body ?? '').includes(FEEDBACK_MARKER)
+  ).length;
+}
+
+/**
+ * Keeps only open threads whose file was modified, reverted, renamed or outdated in the latest
+ * delta, avoiding LLM calls on unrelated pushes unless the PR description changed.
+ */
+export function filterThreadsForDelta({ threads = [], changedPaths = null, bodyChanged = false }) {
+  if (!threads.length || bodyChanged || !changedPaths) return threads;
+  const touched = new Set(changedPaths);
+  return threads.filter(t => t.isOutdated === true || !t.path || touched.has(t.path));
+}
+
 /** Splits unresolved review threads into Centinela's own threads and other reviewers' threads. */
 export function partitionOpenThreads(threads = [], botLogin = null) {
   const ownOpen = [];
@@ -149,9 +188,7 @@ export function partitionOpenThreads(threads = [], botLogin = null) {
       path: thread.path ?? '',
       line: thread.line ?? thread.originalLine ?? null,
       isOutdated: thread.isOutdated === true,
-      severity: /\b(For a maintainer|Para un mantenedor)\b/i.test(root?.body ?? '')
-        ? 'maintainer'
-        : 'suggestion',
+      severity: isMaintainerFindingBody(root?.body ?? '') ? 'maintainer' : 'suggestion',
       rootCommentId: root?.databaseId ?? null,
       url: root?.url ?? null,
       author: root?.author?.login ?? 'reviewer',
@@ -247,10 +284,7 @@ export async function verifyOpenThreads({
   const response = await model.messages.create({
     model: chosenModel,
     max_tokens: 4096,
-    system:
-      config.ai?.promptCaching !== false
-        ? [{ type: 'text', text: PROGRESS_SYSTEM, cache_control: { type: 'ephemeral' } }]
-        : PROGRESS_SYSTEM,
+    system: PROGRESS_SYSTEM,
     output_config: {
       effort: 'low',
       format: { type: 'json_schema', schema: THREAD_PROGRESS_SCHEMA },
