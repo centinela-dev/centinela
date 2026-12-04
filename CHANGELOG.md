@@ -2,6 +2,11 @@
 
 All notable changes to Centinela are documented in this file.
 
+## [1.13.1] - 2026-12-04
+
+### Changed
+- **GitHub Marketplace metadata (`action.yml`):** set unique Action name `Centinela AI Code Review` and updated the Marketplace description for multi-audience BYOK teams.
+
 ## [1.13.0] - 2026-12-04
 
 ### Changed
