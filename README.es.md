@@ -81,13 +81,13 @@ Una vez al día también da una primera revisión a las contribuciones abiertas 
 Para agregar Centinela a otro repositorio en un solo paso con el CLI:
 
 ```bash
-npx centinela-dev init --dir ../<repo> --mode all --provider anthropic --formality tu --write
-npx centinela-dev check-config ../<repo>/.github/centinela.json
-npx centinela-dev doctor --dir ../<repo>
-npx centinela-dev review --staged --format prompt
+npx github:centinela-dev/centinela init --dir ../<repo> --mode all --provider anthropic --formality tu --write
+npx github:centinela-dev/centinela check-config ../<repo>/.github/centinela.json
+npx github:centinela-dev/centinela doctor --dir ../<repo>
+npx github:centinela-dev/centinela review --staged --format prompt
 ```
 
-También puede instalarlo globalmente (`npm i -g centinela-dev`) para ejecutar `centinela init`, `centinela doctor` y `centinela review` directamente (o usar `npx github:centinela-dev/centinela ...` directo desde GitHub).
+También puede instalarlo globalmente (`npm i -g github:centinela-dev/centinela`) para ejecutar `centinela init`, `centinela doctor` y `centinela review` directamente.
 
 Ejecute `centinela doctor` para diagnosticar versión de Node, configuración, credenciales BYOK locales, binarios `typos`/`ast-grep` y alineación del workflow. Ejecute `centinela review` localmente antes de abrir un PR (`--staged` lee solo el índice de git, `--base main` compara contra una rama, `--ai` activa revisión con IA BYOK y `--format prompt` genera un prompt estructurado para agentes como Claude Code, Cursor o Antigravity).
 
