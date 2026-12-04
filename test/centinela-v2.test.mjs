@@ -3010,11 +3010,10 @@ test('Phase 3: /centinela pause, resume, resolve commands and safe ast-grep exec
   assert.ok(capturedCalls[0].args.includes('--'));
   assert.ok(capturedCalls[0].args.includes('--pattern=eval($X)'));
   assert.deepEqual(capturedCalls[0].args.slice(capturedCalls[0].args.indexOf('--') + 1), ['src/app.ts']);
-  assert.equal(sgFindings.length, 2);
   assert.deepEqual(
-    sgFindings.find(f => f.id === 'ast-grep-unchecked'),
-    { id: 'ast-grep-unchecked', severity: 'maintainer', file: 'src/huge.ts', params: {} },
-    'a file too large to check is reported, not skipped silently'
+    sgFindings.filter(f => f.id === 'ast-grep-unchecked').map(f => f.file),
+    ['../escape.ts', 'src/huge.ts'],
+    'unsafe and too-large files are reported, not skipped silently'
   );
   assert.equal(sgFindings[0].id, 'no-eval');
   assert.equal(sgFindings[0].line, 2);
@@ -3038,7 +3037,11 @@ test('Phase 3: /centinela pause, resume, resolve commands and safe ast-grep exec
   });
   assert.equal(sgDirs[0].hasConfig, false, 'contributed sgconfig.yml never reaches the ast-grep working directory');
   assert.deepEqual(sgDirs[0].targets, ['src/app.ts']);
-  assert.deepEqual(guarded.map(f => f.id), ['no-eval', 'ast-grep-unchecked'], 'an unwritable name is reported as unchecked');
+  assert.deepEqual(
+    guarded.map(f => `${f.id}:${f.file.slice(0, 12)}`),
+    ['no-eval:src/app.ts', 'ast-grep-unchecked:sgconfig.yml', 'ast-grep-unchecked:src/xxxxxxxx'],
+    'a root sgconfig.yml and an unwritable name are reported as unchecked'
+  );
 
   const missingSg = await findAstGrepFindings({
     files: [{ filename: 'src/app.ts', status: 'modified', patch: '@@ -1 +1 @@\n+eval(x)' }],
@@ -3158,12 +3161,8 @@ test('Phase 3: local CLI `centinela review` reads staged index strictly, outputs
     /language/
   );
   assert.throws(
-    () => resolveConfig({ rules: { astGrep: [{ id: 'no-eval', severity: 'blocking', language: 'ts', pattern: 'eval($A)', message: 'm', bogus: 1 }] } }),
-    /astGrep\[0\]\.bogus is not a known key/
-  );
-  assert.throws(
-    () => resolveConfig({ rules: { astGrep: [{ id: 'no-eval', severity: 'blocking', language: 'ts', pattern: 'eval($A)', message: 'm', tests: 'yes' }] } }),
-    /astGrep\[0\]\.tests must be a boolean/
+    () => resolveConfig({ rules: { astGrep: [{ id: 'no-eval', severity: 'blocking', language: 'ts', pattern: 'eval($A)', message: 'm', tests: false }] } }),
+    /astGrep\[0\]\.tests is not a known key/
   );
   assert.throws(() => resolveConfig({ labels: { paused: null } }), /labels\.paused\.name/);
   assert.throws(() => resolveConfig({ labels: { paused: { name: ' ' } } }), /labels\.paused\.name/);
@@ -3443,19 +3442,17 @@ test('Phase 3 adversarial regressions: file-level comment split, non-ast-grep sg
   assert.equal(reactions.at(-1), 'confused');
 });
 
-test('ast-grep reports files it could not check and skips test files like custom rules', async () => {
+test('ast-grep reports files it could not check', async () => {
   const rule = { id: 'no-eval', severity: 'blocking', language: 'typescript', pattern: 'eval($X)', message: 'No eval.' };
   const ts = name => ({ filename: name, status: 'added', additions: 1, patch: '@@ -0,0 +1 @@\n+eval(x)' });
-  const runs = [];
-  const sg = (code = 0) => async (bin, args) => {
-    runs.push(args.slice(args.indexOf('--') + 1));
+  const sg = (code = 0) => async () => {
     if (code === 0) return { stdout: '' };
     const error = new Error(`exit ${code}`);
     error.code = code;
     error.stdout = '';
     throw error;
   };
-  const base = { fileAt: async () => 'eval(x)\n', headSha: 'abc', binary: 'ast-grep', testPaths: ['**/*.test.*'] };
+  const base = { fileAt: async () => 'eval(x)\n', headSha: 'abc', binary: 'ast-grep' };
   const unchecked = list => list.filter(f => f.id === 'ast-grep-unchecked').map(f => f.file);
 
   // Past the 40-file cap, and a large diff GitHub sent without a patch.
@@ -3474,14 +3471,34 @@ test('ast-grep reports files it could not check and skips test files like custom
   assert.deepEqual(unchecked(await findAstGrepFindings({ ...base, files: [ts('src/a.ts')], rules: [rule], execImpl: sg(2) })), ['src/a.ts']);
   const suggestionOnly = await findAstGrepFindings({ ...base, files: [ts('src/a.ts')], rules: [{ ...rule, severity: 'suggestion' }], execImpl: sg(8) });
   assert.equal(suggestionOnly[0].severity, 'suggestion', 'suggestion-only rules report gaps as suggestions');
+  const mixed = await findAstGrepFindings({
+    ...base,
+    files: [ts('src/a.ts')],
+    rules: [rule, { ...rule, id: 'bad-pattern', severity: 'suggestion', pattern: '((' }],
+    execImpl: async (bin, args) => {
+      if (args.includes('--pattern=((')) throw Object.assign(new Error('exit 2'), { code: 2, stdout: '' });
+      return { stdout: '' };
+    },
+  });
+  assert.deepEqual(mixed, [{ id: 'ast-grep-unchecked', severity: 'suggestion', file: 'src/a.ts', params: {} }], 'only the rule that failed sets the gap severity');
+  const timedOut = await findAstGrepFindings({
+    ...base,
+    files: [ts('src/a.ts')],
+    rules: [rule],
+    execImpl: async () => {
+      throw Object.assign(new Error('killed'), { code: null, killed: true, stdout: `${JSON.stringify({ file: 'src/a.ts', range: { start: { line: 0 } } })}\n` });
+    },
+  });
+  assert.deepEqual(timedOut.map(f => f.id), ['no-eval', 'ast-grep-unchecked'], 'matches streamed before a timeout still count');
+  const logged = [];
+  await findAstGrepFindings({ ...base, files: [ts('src/a.ts')], rules: [rule], execImpl: sg(2), log: msg => logged.push(msg) });
+  assert.match(logged[0], /ast-grep rule no-eval failed \(2\)/);
 
-  // Test files are skipped unless the rule opts in.
-  runs.length = 0;
-  await findAstGrepFindings({ ...base, files: [ts('src/a.test.ts'), ts('src/a.ts')], rules: [rule], execImpl: sg(0) });
-  assert.deepEqual(runs, [['src/a.ts']]);
-  runs.length = 0;
-  await findAstGrepFindings({ ...base, files: [ts('src/a.test.ts')], rules: [{ ...rule, tests: true }], execImpl: sg(0) });
-  assert.deepEqual(runs, [['src/a.test.ts']]);
+  // Git allows backslashes in names on Linux; they can neither be materialized nor matched back.
+  assert.deepEqual(
+    unchecked(await findAstGrepFindings({ ...base, files: [ts('src\\a.ts'), ts('\\b.ts')], rules: [rule], execImpl: sg(0) })),
+    ['src\\a.ts', '\\b.ts']
+  );
 
   for (const language of ['en', 'es']) {
     const body = renderComment({

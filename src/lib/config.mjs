@@ -245,7 +245,7 @@ function validateRule(rule, index) {
 }
 
 const SAFE_AST_LANG = /^[a-z][a-z0-9_+-]{0,29}$/i;
-const AST_GREP_KEYS = new Set(['id', 'severity', 'language', 'pattern', 'message', 'paths', 'exclude', 'tests']);
+const AST_GREP_KEYS = new Set(['id', 'severity', 'language', 'pattern', 'message', 'paths', 'exclude']);
 
 function isValidMessage(value) {
   if (typeof value === 'string') return value.trim().length > 0;
@@ -269,8 +269,6 @@ function validateAstGrepRule(rule, index) {
     throw new Error(`centinela: ${where}.pattern must be a non-empty string (<= 2000 chars)`);
   if (!isValidMessage(rule.message))
     throw new Error(`centinela: ${where}.message must be a non-empty string or language map`);
-  if (rule.tests !== undefined && typeof rule.tests !== 'boolean')
-    throw new Error(`centinela: ${where}.tests must be a boolean`);
   for (const key of ['paths', 'exclude']) {
     if (
       rule[key] !== undefined &&

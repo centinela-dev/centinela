@@ -347,7 +347,7 @@ function normalizeDeterministicFinding(f) {
       : custom && typeof custom === 'object'
         ? (custom.en ?? Object.values(custom)[0] ?? '')
         : f.id === 'ast-grep-unchecked'
-          ? 'Structural rules (ast-grep) could not check this file: too large, past the 40-file limit, missing from the diff, or ast-grep failed.'
+          ? 'Structural rules (ast-grep) could not check this: it is too large, past the 40-file limit, missing from the diff, or ast-grep failed. A maintainer should review it by hand.'
           : f.id === 'typo'
           ? `Possible typo "${f.params?.typo}"${f.params?.corrections?.length ? ` (suggestions: ${f.params.corrections.join(', ')})` : ''}.`
           : `Deterministic rule "${f.id}" matched.`;
@@ -424,7 +424,6 @@ export async function reviewLocalRepo({
           fileAt,
           headSha: 'head',
           rules: effective.rules.astGrep,
-          testPaths: effective.paths.tests,
         })
       : [],
   ]);
