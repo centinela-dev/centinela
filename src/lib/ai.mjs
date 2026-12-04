@@ -12,6 +12,7 @@ export const AI_MARKER = '<!-- centinela-ai';
 export const AI_BLOBS_MARKER = '<!-- centinela-ai-blobs ';
 export const AI_RUNS_MARKER = '<!-- centinela-ai-runs ';
 export const AI_FINDINGS_MARKER = '<!-- centinela-ai-findings ';
+export const AI_MANUAL_MARKER = '<!-- centinela-ai-manual -->';
 const FINDING_MARKER = '<!-- centinela-ai-finding fp=';
 // Measured on real pull requests: code and Spanish run about 2.4 characters per token.
 const CHARS_PER_TOKEN = 2.3;
@@ -534,8 +535,9 @@ function isCentinelaReview(review, botLogin) {
     return false;
   }
   const body = String(review.body ?? '');
-  // Empty-body reviews are the containers GitHub creates for thread replies, not AI runs.
-  return /Centinela|<!-- centinela-ai/i.test(body);
+  // Empty-body reviews are the containers GitHub creates for thread replies, not AI runs;
+  // reviews from maintainer-requested runs do not use up the automatic quota.
+  return /Centinela|<!-- centinela-ai/i.test(body) && !body.includes(AI_MANUAL_MARKER);
 }
 
 /**

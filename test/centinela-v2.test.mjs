@@ -23,6 +23,7 @@ import { parseRemoteRef, resolveConfig } from '../src/lib/config.mjs';
 import {
   askClaude,
   buildPrompt,
+  AI_MANUAL_MARKER,
   checkAutoReviewQuota,
   executeReadOnlyTool,
   exploreContext,
@@ -38,6 +39,7 @@ import {
 import {
   createFetchProvider,
   estimateCostUsd,
+  invalidProviderSetting,
   parseAnthropicSse,
   resolveModelForProvider,
   resolveProvider,
@@ -1952,12 +1954,83 @@ test('a truncated AI review still counts toward the auto-review quota', async ()
       },
     },
   };
-  await runAiReview({
-    options: { client, config: defaults, number: 31, dryRun: false, repo: 'o/r', version: 'v1', botLogin: null, log: () => {} },
-    model,
-  });
+  const options = { client, config: defaults, number: 31, dryRun: false, repo: 'o/r', version: 'v1', botLogin: null, log: () => {} };
+  await runAiReview({ options, model, automatic: true });
   assert.equal(writes.length, 1);
   assert.equal(readAiRunTimestamps(writes[0]).length, 1);
+
+  // A maintainer-requested run does not use up the automatic quota.
+  await runAiReview({ options, model });
+  assert.equal(readAiRunTimestamps(writes[1]).length, 0);
+});
+
+test('manual AI reviews, batched thread checks and an invalid provider env behave as documented', async () => {
+  const now = Date.parse('2026-12-03T12:00:00Z');
+  const reviews = Array.from({ length: 4 }, (_, i) => ({
+    user: { type: 'Bot', login: 'centinela[bot]' },
+    body: `Centinela AI review: one comment on the code.\n\n${AI_MANUAL_MARKER}`,
+    submitted_at: new Date(now - i * 60_000).toISOString(),
+  }));
+  assert.equal(checkAutoReviewQuota({ reviews, botLogin: 'centinela[bot]', now, config: defaults }).allowed, true);
+
+  const threads = Array.from({ length: 20 }, (_, i) => ({
+    id: `T${i}`,
+    path: 'src/a.ts',
+    line: 1,
+    isOutdated: false,
+    body: 'finding',
+    replies: [],
+  }));
+  let calls = 0;
+  const model = {
+    messages: {
+      create: async ({ messages }) => {
+        calls++;
+        const ids = [...messages[0].content.matchAll(/<thread id="(T\d+)"/g)].map(m => m[1]);
+        return {
+          usage: { input_tokens: 5, output_tokens: 1 },
+          content: [{ type: 'text', text: JSON.stringify({ decisions: ids.map(threadId => ({ threadId, status: 'addressed', reason: 'ok' })) }) }],
+        };
+      },
+    },
+  };
+  const verified = await verifyOpenThreads({
+    model,
+    pr: { number: 1, title: 't', head: { sha: 'abc' } },
+    threads,
+    files: [],
+    language: 'en',
+    config: defaults,
+  });
+  assert.equal(calls, 2);
+  assert.equal(verified.resolved.length, 20);
+  assert.deepEqual(verified.usage, { input: 10, output: 2 });
+
+  assert.equal(invalidProviderSetting({ CENTINELA_AI_PROVIDER: 'google' }), 'google');
+  assert.equal(invalidProviderSetting({ CENTINELA_AI_PROVIDER: 'gemini' }), null);
+  assert.equal(resolveProvider({ CENTINELA_AI_PROVIDER: 'google', ANTHROPIC_API_KEY: 'k' }), null, 'a mistyped pin fails closed');
+  assert.equal(resolveProvider({ CENTINELA_AI_PROVIDER: ' Gemini ', GEMINI_API_KEY: 'k', ANTHROPIC_API_KEY: 'k' }), 'gemini');
+  assert.equal(
+    resolveProvider({ CENTINELA_AI_PROVIDER: 'google', OPENAI_API_KEY: 'k' }, { ai: { provider: 'openai' } }),
+    'openai',
+    'a config pin overrides the env value'
+  );
+
+  // A failing batch keeps its threads open without discarding earlier verdicts.
+  let batchCalls = 0;
+  const flaky = {
+    messages: {
+      create: async args => {
+        batchCalls++;
+        if (batchCalls === 2) throw new Error('rate limited');
+        return model.messages.create(args);
+      },
+    },
+  };
+  const partial = await verifyOpenThreads({ model: flaky, pr: { number: 1, title: 't', head: { sha: 'abc' } }, threads, files: [], language: 'en', config: defaults });
+  assert.equal(partial.resolved.length, 15);
+  assert.equal(partial.stillOpen.length, 5);
+  assert.equal(partial.error, 'rate limited');
 });
 
 test('an incremental AI review keeps earlier summary findings on unchanged files', async () => {

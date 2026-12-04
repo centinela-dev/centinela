@@ -1952,6 +1952,7 @@ test('an AI review runs once per head for maintainers and never touches the stat
   const review = client.writes.find(w => w[0] === 'review')[1];
   assert.equal(review.event, 'COMMENT');
   assert.equal(review.commit_id, 'abc123');
+  assert.match(review.body, /<!-- centinela-ai-manual -->$/, 'a requested review is marked so it skips the auto quota');
   assert.deepEqual(
     review.comments.map(c => [c.path, c.line, c.side]),
     [['docs/a.md', 1, 'RIGHT']],
@@ -2260,4 +2261,101 @@ test('runAiReview verifies oversized heuristic prompts with countTokens before s
     model: failingCountModel,
   });
   assert.equal(resFallback.outcome.tooLarge, true);
+});
+
+test('an addressed maintainer-severity thread gets a reply but stays open for a maintainer', async () => {
+  process.env.TYPOS_BIN = '/nonexistent/typos';
+  const pr = {
+    number: 9,
+    state: 'open',
+    draft: false,
+    title: 'docs(readme): fix wording',
+    body: BODY,
+    user: { login: 'ana' },
+    author_association: 'CONTRIBUTOR',
+    labels: [],
+    head: { sha: 'abc1234def' },
+    base: { sha: 'b1' },
+  };
+  const thread = (id, sev) => ({
+    id,
+    isResolved: false,
+    isOutdated: true,
+    path: 'docs/a.md',
+    line: null,
+    originalLine: 1,
+    comments: {
+      nodes: [
+        {
+          databaseId: id === 'T_m' ? 11 : 12,
+          url: `https://github.com/o/r/pull/9#${id}`,
+          author: { login: 'centinela' },
+          body: `**Bug** · Fix it.\n\n<!-- centinela-ai-finding fp=${id === 'T_m' ? 'aaa' : 'bbb'} sev=${sev} -->`,
+        },
+      ],
+    },
+  });
+  const client = fakeClient({ pr });
+  client.reviewThreads = async () => [thread('T_m', 'maintainer'), thread('T_s', 'suggestion')];
+  client.replyToReviewComment = async (n, id, body) => client.writes.push(['reply', id, body]);
+  client.resolveReviewThread = async id => {
+    client.writes.push(['resolve', id]);
+    return true;
+  };
+  const model = {
+    messages: {
+      create: async () => ({
+        usage: { input_tokens: 10, output_tokens: 10 },
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              decisions: [
+                { threadId: 'T_m', status: 'addressed', reason: 'Fixed.' },
+                { threadId: 'T_s', status: 'addressed', reason: 'Fixed.' },
+              ],
+            }),
+          },
+        ],
+      }),
+    },
+  };
+  await triagePullRequest({
+    config,
+    number: 9,
+    dryRun: false,
+    force: false,
+    repo: 'o/r',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    client,
+    model,
+    log: () => {},
+  });
+  assert.deepEqual(client.writes.filter(w => w[0] === 'resolve'), [['resolve', 'T_s']]);
+  const replies = client.writes.filter(w => w[0] === 'reply');
+  assert.match(replies.find(r => r[1] === 11)[2], /^Looks addressed in `abc1234`.*maintainer/);
+  assert.match(replies.find(r => r[1] === 12)[2], /^Addressed in `abc1234`/);
+  assert.ok(!client.writes.some(w => w[0] === 'add' && w.includes('status: waiting-on-author')));
+
+  // On the next push the thread waits on a maintainer: no new reply and no LLM call.
+  const pending = thread('T_m', 'maintainer');
+  pending.comments.nodes.push({ databaseId: 13, author: { login: 'centinela' }, body: replies.find(r => r[1] === 11)[2] });
+  const next = fakeClient({ pr: { ...pr, head: { sha: 'fff9999aaa' } } });
+  next.reviewThreads = async () => [pending];
+  next.replyToReviewComment = async (n, id, body) => next.writes.push(['reply', id, body]);
+  next.resolveReviewThread = async id => next.writes.push(['resolve', id]);
+  let calls = 0;
+  const counting = {
+    messages: {
+      create: async a => {
+        if (JSON.stringify(a.messages).includes('<thread id=')) calls++;
+        return model.messages.create(a);
+      },
+    },
+  };
+  await triagePullRequest({ config, number: 9, dryRun: false, force: false, repo: 'o/r', version: 'v1', botLogin: 'centinela[bot]', client: next, model: counting, log: () => {} });
+  assert.equal(calls, 0);
+  assert.ok(!next.writes.some(w => w[0] === 'reply' || w[0] === 'resolve'));
+  assert.ok(!next.writes.some(w => w[0] === 'add' && w.includes('status: waiting-on-author')));
 });
