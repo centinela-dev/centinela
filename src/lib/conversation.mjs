@@ -223,8 +223,41 @@ function snippetAround(content, line, radius = 45) {
     .slice(0, 6000);
 }
 
-/** Verifies which open Centinela review threads are addressed at the current PR head. */
-export async function verifyOpenThreads({
+const THREAD_BATCH = 15;
+const MAX_THREAD_BATCHES = 4;
+
+/**
+ * Verifies which open Centinela review threads are addressed at the current PR head, in batches
+ * so threads past the first batch are not skipped and later dropped by the delta filter.
+ */
+export async function verifyOpenThreads(args) {
+  const { threads = [], model } = args;
+  if (!threads.length || !model) return { resolved: [], stillOpen: threads, usage: null };
+  const resolved = [];
+  const stillOpen = [];
+  let usage = null;
+  let error;
+  for (let i = 0; i < threads.length; i += THREAD_BATCH) {
+    const batch = threads.slice(i, i + THREAD_BATCH);
+    if (i / THREAD_BATCH >= MAX_THREAD_BATCHES) {
+      stillOpen.push(...batch);
+      continue;
+    }
+    const result = await verifyThreadBatch({ ...args, threads: batch });
+    resolved.push(...result.resolved);
+    stillOpen.push(...result.stillOpen);
+    if (result.usage) {
+      usage = {
+        input: (usage?.input ?? 0) + (result.usage.input ?? 0),
+        output: (usage?.output ?? 0) + (result.usage.output ?? 0),
+      };
+    }
+    error ??= result.error;
+  }
+  return { resolved, stillOpen, usage, ...(error ? { error } : {}) };
+}
+
+async function verifyThreadBatch({
   model,
   pr,
   threads = [],
@@ -234,7 +267,7 @@ export async function verifyOpenThreads({
   config,
 }) {
   if (!threads.length || !model) return { resolved: [], stillOpen: threads, usage: null };
-  const bounded = threads.slice(0, 15);
+  const bounded = threads.slice(0, THREAD_BATCH);
   const fileMap = new Map(files.map(f => [f.filename, f]));
   const contentCache = new Map();
   for (const t of bounded) {
@@ -321,9 +354,14 @@ export async function verifyOpenThreads({
   return { resolved, stillOpen, usage };
 }
 
-export function renderThreadResolvedReply({ sha, reason, language = 'en' }) {
+export function renderThreadResolvedReply({ sha, reason, language = 'en', pendingMaintainer = false }) {
   const shortSha = String(sha ?? '').slice(0, 7);
   const note = reason ? ` — ${reason}` : '';
+  if (pendingMaintainer) {
+    return language === 'es'
+      ? `Parece resuelto en \`${shortSha}\`${note}. Dejo el hilo abierto para que un mantenedor lo confirme y lo cierre.`
+      : `Looks addressed in \`${shortSha}\`${note}. Leaving the thread open for a maintainer to confirm and resolve.`;
+  }
   return language === 'es'
     ? `Resuelto en \`${shortSha}\`${note}. Cierro este hilo.`
     : `Addressed in \`${shortSha}\`${note}. Resolving this thread.`;

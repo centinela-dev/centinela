@@ -91,11 +91,18 @@ export function estimateCostUsd({ model = '', usage = null, provider = null } = 
   return { usd, input, output, cacheRead, cacheWrite };
 }
 
+export const AI_PROVIDERS = ['auto', 'anthropic', 'openai', 'gemini', 'github-models'];
+
+/** The CENTINELA_AI_PROVIDER value when it is set but not a known provider, else null. */
+export function invalidProviderSetting(env = {}) {
+  const value = env.CENTINELA_AI_PROVIDER;
+  return value && !AI_PROVIDERS.includes(value) ? value : null;
+}
+
 export function resolveProvider(env = {}, config = {}) {
+  const fromEnv = invalidProviderSetting(env) ? 'auto' : env.CENTINELA_AI_PROVIDER || 'auto';
   const configured =
-    config?.ai?.provider && config.ai.provider !== 'auto'
-      ? config.ai.provider
-      : env.CENTINELA_AI_PROVIDER || 'auto';
+    config?.ai?.provider && config.ai.provider !== 'auto' ? config.ai.provider : fromEnv;
   const hasWif = Boolean(
     env.ANTHROPIC_FEDERATION_RULE_ID &&
       env.ANTHROPIC_ORGANIZATION_ID &&

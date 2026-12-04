@@ -12,7 +12,7 @@ Un mantenedor revisa igualmente cada contribución.
 
 - **$0 por asiento, BYOK:** las plataformas SaaS de revisión con IA cobran $24–$72 USD por desarrollador al mes. Centinela no cobra por asiento: los chequeos determinísticos cuestan $0 y las revisiones opcionales con IA se facturan directo a su propia cuenta o límite mensual al costo real de tokens.
 - **Cero custodia de su código, cero checkout:** los diffs privados viajan directo desde su runner de GitHub a su proveedor de modelos sin pasar por un SaaS intermediario, y el código contribuido nunca se descarga ni se ejecuta.
-- **Señal sin ruido:** los chequeos determinísticos filtran falta de contexto, riesgos en workflows y dependencias antes de gastar un solo token; una pasada crítica descarta falsos positivos antes de publicar y los hilos resueltos se cierran solos al subir el arreglo.
+- **Señal sin ruido:** los chequeos determinísticos filtran falta de contexto, riesgos en workflows y dependencias antes de gastar un solo token; una pasada crítica descarta falsos positivos antes de publicar y los hilos de sugerencias se cierran solos al subir el arreglo, mientras que los hallazgos para un mantenedor quedan abiertos hasta que este los confirme.
 
 ## Qué revisa
 

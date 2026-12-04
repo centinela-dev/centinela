@@ -31,6 +31,7 @@ import {
   wantsFull,
 } from './lib/commands.mjs';
 import {
+  AI_MANUAL_MARKER,
   AI_MARKER,
   aiConfigured,
   askClaude,
@@ -92,7 +93,7 @@ import {
   selectLearningsForFiles,
 } from './lib/learnings.mjs';
 import { lastActivity, lifecycleAction, lifecycleComment, reminderAt } from './lib/lifecycle.mjs';
-import { resolveModelForProvider } from './lib/providers.mjs';
+import { AI_PROVIDERS, invalidProviderSetting, resolveModelForProvider } from './lib/providers.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const FIRST_TIMERS = new Set(['FIRST_TIME_CONTRIBUTOR', 'FIRST_TIMER']);
@@ -638,18 +639,28 @@ export async function triagePullRequest({
         for (const t of check.resolved) {
           const alreadyReplied = t.replies?.some(
             r =>
-              r.body?.includes(`\`${shortSha}\``) && /^(Addressed in|Resuelto en) `/i.test(r.body)
+              r.body?.includes(`\`${shortSha}\``) &&
+              /^(Addressed in|Resuelto en|Looks addressed in|Parece resuelto en) `/i.test(r.body)
           );
+          // Maintainer-severity findings need a human to confirm; an LLM verdict only proposes it.
+          const needsMaintainer = t.severity === 'maintainer';
           if (t.rootCommentId && client.replyToReviewComment && !alreadyReplied) {
             await client
               .replyToReviewComment(
                 number,
                 t.rootCommentId,
-                renderThreadResolvedReply({ sha: pr.head.sha, reason: t.reason, language })
+                renderThreadResolvedReply({
+                  sha: pr.head.sha,
+                  reason: t.reason,
+                  language,
+                  pendingMaintainer: needsMaintainer,
+                })
               )
               .catch(() => null);
           }
-          if (client.resolveReviewThread) {
+          if (needsMaintainer) {
+            remainingOwn = [...remainingOwn, t];
+          } else if (client.resolveReviewThread) {
             const ok = await client
               .resolveReviewThread(t.id)
               .catch(error => {
@@ -767,6 +778,7 @@ export async function triagePullRequest({
         tier,
         env,
         model: sharedAiModel,
+        automatic: true,
       }).catch(error => log(`auto AI review (${tier}) failed: ${error.message}`));
     }
   }
@@ -1032,6 +1044,7 @@ export async function runAiReview({
   tier = 'deep',
   env = process.env,
   model = null,
+  automatic = false,
 }) {
   const { client, config, number, dryRun, botLogin, log } = options;
   const pr = await client.pull(number);
@@ -1262,7 +1275,9 @@ export async function runAiReview({
         .createReview(number, {
           commit_id: pr.head.sha,
           event: 'COMMENT',
-          body: reviewBody(inline.length, language),
+          body: automatic
+            ? reviewBody(inline.length, language)
+            : `${reviewBody(inline.length, language)}\n\n${AI_MANUAL_MARKER}`,
           comments: inline.map(f => reviewComment(f, lines.get(f.file), language)),
         })
         .catch(error => {
@@ -1278,7 +1293,7 @@ export async function runAiReview({
       })
     : null;
   // Refused, truncated and unreadable outcomes are still paid calls, so they count toward the quota.
-  const runTimestamps = outcome.result || outcome.error
+  const runTimestamps = automatic && (outcome.result || outcome.error)
     ? [...readAiRunTimestamps(existing?.body), Date.now()]
     : readAiRunTimestamps(existing?.body);
   // An incremental summary keeps earlier findings on files whose blob did not change.
@@ -1701,6 +1716,10 @@ export async function runLabeledAiReview(options) {
 
 export async function main(argv = process.argv.slice(2), env = process.env, log = console.log) {
   const target = parseTarget(argv, env);
+  const badProvider = invalidProviderSetting(env);
+  if (badProvider) {
+    log(`centinela: ignoring CENTINELA_AI_PROVIDER="${badProvider}" (expected ${AI_PROVIDERS.join(', ')}); using auto`);
+  }
   const repo = env.GITHUB_REPOSITORY;
   const token = env.GITHUB_TOKEN ?? env.GH_TOKEN;
   const config = await loadConfig({
