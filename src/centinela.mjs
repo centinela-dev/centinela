@@ -616,6 +616,7 @@ export async function triagePullRequest({
           fileAt,
           headSha: pr.head.sha,
           rules: effective.rules.astGrep,
+          log,
         })
       : [],
     collectHygiene({

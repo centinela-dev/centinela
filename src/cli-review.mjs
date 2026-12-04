@@ -346,7 +346,9 @@ function normalizeDeterministicFinding(f) {
       ? custom
       : custom && typeof custom === 'object'
         ? (custom.en ?? Object.values(custom)[0] ?? '')
-        : f.id === 'typo'
+        : f.id === 'ast-grep-unchecked'
+          ? 'Structural rules (ast-grep) could not check this: it is too large, past the 40-file limit, missing from the diff, or ast-grep failed. A maintainer should review it by hand.'
+          : f.id === 'typo'
           ? `Possible typo "${f.params?.typo}"${f.params?.corrections?.length ? ` (suggestions: ${f.params.corrections.join(', ')})` : ''}.`
           : `Deterministic rule "${f.id}" matched.`;
   return {
