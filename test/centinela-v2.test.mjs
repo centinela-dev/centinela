@@ -99,6 +99,7 @@ import {
   runBackfill,
   runConversation,
   runLearn,
+  runLifecycle,
   shouldSkip,
   triageIssue,
   triagePullRequest,
@@ -2398,6 +2399,99 @@ test('Phase 2 adversarial regressions: symlink CLI, strict parseArgs, fork PR gu
     log: () => {},
   });
   assert.deepEqual(backfillTouched, [], 'read-only MEMBER is treated as external and skipped in team-mode backfill');
+});
+
+test('audience modes keep untrusted authors gated and maintainers out of reminders', async () => {
+  const statuses = [];
+  await triagePullRequest({
+    client: {
+      pull: async () => ({
+        number: 50,
+        state: 'open',
+        draft: false,
+        labels: [],
+        user: { login: 'outsider' },
+        author_association: 'CONTRIBUTOR',
+        head: { sha: 'h50', repo: { full_name: 'contrib/repo' } },
+        base: { sha: 'b50', ref: 'main', repo: { full_name: 'owner/repo' } },
+      }),
+      collaboratorPermission: async () => 'read',
+      setStatus: async (...args) => statuses.push(args),
+    },
+    config: resolveConfig({ mode: 'team' }),
+    number: 50,
+    dryRun: false,
+    force: false,
+    repo: 'owner/repo',
+    version: 'v1',
+    env: { GITHUB_EVENT_NAME: 'pull_request_target' },
+    log: () => {},
+  });
+  assert.deepEqual(statuses, [['h50', 'pending', 'Waiting for the triage label']]);
+
+  const now = Date.parse('2026-06-01T00:00:00Z');
+  const writes = [];
+  const actions = await runLifecycle({
+    client: {
+      waitingOn: async () => [
+        {
+          number: 5,
+          title: 'Refactor',
+          body: '',
+          user: { login: 'owner' },
+          author_association: 'OWNER',
+          created_at: new Date(now - 60 * 86_400_000).toISOString(),
+          labels: [{ name: 'needs-info' }],
+        },
+      ],
+      timeline: async () => [],
+      ensureLabel: async () => {},
+      comment: async () => writes.push('comment'),
+      close: async () => writes.push('close'),
+    },
+    config: resolveConfig({ mode: 'all', lifecycle: { closeAfterDays: 14 } }),
+    dryRun: false,
+    botLogin: 'centinela[bot]',
+    log: () => {},
+    now,
+  });
+  assert.deepEqual(actions, []);
+  assert.deepEqual(writes, []);
+
+  const issueLogs = [];
+  await triageIssue({
+    client: {
+      issue: async () => ({
+        number: 9,
+        state: 'open',
+        title: 'Crash',
+        body: 'It crashes.',
+        labels: [],
+        user: { login: 'writer' },
+        author_association: 'NONE',
+      }),
+      collaboratorPermission: async () => 'write',
+    },
+    config: defaults,
+    number: 9,
+    dryRun: false,
+    force: false,
+    repo: 'owner/repo',
+    version: 'v1',
+    log: msg => issueLogs.push(msg),
+  });
+  assert.match(issueLogs[0], /skipped: maintainer without opt-in label/);
+});
+
+test('init and check-config reject what would fail at runtime', () => {
+  const { workflow } = scaffoldForRepo({ dir: '.', mode: 'team', provider: 'github-models', schedule: true });
+  assert.match(workflow, /concurrency:\n {6}group: centinela-/);
+  assert.match(workflow, /github\.event_name == 'schedule' \|\|/);
+  assert.match(workflow, /github\.event\.pull_request\.head\.repo\.full_name == github\.repository/);
+  assert.throws(() => scaffoldForRepo({ dir: '.', extendsRef: 'garbage' }), /centinela init: extends must look like/);
+  assert.throws(() => checkConfigFile('.'), /not a config file/);
+  assert.throws(() => resolveConfig({ maintainers: 'alice' }), /maintainers must be a list of logins/);
+  assert.throws(() => resolveConfig({ skipAuthors: [1] }), /skipAuthors must be a list of logins/);
 });
 
 test('only Centinela can mark a maintainer thread as awaiting a maintainer', () => {

@@ -88,11 +88,11 @@ Once a day it also gives a first review to open contributions it never saw, such
 To onboard another repository in one step with the CLI:
 
 ```bash
-npx centinela init --dir ../<repo> --mode all --provider anthropic --write
-npx centinela check-config ../<repo>/.github/centinela.json
+npx github:johnny4young/centinela init --dir ../<repo> --mode all --provider anthropic --write
+npx github:johnny4young/centinela check-config ../<repo>/.github/centinela.json
 ```
 
-Use `--mode team` for private/internal repositories (generates a safer `pull_request` workflow), `--mode external` for outside-contributor triage, or `--mode all` for both. Add `--schedule` if you also want daily stale reminders and backfill.
+Use `--mode team` for private/internal repositories (generates a safer `pull_request` workflow), `--mode external` for outside-contributor triage, or `--mode all` for both. Add `--schedule` if you also want daily stale reminders and backfill. With `pull_request`, the workflow file comes from the pull request branch, so `team` trusts every same-repo author not to edit it.
 
 Or set it up manually:
 

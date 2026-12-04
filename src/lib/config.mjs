@@ -171,6 +171,10 @@ export function resolveConfig(project = {}) {
   ) {
     throw new Error('centinela: conversation.maxAuthorReplies must be zero, a positive number or null');
   }
+  for (const key of ['maintainers', 'skipAuthors']) {
+    if (!Array.isArray(config[key]) || !config[key].every(login => typeof login === 'string'))
+      throw new Error(`centinela: ${key} must be a list of logins`);
+  }
   if (config.learnings.shared && !parseRemoteRef(config.learnings.shared))
     throw new Error('centinela: learnings.shared must look like owner/repo[@ref]');
   if (config.extends && !parseRemoteRef(config.extends))

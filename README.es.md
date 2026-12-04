@@ -79,11 +79,11 @@ Una vez al día también da una primera revisión a las contribuciones abiertas 
 Para agregar Centinela a otro repositorio en un solo paso con el CLI:
 
 ```bash
-npx centinela init --dir ../<repo> --mode all --provider anthropic --formality tu --write
-npx centinela check-config ../<repo>/.github/centinela.json
+npx github:johnny4young/centinela init --dir ../<repo> --mode all --provider anthropic --formality tu --write
+npx github:johnny4young/centinela check-config ../<repo>/.github/centinela.json
 ```
 
-Use `--mode team` para repositorios privados o internos (genera un workflow más seguro con `pull_request`), `--mode external` para contribuciones externas o `--mode all` para ambos. Agregue `--schedule` si desea recordatorios diarios.
+Use `--mode team` para repositorios privados o internos (genera un workflow más seguro con `pull_request`), `--mode external` para contribuciones externas o `--mode all` para ambos. Agregue `--schedule` si desea recordatorios diarios. Con `pull_request`, el workflow se lee de la rama de la pull request, así que `team` confía en que ningún autor del mismo repositorio lo edite.
 
 O configúrelo manualmente:
 

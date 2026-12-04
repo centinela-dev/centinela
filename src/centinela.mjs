@@ -503,8 +503,14 @@ export async function triagePullRequest({
   if (skip && !force) {
     // A required triage status must not leave skipped pull requests pending forever.
     if (skip !== 'draft' && !dryRun) {
+      // Untrusted authors in team mode wait for a maintainer's opt-in instead of passing the gate.
+      const awaitingOptIn = skip === 'external contributor without opt-in label';
       await client
-        .setStatus(pr.head.sha, 'success', `Skipped: ${skip}`)
+        .setStatus(
+          pr.head.sha,
+          awaitingOptIn ? 'pending' : 'success',
+          awaitingOptIn ? `Waiting for the ${config.optInLabel} label` : `Skipped: ${skip}`
+        )
         .catch(error => log(`could not set the skipped status: ${error.message}`));
     }
     return log(`#${number} skipped: ${skip}`);
@@ -884,6 +890,12 @@ export async function triageIssue({
     labels,
     draft: false,
     config,
+    isMaintainerOverride: await isVerifiedMaintainer({
+      client,
+      login: issue.user.login,
+      association: issue.author_association,
+      config,
+    }),
   });
   if (skip && !force && !runAi) return log(`#${number} skipped: ${skip}`);
 
@@ -1741,7 +1753,8 @@ export async function runLifecycle({ client, config, dryRun, botLogin, log, now 
       association: item.author_association,
       labels,
       draft: item.draft === true,
-      config,
+      // Reminders target contributors only, so maintainers are skipped in every mode.
+      config: { ...config, mode: 'external' },
     });
     if (held || skip) continue;
     const timeline = await client.timeline(item.number);
@@ -1750,11 +1763,12 @@ export async function runLifecycle({ client, config, dryRun, botLogin, log, now 
     const action = lifecycleAction({ now, activity, reminderAt: reminded, settings });
     if (!action) continue;
     const days = Math.floor((now - (action === 'close' ? reminded : activity)) / 86_400_000);
-    const body = lifecycleComment(action, detectLanguage(item.title, item.body ?? ''), {
-      author: item.user.login,
-      days,
-      closeAfterDays: settings.closeAfterDays,
-    });
+    const body = lifecycleComment(
+      action,
+      resolveUiLanguage({ title: item.title, body: item.body ?? '', config }),
+      { author: item.user.login, days, closeAfterDays: settings.closeAfterDays },
+      config.language?.formality
+    );
     actions.push({ number: item.number, action });
     if (dryRun) {
       log(`#${item.number} ${action}\n${body}`);

@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFi
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { resolveConfig } from './lib/config.mjs';
 import { detectPacks } from './lib/packs.mjs';
 
 export const SCHEMA_URL =
@@ -102,6 +103,7 @@ export function suggestCustomRulesFromMarkdown(markdownText = '') {
   return rules;
 }
 
+// Mirrors the review job filter and concurrency of reusable-centinela.yml.
 function buildWorkflow({ mode = 'external', provider = 'auto', schedule = false } = {}) {
   const prEvent = mode === 'team' ? 'pull_request' : 'pull_request_target';
   const scheduleBlock = schedule
@@ -125,15 +127,36 @@ ${scheduleBlock}  workflow_dispatch:
 permissions: {}`;
 
   if (provider === 'github-models') {
-    const sameRepoGuard =
+    const prCondition =
       mode === 'team'
-        ? `    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository\n`
-        : '';
+        ? `(github.event_name == 'pull_request' &&\n      github.event.pull_request.head.repo.full_name == github.repository)`
+        : `github.event_name == 'pull_request_target'`;
     return `${triggerBlock}
 
 jobs:
   centinela:
-${sameRepoGuard}    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issue_comment' &&
+      github.event.comment.user.type != 'Bot' &&
+      (startsWith(github.event.comment.body, '/centinela') ||
+      contains(github.event.comment.body, '@centinela'))) ||
+      (github.event_name == 'pull_request_review_comment' &&
+      github.event.comment.user.type != 'Bot') ||
+      (github.event_name == 'pull_request_review' &&
+      github.event.review.state == 'approved' &&
+      github.event.review.user.type != 'Bot') ||
+      ((${prCondition} ||
+      github.event_name == 'issues') &&
+      ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
+      contains(fromJSON('["triage", "triage: approved", "bug"]'), github.event.label.name) ||
+      (github.event.action == 'labeled' &&
+      contains(fromJSON('["centinela: ai-review", "centinela: triage", "centinela: learn"]'), github.event.label.name))))
+    concurrency:
+      group: centinela-\${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: "\${{ github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment' && !contains(fromJSON('[\\"centinela: ai-review\\", \\"centinela: triage\\", \\"centinela: learn\\"]'), github.event.label.name) }}"
+    runs-on: ubuntu-latest
     timeout-minutes: 12
     permissions:
       contents: write
@@ -254,6 +277,11 @@ export function scaffoldForRepo({
     ...(security ? { links: { security } } : {}),
   };
 
+  try {
+    resolveConfig(config);
+  } catch (error) {
+    throw new Error(`centinela init: ${error.message.replace(/^centinela: /, '')}`);
+  }
   const workflow = buildWorkflow({ mode, provider, schedule });
   return { packs, config, workflow };
 }

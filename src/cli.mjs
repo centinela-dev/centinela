@@ -4,7 +4,7 @@
  *   centinela init [flags]          Scaffold .github/centinela.json and workflow
  *   centinela check-config [path]   Validate a Centinela config file locally
  */
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -39,6 +39,9 @@ export function checkConfigFile(filePath = '.github/centinela.json') {
   const resolved = path.resolve(filePath);
   if (!existsSync(resolved)) {
     throw new Error(`centinela: config file not found: ${filePath}`);
+  }
+  if (!statSync(resolved).isFile()) {
+    throw new Error(`centinela: not a config file: ${filePath}`);
   }
   const text = readFileSync(resolved, 'utf8');
   return parseConfig(text);

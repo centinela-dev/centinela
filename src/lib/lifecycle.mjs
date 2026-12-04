@@ -56,8 +56,15 @@ const TEXT = {
     close: ({ author, days }) =>
       `Cerramos esto tras ${days} días sin actividad. ¡Gracias por su tiempo, @${author}! Si lo retoma, comente aquí y un mantenedor lo reabrirá.`,
   },
+  esTu: {
+    remind: ({ author, days, closeAfterDays }) =>
+      `Hola, @${author}: esto lleva ${days} días esperando tu respuesta. Cuando puedas, revisa los puntos abiertos de la revisión anterior; si necesitas ayuda, responde aquí.${closeAfterDays ? ` Si no hay actividad en ${closeAfterDays} días, se cerrará, y siempre podrás retomarlo.` : ''}`,
+    close: ({ author, days }) =>
+      `Cerramos esto tras ${days} días sin actividad. ¡Gracias por tu tiempo, @${author}! Si lo retomas, comenta aquí y un mantenedor lo reabrirá.`,
+  },
 };
 
-export function lifecycleComment(action, language, params) {
-  return `${action === 'close' ? CLOSED : REMINDER}\n${TEXT[language][action](params)}`;
+export function lifecycleComment(action, language, params, formality = 'usted') {
+  const text = language === 'es' && formality === 'tu' ? TEXT.esTu : TEXT[language];
+  return `${action === 'close' ? CLOSED : REMINDER}\n${text[action](params)}`;
 }
