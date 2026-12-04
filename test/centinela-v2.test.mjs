@@ -3816,3 +3816,20 @@ test('a requested ast-grep binary must identify as ast-grep', async () => {
   assert.deepEqual(await findAstGrepFindings({ ...input, binary: './tools/ast-grep', execImpl: relative }), []);
   assert.deepEqual(used, [path.resolve('tools/ast-grep'), path.resolve('tools/ast-grep')]);
 });
+
+test('tracked files point at the centinela-dev org and never at the unrelated centinela npm package', async () => {
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const oldOwner = new RegExp(`${['johnny4young', 'centinela'].join('/')}(?!-memory)`);
+  const unscopedNpx = new RegExp(`npx ${'centinela'}(?![-\\w])`);
+  const files = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' })
+    .split('\0')
+    .filter(f => f && !f.endsWith('package-lock.json') && existsSync(path.join(root, f)));
+  assert.ok(files.length > 20, 'listed the tracked files');
+  const hits = [];
+  for (const file of files) {
+    const text = await readFile(path.join(root, file), 'utf8');
+    if (oldOwner.test(text)) hits.push(`${file}: old owner`);
+    if (unscopedNpx.test(text)) hits.push(`${file}: unscoped npx`);
+  }
+  assert.deepEqual(hits, []);
+});
