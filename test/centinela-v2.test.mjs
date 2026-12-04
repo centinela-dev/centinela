@@ -3787,7 +3787,13 @@ test('a requested ast-grep binary must identify as ast-grep', async () => {
     scans.push(bin);
     return { stdout: '' };
   };
-  assert.equal(await findAstGrepFindings({ ...input, execImpl: shadowSg }), null);
+  const logged = [];
+  assert.equal(await findAstGrepFindings({ ...input, execImpl: shadowSg, log: msg => logged.push(msg) }), null);
+  assert.deepEqual(logged, ['ast-grep: /usr/bin/sg could not be run (2)'], 'the rejection says why');
+  const quiet = [];
+  const notSg = async (bin, args) => (args[0] === '--version' ? { stdout: 'sg (shadow-utils) 4.13\n' } : { stdout: '' });
+  assert.equal(await findAstGrepFindings({ ...input, execImpl: notSg, log: msg => quiet.push(msg) }), null);
+  assert.deepEqual(quiet, ['ast-grep: /usr/bin/sg does not identify as ast-grep']);
   await assert.rejects(() => findAstGrepFindings({ ...input, execImpl: shadowSg, required: true }), /is missing or is not ast-grep/);
   assert.deepEqual(scans, [], 'a binary that is not ast-grep never scans');
 

@@ -219,15 +219,17 @@ function isSafeRelativeFile(filename = '') {
   return parts.every(p => p !== '..' && p !== '.');
 }
 
-async function resolveAstGrepBinary({ requested, execImpl, timeoutMs }) {
+async function resolveAstGrepBinary({ requested, execImpl, timeoutMs, log = () => {} }) {
   // A requested path must identify as ast-grep too, or a shadow-utils `sg` would leave every file unchecked.
   if (requested) {
     try {
       const { stdout, stderr } = await execImpl(requested, ['--version'], { timeout: Math.min(timeoutMs, 5000) });
-      return /ast-grep/i.test(`${stdout ?? ''}${stderr ?? ''}`) ? requested : null;
-    } catch {
-      return null;
+      if (/ast-grep/i.test(`${stdout ?? ''}${stderr ?? ''}`)) return requested;
+      log(`ast-grep: ${requested} does not identify as ast-grep`);
+    } catch (error) {
+      log(`ast-grep: ${requested} could not be run (${error?.code ?? error?.message})`);
     }
+    return null;
   }
   // Prefer `ast-grep` over `sg` because Linux runners preinstall `/usr/bin/sg` (shadow-utils).
   try {
@@ -285,6 +287,7 @@ export async function findAstGrepFindings({
     requested: binary,
     execImpl,
     timeoutMs,
+    log,
   });
   if (!resolvedBinary) {
     if (required) throw new Error(`centinela: ast-grep binary not found (${binary ?? 'ast-grep'} is missing or is not ast-grep)`);

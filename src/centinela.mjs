@@ -637,7 +637,7 @@ export async function triagePullRequest({
     }),
   ]);
   if (typos === null) log('typos binary not found; spelling check skipped');
-  if (astGrepFindings === null) log('ast-grep (sg) binary not found; structural rules skipped');
+  if (astGrepFindings === null) log('no usable ast-grep binary found; structural rules skipped');
 
   const rawFindings = applyTeamRelaxation(
     [
