@@ -90,13 +90,13 @@ Once a day it also gives a first review to open contributions it never saw, such
 To onboard another repository in one step with the CLI:
 
 ```bash
-npx centinela-dev init --dir ../<repo> --mode all --provider anthropic --write
-npx centinela-dev check-config ../<repo>/.github/centinela.json
-npx centinela-dev doctor --dir ../<repo>
-npx centinela-dev review --staged --format prompt
+npx github:centinela-dev/centinela init --dir ../<repo> --mode all --provider anthropic --write
+npx github:centinela-dev/centinela check-config ../<repo>/.github/centinela.json
+npx github:centinela-dev/centinela doctor --dir ../<repo>
+npx github:centinela-dev/centinela review --staged --format prompt
 ```
 
-Or install globally (`npm i -g centinela-dev`) to run `centinela init`, `centinela doctor`, and `centinela review` directly (or `npx github:centinela-dev/centinela ...` straight from GitHub).
+Or install globally (`npm i -g github:centinela-dev/centinela`) to run `centinela init`, `centinela doctor`, and `centinela review` directly.
 
 Run `centinela doctor` to verify Node version, config schema, local BYOK credentials, `typos`/`ast-grep` binaries, and workflow alignment. Run `centinela review` locally before opening a PR (`--staged` reads directly from the git index, `--base main` diffs against a branch, `--ai` enables BYOK AI review, and `--format prompt` outputs a structured prompt for coding agents such as Claude Code, Cursor or Antigravity).
 
