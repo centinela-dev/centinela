@@ -3,6 +3,7 @@
  * Unified Centinela CLI (`npx centinela <command>`):
  *   centinela init [flags]          Scaffold .github/centinela.json and workflow
  *   centinela review [flags]        Review local git changes (text, json, or agent prompt)
+ *   centinela doctor [flags]        Diagnose config, provider credentials, binaries, and workflow
  *   centinela check-config [path]   Validate a Centinela config file locally
  */
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
@@ -10,6 +11,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseConfig } from './lib/config.mjs';
+import { runDoctorCli } from './cli-doctor.mjs';
 import { runInitCli } from './cli-init.mjs';
 import { runReviewCli } from './cli-review.mjs';
 
@@ -22,6 +24,7 @@ Usage:
                  [--formality usted|tu] [--output auto|en|es] [--maintainer <login>]
                  [--shared <owner/repo@ref>] [--extends <owner/repo/path.json@ref>] [--schedule] [--write]
   centinela review [--dir .] [--staged | --base <ref>] [--format text|json|prompt] [--ai] [--config <path>] [--no-fail]
+  centinela doctor [--dir .] [--config <path>] [--json]
   centinela check-config [path]   Validate .github/centinela.json (or a given file)
   centinela --version
   centinela --help`;
@@ -66,6 +69,9 @@ export function runCli(argv = process.argv.slice(2), log = console.log) {
   }
   if (cmd === 'review') {
     return runReviewCli(rest, log);
+  }
+  if (cmd === 'doctor') {
+    return runDoctorCli(rest, log);
   }
   if (cmd === 'check-config') {
     let parsed;

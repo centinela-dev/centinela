@@ -92,10 +92,11 @@ To onboard another repository in one step with the CLI:
 ```bash
 npx github:johnny4young/centinela init --dir ../<repo> --mode all --provider anthropic --write
 npx github:johnny4young/centinela check-config ../<repo>/.github/centinela.json
+npx github:johnny4young/centinela doctor --dir ../<repo>
 npx github:johnny4young/centinela review --staged --format prompt
 ```
 
-Run `centinela review` locally before opening a PR (`--staged` reads directly from the git index, `--base main` diffs against a branch, `--ai` enables BYOK AI review, and `--format prompt` outputs a structured prompt for coding agents such as Claude Code, Cursor or Antigravity).
+Run `centinela doctor` to verify Node version, config schema, local BYOK credentials, `typos`/`ast-grep` binaries, and workflow alignment. Run `centinela review` locally before opening a PR (`--staged` reads directly from the git index, `--base main` diffs against a branch, `--ai` enables BYOK AI review, and `--format prompt` outputs a structured prompt for coding agents such as Claude Code, Cursor or Antigravity).
 
 Use `--mode team` for private/internal repositories (generates a safer `pull_request` workflow), `--mode external` for outside-contributor triage, or `--mode all` for both. Add `--schedule` if you also want daily stale reminders and backfill. With `pull_request`, the workflow file comes from the pull request branch, so `team` trusts every same-repo author not to edit it.
 
@@ -137,7 +138,7 @@ The exception is `paths.sensitive`, which always keeps the built-in floor (workf
 | `language.localeParity`                                  | `{ "dir": "src/locales", "languages": ["en", "es"] }` flags keys missing in a language      |
 | `stack`                                                  | `"auto"` detects the stack packs below from the base branch; a list forces them             |
 | `rules.workflows`                                        | Check changed workflows for injection, privileged checkouts, pins and timeouts              |
-| `rules.custom`, `rules.astGrep`                          | Regex rules and optional structural `ast-grep` (`sg`) rules from the base branch; files `ast-grep` cannot check are flagged for a maintainer |
+| `rules.custom`, `rules.astGrep`                          | Regex rules and optional structural `ast-grep` rules from the base branch (pass `ast-grep: 'true'` in your workflow to install SHA256-verified `ast-grep`; files `ast-grep` cannot check are flagged for a maintainer) |
 | `deps`                                                   | Minimum release age in days and blocked license prefixes                                    |
 | `issues.productName`, `bugLabel`                         | Names used in bug report checks                                                             |
 | `ai.provider`, `model`, `effort`, `rules`, `inline`      | Provider (`auto`/`anthropic`/`openai`/`gemini`/`github-models`), model, rules and inline    |

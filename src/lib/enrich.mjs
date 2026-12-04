@@ -254,6 +254,7 @@ export async function findAstGrepFindings({
   headSha,
   rules = [],
   binary = process.env.AST_GREP_BIN || null,
+  required = false,
   timeoutMs = 15_000,
   execImpl = run,
   log = () => {},
@@ -277,7 +278,10 @@ export async function findAstGrepFindings({
     execImpl,
     timeoutMs,
   });
-  if (!resolvedBinary) return null;
+  if (!resolvedBinary) {
+    if (required) throw new Error(`centinela: ast-grep binary not found (${binary ?? 'ast-grep'})`);
+    return null;
+  }
 
   // Each file a rule wanted but could not check, with the rules that missed it.
   const unchecked = new Map();
@@ -346,7 +350,10 @@ export async function findAstGrepFindings({
           { cwd: dir, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }
         ));
       } catch (error) {
-        if (error.code === 'ENOENT') return null;
+        if (error.code === 'ENOENT') {
+          if (required) throw new Error(`centinela: ast-grep binary not found (${resolvedBinary})`);
+          return null;
+        }
         // Exit 1 only means no match; anything else (bad pattern, timeout) left these files unchecked,
         // but matches streamed before the failure still count.
         if (error.code !== 1) {
