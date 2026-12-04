@@ -4421,6 +4421,124 @@ test('runLearn and /centinela learn surface regression proposals with privacy is
   assert.ok(writes.some(w => w[0] === 'react' && w[1] === 77 && w[2] === '+1'));
 });
 
+test('regression learning keeps provenance honest and never drops or collides proposals', async () => {
+  const now = Date.parse('2026-12-04T12:00:00Z');
+
+  // An abbreviated reverted SHA still resolves to the PR that introduced it.
+  const detected = detectRegressionPulls(
+    [
+      { number: 20, title: 'feat: add cache', body: '', merged_at: '2026-12-01T10:00:00Z', merge_commit_sha: 'abcdef0123456789abcdef0123456789abcdef01' },
+      { number: 21, title: 'chore: roll back cache', body: 'This reverts commit abcdef012345.', merged_at: '2026-12-02T10:00:00Z', merge_commit_sha: '9999999999999999999999999999999999999999' },
+    ],
+    { repo: 'acme/app', now }
+  );
+  assert.equal(detected[0]?.targetPr, 20);
+
+  // A model-supplied regressed PR is dropped when no harvested regression resolved one.
+  const unresolved = validateRegressionCandidates(
+    {
+      learnings: [],
+      astGrepCandidates: [],
+      pathInstructionCandidates: [
+        { paths: ['src/**'], instructions: 'Keep timeouts.', sourcePr: 21, regressedPr: 9999 },
+      ],
+    },
+    { harvestedRegressions: [{ fixPr: { number: 21 }, regressedPr: null }] }
+  );
+  assert.equal(unresolved.pathInstructionCandidates[0].sourcePr, 21);
+  assert.equal(unresolved.pathInstructionCandidates[0].regressedPr, 0);
+
+  // Inline code spans keep patterns verbatim and survive embedded backticks.
+  const body = renderLearningPrBody({
+    promotions: [{ id: 'p1', pattern: '<script\\b`x', severity: 'suggestion', message: 'm' }],
+  });
+  assert.ok(body.includes('pattern ``<script\\b`x``'), body);
+  assert.ok(!body.includes('&lt;script'));
+
+  // Proposal-only runs reach the step summary and private sources get distinct hub branches.
+  const model = {
+    messages: {
+      create: async () => ({
+        usage: { input_tokens: 1, output_tokens: 1 },
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              learnings: [],
+              astGrepCandidates: [
+                { id: 'require-fetch-timeout', severity: 'maintainer', language: 'typescript', pattern: 'fetch($URL)', message: 'Pass a timeout.', paths: ['src/**/*.ts'], sourcePr: 510, regressedPr: 505 },
+              ],
+              pathInstructionCandidates: [],
+            }),
+          },
+        ],
+      }),
+    },
+  };
+  const runFor = async (repo, { aiModel = model, shareScope = 'public-only' } = {}) => {
+    const writes = [];
+    const logs = [];
+    const client = {
+      repository: async () => ({ default_branch: 'main', private: true }),
+      closedPulls: async () => [
+        { number: 510, title: 'Revert "feat: drop timeout (#505)"', body: 'Reverts #505', merged_at: '2026-12-02T10:00:00Z' },
+        { number: 505, title: 'feat: drop timeout', body: '', merged_at: '2026-12-01T10:00:00Z' },
+      ],
+      openPulls: async () => [],
+      pullFiles: async () => [{ filename: 'src/client.ts', status: 'modified', patch: '@@ -1 +1 @@\n+fetch(url)\n' }],
+      reviewComments: async () => [],
+      tree: async () => ['package.json', 'src/client.ts'],
+      fileAt: async () => null,
+      externalFileAt: async () => null,
+      ensureBranch: async args => writes.push(['branch', args.targetRepo, args.branch]),
+      upsertRepoFile: async args => writes.push(['file', args.targetRepo, args.filePath]),
+      openOrUpdatePull: async args => {
+        writes.push(['pr', args.targetRepo, args.head]);
+        return { html_url: 'https://github.com/x/y/pull/1' };
+      },
+    };
+    const config = resolveConfig({ maintainers: ['alice'], learnings: { shared: 'acme/memory@main', shareScope } });
+    const result = await runLearn({
+      options: { client, config, dryRun: false, repo, botLogin: null, log: m => logs.push(m) },
+      openPr: true,
+      now,
+      model: aiModel,
+    });
+    return { result, writes, logs };
+  };
+  const a = await runFor('acme/secret-a');
+  assert.equal(a.result.localPrUrl, null, 'proposal-only run opens no local PR');
+  assert.ok(a.logs.some(m => /rules\.astGrep/.test(m)), 'proposal-only run is logged to the step summary');
+
+  const sharedModel = {
+    messages: {
+      create: async () => ({
+        usage: { input_tokens: 1, output_tokens: 1 },
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              learnings: [
+                { id: 'require-fetch-signal', scope: 'stack', stacks: ['javascript'], paths: ['src/**'], category: 'freeze', severity: 'maintainer', rule: 'Always pass AbortSignal.timeout to outbound fetch calls.', pattern: '', sourcePr: 510, regressedPr: 505 },
+              ],
+              astGrepCandidates: [],
+              pathInstructionCandidates: [],
+            }),
+          },
+        ],
+      }),
+    },
+  };
+  const branches = [];
+  for (const repo of ['acme/secret-a', 'acme/secret-b']) {
+    const { writes } = await runFor(repo, { aiModel: sharedModel, shareScope: 'all' });
+    branches.push(...writes.filter(w => w[0] === 'branch' && w[1] === 'acme/memory').map(w => w[2]));
+  }
+  assert.equal(branches.length, 2);
+  assert.notEqual(branches[0], branches[1], 'private sources never share one hub branch');
+  assert.ok(branches.every(b => !/secret/.test(b)), 'hub branch names do not leak the private repo');
+});
+
 test('tracked files point at the centinela-dev org and never at the unrelated centinela npm package', async () => {
   const REPO = 'centinela-dev/centinela';
   const root = fileURLToPath(new URL('..', import.meta.url));

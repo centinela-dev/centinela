@@ -407,6 +407,16 @@ function sanitizeXmlText(value = '', max = 8_000) {
     .slice(0, max);
 }
 
+/** Wraps text in an inline code span whose fence is longer than any backtick run inside it. */
+function inlineCode(text = '', max = 200) {
+  const clean = String(text ?? '')
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    .slice(0, max)
+    .trim();
+  const fence = '`'.repeat(Math.max(0, ...[...clean.matchAll(/`+/g)].map(m => m[0].length)) + 1);
+  return `${fence}${clean}${fence}`;
+}
+
 function safeJsonFence(value) {
   const json = JSON.stringify(value, null, 2);
   const fence = json.includes('```') ? '````' : '```';
@@ -574,7 +584,6 @@ export function detectRegressionPulls(
     const sha = String(pr.merge_commit_sha ?? '').toLowerCase();
     if (/^[0-9a-f]{7,40}$/.test(sha)) {
       mergeShaIndex.set(sha, pr.number);
-      mergeShaIndex.set(sha.slice(0, 7), pr.number);
     }
   }
 
@@ -595,10 +604,8 @@ export function detectRegressionPulls(
 
     let targetPr = parsed.targetPr;
     if (!targetPr && parsed.revertedCommit) {
-      const bySha =
-        mergeShaIndex.get(parsed.revertedCommit) ??
-        mergeShaIndex.get(parsed.revertedCommit.slice(0, 7)) ??
-        null;
+      const rev = parsed.revertedCommit;
+      const bySha = [...mergeShaIndex].find(([sha]) => sha.startsWith(rev) || rev.startsWith(sha))?.[1];
       if (bySha && bySha !== pr.number) targetPr = bySha;
     }
 
@@ -892,20 +899,7 @@ export const DISTILL_SCHEMA = {
           scope: { type: 'string', enum: ['global', 'stack', 'repo'] },
           stacks: { type: 'array', items: { type: 'string' } },
           paths: { type: 'array', items: { type: 'string' } },
-          category: {
-            type: 'string',
-            enum: [
-              'freeze',
-              'memory',
-              'performance',
-              'correctness',
-              'security',
-              'hack',
-              'convention',
-              'tests',
-              'maintainability',
-            ],
-          },
+          category: { type: 'string', enum: [...LEARNING_CATEGORIES] },
           severity: { type: 'string', enum: ['maintainer', 'suggestion'] },
           rule: { type: 'string' },
           pattern: { type: 'string' },
@@ -942,20 +936,7 @@ export const REGRESSION_DISTILL_SCHEMA = {
           scope: { type: 'string', enum: ['global', 'stack', 'repo'] },
           stacks: { type: 'array', items: { type: 'string' } },
           paths: { type: 'array', items: { type: 'string' } },
-          category: {
-            type: 'string',
-            enum: [
-              'freeze',
-              'memory',
-              'performance',
-              'correctness',
-              'security',
-              'hack',
-              'convention',
-              'tests',
-              'maintainability',
-            ],
-          },
+          category: { type: 'string', enum: [...LEARNING_CATEGORIES] },
           severity: { type: 'string', enum: ['maintainer', 'suggestion'] },
           rule: { type: 'string' },
           pattern: { type: 'string' },
@@ -983,7 +964,7 @@ export const REGRESSION_DISTILL_SCHEMA = {
         type: 'object',
         properties: {
           id: { type: 'string' },
-          severity: { type: 'string', enum: ['blocking', 'maintainer', 'suggestion'] },
+          severity: { type: 'string', enum: [...AST_GREP_SEVERITIES] },
           language: { type: 'string' },
           pattern: { type: 'string' },
           message: { type: 'string' },
@@ -1201,8 +1182,7 @@ export function validateRegressionCandidates(
   );
   const normalizePrRef = (num, allowed) => {
     if (!Number.isInteger(num) || num <= 0) return 0;
-    if (allowed.size && !allowed.has(num)) return 0;
-    return num;
+    return allowed.has(num) ? num : 0;
   };
 
   const existingLearningIds = new Set(existingLearnings.map(l => l?.id).filter(Boolean));
@@ -1533,11 +1513,9 @@ function formatOriginTag(origin, es) {
   return es ? ' · desde regresión' : ' · from regression';
 }
 
-function formatProposalSource(item, es) {
+function formatProposalSource(item) {
   if (item.sourcePr && item.regressedPr) {
-    return es
-      ? ` (PR #${item.sourcePr} → #${item.regressedPr})`
-      : ` (PR #${item.sourcePr} → #${item.regressedPr})`;
+    return ` (PR #${item.sourcePr} → #${item.regressedPr})`;
   }
   if (item.sourcePr) return ` (PR #${item.sourcePr})`;
   return '';
@@ -1587,7 +1565,7 @@ export function renderLearningPrBody(plan, { repo, language = 'en', formality = 
       ''
     );
     for (const p of plan.promotions) {
-      lines.push(`- \`${p.id}\`: pattern \`${sanitizeProse(p.pattern, 200)}\``);
+      lines.push(`- \`${p.id}\`: pattern ${inlineCode(p.pattern, 200)}`);
     }
     lines.push(
       '',
@@ -1621,7 +1599,7 @@ export function renderLearningPrBody(plan, { repo, language = 'en', formality = 
             ? ` (reverts #${origNum})`
             : ` (regression from #${origNum})`
         : '';
-      const pathList = (reg.paths ?? []).slice(0, 4).map(p => `\`${sanitizeProse(p, 120)}\``).join(', ');
+      const pathList = (reg.paths ?? []).slice(0, 4).map(p => inlineCode(p, 120)).join(', ');
       const pathSuffix = pathList ? ` · ${es ? 'rutas' : 'paths'}: ${pathList}` : '';
       lines.push(
         `- **${kindLabel}** PR #${fixNum}${targetNote}: ${sanitizeProse(reg.fixPr?.title ?? '', 180)}${pathSuffix}`
@@ -1645,7 +1623,7 @@ export function renderLearningPrBody(plan, { repo, language = 'en', formality = 
     for (const item of plan.astGrepProposals) {
       const { rule } = item;
       lines.push(
-        `- \`${rule.id}\` (\`${rule.language}\`, ${rule.severity})${formatProposalSource(item, es)}: ${sanitizeProse(rule.message, 240)}`
+        `- \`${rule.id}\` (\`${rule.language}\`, ${rule.severity})${formatProposalSource(item)}: ${sanitizeProse(rule.message, 240)}`
       );
     }
     lines.push('', safeJsonFence(plan.astGrepProposals.map(item => item.rule)), '');
@@ -1665,9 +1643,9 @@ export function renderLearningPrBody(plan, { repo, language = 'en', formality = 
     );
     for (const item of plan.pathInstructionProposals) {
       const { entry } = item;
-      const globs = entry.paths.map(p => `\`${sanitizeProse(p, 120)}\``).join(', ');
+      const globs = entry.paths.map(p => inlineCode(p, 120)).join(', ');
       lines.push(
-        `- ${globs}${formatProposalSource(item, es)}: ${sanitizeProse(entry.instructions, 260)}`
+        `- ${globs}${formatProposalSource(item)}: ${sanitizeProse(entry.instructions, 260)}`
       );
     }
     lines.push('', safeJsonFence(plan.pathInstructionProposals.map(item => item.entry)), '');

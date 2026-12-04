@@ -1878,7 +1878,7 @@ export async function runLearn({
     localPrUrl = pr?.html_url ?? null;
   }
   if (sharedRef && plan.sharedUpdates.size && client.ensureBranch) {
-    const sourceLabel = isPrivate ? 'private' : repo.split('/').pop();
+    const sourceLabel = isPrivate ? `private-${sha256(repo).slice(0, 8)}` : repo.split('/').pop();
     const sharedBranch = `chore/centinela-learnings-${sourceLabel}`;
     const prefix = sharedRef.path ? `${sharedRef.path.replace(/\/+$/, '')}/` : 'learnings/';
     await client.ensureBranch({
@@ -1916,6 +1916,12 @@ export async function runLearn({
       body: sharedBody,
     });
     sharedPrUrl = sharedPr?.html_url ?? null;
+  }
+  if (
+    !localPrUrl &&
+    (plan.regressions.length || plan.astGrepProposals.length || plan.pathInstructionProposals.length)
+  ) {
+    log(body);
   }
   return { ...plan, body, localPrUrl, sharedPrUrl };
 }
