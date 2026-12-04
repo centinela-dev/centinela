@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -2304,7 +2304,7 @@ test('Phase 2 adversarial regressions: symlink CLI, strict parseArgs, fork PR gu
     assert.match(planEq.workflow, /id-token: write/);
 
     const ghModelsPlan = scaffoldForRepo({ dir: tmpDir, mode: 'team', provider: 'github-models' });
-    assert.match(ghModelsPlan.workflow, /uses: johnny4young\/centinela@v1/);
+    assert.match(ghModelsPlan.workflow, /uses: centinela-dev\/centinela@v1/);
     assert.match(ghModelsPlan.workflow, /models: read/);
     assert.match(ghModelsPlan.workflow, /github-models-token: \$\{\{ secrets\.GITHUB_TOKEN \}\}/);
     assert.match(ghModelsPlan.workflow, /head\.repo\.full_name == github\.repository/);
@@ -3575,7 +3575,7 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
     );
     await writeFile(
       path.join(tmpDir, '.github/workflows/centinela.yml'),
-      'on:\n  pull_request:\njobs:\n  centinela:\n    permissions:\n      id-token: write\n    uses: johnny4young/centinela/.github/workflows/reusable-centinela.yml@v1\n    with:\n      ast-grep: \'true\'\n'
+      'on:\n  pull_request:\njobs:\n  centinela:\n    permissions:\n      id-token: write\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n    with:\n      ast-grep: \'true\'\n'
     );
     const fakeSecret = 'test-fake-token-never-echo-9999';
     const healthy = diagnoseRepo({
@@ -3597,7 +3597,7 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
     // Misconfigured repo: old Node, invalid CENTINELA_AI_PROVIDER, reusable workflow missing id-token: write, shadow-utils sg.
     await writeFile(
       path.join(tmpDir, '.github/workflows/centinela.yml'),
-      'on:\n  pull_request_target:\njobs:\n  centinela:\n    uses: johnny4young/centinela/.github/workflows/reusable-centinela.yml@v1\n'
+      'on:\n  pull_request_target:\njobs:\n  centinela:\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n'
     );
     const broken = diagnoseRepo({
       dir: tmpDir,
@@ -3644,6 +3644,9 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
   assert.equal(core.findAstGrepFindings, undefined);
 
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(pkg.name, 'centinela-dev');
+  assert.equal(pkg.bin['centinela-dev'], 'src/cli.mjs');
+  assert.equal(pkg.bin.centinela, 'src/cli.mjs');
   const fs = await import('node:fs');
   for (const [subpath, target] of Object.entries(pkg.exports)) {
     const abs = fileURLToPath(new URL(`../${target}`, import.meta.url));
@@ -3675,7 +3678,7 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
     // Commented-out id-token and unquoted ast-grep must NOT pass; warnings must stay visible alongside errors.
     await writeFile(
       path.join(regDir, '.github/workflows/centinela.yml'),
-      'on: [pull_request_target]\njobs:\n  centinela:\n    permissions:\n      # id-token: write\n      contents: read\n    uses: johnny4young/centinela/.github/workflows/reusable-centinela.yml@v1\n    with:\n      ast-grep: true\n'
+      'on: [pull_request_target]\njobs:\n  centinela:\n    permissions:\n      # id-token: write\n      contents: read\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n    with:\n      ast-grep: true\n'
     );
     let capturedEnv = null;
     const advReport = diagnoseRepo({
@@ -3738,9 +3741,9 @@ test('centinela doctor accepts write-all and flow-style id-token permissions', a
   try {
     await (await import('node:fs/promises')).mkdir(path.join(dir, '.github/workflows'), { recursive: true });
     const workflows = {
-      'write-all': 'on: [pull_request]\njobs:\n  centinela:\n    permissions: write-all\n    uses: johnny4young/centinela/.github/workflows/reusable-centinela.yml@v1\n',
-      flow: 'on: [pull_request]\njobs:\n  centinela:\n    permissions: {id-token: write, contents: read}\n    uses: johnny4young/centinela/.github/workflows/reusable-centinela.yml@v1\n',
-      missing: 'on: [pull_request]\njobs:\n  centinela:\n    permissions: {contents: read}\n    uses: johnny4young/centinela/.github/workflows/reusable-centinela.yml@v1\n',
+      'write-all': 'on: [pull_request]\njobs:\n  centinela:\n    permissions: write-all\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n',
+      flow: 'on: [pull_request]\njobs:\n  centinela:\n    permissions: {id-token: write, contents: read}\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n',
+      missing: 'on: [pull_request]\njobs:\n  centinela:\n    permissions: {contents: read}\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n',
     };
     const statusFor = async yml => {
       await writeFile(path.join(dir, '.github/workflows/centinela.yml'), yml);
@@ -4416,4 +4419,41 @@ test('runLearn and /centinela learn surface regression proposals with privacy is
   });
   assert.ok(writes.some(w => w[0] === 'comment' && w[1] === 510 && /Post-merge regressions analyzed/.test(w[2])));
   assert.ok(writes.some(w => w[0] === 'react' && w[1] === 77 && w[2] === '+1'));
+});
+
+test('tracked files point at the centinela-dev org and never at the unrelated centinela npm package', async () => {
+  const REPO = 'centinela-dev/centinela';
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const read = rel => readFile(path.join(root, rel), 'utf8');
+
+  const pkg = JSON.parse(await read('package.json'));
+  assert.equal(pkg.repository.url, `https://github.com/${REPO}.git`);
+  assert.equal(pkg.homepage, `https://github.com/${REPO}#readme`);
+  assert.equal(SCHEMA_URL, `https://raw.githubusercontent.com/${REPO}/v1/schema/centinela.schema.json`);
+  assert.equal(JSON.parse(await read('schema/centinela.schema.json')).$id, SCHEMA_URL);
+
+  // Every Action or reusable-workflow reference in shipped templates names the current owner.
+  const templates = ['action.yml', 'src/cli-init.mjs', '.github/workflows/reusable-centinela.yml', 'examples/centinela.yml', 'examples/centinela-execute.yml'];
+  let refs = 0;
+  for (const rel of templates) {
+    for (const [, owner] of (await read(rel)).matchAll(/uses:\s*([\w.-]+)\/centinela[@/]/g)) {
+      refs++;
+      assert.equal(owner, REPO.split('/')[0], `${rel} uses ${owner}/centinela`);
+    }
+  }
+  assert.ok(refs >= 7, 'found the template references');
+
+  const oldOwner = new RegExp(`${['johnny4young', 'centinela'].join('/')}(?!-memory)`);
+  const unscopedNpx = new RegExp(`npx ${'centinela'}(?![-\\w])`);
+  const files = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' })
+    .split('\0')
+    .filter(f => f && !f.endsWith('package-lock.json') && existsSync(path.join(root, f)) && statSync(path.join(root, f)).isFile());
+  assert.ok(files.length > 20, 'listed the tracked files');
+  const hits = [];
+  for (const file of files) {
+    const text = await read(file);
+    if (oldOwner.test(text)) hits.push(`${file}: old owner`);
+    if (unscopedNpx.test(text)) hits.push(`${file}: unscoped npx`);
+  }
+  assert.deepEqual(hits, []);
 });

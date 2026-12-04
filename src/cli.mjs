@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Unified Centinela CLI (`npx centinela <command>`):
+ * Unified Centinela CLI (`npx github:centinela-dev/centinela <command>`):
  *   centinela init [flags]          Scaffold .github/centinela.json and workflow
  *   centinela review [flags]        Review local git changes (text, json, or agent prompt)
  *   centinela doctor [flags]        Diagnose config, provider credentials, binaries, and workflow

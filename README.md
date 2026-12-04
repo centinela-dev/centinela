@@ -90,11 +90,13 @@ Once a day it also gives a first review to open contributions it never saw, such
 To onboard another repository in one step with the CLI:
 
 ```bash
-npx github:johnny4young/centinela init --dir ../<repo> --mode all --provider anthropic --write
-npx github:johnny4young/centinela check-config ../<repo>/.github/centinela.json
-npx github:johnny4young/centinela doctor --dir ../<repo>
-npx github:johnny4young/centinela review --staged --format prompt
+npx github:centinela-dev/centinela init --dir ../<repo> --mode all --provider anthropic --write
+npx github:centinela-dev/centinela check-config ../<repo>/.github/centinela.json
+npx github:centinela-dev/centinela doctor --dir ../<repo>
+npx github:centinela-dev/centinela review --staged --format prompt
 ```
+
+Or install globally (`npm i -g github:centinela-dev/centinela`) to run `centinela init`, `centinela doctor`, and `centinela review` directly.
 
 Run `centinela doctor` to verify Node version, config schema, local BYOK credentials, `typos`/`ast-grep` binaries, and workflow alignment. Run `centinela review` locally before opening a PR (`--staged` reads directly from the git index, `--base main` diffs against a branch, `--ai` enables BYOK AI review, and `--format prompt` outputs a structured prompt for coding agents such as Claude Code, Cursor or Antigravity).
 
@@ -119,7 +121,7 @@ In default `mode: "external"`, maintainer contributions are skipped unless they 
 
 ## Configuration
 
-`.github/centinela.json` is merged over [src/defaults.json](./src/defaults.json) and supports editor autocomplete via `"$schema": "https://raw.githubusercontent.com/johnny4young/centinela/v1/schema/centinela.schema.json"`: objects merge key by key, and lists replace the default list.
+`.github/centinela.json` is merged over [src/defaults.json](./src/defaults.json) and supports editor autocomplete via `"$schema": "https://raw.githubusercontent.com/centinela-dev/centinela/v1/schema/centinela.schema.json"`: objects merge key by key, and lists replace the default list.
 The exception is `paths.sensitive`, which always keeps the built-in floor (workflows, lockfiles, `CODEOWNERS`, licenses, security policy, `.npmrc`).
 
 | Key                                                      | Purpose                                                                                     |
@@ -212,7 +214,7 @@ Centinela uses Node.js built-ins plus the official Claude SDK, which is installe
 
 ## Versions
 
-Pin `johnny4young/centinela@v1` for the latest compatible release, or a full commit SHA to review every update yourself.
+Pin `centinela-dev/centinela@v1` for the latest compatible release, or a full commit SHA to review every update yourself.
 A new rule or message changes the rules version, so each open contribution is reviewed once more after you update.
 
 ## License

@@ -1,6 +1,6 @@
-name: Centinela
-description: Polite first-pass review of pull requests and issues from outside contributors.
-author: johnny4young
+name: Centinela AI Code Review
+description: Zero-checkout PR & issue reviewer with deterministic checks and $0/seat BYOK AI (Anthropic, OpenAI, Gemini, GitHub Models).
+author: centinela-dev
 branding:
   icon: shield
   color: orange

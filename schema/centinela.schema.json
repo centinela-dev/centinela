@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/johnny4young/centinela/v1/schema/centinela.schema.json",
+  "$id": "https://raw.githubusercontent.com/centinela-dev/centinela/v1/schema/centinela.schema.json",
   "title": "Centinela Configuration",
   "description": "Configuration schema for .github/centinela.json",
   "type": "object",

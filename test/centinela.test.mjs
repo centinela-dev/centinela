@@ -892,7 +892,7 @@ test('the comment links the project security policy and rules', () => {
   assert.match(plain, /\(https:\/\/github\.com\/o\/r\/security\/policy\)/);
   assert.match(
     plain,
-    /\[Centinela\]\(https:\/\/github\.com\/johnny4young\/centinela\) · rules abcdef12 ·/
+    /\[Centinela\]\(https:\/\/github\.com\/centinela-dev\/centinela\) · rules abcdef12 ·/
   );
 });
 
@@ -1063,7 +1063,7 @@ test('workflow changes are checked for injection, privileged checkouts and timeo
     '        with:',
     '          ref: ${{ github.event.pull_request.head.sha }}',
     '      - uses: someone/tool@v2',
-    '      - uses: johnny4young/centinela@v1',
+    '      - uses: centinela-dev/centinela@v1',
     '      - name: Echo',
     '        env:',
     '          TITLE: ${{ github.event.pull_request.title }}',
@@ -1098,7 +1098,7 @@ test('workflow changes are checked for injection, privileged checkouts and timeo
   ];
   const findings = checkWorkflows({
     files,
-    owner: 'johnny4young',
+    owner: 'centinela-dev',
     workflows: [{ file: '.github/workflows/greet.yml', content }],
   });
   assert.deepEqual(findings.map(f => `${f.id}:${f.line}`).sort(), [

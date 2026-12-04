@@ -2,7 +2,15 @@
 
 All notable changes to Centinela are documented in this file.
 
+## [1.13.1] - 2026-12-04
+
+### Changed
+- **GitHub Marketplace metadata (`action.yml`):** set unique Action name `Centinela AI Code Review` and updated the Marketplace description for multi-audience BYOK teams.
+
 ## [1.13.0] - 2026-12-04
+
+### Changed
+- **Package and repository rename:** the repository moved to `centinela-dev/centinela` and the npm package is now `centinela-dev` (the `centinela` and `centinela-init` commands remain, plus a `centinela-dev` command). Update `uses:` references to `centinela-dev/centinela@v1`.
 
 ### Added
 - **Zero-SDK BYOK multi-provider support (`src/lib/providers.mjs`):** native `fetch` adapters for Anthropic (`ANTHROPIC_API_KEY`), OpenAI & OpenAI-compatible endpoints (`OPENAI_API_KEY` + `OPENAI_BASE_URL`), Google Gemini (`GEMINI_API_KEY` via `x-goog-api-key` header only), and GitHub Models (`GITHUB_MODELS_TOKEN` with `models: read`), alongside secretless Anthropic Workload Identity Federation (WIF).

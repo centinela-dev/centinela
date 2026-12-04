@@ -1,6 +1,6 @@
 # centinela-memory
 
-Shared multi-project memory and base configuration for [Centinela](https://github.com/johnny4young/centinela).
+Shared multi-project memory and base configuration for [Centinela](https://github.com/centinela-dev/centinela).
 
 ## Layout
 

@@ -13,7 +13,7 @@ import { resolveConfig } from './lib/config.mjs';
 import { detectPacks } from './lib/packs.mjs';
 
 export const SCHEMA_URL =
-  'https://raw.githubusercontent.com/johnny4young/centinela/v1/schema/centinela.schema.json';
+  'https://raw.githubusercontent.com/centinela-dev/centinela/v1/schema/centinela.schema.json';
 
 const INIT_USAGE = `Usage:
   centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|github-models|wif|none]
@@ -166,7 +166,7 @@ jobs:
       checks: read
       models: read
     steps:
-      - uses: johnny4young/centinela@v1
+      - uses: centinela-dev/centinela@v1
         with:
           ai-provider: github-models
           github-models-token: \${{ secrets.GITHUB_TOKEN }}
@@ -185,7 +185,7 @@ jobs:
       statuses: write
       checks: read
       id-token: write
-    uses: johnny4young/centinela/.github/workflows/reusable-centinela.yml@v1
+    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1
     secrets: inherit
 `;
 }
