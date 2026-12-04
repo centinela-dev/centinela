@@ -24,29 +24,37 @@ import {
   MAINTAINER_ASSOCIATIONS,
   canRun,
   helpText,
+  isVerifiedMaintainer,
   knownCommand,
   parseCommand,
   wantsAgain,
+  wantsFull,
 } from './lib/commands.mjs';
 import {
   AI_MARKER,
   aiConfigured,
   askClaude,
   buildPrompt,
+  checkAutoReviewQuota,
   countPromptTokens,
   createModel,
   exploreContext,
+  formatUsageTelemetry,
   inlineComment,
   loadFileContents,
   loadRelatedFiles,
   loadProjectRules,
   planInline,
   postedFingerprints,
+  readAiBlobs,
   readAiHead,
+  readAiRunTimestamps,
   renderAiComment,
   reviewBody,
   reviewComment,
+  selectIncrementalFiles,
   selectReviewTier,
+  serializeBlobMap,
   validFindings,
   verifyFindings,
 } from './lib/ai.mjs';
@@ -59,10 +67,14 @@ import {
 } from './lib/issues.mjs';
 import {
   answerThread,
+  countBotReplies,
+  filterThreadsForDelta,
   isCentinelaMention,
+  isMaintainerFindingBody,
   partitionOpenThreads,
   renderThreadReply,
   renderThreadResolvedReply,
+  threadRootComment,
   verifyOpenThreads,
 } from './lib/conversation.mjs';
 import {
@@ -169,6 +181,7 @@ export function parseTarget(argv, env) {
         name: 'review',
         manual: true,
         again: argv.includes('--again'),
+        full: argv.includes('--full'),
         tier: strFlag('--tier') || 'deep',
         language: 'en',
       },
@@ -270,6 +283,7 @@ export function parseTarget(argv, env) {
             bot: event.comment?.user?.type === 'Bot',
             itemAuthor: event.issue.user?.login,
             again: wantsAgain(event.comment?.body),
+            full: wantsFull(event.comment?.body),
             language: detectLanguage(event.comment?.body ?? ''),
           }
         : null,
@@ -431,7 +445,15 @@ export async function triagePullRequest({
     return log(`#${number} skipped: ${skip}`);
   }
 
-  const existing = ownComment(await client.comments(number), botLogin);
+  const comments = await client.comments(number);
+  const existing = ownComment(comments, botLogin);
+  const previousAi =
+    comments.findLast(
+      c =>
+        c.user?.type === 'Bot' &&
+        (!botLogin || c.user.login === botLogin) &&
+        c.body?.startsWith(AI_MARKER)
+    ) ?? null;
   const previous = parseMarker(existing?.body);
   const prReviews = client.reviews ? await client.reviews(number).catch(() => []) : [];
   let approvedSha =
@@ -572,26 +594,41 @@ export async function triagePullRequest({
     const { ownOpen, otherOpen } = partitionOpenThreads(threads, botLogin);
     let resolvedNow = [];
     let remainingOwn = ownOpen;
-    if (ownOpen.length && (sharedAiModel || aiConfigured(env))) {
-      sharedAiModel ??= await createModel(env);
+    const previousBlobs = readAiBlobs(previousAi?.body);
+    let changedDeltaPaths = null;
+    if (previousBlobs) {
+      const currentPaths = new Set(files.map(f => f.filename));
+      const deltaFiles = selectIncrementalFiles({ files, previousBlobs, config: effective }).targetFiles;
+      const revertedPaths = Object.keys(previousBlobs).filter(p => !currentPaths.has(p));
+      const renamedFrom = deltaFiles.map(f => f.previous_filename).filter(Boolean);
+      changedDeltaPaths = [...deltaFiles.map(f => f.filename), ...revertedPaths, ...renamedFrom];
+    }
+    const candidateThreads = filterThreadsForDelta({
+      threads: ownOpen,
+      changedPaths: changedDeltaPaths,
+      bodyChanged: action === 'edited',
+    });
+    if (candidateThreads.length && (sharedAiModel || aiConfigured(env, effective))) {
+      sharedAiModel ??= await createModel(env, fetch, effective);
       const check = await verifyOpenThreads({
         model: sharedAiModel,
         pr,
-        threads: ownOpen,
+        threads: candidateThreads,
         files,
         fileAt,
         language,
         config: effective,
       }).catch(error => {
         log(`thread verification failed: ${error.message}`);
-        return { resolved: [], stillOpen: ownOpen, usage: null };
+        return { resolved: [], stillOpen: candidateThreads, usage: null };
       });
       if (check.usage?.input) {
         log(
           `#${number} thread verification usage: ${check.usage.input} input, ${check.usage.output} output tokens`
         );
       }
-      remainingOwn = check.stillOpen;
+      const checkedIds = new Set(candidateThreads.map(t => t.id));
+      remainingOwn = [...ownOpen.filter(t => !checkedIds.has(t.id)), ...check.stillOpen];
       if (check.resolved.length && !dryRun) {
         const shortSha = pr.head.sha.slice(0, 7);
         for (const t of check.resolved) {
@@ -708,14 +745,26 @@ export async function triagePullRequest({
   log(`#${number} reviewed: ${result.state} (${findings.length} findings)`);
 
   // Cost-tiered automatic AI review for ready external PRs when credentials are configured.
-  const tier = selectReviewTier({ files, sizeLabel: size.label, config });
-  if (tier !== 'off' && !result.blocking && (sharedAiModel || aiConfigured(env))) {
-    await runAiReview({
-      options: { client, config, number, dryRun, force, repo, version, botLogin, log },
-      tier,
-      env,
-      model: sharedAiModel,
-    }).catch(error => log(`auto AI review (${tier}) failed: ${error.message}`));
+  const tier = selectReviewTier({ files, sizeLabel: size.label, config: effective });
+  if (tier !== 'off' && !result.blocking && (sharedAiModel || aiConfigured(env, effective))) {
+    const quota = checkAutoReviewQuota({
+      reviews: prReviews,
+      runTimestamps: readAiRunTimestamps(previousAi?.body),
+      botLogin,
+      config: effective,
+    });
+    if (!quota.allowed) {
+      log(
+        `#${number} auto AI review paused (${quota.reason}: ${quota.inLastHour}/hr, ${quota.total} total); comment /centinela review when ready`
+      );
+    } else {
+      await runAiReview({
+        options: { client, config: effective, number, dryRun, force, repo, version, botLogin, log },
+        tier,
+        env,
+        model: sharedAiModel,
+      }).catch(error => log(`auto AI review (${tier}) failed: ${error.message}`));
+    }
   }
   return { findings, result };
 }
@@ -803,7 +852,7 @@ export async function triageIssue({
 
   // Semantic AI issue triage: auto-labeling, duplicate/already-fixed detection and direction.
   const shouldRunAi =
-    (runAi || config.issues?.aiTriage !== false) && (model || aiConfigured(env));
+    (runAi || config.issues?.aiTriage !== false) && (model || aiConfigured(env, config));
   if (shouldRunAi) {
     const existingAi =
       comments.findLast(
@@ -830,7 +879,7 @@ export async function triageIssue({
       config,
     });
     const language = detectLanguage(issue.title, issue.body ?? '');
-    const aiModel = model ?? (await createModel(env));
+    const aiModel = model ?? (await createModel(env, fetch, config));
     const outcome = await triageIssueWithAi({
       model: aiModel,
       client,
@@ -897,14 +946,29 @@ export async function triageIssue({
 export async function runCommand({ command, options, kind, env = process.env }) {
   const { client, config, dryRun, log } = options;
   if (command.manual && command.name === 'review') {
-    return runAiReview({ options, again: command.again, tier: command.tier ?? 'deep', env });
+    return runAiReview({
+      options,
+      again: command.again,
+      full: command.full === true,
+      tier: command.tier ?? 'deep',
+      env,
+    });
   }
   if (command.manual && command.name === 'triage') {
     return triageIssue({ ...options, runAi: true, env });
   }
   if (!command.name || command.bot) return log('no Centinela command in this comment');
-  if (!canRun({ ...command, config }))
-    return log(`${command.login} may not run Centinela commands here`);
+  const allowed =
+    canRun({ ...command, config }) &&
+    (command.name === 'recheck' ||
+      command.name === 'help' ||
+      (await isVerifiedMaintainer({
+        client,
+        login: command.login,
+        association: command.association,
+        config,
+      })));
+  if (!allowed) return log(`${command.login} may not run Centinela commands here`);
   const react = content =>
     dryRun ? log(`react ${content}`) : client.react(command.commentId, content);
   if (!knownCommand(command.name) || command.name === 'help') {
@@ -919,6 +983,7 @@ export async function runCommand({ command, options, kind, env = process.env }) 
     const reviewed = await runAiReview({
       options,
       again: command.again,
+      full: command.full === true,
       tier: 'deep',
       env,
     }).catch(error => {
@@ -959,6 +1024,7 @@ export async function runCommand({ command, options, kind, env = process.env }) 
 export async function runAiReview({
   options,
   again = false,
+  full = false,
   tier = 'deep',
   env = process.env,
   model = null,
@@ -974,7 +1040,7 @@ export async function runAiReview({
         (!botLogin || c.user.login === botLogin) &&
         c.body?.startsWith(AI_MARKER)
     ) ?? null;
-  if (existing && readAiHead(existing.body) === pr.head.sha && !again) {
+  if (existing && readAiHead(existing.body) === pr.head.sha && !again && !full) {
     log(`#${number} already has an AI review for ${pr.head.sha}`);
     return true;
   }
@@ -986,6 +1052,17 @@ export async function runAiReview({
     client.reviewComments ? client.reviewComments(number).catch(() => []) : [],
     client.checkRuns ? client.checkRuns(pr.head.sha).catch(() => []) : [],
   ]);
+
+  const previousBlobs =
+    !full && !again && config.ai?.incremental !== false ? readAiBlobs(existing?.body) : null;
+  const delta = selectIncrementalFiles({ files, previousBlobs, config });
+  if (delta.incremental && delta.targetFiles.length === 0) {
+    log(`#${number} no reviewable file blobs changed since last AI review; skipping`);
+    return true;
+  }
+  const reviewFiles = delta.incremental ? delta.targetFiles : files;
+  const unchangedFiles = delta.incremental ? delta.unchangedFiles : [];
+
   const learned = await loadMultiProjectLearnings({
     client,
     ref: pr.base.ref ?? pr.base.sha,
@@ -996,7 +1073,7 @@ export async function runAiReview({
   const selectedLearnings = selectLearningsForFiles({
     learnings: learned.learnings,
     suppressions: learned.suppressions,
-    files,
+    files: reviewFiles,
   });
   const existingReviews = rawReviewComments
     .filter(c => !(c.user?.type === 'Bot' && (!botLogin || c.user.login === botLogin)))
@@ -1012,25 +1089,30 @@ export async function runAiReview({
     )
     .map(r => ({ name: r.name, conclusion: r.conclusion, summary: r.output?.title ?? null }));
 
+  const activeModel = model ?? (!dryRun && aiConfigured(env, config) ? await createModel(env, fetch, config) : null);
+  const providerMaxTokens = activeModel?.capabilities?.maxInputTokens ?? null;
+  const effectiveMaxTokens = Math.min(config.ai.maxInputTokens, providerMaxTokens ?? config.ai.maxInputTokens);
+
   const contents = await loadFileContents({
     client,
-    files,
+    files: reviewFiles,
     head: pr.head.sha,
     config,
-    budget: config.ai.maxFileTokens * 2.3,
+    budget: Math.min(config.ai.maxFileTokens, Math.floor(effectiveMaxTokens * 0.5)) * 2.3,
   });
   const tracked = stack.paths?.length ? stack.paths : await client.tree(pr.base.sha);
   const related = await loadRelatedFiles({
     client,
     contents,
-    files,
+    files: reviewFiles,
     tracked,
     head: pr.head.sha,
     config,
   });
   let prompt = buildPrompt({
     pr,
-    files,
+    files: reviewFiles,
+    unchangedFiles,
     rules,
     learnings: selectedLearnings,
     glossary: learned.glossary?.[language] ?? [],
@@ -1040,17 +1122,18 @@ export async function runAiReview({
     related,
     stack: stack.packs,
     language,
+    maxInputTokens: effectiveMaxTokens,
     config,
   });
+  const modeTag = delta.incremental ? 'incremental' : 'full';
   log(
-    `#${number} AI review (${tier}) prompt: ~${prompt.tokens} tokens, ${prompt.files.length} files, ${prompt.fullFiles} in full, ${prompt.relatedFiles} related, ${selectedLearnings.length} learnings${rules.length ? `, rules from ${rules.map(r => r.file).join(', ')}` : ''}`
+    `#${number} AI review (${tier}/${modeTag}) prompt: ~${prompt.tokens} tokens, ${prompt.files.length} files, ${prompt.fullFiles} in full, ${prompt.relatedFiles} related, ${selectedLearnings.length} learnings${rules.length ? `, rules from ${rules.map(r => r.file).join(', ')}` : ''}`
   );
   if (dryRun && !model) return { prompt };
-  if (!prompt.tooLarge && !model && !aiConfigured(env)) {
-    log('the Claude API is not configured; set the federation variables or ANTHROPIC_API_KEY');
+  if (!prompt.tooLarge && !activeModel) {
+    log('no AI provider is configured; set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, GITHUB_MODELS_TOKEN or Anthropic WIF variables');
     return false;
   }
-  const activeModel = model ?? (aiConfigured(env) ? await createModel(env) : null);
 
   const verifyPromptLimit = async current => {
     if (!current.tooLarge || !activeModel) return current;
@@ -1061,14 +1144,15 @@ export async function runAiReview({
       }
     );
     if (exact === null) return current;
-    const tooLarge = exact > config.ai.maxInputTokens;
-    log(`#${number} AI review (${tier}) exact tokens: ${exact} (limit ${config.ai.maxInputTokens})`);
+    const tooLarge = exact > effectiveMaxTokens;
+    log(`#${number} AI review (${tier}) exact tokens: ${exact} (limit ${effectiveMaxTokens})`);
     return { ...current, tokens: exact, tooLarge };
   };
 
   prompt = await verifyPromptLimit(prompt);
 
   // Phase 1: Agentic read-only exploration for cross-package callers, policies and contracts.
+  let exploredSummary = '';
   if (!prompt.tooLarge && activeModel) {
     const explored = await exploreContext({
       model: activeModel,
@@ -1080,11 +1164,13 @@ export async function runAiReview({
       tier,
     });
     if (explored.context) {
+      exploredSummary = explored.context;
       log(`agentic exploration: ${explored.steps} tool call(s)`);
       prompt = await verifyPromptLimit(
         buildPrompt({
           pr,
-          files,
+          files: reviewFiles,
+          unchangedFiles,
           rules,
           learnings: selectedLearnings,
           glossary: learned.glossary?.[language] ?? [],
@@ -1095,6 +1181,7 @@ export async function runAiReview({
           related,
           stack: stack.packs,
           language,
+          maxInputTokens: effectiveMaxTokens,
           config,
         })
       );
@@ -1104,8 +1191,21 @@ export async function runAiReview({
   const outcome = prompt.tooLarge
     ? { tooLarge: true }
     : await askClaude({ model: activeModel, prompt, config, tier });
-  if (outcome.usage)
-    log(`usage: ${outcome.usage.input} input, ${outcome.usage.output} output tokens`);
+  if (outcome.usage) {
+    const telemetry = `usage (${outcome.model ?? config.ai.model}, ${tier}/${modeTag}): ${formatUsageTelemetry({
+      model: outcome.model ?? config.ai.model,
+      usage: outcome.usage,
+      provider: activeModel?.provider,
+    })}`;
+    log(telemetry);
+    if (!dryRun && env.GITHUB_STEP_SUMMARY) {
+      try {
+        appendFileSync(env.GITHUB_STEP_SUMMARY, `- PR #${number} ${telemetry}\n`);
+      } catch {
+        // Step summary is best-effort.
+      }
+    }
+  }
 
   // Phase 2: Critic / verifier removes false positives and duplicates before posting.
   if (outcome.result?.findings?.length && activeModel) {
@@ -1113,6 +1213,11 @@ export async function runAiReview({
       model: activeModel,
       prompt,
       findings: validFindings(outcome.result, prompt.files),
+      files: reviewFiles,
+      contents,
+      existingReviews,
+      rules,
+      exploredContext: exploredSummary,
       config,
     });
     if (verified.dropped > 0) log(`verifier filtered ${verified.dropped} low-signal finding(s)`);
@@ -1124,7 +1229,7 @@ export async function runAiReview({
   if (outcome.result) {
     const plan = planInline({
       findings: validFindings(outcome.result, prompt.files),
-      files,
+      files: reviewFiles,
       posted: dryRun ? new Set() : postedFingerprints(rawReviewComments, botLogin),
       enabled: config.ai.inline,
     });
@@ -1144,12 +1249,23 @@ export async function runAiReview({
         });
     }
   }
+  const blobs = outcome.result
+    ? serializeBlobMap(files, {
+        includedFiles: prompt.files,
+        previousBlobs: delta.incremental ? previousBlobs : null,
+      })
+    : null;
+  const runTimestamps = outcome.result
+    ? [...readAiRunTimestamps(existing?.body), Date.now()]
+    : readAiRunTimestamps(existing?.body);
   const body = renderAiComment({
     head: pr.head.sha,
     language,
     model: outcome.model ?? config.ai.model,
     outcome,
     files: prompt.files,
+    blobs,
+    runTimestamps,
     tokens: prompt.tokens,
     inline,
   });
@@ -1178,10 +1294,11 @@ export async function runConversation({
   if (!comment || comment.user?.type === 'Bot') return log('ignoring bot comment');
 
   let parentComment = null;
+  let existingReviewComments = [];
   if (conversation.isReviewComment) {
     if (!conversation.inReplyToId) return log('top-level review comment is not a Centinela reply');
-    const comments = await client.reviewComments(number).catch(() => []);
-    parentComment = comments.find(c => c.id === conversation.inReplyToId) ?? null;
+    existingReviewComments = await client.reviewComments(number).catch(() => []);
+    parentComment = existingReviewComments.find(c => c.id === conversation.inReplyToId) ?? null;
     const isOwnParent =
       parentComment?.user?.type === 'Bot' &&
       (!botLogin || parentComment.user.login === botLogin);
@@ -1192,10 +1309,50 @@ export async function runConversation({
     return log('comment does not mention Centinela');
   }
 
-  if (!model && !aiConfigured(env)) return log('Claude API is not configured for replies');
+  if (!model && !aiConfigured(env, config)) return log('AI provider is not configured for replies');
   const item = conversation.isReviewComment
     ? await client.pull(number)
     : await client.issue(number);
+
+  const login = comment.user?.login ?? '';
+  const maintainer = await isVerifiedMaintainer({
+    client,
+    login,
+    association: comment.author_association,
+    config,
+  });
+  const isAuthor = Boolean(
+    login && item.user?.login && login.toLowerCase() === item.user.login.toLowerCase()
+  );
+  if (!maintainer && !isAuthor) {
+    return log(`${login || 'user'} may not invoke Centinela conversations on #${number}`);
+  }
+  const maxReplies =
+    config.conversation?.maxAuthorReplies === undefined ? 5 : config.conversation.maxAuthorReplies;
+  if (!maintainer && maxReplies !== null) {
+    let totalReplies = countBotReplies(existingReviewComments, botLogin);
+    if (client.comments) {
+      try {
+        totalReplies += countBotReplies(await client.comments(number), botLogin);
+      } catch {
+        return log(`could not verify prior reply count on #${number}; failing closed`);
+      }
+    }
+    if (!conversation.isReviewComment && client.reviewComments && item.pull_request) {
+      try {
+        totalReplies += countBotReplies(await client.reviewComments(number), botLogin);
+      } catch {
+        return log(`could not verify prior review replies on #${number}; failing closed`);
+      }
+    }
+    if (totalReplies >= maxReplies) {
+      return log(`author reply cap (${maxReplies}) reached on #${number}`);
+    }
+  }
+
+  const rootComment = conversation.isReviewComment
+    ? threadRootComment(existingReviewComments, parentComment)
+    : null;
   const baseRef = item.base?.ref ?? (await client.repository().catch(() => ({ default_branch: 'main' }))).default_branch;
   const [rules, stack] = await Promise.all([
     loadProjectRules({ client, ref: baseRef, paths: config.ai.rules }),
@@ -1210,35 +1367,56 @@ export async function runConversation({
     paths: stack.paths,
     config,
   });
-  const activeModel = model ?? (await createModel(env));
+  const activeModel = model ?? (await createModel(env, fetch, config));
   const response = await answerThread({
     model: activeModel,
     item,
     comment,
-    parentComment,
+    parentComment: rootComment ?? parentComment,
     rules,
     learnings: learned.learnings,
     language: conversation.language,
     config,
   });
   if (!response.result) return log('could not generate thread reply');
-  const reply = renderThreadReply(response);
+  // Never let a non-maintainer conversationally auto-resolve a maintainer-severity thread.
+  const canResolve =
+    maintainer ||
+    (!isMaintainerFindingBody(rootComment?.body) && !isMaintainerFindingBody(parentComment?.body));
+  const effectiveResponse =
+    conversation.isReviewComment && !canResolve && response.result.outcome === 'dismissed'
+      ? {
+          ...response,
+          result: {
+            ...response.result,
+            outcome: 'acknowledged',
+            reply:
+              conversation.language === 'es'
+                ? 'Gracias por el contexto. Como este punto requiere revisión de un mantenedor, dejo el hilo abierto para su confirmación.'
+                : 'Thanks for the context. Because this finding requires maintainer review, I am leaving the thread open for a maintainer to confirm and resolve.',
+          },
+        }
+      : response;
+  const reply = renderThreadReply(effectiveResponse);
   if (dryRun) {
     log(reply);
-    return response;
+    return effectiveResponse;
   }
   if (conversation.isReviewComment && client.replyToReviewComment) {
-    await client.replyToReviewComment(number, parentComment?.id ?? comment.id, reply);
-    // Collapse confirmed false positives so they never clutter the PR or block merge rules.
-    if (response.result.outcome === 'dismissed' && client.resolveReviewThreadForComment) {
+    await client.replyToReviewComment(number, rootComment?.id ?? parentComment?.id ?? comment.id, reply);
+    if (
+      canResolve &&
+      effectiveResponse.result.outcome === 'dismissed' &&
+      client.resolveReviewThreadForComment
+    ) {
       await client
-        .resolveReviewThreadForComment(number, parentComment?.id ?? comment.id)
+        .resolveReviewThreadForComment(number, rootComment?.id ?? parentComment?.id ?? comment.id)
         .catch(() => false);
     }
   } else {
     await client.comment(number, reply);
   }
-  return response;
+  return effectiveResponse;
 }
 
 /**
@@ -1281,12 +1459,12 @@ export async function runLearn({ options, openPr = false, env = process.env, mod
   }
 
   let distilled = null;
-  if (signals.maintainerComments.length && (model || aiConfigured(env))) {
+  if (signals.maintainerComments.length && (model || aiConfigured(env, config))) {
     const existingLearnings = [
       ...currentLocal.learnings,
       ...[...currentShared.values()].flatMap(doc => doc.learnings),
     ];
-    const activeModel = model ?? (await createModel(env));
+    const activeModel = model ?? (await createModel(env, fetch, config));
     const res = await distillSignalsWithAi({
       model: activeModel,
       signals,

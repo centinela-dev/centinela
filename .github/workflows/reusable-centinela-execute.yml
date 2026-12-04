@@ -94,7 +94,74 @@ jobs:
           COMMENT_ID: ${{ github.event.comment.id }}
         run: |
           gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}/reactions" -f content=eyes
+      - name: Verify same-repo PR and guard against TOCTOU push races
+        id: guard
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          COMMENT_AT: ${{ github.event.comment.created_at }}
+        run: |
+          pr_json=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
+          parsed=$(printf '%s' "$pr_json" | node -e "
+            const p = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+            const sameRepo = Boolean(p.head?.repo?.id) && p.head.repo.id === p.base?.repo?.id;
+            console.log(JSON.stringify({
+              state: String(p.state ?? ''),
+              sameRepo,
+              headSha: String(p.head?.sha ?? ''),
+              headRef: String(p.head?.ref ?? ''),
+            }));
+          ")
+          state=$(printf '%s' "$parsed" | node -e "console.log(JSON.parse(require('fs').readFileSync(0,'utf8')).state)")
+          same_repo=$(printf '%s' "$parsed" | node -e "console.log(JSON.parse(require('fs').readFileSync(0,'utf8')).sameRepo ? 'true' : 'false')")
+          head_sha=$(printf '%s' "$parsed" | node -e "console.log(JSON.parse(require('fs').readFileSync(0,'utf8')).headSha)")
+          head_ref=$(printf '%s' "$parsed" | node -e "console.log(JSON.parse(require('fs').readFileSync(0,'utf8')).headRef)")
+          if [ "$state" != "open" ]; then
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$same_repo" != "true" ]; then
+            gh pr comment "$PR_NUMBER" --body "Centinela Tier 2 (\`/centinela fix-nits\`) refuses to check out or run tests on external fork branches in a privileged runner. Apply the inline suggestions directly or run fixes locally."
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! printf '%s' "$head_sha" | grep -Eq '^[0-9a-f]{40}$' || ! printf '%s' "$head_ref" | grep -Eq '^[A-Za-z0-9._/-]+$' || printf '%s' "$head_ref" | grep -Fq '..'; then
+            gh pr comment "$PR_NUMBER" --body "Centinela Tier 2 (\`/centinela fix-nits\`) aborted: PR branch name or SHA failed safety validation."
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          commit_date=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${head_sha}" --jq '.commit.committer.date // .commit.author.date // ""')
+          timeline_json=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/timeline?per_page=100" || echo '[]')
+          stale=$(printf '%s' "$timeline_json" | node -e "
+            const commentAt = Date.parse(process.argv[1]);
+            const commitAt = Date.parse(process.argv[2]);
+            if (Number.isNaN(commentAt) || Number.isNaN(commitAt)) { console.log('true'); process.exit(0); }
+            if (commitAt > commentAt) { console.log('true'); process.exit(0); }
+            const events = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+            const pushedAfter = Array.isArray(events) && events.some(e =>
+              ['head_ref_force_pushed', 'committed'].includes(e?.event) &&
+              Date.parse(e.created_at ?? e.committer?.date ?? '') > commentAt
+            );
+            console.log(pushedAfter ? 'true' : 'false');
+          " "$COMMENT_AT" "$commit_date")
+          if [ "$stale" = "true" ]; then
+            gh pr comment "$PR_NUMBER" --body "Centinela Tier 2 (\`/centinela fix-nits\`) aborted: the PR head could not be verified as unchanged before your comment. Re-verify the diff and comment \`/centinela fix-nits\` again."
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo "allowed=true"
+            echo "head_sha=${head_sha}"
+            echo "head_ref=${head_ref}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Check out verified PR commit
+        if: steps.guard.outputs.allowed == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.guard.outputs.head_sha }}
+          persist-credentials: false
       - name: Run mechanical PR nit fixer
+        if: steps.guard.outputs.allowed == 'true'
         uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
         with:
           anthropic_federation_rule_id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
@@ -102,9 +169,8 @@ jobs:
           anthropic_service_account_id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
           anthropic_workspace_id: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
           prompt: |
-            Inspect pull request #${{ github.event.issue.number }} and its open Centinela findings and inline suggestions.
-            First verify the PR branch is writable (same-repo branch or maintainerCanModify=true); if not, leave a short comment explaining why and stop.
-            Otherwise check out the PR branch, apply only clear mechanical fixes (typos, locale parity, glossary terms, simple Centinela suggestions, formatting/lint), run the relevant tests, commit without AI co-authorship trailers, and push to the PR branch without force-pushing.
+            Inspect pull request #${{ github.event.issue.number }} at pinned commit ${{ steps.guard.outputs.head_sha }} (already checked out) and its open Centinela findings and inline suggestions.
+            Apply only clear mechanical fixes (typos, locale parity, glossary terms, simple Centinela suggestions, formatting/lint), run the relevant tests, commit without AI co-authorship trailers, and push with --force-with-lease=${{ steps.guard.outputs.head_ref }}:${{ steps.guard.outputs.head_sha }} (aborting if the remote branch moved).
             Never merge or approve the PR. Leave a brief summary comment listing what was fixed.
       - name: Report failure on pull request
         if: failure()

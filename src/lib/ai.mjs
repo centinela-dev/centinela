@@ -1,15 +1,30 @@
 import path from 'node:path';
 import { matcher, sha256 } from './core.mjs';
+import {
+  createFetchProvider,
+  estimateCostUsd,
+  providerCapabilities,
+  resolveModelForProvider,
+  resolveProvider,
+} from './providers.mjs';
 
 export const AI_MARKER = '<!-- centinela-ai';
+export const AI_BLOBS_MARKER = '<!-- centinela-ai-blobs ';
+export const AI_RUNS_MARKER = '<!-- centinela-ai-runs ';
 const FINDING_MARKER = '<!-- centinela-ai-finding fp=';
 // Measured on real pull requests: code and Spanish run about 2.4 characters per token.
 const CHARS_PER_TOKEN = 2.3;
+// Prose rules run closer to 3.5 chars/token; calibrate cache gates conservatively so prefixes actually cache.
+const PROSE_CHARS_PER_TOKEN = 3.5;
+const MIN_CACHE_CHARS_FAST = Math.ceil(2_048 * PROSE_CHARS_PER_TOKEN);
+const MIN_CACHE_CHARS_DEEP = Math.ceil(4_096 * PROSE_CHARS_PER_TOKEN);
 const MAX_RULES_CHARS = 40_000;
 const MAX_FILE_CHARS = 120_000;
 const MAX_FILES = 40;
 const MAX_FINDINGS = 30;
 const MAX_TOOL_OUTPUT_CHARS = 14_000;
+const MAX_BLOB_ENTRIES = 200;
+const MAX_RUN_TIMESTAMPS = 20;
 const CATEGORIES = [
   'freeze',
   'memory',
@@ -365,6 +380,164 @@ const numbered = text =>
     .map((line, index) => `${String(index + 1).padStart(5)}| ${line}`)
     .join('\n');
 
+/** Encodes per-file git blob SHAs (or `removed` sentinel) for incremental reviews immune to merges/rebases. */
+export function serializeBlobMap(files = [], { includedFiles = null, previousBlobs = null } = {}) {
+  const included = includedFiles ? new Set(includedFiles) : null;
+  const entries = Object.create(null);
+  let count = 0;
+  for (const f of files) {
+    if (count >= MAX_BLOB_ENTRIES) break;
+    if (!f?.filename) continue;
+    const prev =
+      previousBlobs && Object.hasOwn(previousBlobs, f.filename) ? previousBlobs[f.filename] : null;
+    if (included && !included.has(f.filename)) {
+      if (prev) {
+        entries[f.filename] = prev;
+        count++;
+      }
+      continue;
+    }
+    if (f.status === 'removed') {
+      entries[f.filename] = 'removed';
+      count++;
+      continue;
+    }
+    const sha = typeof f.sha === 'string' ? f.sha.slice(0, 12).toLowerCase() : '';
+    if (!/^[a-f0-9]{12}$/.test(sha)) continue;
+    entries[f.filename] = sha;
+    count++;
+  }
+  if (!count) return null;
+  return Buffer.from(JSON.stringify(entries), 'utf8').toString('base64url');
+}
+
+const VALID_BLOB_VALUE = /^(?:[a-f0-9]{12}|removed)$/;
+
+/** Reads the authenticated per-file blob map anchored directly beneath Centinela's top AI marker. */
+export function readAiBlobs(body = '') {
+  const header = String(body ?? '').slice(0, 8000);
+  const match = header.match(
+    /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?<!-- centinela-ai-blobs ([A-Za-z0-9_-]+) -->/
+  );
+  if (!match) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(match[1], 'base64url').toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const clean = Object.create(null);
+    let count = 0;
+    for (const [k, v] of Object.entries(parsed)) {
+      if (count >= MAX_BLOB_ENTRIES) break;
+      if (typeof v === 'string' && VALID_BLOB_VALUE.test(v)) {
+        clean[k] = v;
+        count++;
+      }
+    }
+    return count ? clean : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Reads automated AI review epoch-ms timestamps anchored directly beneath Centinela's top AI marker. */
+export function readAiRunTimestamps(body = '') {
+  const header = String(body ?? '').slice(0, 1000);
+  const match = header.match(
+    /^<!-- centinela-ai [^\n]*-->\r?\n<!-- centinela-ai-runs ([0-9,]*) -->/
+  );
+  if (!match || !match[1]) return [];
+  return match[1]
+    .split(',')
+    .map(n => Number(n))
+    .filter(n => Number.isFinite(n) && n > 0)
+    .slice(-MAX_RUN_TIMESTAMPS);
+}
+
+/**
+ * Selects only reviewable PR files whose blob SHA changed since the last AI review.
+ * Because GitHub's `pullFiles` already reflects `base...head`, this stays accurate across
+ * `git merge main`, rebases and force-pushes without pulling unrelated base-branch commits.
+ */
+export function selectIncrementalFiles({ files = [], previousBlobs = null, config }) {
+  const allReviewable = reviewable(files, config);
+  if (!previousBlobs || !Object.keys(previousBlobs).length) {
+    return { incremental: false, targetFiles: allReviewable, unchangedFiles: [] };
+  }
+  const targetFiles = [];
+  const unchangedFiles = [];
+  for (const f of allReviewable) {
+    const prev = Object.hasOwn(previousBlobs, f.filename) ? previousBlobs[f.filename] : null;
+    const current =
+      f.status === 'removed'
+        ? 'removed'
+        : typeof f.sha === 'string'
+          ? f.sha.slice(0, 12).toLowerCase()
+          : null;
+    if (current && prev === current) unchangedFiles.push(f);
+    else targetFiles.push(f);
+  }
+  return { incremental: true, targetFiles, unchangedFiles };
+}
+
+function isCentinelaReview(review, botLogin) {
+  if (!review || typeof review.submitted_at !== 'string') return false;
+  const login = review.user?.login;
+  if (botLogin) {
+    if (login !== botLogin) return false;
+  } else if (review.user?.type !== 'Bot') {
+    return false;
+  }
+  const body = String(review.body ?? '');
+  return !body || /Centinela|<!-- centinela-ai/i.test(body);
+}
+
+/**
+ * Enforces per-PR hourly and total auto-review caps combining immutable GitHub PR review
+ * timestamps with Centinela's authenticated AI comment run history (covering zero-inline runs).
+ */
+export function checkAutoReviewQuota({
+  reviews = [],
+  runTimestamps = [],
+  botLogin = null,
+  now = Date.now(),
+  config = {},
+}) {
+  const maxPerHour =
+    config.ai?.maxAutoReviewsPerHour === undefined ? 4 : config.ai.maxAutoReviewsPerHour;
+  const maxPerPr =
+    config.ai?.maxAutoReviewsPerPr === undefined ? 8 : config.ai.maxAutoReviewsPerPr;
+  const reviewTs = reviews
+    .filter(r => isCentinelaReview(r, botLogin))
+    .map(r => Date.parse(r.submitted_at))
+    .filter(ts => Number.isFinite(ts));
+  // Count every GitHub PR review plus any summary-only AI run not already matched within 60s of a review.
+  const unmatchedRuns = runTimestamps.filter(
+    ts => Number.isFinite(ts) && !reviewTs.some(r => Math.abs(r - ts) <= 60_000)
+  );
+  const unique = [...reviewTs, ...unmatchedRuns];
+  const hourAgo = now - 3_600_000;
+  const inLastHour = unique.filter(ts => ts >= hourAgo).length;
+  const total = unique.length;
+  if (maxPerHour !== null && inLastHour >= maxPerHour) {
+    return { allowed: false, reason: 'hourly-limit', inLastHour, total };
+  }
+  if (maxPerPr !== null && total >= maxPerPr) {
+    return { allowed: false, reason: 'pr-limit', inLastHour, total };
+  }
+  return { allowed: true, reason: null, inLastHour, total };
+}
+
+/** Formats token counts, cache hits and estimated USD cost for logs and step summaries. */
+export function formatUsageTelemetry({ model = '', usage = null, provider = null } = {}) {
+  const cost = estimateCostUsd({ model, usage, provider });
+  if (!cost) return '';
+  const cachePart =
+    cost.cacheRead || cost.cacheWrite
+      ? `, cache ${cost.cacheRead} read / ${cost.cacheWrite} write`
+      : '';
+  const usdPart = cost.usd === null ? '' : ` (~$${cost.usd.toFixed(4)})`;
+  return `${cost.input} input, ${cost.output} output${cachePart} tokens${usdPart}`;
+}
+
 /**
  * The request for the model. The diff always goes in; full files, learnings, existing reviews
  * and CI failures are added while they fit under ai.maxInputTokens.
@@ -372,6 +545,7 @@ const numbered = text =>
 export function buildPrompt({
   pr,
   files,
+  unchangedFiles = [],
   rules = [],
   learnings = [],
   glossary = [],
@@ -382,6 +556,7 @@ export function buildPrompt({
   related = new Map(),
   stack,
   language,
+  maxInputTokens = null,
   config,
 }) {
   const reviewed = reviewable(files, config);
@@ -399,26 +574,41 @@ export function buildPrompt({
   const ciLines = ciFailures
     .slice(0, 10)
     .map(c => `- ${c.name} (${c.conclusion})${c.summary ? `: ${c.summary}` : ''}`);
+  const unchangedLines = unchangedFiles
+    .slice(0, 60)
+    .map(f => `- ${f.filename} (${f.status ?? 'modified'})`);
 
-  const head = [
-    `<pull_request>\nTitle: ${pr.title}\n\n${pr.body ?? ''}\n</pull_request>`,
+  const staticParts = [
     ...rules.map(r => `<project_rules file="${r.file}">\n${r.text}\n</project_rules>`),
     learningLines.length
       ? `<project_learnings>\n${learningLines.join('\n')}\n</project_learnings>`
       : '',
     glossaryLines.length ? `<glossary>\n${glossaryLines.join('\n')}\n</glossary>` : '',
+  ].filter(Boolean);
+  const staticContext = staticParts.join('\n\n');
+
+  const head = [
+    `<pull_request>\nTitle: ${pr.title}\n\n${pr.body ?? ''}\n</pull_request>`,
+    ...staticParts,
     existingLines.length
       ? `<existing_reviews>\n${existingLines.join('\n')}\n</existing_reviews>`
       : '',
     ciLines.length ? `<ci_failures>\n${ciLines.join('\n')}\n</ci_failures>` : '',
+    unchangedLines.length
+      ? `<unchanged_pr_files>\nAlready reviewed in a previous commit of this PR; focus findings on the new diff below while checking cross-file contracts:\n${unchangedLines.join('\n')}\n</unchanged_pr_files>`
+      : '',
     stack.length ? `Detected stack: ${stack.join(', ')}.` : '',
     skipped.length ? `Not shown (generated, binary or too large): ${skipped.join(', ')}.` : '',
     `<diff>\n${diff}\n</diff>`,
   ].filter(Boolean);
   const tail = `Write summary, title and detail in ${LANGUAGE[language]}. Keep each detail under 90 words and the summary under 120.`;
-  const limit = config.ai.maxInputTokens * CHARS_PER_TOKEN;
+  const effectiveLimitTokens = Math.min(
+    config.ai.maxInputTokens,
+    maxInputTokens ?? config.ai.maxInputTokens
+  );
+  const limit = effectiveLimitTokens * CHARS_PER_TOKEN;
   let size = SYSTEM.length + head.join('\n\n').length + tail.length;
-  let fileBudget = config.ai.maxFileTokens * CHARS_PER_TOKEN;
+  let fileBudget = Math.min(config.ai.maxFileTokens, Math.floor(effectiveLimitTokens * 0.5)) * CHARS_PER_TOKEN;
   const shown = [];
   for (const [file, text] of contents) {
     const block = `<file path="${file}">\n${numbered(text)}\n</file>`;
@@ -440,6 +630,24 @@ export function buildPrompt({
       : '';
   if (explored) size += explored.length;
 
+  const dynamicParts = [
+    `<pull_request>\nTitle: ${pr.title}\n\n${pr.body ?? ''}\n</pull_request>`,
+    existingLines.length
+      ? `<existing_reviews>\n${existingLines.join('\n')}\n</existing_reviews>`
+      : '',
+    ciLines.length ? `<ci_failures>\n${ciLines.join('\n')}\n</ci_failures>` : '',
+    unchangedLines.length
+      ? `<unchanged_pr_files>\nAlready reviewed in a previous commit of this PR; focus findings on the new diff below while checking cross-file contracts:\n${unchangedLines.join('\n')}\n</unchanged_pr_files>`
+      : '',
+    stack.length ? `Detected stack: ${stack.join(', ')}.` : '',
+    skipped.length ? `Not shown (generated, binary or too large): ${skipped.join(', ')}.` : '',
+    `<diff>\n${diff}\n</diff>`,
+    shown.length ? `<files>\n${shown.join('\n')}\n</files>` : '',
+    context.length ? `<related_files>\n${context.join('\n')}\n</related_files>` : '',
+    explored,
+    tail,
+  ].filter(Boolean);
+
   const user = [
     ...head,
     shown.length ? `<files>\n${shown.join('\n')}\n</files>` : '',
@@ -453,8 +661,10 @@ export function buildPrompt({
   return {
     system: SYSTEM,
     user,
+    staticContext,
+    dynamicUser: dynamicParts.join('\n\n'),
     tokens,
-    tooLarge: tokens > config.ai.maxInputTokens,
+    tooLarge: tokens > effectiveLimitTokens,
     files: reviewed.map(f => f.filename),
     fullFiles: shown.length,
     relatedFiles: context.length,
@@ -474,21 +684,25 @@ export async function actionsIdentityToken(env = process.env, fetchImpl = fetch)
   return (await response.json()).value;
 }
 
-/** Whether this run can reach the Claude API: workload identity federation or an API key. */
-export function aiConfigured(env = process.env) {
-  return Boolean(
-    env.ANTHROPIC_API_KEY ||
-    (env.ANTHROPIC_FEDERATION_RULE_ID &&
-      env.ANTHROPIC_ORGANIZATION_ID &&
-      (env.ACTIONS_ID_TOKEN_REQUEST_URL ||
-        env.ANTHROPIC_IDENTITY_TOKEN ||
-        env.ANTHROPIC_IDENTITY_TOKEN_FILE))
-  );
+/** Whether any supported AI provider is configured (WIF, Anthropic, Gemini, OpenAI, GitHub Models). */
+export function aiConfigured(env = process.env, config = {}) {
+  return Boolean(resolveProvider(env, config));
 }
 
-/** A Claude client from the official SDK, which handles the federation exchange and refresh. */
-export async function createModel(env = process.env, fetchImpl = fetch) {
-  if (!env.ANTHROPIC_API_KEY && !env.ANTHROPIC_IDENTITY_TOKEN_FILE) {
+/**
+ * Creates a runtime-agnostic model client. Uses zero-SDK native `fetch` for API-key providers
+ * (`anthropic`, `openai`, `gemini`, `github-models`), keeping the official Anthropic SDK only for
+ * GitHub Actions Workload Identity Federation (WIF).
+ */
+export async function createModel(env = process.env, fetchImpl = fetch, config = {}) {
+  const provider = resolveProvider(env, config);
+  if (!provider) {
+    throw new Error('centinela: no AI provider credentials configured');
+  }
+  if (provider !== 'anthropic-wif') {
+    return createFetchProvider({ provider, env, fetchImpl });
+  }
+  if (!env.ANTHROPIC_IDENTITY_TOKEN_FILE) {
     // Always mint a fresh OIDC JWT when running in Actions: tokens are single-use on WIF exchange.
     if (env.ACTIONS_ID_TOKEN_REQUEST_URL && env.ACTIONS_ID_TOKEN_REQUEST_TOKEN) {
       const token = await actionsIdentityToken(env, fetchImpl);
@@ -496,7 +710,10 @@ export async function createModel(env = process.env, fetchImpl = fetch) {
     }
   }
   const { default: Anthropic } = await import('@anthropic-ai/sdk');
-  return new Anthropic({ timeout: 8 * 60_000, maxRetries: 1 });
+  const client = new Anthropic({ timeout: 8 * 60_000, maxRetries: 1 });
+  client.provider = 'anthropic-wif';
+  client.capabilities = providerCapabilities('anthropic-wif');
+  return client;
 }
 
 /**
@@ -506,38 +723,55 @@ export async function createModel(env = process.env, fetchImpl = fetch) {
 export async function exploreContext({ model, prompt, client, pr, tracked = [], config, tier = 'deep' }) {
   if (
     config.ai?.agentic === false ||
+    model?.capabilities?.supportsTools === false ||
     typeof model?.messages?.create !== 'function' ||
     !client
   ) {
-    return { context: '', steps: 0, usage: { input: 0, output: 0 } };
+    return { context: '', steps: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
   }
   const maxSteps = tier === 'fast' ? Math.min(2, config.ai.maxToolSteps ?? 6) : (config.ai.maxToolSteps ?? 6);
-  if (maxSteps <= 0) return { context: '', steps: 0, usage: { input: 0, output: 0 } };
+  if (maxSteps <= 0) {
+    return { context: '', steps: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+  }
 
-  const exploreModel = config.ai.fastModel || config.ai.model;
+  const exploreModel = resolveModelForProvider(config.ai.fastModel || config.ai.model, {
+    provider: model?.provider,
+    tier: 'fast',
+  });
+  const explorePayload = `Inspect this PR and fetch any missing cross-file context (callers, sibling implementations, desktop/Electron policies, sync contracts, overview readers, or open overlapping PRs).\n\n${prompt.user.slice(0, 80_000)}`;
+  // Cache the shared context prefix across multi-turn tool steps on the SAME model.
+  const canCache =
+    maxSteps > 1 &&
+    config.ai.promptCaching !== false &&
+    model?.capabilities?.supportsCaching !== false &&
+    explorePayload.length >= MIN_CACHE_CHARS_FAST;
   const messages = [
     {
       role: 'user',
-      content: `Inspect this PR and fetch any missing cross-file context (callers, sibling implementations, desktop/Electron policies, sync contracts, overview readers, or open overlapping PRs).\n\n${prompt.user.slice(0, 80_000)}`,
+      content: canCache
+        ? [{ type: 'text', text: explorePayload, cache_control: { type: 'ephemeral' } }]
+        : explorePayload,
     },
   ];
   let steps = 0;
   let input = 0;
   let output = 0;
+  let cacheRead = 0;
+  let cacheWrite = 0;
   let summary = '';
 
   for (let i = 0; i < maxSteps; i++) {
     const response = await model.messages.create({
       model: exploreModel,
       max_tokens: 2048,
-      system: config.ai.promptCaching !== false
-        ? [{ type: 'text', text: EXPLORER_SYSTEM, cache_control: { type: 'ephemeral' } }]
-        : EXPLORER_SYSTEM,
+      system: EXPLORER_SYSTEM,
       tools: AGENTIC_TOOLS,
       messages,
     });
     input += response.usage?.input_tokens ?? 0;
     output += response.usage?.output_tokens ?? 0;
+    cacheRead += response.usage?.cache_read_input_tokens ?? 0;
+    cacheWrite += response.usage?.cache_creation_input_tokens ?? 0;
     const toolUses = (response.content ?? []).filter(b => b.type === 'tool_use');
     const textBlock = (response.content ?? []).find(b => b.type === 'text');
     if (textBlock?.text) summary = textBlock.text;
@@ -558,22 +792,131 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
     }
     messages.push({ role: 'user', content: results });
   }
-  return { context: summary.slice(0, 16_000), steps, usage: { input, output } };
+  return { context: summary.slice(0, 16_000), steps, usage: { input, output, cacheRead, cacheWrite } };
+}
+
+function extractRelevantPatchHunks(patch = '', targetFindings = [], maxChars = 4000) {
+  if (!patch) return '';
+  const hunks = String(patch).split(/(?=^@@ )/m).filter(Boolean);
+  const picked = [];
+  for (const hunk of hunks) {
+    const match = hunk.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/);
+    if (!match) continue;
+    const start = Number(match[1]);
+    const end = start + Math.max(1, Number(match[2] ?? 1)) - 1;
+    const relevant = targetFindings.some(f => {
+      const fStart = f.startLine > 0 ? f.startLine : f.line;
+      const fEnd = Math.max(fStart, f.line);
+      return fEnd >= start - 5 && fStart <= end + 5;
+    });
+    if (relevant) picked.push(hunk);
+  }
+  const source = picked.length ? picked.join('\n') : String(patch);
+  return source.slice(0, maxChars);
+}
+
+function buildVerifierEvidence({
+  findings,
+  files = [],
+  contents = new Map(),
+  existingReviews = [],
+  rules = [],
+  exploredContext = '',
+  maxChars = 40_000,
+}) {
+  const fileMap = new Map(files.map(f => [f.filename, f]));
+  const touchedFiles = [...new Set(findings.map(f => f.file).filter(Boolean))];
+  const blocks = [];
+  let used = 0;
+
+  for (const file of touchedFiles) {
+    if (used >= maxChars) break;
+    const entry = fileMap.get(file);
+    const full = contents.get(file);
+    const fileFindings = findings.filter(item => item.file === file);
+    const patchSnippet = extractRelevantPatchHunks(entry?.patch, fileFindings, 3000);
+    const lines = full ? String(full).split('\n') : [];
+    const snippets = [];
+    if (lines.length) {
+      const perFindingBudget = Math.max(600, Math.floor(4000 / Math.max(1, fileFindings.length)));
+      for (const f of fileFindings) {
+        const start = Math.max(1, (f.startLine || f.line || 1) - 20);
+        const end = Math.min(lines.length, (f.line || start) + 20);
+        snippets.push(
+          lines
+            .slice(start - 1, end)
+            .map((text, idx) => `${String(start + idx).padStart(5)}| ${text}`)
+            .join('\n')
+            .slice(0, perFindingBudget)
+        );
+      }
+    }
+    if (!patchSnippet && !snippets.length) continue;
+    const block = [
+      `<file_evidence path="${file}">`,
+      patchSnippet ? `<patch>\n${patchSnippet}\n</patch>` : '',
+      snippets.length ? `<code_context>\n${snippets.join('\n...\n')}\n</code_context>` : '',
+      `</file_evidence>`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+    if (used + block.length > maxChars && blocks.length > 0) break;
+    blocks.push(block.slice(0, Math.max(500, maxChars - used)));
+    used += block.length;
+  }
+
+  if (rules.length && used < maxChars) {
+    const compactRules = rules
+      .map(r => `[${r.file}]\n${String(r.text ?? '').slice(0, 1500)}`)
+      .join('\n')
+      .slice(0, Math.min(3000, maxChars - used));
+    if (compactRules) {
+      blocks.push(`<project_rules>\n${compactRules}\n</project_rules>`);
+      used += compactRules.length;
+    }
+  }
+  if (exploredContext && used < maxChars) {
+    const compactExplored = String(exploredContext).slice(0, Math.min(2500, maxChars - used));
+    if (compactExplored) {
+      blocks.push(`<explored_context>\n${compactExplored}\n</explored_context>`);
+      used += compactExplored.length;
+    }
+  }
+  const existingLines = existingReviews
+    .slice(0, 20)
+    .map(r => `- ${r.user ?? 'reviewer'} on ${r.path ?? 'PR'}:${r.line ?? 0}: ${String(r.body ?? '').replace(/\s+/g, ' ').slice(0, 200)}`);
+  if (existingLines.length && used < maxChars) {
+    blocks.push(`<existing_reviews>\n${existingLines.join('\n').slice(0, Math.max(400, maxChars - used))}\n</existing_reviews>`);
+  }
+  return blocks.join('\n\n');
 }
 
 /**
- * Phase 2 critic: audits candidate findings against the diff and existing reviews to eliminate
- * false positives and duplicates before posting.
+ * Phase 2 critic: audits candidate findings against targeted diff/file hunks and existing reviews
+ * to eliminate false positives and duplicates before posting without re-sending the full PR.
  */
-export async function verifyFindings({ model, prompt, findings = [], config }) {
+export async function verifyFindings({
+  model,
+  prompt,
+  findings = [],
+  files = [],
+  contents = new Map(),
+  existingReviews = [],
+  rules = [],
+  exploredContext = '',
+  config,
+}) {
   if (
     !findings.length ||
     config.ai?.verify === false ||
     typeof model?.messages?.create !== 'function'
   ) {
-    return { findings, dropped: 0, usage: { input: 0, output: 0 } };
+    return { findings, dropped: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
   }
-  const verifierModel = config.ai.verifierModel || config.ai.fastModel || config.ai.model;
+  const verifierModel = resolveModelForProvider(
+    config.ai.verifierModel || config.ai.fastModel || config.ai.model,
+    { provider: model?.provider, tier: 'fast' }
+  );
   const indexed = findings.map((f, index) => ({
     index,
     file: f.file,
@@ -583,12 +926,38 @@ export async function verifyFindings({ model, prompt, findings = [], config }) {
     title: f.title,
     detail: f.detail,
   }));
+  const candidatesJson = JSON.stringify(indexed, null, 2);
+  const providerMaxTokens = Math.min(
+    config.ai.maxInputTokens,
+    model?.capabilities?.maxInputTokens ?? config.ai.maxInputTokens
+  );
+  const maxEvidenceChars = Math.max(
+    1_500,
+    Math.min(
+      60_000,
+      Math.floor(providerMaxTokens * CHARS_PER_TOKEN) -
+        VERIFIER_SYSTEM.length -
+        candidatesJson.length -
+        1_200
+    )
+  );
+  const slimEvidence =
+    files.length || contents.size
+      ? buildVerifierEvidence({
+          findings,
+          files,
+          contents,
+          existingReviews,
+          rules,
+          exploredContext,
+          maxChars: maxEvidenceChars,
+        })
+      : '';
+  const evidenceBlock = slimEvidence || prompt.user.slice(0, maxEvidenceChars);
   const response = await model.messages.create({
     model: verifierModel,
-    max_tokens: 8192,
-    system: config.ai.promptCaching !== false
-      ? [{ type: 'text', text: VERIFIER_SYSTEM, cache_control: { type: 'ephemeral' } }]
-      : VERIFIER_SYSTEM,
+    max_tokens: 4096,
+    system: VERIFIER_SYSTEM,
     output_config: {
       effort: 'low',
       format: { type: 'json_schema', schema: VERIFIER_SCHEMA },
@@ -596,13 +965,15 @@ export async function verifyFindings({ model, prompt, findings = [], config }) {
     messages: [
       {
         role: 'user',
-        content: `Audit these candidate findings against the diff and existing reviews.\n\n<candidates>\n${JSON.stringify(indexed, null, 2)}\n</candidates>\n\n${prompt.user.slice(0, 100_000)}`,
+        content: `Audit these candidate findings against the diff and existing reviews.\n\n<candidates>\n${candidatesJson}\n</candidates>\n\n${evidenceBlock}`,
       },
     ],
   });
   const usage = {
     input: response.usage?.input_tokens ?? 0,
     output: response.usage?.output_tokens ?? 0,
+    cacheRead: response.usage?.cache_read_input_tokens ?? 0,
+    cacheWrite: response.usage?.cache_creation_input_tokens ?? 0,
   };
   const text = response.content?.find(b => b.type === 'text')?.text ?? '';
   try {
@@ -625,7 +996,10 @@ export async function verifyFindings({ model, prompt, findings = [], config }) {
 /** Exact input token count from the Anthropic API, or null when unsupported by the client. */
 export async function countPromptTokens({ model, prompt, config, tier = 'deep' }) {
   if (typeof model?.messages?.countTokens !== 'function') return null;
-  const chosenModel = tier === 'fast' ? (config.ai.fastModel || config.ai.model) : config.ai.model;
+  const chosenModel = resolveModelForProvider(
+    tier === 'fast' ? (config.ai.fastModel || config.ai.model) : config.ai.model,
+    { provider: model?.provider, tier }
+  );
   const response = await model.messages.countTokens({
     model: chosenModel,
     system: prompt.system,
@@ -636,12 +1010,25 @@ export async function countPromptTokens({ model, prompt, config, tier = 'deep' }
 
 /** One review call, streamed so deep thinking never hits a request timeout. */
 export async function askClaude({ model, prompt, config, tier = 'deep' }) {
-  const chosenModel = tier === 'fast' ? (config.ai.fastModel || config.ai.model) : config.ai.model;
+  const chosenModel = resolveModelForProvider(
+    tier === 'fast' ? (config.ai.fastModel || config.ai.model) : config.ai.model,
+    { provider: model?.provider, tier }
+  );
   const chosenEffort = tier === 'fast' ? (config.ai.fastEffort || 'medium') : config.ai.effort;
-  const system =
-    config.ai.promptCaching !== false && typeof model?.messages?.create === 'function'
-      ? [{ type: 'text', text: prompt.system, cache_control: { type: 'ephemeral' } }]
-      : prompt.system;
+  // Never pay a +25% cache-write surcharge on a one-shot PR diff; cache only large static repo rules.
+  const minStaticChars = tier === 'fast' ? MIN_CACHE_CHARS_FAST : MIN_CACHE_CHARS_DEEP;
+  const cacheStatic =
+    config.ai.promptCaching !== false &&
+    model?.capabilities?.supportsCaching !== false &&
+    typeof prompt.staticContext === 'string' &&
+    prompt.system.length + prompt.staticContext.length >= minStaticChars &&
+    prompt.staticContext.length > 0;
+  const userContent = cacheStatic
+    ? [
+        { type: 'text', text: prompt.staticContext, cache_control: { type: 'ephemeral' } },
+        { type: 'text', text: prompt.dynamicUser },
+      ]
+    : prompt.user;
 
   const response = await model.beta.messages
     .stream({
@@ -653,13 +1040,15 @@ export async function askClaude({ model, prompt, config, tier = 'deep' }) {
         effort: chosenEffort,
         format: { type: 'json_schema', schema: FINDINGS_SCHEMA },
       },
-      system,
-      messages: [{ role: 'user', content: prompt.user }],
+      system: prompt.system,
+      messages: [{ role: 'user', content: userContent }],
     })
     .finalMessage();
   const usage = {
     input: response.usage?.input_tokens ?? 0,
     output: response.usage?.output_tokens ?? 0,
+    cacheRead: response.usage?.cache_read_input_tokens ?? 0,
+    cacheWrite: response.usage?.cache_creation_input_tokens ?? 0,
   };
   if (response.stop_reason === 'refusal') return { error: 'refusal', usage };
   if (response.stop_reason === 'max_tokens') return { error: 'truncated', usage };
@@ -725,7 +1114,7 @@ export function postedFingerprints(reviewComments, botLogin) {
   const posted = new Set();
   for (const c of reviewComments) {
     if (c.user?.type !== 'Bot' || (botLogin && c.user.login !== botLogin)) continue;
-    const fp = c.body?.match(/<!-- centinela-ai-finding fp=([a-f0-9]+) -->/)?.[1];
+    const fp = c.body?.match(/<!-- centinela-ai-finding fp=([a-f0-9]+)\b/)?.[1];
     if (fp) posted.add(fp);
   }
   return posted;
@@ -828,7 +1217,7 @@ export function inlineComment(f, language, { withSuggestion = true } = {}) {
     clean(f.detail),
     ...(suggestion ? ['', suggestion] : []),
     '',
-    `${FINDING_MARKER}${findingFingerprint(f)} -->`,
+    `${FINDING_MARKER}${findingFingerprint(f)} sev=${f.severity} -->`,
   ].join('\n');
 }
 
@@ -878,11 +1267,17 @@ export function renderAiComment({
   model,
   outcome,
   files = [],
+  blobs = null,
+  runTimestamps = [],
   tokens = 0,
   inline = [],
 }) {
   const text = TEXT[language];
-  const out = [aiMarker(head), text.heading(model, head.slice(0, 7)), ''];
+  const out = [aiMarker(head)];
+  const recentRuns = runTimestamps.filter(ts => Number.isFinite(ts) && ts > 0).slice(-MAX_RUN_TIMESTAMPS);
+  if (recentRuns.length) out.push(`${AI_RUNS_MARKER}${recentRuns.join(',')} -->`);
+  if (blobs) out.push(`${AI_BLOBS_MARKER}${blobs} -->`);
+  out.push(text.heading(model, head.slice(0, 7)), '');
   if (outcome.tooLarge) out.push(text.tooLarge(tokens));
   else if (outcome.error) out.push(text.error[outcome.error]);
   else {

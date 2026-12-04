@@ -8,6 +8,12 @@ Centinela le da una primera revisión amable a cada pull request e issue de un c
 Publica un solo comentario en el idioma del autor (inglés o español), lo mantiene actualizado, etiqueta la contribución y define un estado del commit que puede bloquear el merge.
 Un mantenedor revisa igualmente cada contribución.
 
+## Por qué Centinela
+
+- **$0 por asiento, BYOK:** las plataformas SaaS de revisión con IA cobran $24–$72 USD por desarrollador al mes. Centinela no cobra por asiento: los chequeos determinísticos cuestan $0 y las revisiones opcionales con IA se facturan directo a su propia cuenta o límite mensual al costo real de tokens.
+- **Cero custodia de su código, cero checkout:** los diffs privados viajan directo desde su runner de GitHub a su proveedor de modelos sin pasar por un SaaS intermediario, y el código contribuido nunca se descarga ni se ejecuta.
+- **Señal sin ruido:** los chequeos determinísticos filtran falta de contexto, riesgos en workflows y dependencias antes de gastar un solo token; una pasada crítica descarta falsos positivos antes de publicar y los hilos resueltos se cierran solos al subir el arreglo.
+
 ## Qué revisa
 
 | Área         | Pull request                                                                                                             |
@@ -34,7 +40,7 @@ Quien contribuye por primera vez recibe una bienvenida con el enlace a su guía 
 El autor o un mantenedor pueden comentar en una pull request o un issue:
 
 - `/centinela recheck` ejecuta los chequeos de nuevo, por ejemplo cuando una dependencia ya tiene la antigüedad mínima o cambió la plantilla.
-- `/centinela review` pide a Claude una revisión agéntica profunda (solo mantenedores).
+- `/centinela review` pide una revisión agéntica profunda con IA (solo mantenedores; agregue `--full` para omitir el delta incremental o `--again` para repetir en el mismo commit).
 - `/centinela triage` ejecuta triage con IA sobre el issue: duplicados, ya resuelto en `main` y guía de contribución (solo mantenedores).
 - `/centinela learn` cosecha revisiones recientes y abre o actualiza la PR de aprendizajes (solo mantenedores).
 - `/centinela help` muestra los comandos.
@@ -43,7 +49,7 @@ Responder a un hilo de Centinela o mencionar `@centinela` contesta dudas con bas
 
 ## Revisión con IA, Triage de Issues y Autoaprendizaje
 
-- **Revisión agéntica en dos niveles (`ai.autoReview: "tiered"`):** corre una revisión rápida automática en pull requests externas listas y escala a revisión agéntica profunda con herramientas de solo lectura vía API de GitHub (`search_code`, `read_file`, `list_dir`, `list_open_prs`) + pasada verificadora (critic) en PRs grandes, rutas críticas o bajo demanda. Usa *prompt caching*.
+- **Revisión agéntica incremental en dos niveles (`ai.autoReview: "tiered"`):** corre una revisión rápida automática en pull requests externas listas y escala a revisión agéntica profunda con herramientas de solo lectura vía API de GitHub (`search_code`, `read_file`, `list_dir`, `list_open_prs`) + pasada verificadora liviana por hunks en PRs grandes, rutas críticas o bajo demanda. En pushes posteriores solo revisa archivos cuyo blob SHA cambió (inmune a `git merge main` y rebases), con topes por PR (`ai.maxAutoReviewsPerHour`, `ai.maxAutoReviewsPerPr`) y soporte BYOK cero-SDK para Anthropic, OpenAI/OpenRouter, Gemini y GitHub Models.
 - **Higiene de PR:** detecta conflictos de merge, ramas atrasadas, colisiones de migraciones SQL secuenciales, commits solapados entre PRs abiertas y fallos de CI, alternando entre `status: waiting-on-author` y `status: ready-for-maintainer`.
 - **Gestión inteligente de Issues (`issues.aiTriage: true`):** distingue reportes técnicos con `archivo:línea` sin bloquearlos con formularios de usuario final, aplica etiquetas automáticas, detecta duplicados o bugs ya resueltos en `main` y redacta una guía breve cuando alguien ofrece abrir una PR.
 - **Autoaprendizaje multiproyecto en 3 capas (`learnings`):** fusiona reglas globales compartidas (`<shared>/learnings/global.json`), reglas del stack activo (`<shared>/learnings/stacks/<stack>.json`) y reglas locales (`.github/centinela/learnings.json`). Clasifica cada hallazgo (`global`, `stack` o `repo`) con aislamiento de privacidad (`shareScope: "public-only"`), retira reglas ruidosas y promueve patrones repetidos a reglas determinísticas.
@@ -54,10 +60,10 @@ Un mantenedor aplica la etiqueta `centinela: ai-review` a una pull request, o co
 - Solo los mantenedores pueden pedirla y corre una vez por commit, así que el gasto queda en sus manos.
 - El diff y la descripción se pasan como datos no confiables, el modelo no tiene herramientas y sus hallazgos nunca cambian el estado de Centinela.
 - Lee los archivos de `ai.rules` (`AGENTS.md` y `CLAUDE.md` por defecto) de la rama base como reglas del proyecto.
-- Los archivos completos se agregan hasta `ai.maxFileTokens` (60.000 por defecto); un diff por encima de `ai.maxInputTokens` (150.000) no se envía. Revisar una pull request mediana cuesta algunas decenas de centavos de dólar.
+- Los archivos completos se agregan hasta `ai.maxFileTokens` (60.000 por defecto); un diff por encima de `ai.maxInputTokens` (180.000) no se envía. Revisar una pull request mediana cuesta algunos centavos de dólar.
 - Una revisión posterior nunca repite un comentario en línea que ya publicó.
 
-Se autentica con [federación de identidad](https://platform.claude.com/docs/en/manage-claude/wif-providers/github-actions), sin guardar ninguna API key; la configuración está en el [README en inglés](./README.md#ai-review).
+Soporta tanto llaves BYOK sin SDK (`anthropic-api-key`, `gemini-api-key`, `openai-api-key` + `openai-base-url` opcional, o `github-models-token` con `models: read`) como [federación de identidad](https://platform.claude.com/docs/en/manage-claude/wif-providers/github-actions) sin guardar ninguna API key; la configuración está en el [README en inglés](./README.md#ai-review-smart-issue-triage-and-self-learning).
 
 Una vez al día también da una primera revisión a las contribuciones abiertas que nunca vio, como las abiertas antes de instalar Centinela, hasta diez por ejecución. Revisa lo que espera al autor (`status: waiting-on-author` o `needs-info`). Tras `lifecycle.remindAfterDays` sin actividad del autor (14 por defecto) publica un único recordatorio en su idioma. El cierre está apagado por defecto; con `lifecycle.closeAfterDays` cierra la contribución esos días después del recordatorio, con un mensaje que invita a retomarla. Nunca toca contribuciones aprobadas, que esperan a un mantenedor, borradores ni las de mantenedores.
 
@@ -123,4 +129,4 @@ Una regla o un mensaje nuevo cambia la versión de las reglas, así que cada con
 
 ## Licencia
 
-[MIT](./LICENSE)
+[Apache-2.0](./LICENSE)

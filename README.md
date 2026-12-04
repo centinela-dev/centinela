@@ -8,6 +8,12 @@ Centinela gives every pull request and issue from an outside contributor a polit
 It posts one comment in the author's language (English or Spanish), keeps it updated, labels the item and sets a commit status that can block the merge.
 A maintainer still reviews every contribution.
 
+## Why Centinela
+
+- **$0 per seat, BYOK:** hosted AI review platforms charge $24–$72 per developer per month. Centinela has no seat fees: deterministic checks run for $0, and optional AI reviews bill straight to your own model account or workspace spend cap at raw token cost.
+- **Zero code custody, zero checkout:** your private diffs go directly from your GitHub runner to your model provider without passing through a third-party review SaaS, and contributed code is never checked out or executed.
+- **Signal over comment spam:** deterministic gates catch missing context, workflow hazards and risky dependencies before spending a token; a critic pass drops low-signal AI findings before posting, and resolved threads close automatically on push.
+
 ## What it checks
 
 | Area         | Pull request                                                                                      |
@@ -34,7 +40,7 @@ A first-time contributor gets a welcome that links your contributing guide: `CON
 The author or a maintainer can comment on a pull request or issue:
 
 - `/centinela recheck` runs the checks again, for example after a dependency is old enough or the template changed.
-- `/centinela review` asks Claude for a deep agentic review (maintainers only).
+- `/centinela review` asks AI for a deep agentic review (maintainers only; pass `--full` to bypass incremental diffing or `--again` to re-run on the same commit).
 - `/centinela triage` runs AI issue triage: duplicates, already-fixed checks and contribution direction (maintainers only).
 - `/centinela learn` harvests recent maintainer reviews and opens/updates a learnings PR (maintainers only).
 - `/centinela help` lists the commands.
@@ -43,7 +49,7 @@ Replying to a Centinela review thread or mentioning `@centinela` answers questio
 
 ## AI review, Smart Issue Triage and Self-Learning
 
-- **Cost-tiered agentic AI review (`ai.autoReview: "tiered"`):** runs a fast review automatically on ready external pull requests, and upgrades to deep Opus agentic review (with read-only GitHub API exploration tools `search_code`, `read_file`, `list_dir`, `list_open_prs` + a critic verifier pass) on large PRs, critical paths, or on demand via `centinela: ai-review` / `/centinela review`. Prompt caching cuts repeat token costs.
+- **Cost-tiered incremental AI review (`ai.autoReview: "tiered"`):** runs a fast review automatically on ready external pull requests, upgrades to deep agentic review (with read-only GitHub API exploration tools `search_code`, `read_file`, `list_dir`, `list_open_prs` + a slim hunk-based critic verifier) on large PRs, critical paths, or on demand via `centinela: ai-review` / `/centinela review`. Subsequent pushes review only files whose git blob SHA changed (immune to `git merge main` and rebases), with per-PR hourly/total caps (`ai.maxAutoReviewsPerHour`, `ai.maxAutoReviewsPerPr`) and zero-SDK BYOK support for Anthropic, OpenAI/OpenRouter, Gemini, and GitHub Models.
 - **PR hygiene:** detects merge conflicts, stale branches, sequential SQL migration collisions (e.g. `0102` vs `main` at `0108`), overlapping commits across open PRs, and failing CI checks, flipping between `status: waiting-on-author` and `status: ready-for-maintainer`.
 - **Smart Issue Manager (`issues.aiTriage: true`):** recognizes engineering code-level bug reports without blocking them on end-user forms, auto-labels issues, flags duplicates and bugs already fixed by a recent merged PR, and writes a contribution brief when someone offers a PR.
 - **3-tier multi-project self-learning (`learnings`):** merges shared global rules (`<shared>/learnings/global.json`), active stack rules (`<shared>/learnings/stacks/<stack>.json`), and local repo rules (`.github/centinela/learnings.json`). Harvests maintainer review comments and reactions, routes candidates by scope (`global` / `stack` / `repo`) with strict privacy isolation (`shareScope: "public-only"`), retires noisy rules, and promotes repeated patterns to deterministic rules. See [examples/centinela-memory/learnings/global.json](./examples/centinela-memory/learnings/global.json).
@@ -57,7 +63,7 @@ A maintainer applies the `centinela: ai-review` label to a pull request, or comm
 - Full files are added up to `ai.maxFileTokens` (60,000 by default); a diff above `ai.maxInputTokens` (180,000) is not sent. A review of a mid-sized pull request costs a few tens of cents.
 - A later review never repeats an inline comment it already posted.
 
-It authenticates with [workload identity federation](https://platform.claude.com/docs/en/manage-claude/wif-providers/github-actions), so no API key is stored. In the Claude Console, connect a GitHub Actions workload whose rule matches `ref` `refs/heads/main`, the `Centinela` workflow and the `pull_request_target` and `issue_comment` events, then set the four IDs as repository variables and add `id-token: write` to the job, as in [examples/centinela.yml](./examples/centinela.yml):
+It supports both zero-SDK BYOK API keys (`anthropic-api-key`, `gemini-api-key`, `openai-api-key` + optional `openai-base-url`, or `github-models-token` with `models: read`) and secretless [Anthropic workload identity federation](https://platform.claude.com/docs/en/manage-claude/wif-providers/github-actions). For WIF, connect a GitHub Actions workload in the Claude Console whose rule matches `ref` `refs/heads/main`, the `Centinela` workflow and the `pull_request_target` and `issue_comment` events, then set the four IDs as repository variables and add `id-token: write` to the job, as in [examples/centinela.yml](./examples/centinela.yml):
 
 ```bash
 gh variable set ANTHROPIC_FEDERATION_RULE_ID --body fdrl_...
@@ -196,4 +202,4 @@ A new rule or message changes the rules version, so each open contribution is re
 
 ## License
 
-[MIT](./LICENSE)
+[Apache-2.0](./LICENSE)

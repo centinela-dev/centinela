@@ -256,19 +256,51 @@ const STACK_HINTS = {
 const GLOBAL_HINTS =
   /\b(internal reference|decision d\d+|ticket|jira|comment|left accent|accent bar|filler copy|hollow test|assertion|always pass|co-authored-by|voseo|spanish register)\b/i;
 
-const REPO_SPECIFIC_HINTS =
-  /\b(tenantId|ensureTenantSite|puntovivo|roundMoney|resolvePayableTotal|insertCashMovement|purchase_documents|provider_payable)\b/i;
+const REPO_SPECIFIC_HINTS = /\b(tenantId|organizationId|workspaceId|accountId)\b/i;
+
+function matchesPrivatePatterns(text, patterns = []) {
+  for (const raw of patterns) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    try {
+      if (new RegExp(raw, 'i').test(text)) return true;
+    } catch {
+      if (text.toLowerCase().includes(raw.toLowerCase())) return true;
+    }
+  }
+  return false;
+}
+
+function escapePattern(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function repoBoundaryPattern(repoName) {
+  if (typeof repoName !== 'string' || !repoName.trim()) return null;
+  return `(?<![a-z0-9])${escapePattern(repoName.trim())}(?![a-z0-9])`;
+}
 
 /**
  * Classifies a candidate learning into repo, stack or global scope while enforcing privacy
  * boundaries between private repositories and public shared hubs.
  */
-export function classifyScope(candidate, { stacks = [], isPrivate = false, shareScope = 'public-only', sharedIsPublic = true } = {}) {
+export function classifyScope(
+  candidate,
+  {
+    stacks = [],
+    isPrivate = false,
+    shareScope = 'public-only',
+    sharedIsPublic = true,
+    privatePatterns = [],
+    repoName = null,
+  } = {}
+) {
   const text = `${candidate.rule ?? ''} ${(candidate.paths ?? []).join(' ')}`;
   const canShare =
     shareScope === 'all' || (shareScope === 'public-only' && (!isPrivate || !sharedIsPublic));
+  const repoHint = isPrivate ? repoBoundaryPattern(repoName) : null;
+  const blocked = [...privatePatterns, ...(repoHint ? [repoHint] : [])];
 
-  if (!canShare || REPO_SPECIFIC_HINTS.test(text)) {
+  if (!canShare || REPO_SPECIFIC_HINTS.test(text) || matchesPrivatePatterns(text, blocked)) {
     return { scope: 'repo', stacks: [] };
   }
   if (GLOBAL_HINTS.test(text)) {
@@ -287,12 +319,22 @@ export function classifyScope(candidate, { stacks = [], isPrivate = false, share
 }
 
 /** Removes repository-specific paths and ticket pointers before promoting a rule to shared memory. */
-export function sanitizeSharedCandidate(candidate, { isPrivate = false } = {}) {
+export function sanitizeSharedCandidate(
+  candidate,
+  { isPrivate = false, privatePatterns = [], repoName = null } = {}
+) {
+  const repoHint = isPrivate ? repoBoundaryPattern(repoName) : null;
+  const blocked = [...privatePatterns, ...(repoHint ? [repoHint] : [])];
   const genericPaths = (candidate.paths ?? [])
     .map(p => p.replace(/^(?:apps|packages)\/[^/]+\//, '**/'))
-    .filter(p => !/\b(puntovivo|cognosos|melosensei)\b/i.test(p));
+    .filter(p => !matchesPrivatePatterns(p, blocked));
+  let rule = candidate.rule;
+  if (typeof rule === 'string' && repoHint) {
+    rule = rule.replace(new RegExp(repoHint, 'gi'), 'the repository');
+  }
   return {
     ...candidate,
+    rule,
     paths: [...new Set(genericPaths)],
     origin: isPrivate ? { repo: 'private' } : candidate.origin,
   };
@@ -341,7 +383,7 @@ export async function harvestSignals({
     const login = c.user?.login?.toLowerCase();
     const body = c.body ?? '';
     if (c.user?.type === 'Bot' && (!botLogin || c.user.login === botLogin)) {
-      const fp = body.match(/<!-- centinela-ai-finding fp=([a-f0-9]+) -->/)?.[1];
+      const fp = body.match(/<!-- centinela-ai-finding fp=([a-f0-9]+)\b/)?.[1];
       if (!fp) return;
       const reactions = client.reactions
         ? await client.reactions(c.id, true).catch(() => [])
@@ -526,10 +568,7 @@ export async function distillSignalsWithAi({
   const response = await model.messages.create({
     model: chosenModel,
     max_tokens: 8192,
-    system:
-      config.ai?.promptCaching !== false
-        ? [{ type: 'text', text: DISTILL_SYSTEM, cache_control: { type: 'ephemeral' } }]
-        : DISTILL_SYSTEM,
+    system: DISTILL_SYSTEM,
     output_config: {
       effort: 'low',
       format: { type: 'json_schema', schema: DISTILL_SCHEMA },
@@ -629,7 +668,15 @@ export function planLearningUpdates({
 
   for (const raw of allCandidates) {
     const id = raw.id || LEARNING_ID(raw.rule);
-    const routed = classifyScope(raw, { stacks, isPrivate, shareScope, sharedIsPublic });
+    const privatePatterns = config.learnings?.privatePatterns ?? [];
+    const routed = classifyScope(raw, {
+      stacks,
+      isPrivate,
+      shareScope,
+      sharedIsPublic,
+      privatePatterns,
+      repoName: repoShort,
+    });
     const entry = {
       id,
       scope: routed.scope,
@@ -655,7 +702,7 @@ export function planLearningUpdates({
         sharedUpdates.get(targetKey) ??
         structuredClone(parseLearningsDoc(currentShared.get(targetKey)));
       if (doc.learnings.some(l => l.id === id)) continue;
-      const clean = sanitizeSharedCandidate(entry, { isPrivate });
+      const clean = sanitizeSharedCandidate(entry, { isPrivate, privatePatterns, repoName: repoShort });
       doc.learnings.push(clean);
       sharedUpdates.set(targetKey, doc);
       addedShared.push({ targetKey, entry: clean });

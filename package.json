@@ -3,7 +3,7 @@
   "version": "1.12.1",
   "private": true,
   "description": "Polite first-pass review of pull requests and issues from outside contributors.",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "type": "module",
   "engines": {
     "node": ">=26.13.1"
