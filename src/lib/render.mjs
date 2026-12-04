@@ -1,6 +1,7 @@
 import { linkFor } from './config.mjs';
 import { detectLanguage, markerFor } from './core.mjs';
 import { packName } from './packs.mjs';
+import { enforceCommentBudget, MAX_COMMENT_CHARS } from './walkthrough.mjs';
 
 /** Resolves UI comment language (`en` or `es`) honoring `language.output` override. */
 export function resolveUiLanguage({ title = '', body = '', config = {} } = {}) {
@@ -539,6 +540,7 @@ export function renderComment({
   resolved = 0,
   threadProgress = null,
   welcome = null,
+  walkthrough = null,
   stack = [],
 }) {
   const formality = config?.language?.formality === 'tu' ? 'tu' : 'usted';
@@ -554,22 +556,34 @@ export function renderComment({
     },
   };
   const pr = kind === 'pr';
-  const out = [
-    markerFor(key, { approved: approvedSha, tree, seen }),
-    pr ? text.thanksPr(author) : text.thanksIssue(author),
-    '',
+  const sections = [
+    {
+      key: 'header',
+      text: [
+        markerFor(key, { approved: approvedSha, tree, seen }),
+        pr ? text.thanksPr(author) : text.thanksIssue(author),
+      ].join('\n'),
+    },
   ];
   if (welcome) {
     const link = linkFor(welcome.link, language);
-    out.push(text.welcome(link && (/^https?:\/\//.test(link) ? link : url(link))), '');
+    sections.push({
+      key: 'welcome',
+      text: text.welcome(link && (/^https?:\/\//.test(link) ? link : url(link))),
+    });
   }
-  if (resolved) out.push(text.resolved(resolved), '');
-  if (!findings.length) out.push(pr ? text.clean : text.cleanIssue, '');
-  if (approved) out.push(`> ${text.approved}`, '');
+  if (resolved) sections.push({ key: 'resolved', text: text.resolved(resolved) });
+  if (!findings.length) sections.push({ key: 'clean', text: pr ? text.clean : text.cleanIssue });
+  if (approved) sections.push({ key: 'approved', text: `> ${text.approved}` });
   for (const severity of ['blocking', 'maintainer', 'suggestion']) {
     const items = findings.filter(f => f.severity === severity);
     if (!items.length) continue;
-    out.push(`**${text[severity]}**`, '', ...lines(items, language, ctx, formality), '');
+    sections.push({
+      key: severity,
+      optional: severity === 'suggestion',
+      keepPriority: 2,
+      text: [`**${text[severity]}**`, '', ...lines(items, language, ctx, formality)].join('\n'),
+    });
   }
   if (
     pr &&
@@ -598,13 +612,29 @@ export function renderComment({
       const outdated = threadProgress.otherOpen.filter(t => t.isOutdated).length;
       tLines.push(`- ${text.threadsOtherOpen(threadProgress.otherOpen.length, outdated)}`);
     }
-    out.push(`**${text.threadsHeading}**`, '', ...tLines, '');
+    sections.push({
+      key: 'threads',
+      optional: true,
+      keepPriority: 3,
+      text: [`**${text.threadsHeading}**`, '', ...tLines].join('\n'),
+    });
+  }
+  if (pr && walkthrough?.markdown) {
+    sections.push({
+      key: 'walkthrough',
+      optional: true,
+      keepPriority: 1,
+      text: walkthrough.markdown,
+    });
   }
   const rulesFile = linkFor(config.links.rules, language);
   const rules = rulesFile
     ? `[${text.rules} ${rulesVersion.slice(0, 8)}](${url(rulesFile)})`
     : `${text.rules} ${rulesVersion.slice(0, 8)}`;
   const detected = stack.length ? ` · stack: ${stack.map(packName).join(', ')}` : '';
-  out.push(`<sub>[Centinela](${HOME}) · ${rules}${detected} · ${text.footer(pr)}</sub>`);
-  return out.join('\n');
+  sections.push({
+    key: 'footer',
+    text: `<sub>[Centinela](${HOME}) · ${rules}${detected} · ${text.footer(pr)}</sub>`,
+  });
+  return enforceCommentBudget(sections, MAX_COMMENT_CHARS);
 }

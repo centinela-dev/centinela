@@ -15,6 +15,7 @@
     "aiReview": { "name": "centinela: ai-review", "color": "8b5cf6" },
     "aiTriage": { "name": "centinela: triage", "color": "0ea5e9" },
     "learn": { "name": "centinela: learn", "color": "14b8a6" },
+    "paused": { "name": "centinela: paused", "color": "94a3b8" },
     "size": {
       "XS": { "max": 10, "color": "3cbf00" },
       "S": { "max": 100, "color": "5d9801" },
@@ -46,6 +47,7 @@
     "requireScreenshots": "blocking",
     "verifyMaintainerSignatures": "maintainer",
     "relaxForTeam": true,
+    "walkthrough": true,
     "sections": "template"
   },
   "paths": {
@@ -89,7 +91,8 @@
     "workflows": true,
     "ui": false,
     "comments": false,
-    "custom": []
+    "custom": [],
+    "astGrep": []
   },
   "hygiene": {
     "checkConflicts": true,
@@ -124,6 +127,8 @@
     "maxRelatedTokens": 20000,
     "rules": ["AGENTS.md", "CLAUDE.md"],
     "pathInstructions": [],
+    "profile": "chill",
+    "agentPrompt": "auto",
     "inline": true
   },
   "learnings": {

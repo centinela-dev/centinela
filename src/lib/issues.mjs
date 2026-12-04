@@ -70,6 +70,50 @@ export function issueSearchQuery(title = '') {
 const CITED_LOCATION =
   /(?<![\w./-])([a-zA-Z0-9_./-]+\.(?:[cm]?[jt]sx?|swift|go|rs|py|sql|sh)):(\d+)(?:-(\d+))?/g;
 
+const LINKED_ISSUE_REF =
+  /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|cierra|cerrar|arregla|resuelve)(?::[ \t]*|[ \t]+)(?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)|#(\d+)|https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/(\d+))\b/gi;
+
+/**
+ * Extracts up to `limit` unique same-repository issue numbers from closing keywords in PR text.
+ * Cross-repo references (`other/repo#123` or foreign URLs) are strictly ignored to prevent exfiltration.
+ */
+export function extractLinkedIssueNumbers({ title = '', body = '', repo = '', limit = 3 } = {}) {
+  const source = `${title ?? ''}\n${body ?? ''}`;
+  const lowerRepo = String(repo ?? '').toLowerCase();
+  const seen = new Set();
+  const numbers = [];
+  for (const match of source.matchAll(LINKED_ISSUE_REF)) {
+    const crossRepo = match[1] ?? match[4] ?? null;
+    if (crossRepo && (!lowerRepo || crossRepo.toLowerCase() !== lowerRepo)) continue;
+    const rawNum = match[2] ?? match[3] ?? match[5];
+    const num = Number(rawNum);
+    if (!Number.isInteger(num) || num <= 0 || seen.has(num)) continue;
+    seen.add(num);
+    numbers.push(num);
+    if (numbers.length >= limit) break;
+  }
+  return numbers;
+}
+
+/** Loads bounded same-repo linked issues for AI requirement verification (ignoring PRs or errors). */
+export async function loadLinkedIssues({ client, pr, repo = '', limit = 3 } = {}) {
+  if (!client?.issue || !pr) return [];
+  const nums = extractLinkedIssueNumbers({ title: pr.title, body: pr.body, repo, limit });
+  if (!nums.length) return [];
+  const loaded = [];
+  for (const num of nums) {
+    const item = await client.issue(num).catch(() => null);
+    if (!item || item.pull_request) continue;
+    loaded.push({
+      number: num,
+      title: String(item.title ?? '').slice(0, 200),
+      state: String(item.state ?? 'open'),
+      body: String(item.body ?? '').slice(0, 1500),
+    });
+  }
+  return loaded;
+}
+
 /** Extracts unique `file:line` or `file:start-end` locations cited in an issue body. */
 export function extractCitedLocations(body = '', limit = 5) {
   const seen = new Set();

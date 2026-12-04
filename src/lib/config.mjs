@@ -86,6 +86,9 @@ export function resolveConfig(project = {}) {
   if (typeof config.pullRequest.relaxForTeam !== 'boolean') {
     throw new Error('centinela: pullRequest.relaxForTeam must be a boolean');
   }
+  if (typeof config.pullRequest.walkthrough !== 'boolean') {
+    throw new Error('centinela: pullRequest.walkthrough must be a boolean');
+  }
   if (!['auto', 'en', 'es'].includes(config.language.output)) {
     throw new Error('centinela: language.output must be auto, en or es');
   }
@@ -102,6 +105,12 @@ export function resolveConfig(project = {}) {
     throw new Error('centinela: language.reviewLanguage must be a short string or null');
   }
   config.rules.custom = (config.rules.custom ?? []).map(validateRule);
+  if (config.rules.astGrep !== undefined) {
+    if (!Array.isArray(config.rules.astGrep)) {
+      throw new Error('centinela: rules.astGrep must be a list of structural rules');
+    }
+    config.rules.astGrep = config.rules.astGrep.map(validateAstGrepRule);
+  }
   if (
     !AI_PROVIDERS.includes(config.ai.provider ?? 'auto')
   ) {
@@ -110,6 +119,12 @@ export function resolveConfig(project = {}) {
   for (const key of ['effort', 'fastEffort']) {
     if (config.ai[key] && !['low', 'medium', 'high', 'xhigh', 'max'].includes(config.ai[key]))
       throw new Error(`centinela: ai.${key} must be low, medium, high, xhigh or max`);
+  }
+  if (!['chill', 'assertive'].includes(config.ai.profile)) {
+    throw new Error('centinela: ai.profile must be chill or assertive');
+  }
+  if (!['auto', 'always', 'off'].includes(config.ai.agentPrompt)) {
+    throw new Error('centinela: ai.agentPrompt must be auto, always or off');
   }
   if (!['off', 'tiered', 'always'].includes(config.ai.autoReview))
     throw new Error('centinela: ai.autoReview must be off, tiered or always');
@@ -220,6 +235,39 @@ function validateRule(rule, index) {
       throw new Error(
         `centinela: ${where}.${key} is not a valid regular expression: ${error.message}`
       );
+    }
+  }
+  return rule;
+}
+
+const SAFE_AST_LANG = /^[a-z][a-z0-9_+-]{0,29}$/i;
+
+function isValidMessage(value) {
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (!isObject(value)) return false;
+  const values = Object.values(value);
+  return values.length > 0 && values.every(v => typeof v === 'string' && v.trim().length > 0);
+}
+
+function validateAstGrepRule(rule, index) {
+  const where = `rules.astGrep[${index}]`;
+  if (!isObject(rule)) throw new Error(`centinela: ${where} must be an object`);
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(rule.id ?? ''))
+    throw new Error(`centinela: ${where}.id must be lowercase words joined by hyphens`);
+  if (!SEVERITIES.includes(rule.severity))
+    throw new Error(`centinela: ${where}.severity must be one of ${SEVERITIES.join(', ')}`);
+  if (typeof rule.language !== 'string' || !SAFE_AST_LANG.test(rule.language))
+    throw new Error(`centinela: ${where}.language must be a valid ast-grep language name`);
+  if (typeof rule.pattern !== 'string' || !rule.pattern.trim() || rule.pattern.length > 2000)
+    throw new Error(`centinela: ${where}.pattern must be a non-empty string (<= 2000 chars)`);
+  if (!isValidMessage(rule.message))
+    throw new Error(`centinela: ${where}.message must be a non-empty string or language map`);
+  for (const key of ['paths', 'exclude']) {
+    if (
+      rule[key] !== undefined &&
+      (!Array.isArray(rule[key]) || !rule[key].every(p => typeof p === 'string' && p.trim().length > 0))
+    ) {
+      throw new Error(`centinela: ${where}.${key} must be a list of non-empty globs`);
     }
   }
   return rule;

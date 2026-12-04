@@ -90,7 +90,10 @@ To onboard another repository in one step with the CLI:
 ```bash
 npx github:johnny4young/centinela init --dir ../<repo> --mode all --provider anthropic --write
 npx github:johnny4young/centinela check-config ../<repo>/.github/centinela.json
+npx github:johnny4young/centinela review --staged --format prompt
 ```
+
+Run `centinela review` locally before opening a PR (`--staged` reads directly from the git index, `--base main` diffs against a branch, `--ai` enables BYOK AI review, and `--format prompt` outputs a structured prompt for coding agents such as Claude Code, Cursor or Antigravity).
 
 Use `--mode team` for private/internal repositories (generates a safer `pull_request` workflow), `--mode external` for outside-contributor triage, or `--mode all` for both. Add `--schedule` if you also want daily stale reminders and backfill. With `pull_request`, the workflow file comes from the pull request branch, so `team` trusts every same-repo author not to edit it.
 
@@ -121,7 +124,7 @@ The exception is `paths.sensitive`, which always keeps the built-in floor (workf
 | `mode`                                                   | `"external"` (default), `"team"` (internal PRs only), or `"all"` (every PR)                 |
 | `maintainers`                                            | Logins whose identity is protected and whose pull requests count as team contributions      |
 | `license`                                                | Your license, named when a dependency license is rejected                                   |
-| `pullRequest.conventionalTitle`, `relaxForTeam`          | Require Conventional Commit titles; downgrade template/screenshot blockers for team members |
+| `pullRequest.conventionalTitle`, `relaxForTeam`, `walkthrough` | Require Conventional Commit titles; relax template/screenshot blockers for team; collapsible layer walkthrough + effort (1–5) + validated Mermaid |
 | `pullRequest.sections`                                   | `"template"` reads them from your pull request template; or a list with names per language  |
 | `paths.ui`, `source`, `tests`                            | Globs that decide when screenshots and tests are needed                                     |
 | `paths.sensitive`                                        | Extra paths that always need a maintainer                                                   |
@@ -132,10 +135,11 @@ The exception is `paths.sensitive`, which always keeps the built-in floor (workf
 | `language.localeParity`                                  | `{ "dir": "src/locales", "languages": ["en", "es"] }` flags keys missing in a language      |
 | `stack`                                                  | `"auto"` detects the stack packs below from the base branch; a list forces them             |
 | `rules.workflows`                                        | Check changed workflows for injection, privileged checkouts, pins and timeouts              |
-| `rules.custom`                                           | Your own rules; see [Project rules](#project-rules)                                         |
+| `rules.custom`, `rules.astGrep`                          | Regex rules and optional structural `ast-grep` (`sg`) rules from the base branch            |
 | `deps`                                                   | Minimum release age in days and blocked license prefixes                                    |
 | `issues.productName`, `bugLabel`                         | Names used in bug report checks                                                             |
 | `ai.provider`, `model`, `effort`, `rules`, `inline`      | Provider (`auto`/`anthropic`/`openai`/`gemini`/`github-models`), model, rules and inline    |
+| `ai.profile`, `ai.agentPrompt`                           | Noise profile (`"chill"` collapses suggestions; `"assertive"` posts all inline) and collapsible Prompt for AI Agents (`"auto"`/`"always"`/`"off"`) |
 | `ai.pathInstructions`                                    | Glob-scoped review instructions `{ paths, instructions }` injected when matching files edit |
 | `ai.incremental`, `maxAutoReviewsPerHour`, `maxAutoReviewsPerPr` | Per-file `blobSha` incremental reviews and hourly/per-PR auto-review caps           |
 | `ai.maxInputTokens`, `maxFileTokens`, `maxRelatedTokens` | Input limit, and how much of it changed and imported files may use                          |

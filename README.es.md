@@ -81,7 +81,10 @@ Para agregar Centinela a otro repositorio en un solo paso con el CLI:
 ```bash
 npx github:johnny4young/centinela init --dir ../<repo> --mode all --provider anthropic --formality tu --write
 npx github:johnny4young/centinela check-config ../<repo>/.github/centinela.json
+npx github:johnny4young/centinela review --staged --format prompt
 ```
+
+Ejecute `centinela review` localmente antes de abrir un PR (`--staged` lee solo el índice de git, `--base main` compara contra una rama, `--ai` activa revisión con IA BYOK y `--format prompt` genera un prompt estructurado para agentes como Claude Code, Cursor o Antigravity).
 
 Use `--mode team` para repositorios privados o internos (genera un workflow más seguro con `pull_request`), `--mode external` para contribuciones externas o `--mode all` para ambos. Agregue `--schedule` si desea recordatorios diarios. Con `pull_request`, el workflow se lee de la rama de la pull request, así que `team` confía en que ningún autor del mismo repositorio lo edite.
 
@@ -106,7 +109,7 @@ Con `mode: "external"` (por defecto), las contribuciones de mantenedores se omit
 
 `.github/centinela.json` se combina sobre [src/defaults.json](./src/defaults.json) y ofrece autocompletado con `"$schema": "https://raw.githubusercontent.com/johnny4young/centinela/v1/schema/centinela.schema.json"`: los objetos se combinan clave por clave y las listas reemplazan la lista por defecto.
 La excepción es `paths.sensitive`, que siempre conserva la base incluida (workflows, lockfiles, `CODEOWNERS`, licencias, política de seguridad, `.npmrc`).
-También soporta `ai.pathInstructions` (instrucciones por glob inyectadas solo cuando cambian archivos coincidentes) y `language.output` / `language.formality` (`usted` o `tu`) / `language.reviewLanguage`.
+También soporta `ai.pathInstructions` (instrucciones por glob), `ai.profile` (`chill` colapsa sugerencias menores y `assertive` comenta todo en línea), `ai.agentPrompt` (prompt estructurado para agentes en `mode: "team"`), `pullRequest.walkthrough` (recorrido colapsable por capas con esfuerzo `1–5` y diagrama Mermaid validado), verificación de issues enlazados (`Closes #123` del mismo repositorio), comandos `/centinela pause|resume|resolve`, reglas estructurales `rules.astGrep` y `language.output` / `language.formality` (`usted` o `tu`) / `language.reviewLanguage`.
 La tabla completa de claves está en el [README en inglés](./README.md#configuration).
 
 Las secciones obligatorias salen de su plantilla de pull request: una sección con un comentario que guía al autor es obligatoria, y las listas de verificación o secciones como Screenshots o Notes son opcionales. Se aceptan sinónimos (Verification o Checks llenan Testing) y títulos en español.
