@@ -3643,7 +3643,7 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
 
   // 5. Phase 4 adversarial regressions: YAML comments, nonexistent --dir, empty --config, env forwarding, non-ast-grep AST_GREP_BIN, malformed nodeVersion, and scoped AST_GREP_BIN output.
   assert.match(actionYml, /echo "bin=\$RUNNER_TEMP\/ast-grep\/ast-grep" >> "\$GITHUB_OUTPUT"/);
-  assert.match(actionYml, /AST_GREP_BIN: \$\{\{ steps\.ast_grep\.outputs\.bin \}\}/);
+  assert.match(actionYml, /CENTINELA_AST_GREP_INSTALLED_BIN: \$\{\{ steps\.ast_grep\.outputs\.bin \}\}/);
   assert.match(actionYml, /::error::Unsupported runner platform/);
 
   const missingDirReport = diagnoseRepo({ dir: path.join(tmpdir(), 'centinela-does-not-exist-99999'), nodeVersion: '26.14.0' });
@@ -3705,4 +3705,67 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
   } finally {
     await rm(regDir, { recursive: true, force: true });
   }
+});
+
+test('the Action keeps a caller-set AST_GREP_BIN unless it installed ast-grep itself', async () => {
+  const actionYml = await readFile(new URL('../action.yml', import.meta.url), 'utf8');
+  const reviewStep = actionYml.slice(actionYml.indexOf('- name: Review'));
+  assert.doesNotMatch(reviewStep, /^\s+AST_GREP_BIN:/m, 'the Review step env must not set AST_GREP_BIN');
+  const line = reviewStep.split('\n').find(l => l.includes('export AST_GREP_BIN'));
+  assert.ok(line, 'the Review step exports the installed binary');
+  const run = installed =>
+    execFileSync('bash', ['-c', `${line.trim()}\nprintf %s "$AST_GREP_BIN"`], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH, AST_GREP_BIN: '/opt/caller/ast-grep', CENTINELA_AST_GREP_INSTALLED_BIN: installed },
+    });
+  assert.equal(run(''), '/opt/caller/ast-grep');
+  assert.equal(run('/runner/temp/ast-grep/ast-grep'), '/runner/temp/ast-grep/ast-grep');
+});
+
+test('centinela doctor accepts write-all and flow-style id-token permissions', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'centinela-doctor-perms-'));
+  try {
+    await (await import('node:fs/promises')).mkdir(path.join(dir, '.github/workflows'), { recursive: true });
+    const workflows = {
+      'write-all': 'on: [pull_request]\njobs:\n  centinela:\n    permissions: write-all\n    uses: johnny4young/centinela/.github/workflows/reusable-centinela.yml@v1\n',
+      flow: 'on: [pull_request]\njobs:\n  centinela:\n    permissions: {id-token: write, contents: read}\n    uses: johnny4young/centinela/.github/workflows/reusable-centinela.yml@v1\n',
+      missing: 'on: [pull_request]\njobs:\n  centinela:\n    permissions: {contents: read}\n    uses: johnny4young/centinela/.github/workflows/reusable-centinela.yml@v1\n',
+    };
+    const statusFor = async yml => {
+      await writeFile(path.join(dir, '.github/workflows/centinela.yml'), yml);
+      const report = diagnoseRepo({
+        dir,
+        nodeVersion: '26.14.0',
+        env: {},
+        execImpl: bin => {
+          if (bin === 'git') return `${dir}\n`;
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        },
+      });
+      return report.checks.find(c => c.name === 'workflow').status;
+    };
+    assert.equal(await statusFor(workflows['write-all']), 'ok');
+    assert.equal(await statusFor(workflows.flow), 'ok');
+    assert.equal(await statusFor(workflows.missing), 'fail');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the public barrel never imports node:fs or node:child_process', async () => {
+  const seen = new Set();
+  const builtins = new Set();
+  const visit = async url => {
+    if (seen.has(url.href)) return;
+    seen.add(url.href);
+    const src = await readFile(url, 'utf8');
+    for (const [, spec] of src.matchAll(/^\s*(?:import|export)\b[^'"]*?from\s+['"]([^'"]+)['"]/gm)) {
+      if (spec.startsWith('node:')) builtins.add(spec);
+      else if (spec.startsWith('.') && spec.endsWith('.mjs')) await visit(new URL(spec, url));
+    }
+  };
+  await visit(new URL('../src/lib/index.mjs', import.meta.url));
+  assert.ok(seen.size > 10, 'walked the barrel graph');
+  assert.ok(!builtins.has('node:fs'), 'node:fs reachable from the barrel');
+  assert.ok(!builtins.has('node:child_process'), 'node:child_process reachable from the barrel');
 });

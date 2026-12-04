@@ -214,7 +214,7 @@ runs:
         GITHUB_TOKEN: ${{ steps.app.outputs.token || inputs.github-token }}
         CENTINELA_BOT_LOGIN: ${{ steps.app.outputs.app-slug && format('{0}[bot]', steps.app.outputs.app-slug) || 'github-actions[bot]' }}
         CENTINELA_REQUIRE_TYPOS: ${{ steps.typos.outputs.installed == 'true' && '1' || '0' }}
-        AST_GREP_BIN: ${{ steps.ast_grep.outputs.bin }}
+        CENTINELA_AST_GREP_INSTALLED_BIN: ${{ steps.ast_grep.outputs.bin }}
         CENTINELA_REQUIRE_AST_GREP: ${{ steps.ast_grep.outputs.installed == 'true' && '1' || '0' }}
         CENTINELA_AI_PROVIDER: ${{ inputs.ai-provider }}
         ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
@@ -226,4 +226,7 @@ runs:
         ANTHROPIC_ORGANIZATION_ID: ${{ inputs.anthropic-organization-id }}
         ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ inputs.anthropic-service-account-id }}
         ANTHROPIC_WORKSPACE_ID: ${{ inputs.anthropic-workspace-id }}
-      run: node "$GITHUB_ACTION_PATH/src/centinela.mjs"
+      run: |
+        # Only an installed binary overrides AST_GREP_BIN, so a caller-set path still reaches the review.
+        if [ -n "$CENTINELA_AST_GREP_INSTALLED_BIN" ]; then export AST_GREP_BIN="$CENTINELA_AST_GREP_INSTALLED_BIN"; fi
+        node "$GITHUB_ACTION_PATH/src/centinela.mjs"

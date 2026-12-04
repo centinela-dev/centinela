@@ -119,7 +119,9 @@ function checkWorkflowFile({ root, config }) {
   const errors = [];
 
   const usesReusable = /(?:^|\s)uses\s*:\s*\S*reusable-centinela\.yml\b/.test(text);
-  if (usesReusable && !/(?:^|\s)id-token\s*:\s*write(?=\s|$)/.test(text)) {
+  const grantsIdToken =
+    /(?:^|[\s,{])id-token\s*:\s*write(?=[\s,}]|$)/m.test(text) || /(?:^|\s)permissions\s*:\s*write-all(?=\s|$)/m.test(text);
+  if (usesReusable && !grantsIdToken) {
     errors.push('calls reusable-centinela.yml without `id-token: write` permission (Actions will reject startup)');
   }
   if (config?.mode === 'team' && /\bpull_request_target\b/.test(text)) {

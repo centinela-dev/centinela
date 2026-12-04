@@ -1,9 +1,7 @@
-import { readFileSync } from 'node:fs';
+import defaults from '../defaults.json' with { type: 'json' };
 import { AI_PROVIDERS } from './providers.mjs';
 
-export const DEFAULTS = JSON.parse(
-  readFileSync(new URL('../defaults.json', import.meta.url), 'utf8')
-);
+export const DEFAULTS = defaults;
 
 // Always reviewed by a maintainer; a project config can add paths but never remove these.
 export const SENSITIVE_FLOOR = [

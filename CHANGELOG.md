@@ -17,7 +17,7 @@ All notable changes to Centinela are documented in this file.
   - `ai.profile: "chill" | "assertive"` (default `chill` posts inline comments only for `maintainer` defects, with standalone file-level comment fallback, and collapses `suggestion` findings).
   - Maintainer commands `/centinela pause`, `/centinela resume`, and `/centinela resolve [--all]`.
   - Optional structural `rules.astGrep` with fail-closed `ast-grep-unchecked` coverage reporting and opt-in SHA256-verified 4-platform `ast-grep` (`0.51.3`) + `typos` (`v1.51.1`) installers in `action.yml`.
-- **Public runtime-agnostic core exports:** `src/lib/index.mjs` and `package.json` `exports` enabling external/Worker reuse without pulling Actions or CLI globals.
+- **Public runtime-agnostic core exports:** `src/lib/index.mjs` and `package.json` `exports` enabling external/Worker reuse without pulling Actions or CLI globals. The `exports` map also closes deep imports such as `centinela/src/centinela.mjs`; use the listed subpaths.
 
 ### Security
 - Restricted `@centinela` conversations to verified `write+` maintainers and PR authors (with reply caps), and prohibited non-maintainers from auto-resolving `maintainer`-severity threads.
