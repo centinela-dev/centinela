@@ -22,6 +22,7 @@ import {
   isCodeBugReport,
 } from '../src/lib/checks.mjs';
 import { parseRemoteRef, resolveConfig } from '../src/lib/config.mjs';
+import { withThreadComments } from '../src/lib/github.mjs';
 import {
   askClaude,
   buildPrompt,
@@ -2406,4 +2407,32 @@ test('only Centinela can mark a maintainer thread as awaiting a maintainer', () 
   assert.equal(isAwaitingMaintainer(thread('author1'), 'centinela[bot]'), false, 'a spoofed note by the author');
   assert.equal(isAwaitingMaintainer(thread('centinela'), null), false);
   assert.equal(isAwaitingMaintainer({ ...thread('centinela'), severity: 'suggestion' }, 'centinela[bot]'), false);
+});
+
+test('thread fetches keep the latest replies and thread checks rotate past the per-run cap', async () => {
+  const c = id => ({ databaseId: id, body: `c${id}`, author: { login: 'x' } });
+  assert.deepEqual(
+    withThreadComments({ id: 'T', root: { nodes: [c(1)] }, recent: { nodes: [c(1), c(14), c(15)] } }).comments.nodes.map(n => n.databaseId),
+    [1, 14, 15]
+  );
+  assert.deepEqual(
+    withThreadComments({ id: 'T', root: { nodes: [c(1)] }, recent: { nodes: [c(20), c(21)] } }).comments.nodes.map(n => n.databaseId),
+    [1, 20, 21]
+  );
+
+  const threads = Array.from({ length: 70 }, (_, i) => ({ id: `T${i}`, path: 'a.ts', line: 1, isOutdated: false, body: 'f', replies: [] }));
+  const seen = new Set();
+  const model = {
+    messages: {
+      create: async ({ messages }) => {
+        const ids = [...messages[0].content.matchAll(/<thread id="(T\d+)"/g)].map(m => m[1]);
+        ids.forEach(id => seen.add(id));
+        return { content: [{ type: 'text', text: JSON.stringify({ decisions: [] }) }] };
+      },
+    },
+  };
+  for (const sha of ['00000000aa', '0000003cbb']) {
+    await verifyOpenThreads({ model, pr: { number: 1, title: 't', head: { sha } }, threads, files: [], language: 'en', config: defaults });
+  }
+  assert.equal(seen.size, 70, 'two pushes with different heads cover all 70 threads');
 });

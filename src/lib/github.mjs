@@ -1,5 +1,15 @@
 const API = 'https://api.github.com';
 
+/**
+ * Joins a thread's root comment with its latest replies, so reply checks still see Centinela's
+ * own recent notes on threads longer than one page.
+ */
+export function withThreadComments({ root, recent, ...thread }) {
+  const first = root?.nodes?.[0];
+  const latest = (recent?.nodes ?? []).filter(c => c.databaseId !== first?.databaseId);
+  return { ...thread, comments: { nodes: first ? [first, ...latest] : latest } };
+}
+
 export function createClient({ token, repo, statusContext = 'centinela', fetchImpl = fetch }) {
   if (!token) throw new Error('centinela: a GitHub token is required');
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? ''))
@@ -77,14 +87,11 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
                 path
                 line
                 originalLine
-                comments(first: 10) {
-                  nodes {
-                    databaseId
-                    body
-                    url
-                    createdAt
-                    author { login }
-                  }
+                root: comments(first: 1) {
+                  nodes { databaseId body url createdAt author { login } }
+                }
+                recent: comments(last: 10) {
+                  nodes { databaseId body url createdAt author { login } }
                 }
               }
             }
@@ -95,7 +102,7 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
         body: { query, variables: { owner, name, number } },
         allow: [403],
       });
-      return data?.data?.repository?.pullRequest?.reviewThreads?.nodes ?? [];
+      return (data?.data?.repository?.pullRequest?.reviewThreads?.nodes ?? []).map(withThreadComments);
     },
     async resolveReviewThread(threadId) {
       const mutation = `mutation($threadId: ID!) {

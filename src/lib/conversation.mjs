@@ -250,8 +250,13 @@ export async function verifyOpenThreads(args) {
   const stillOpen = [];
   let usage = null;
   let error;
-  for (let i = 0; i < threads.length; i += THREAD_BATCH) {
-    const batch = threads.slice(i, i + THREAD_BATCH);
+  // Past the per-run cap, start at a head-SHA offset so successive pushes cover every thread.
+  const cap = THREAD_BATCH * MAX_THREAD_BATCHES;
+  const seed = Number.parseInt(String(args.pr?.head?.sha ?? '').slice(0, 8), 16) || 0;
+  const offset = threads.length > cap ? seed % threads.length : 0;
+  const ordered = [...threads.slice(offset), ...threads.slice(0, offset)];
+  for (let i = 0; i < ordered.length; i += THREAD_BATCH) {
+    const batch = ordered.slice(i, i + THREAD_BATCH);
     if (i / THREAD_BATCH >= MAX_THREAD_BATCHES) {
       stillOpen.push(...batch);
       continue;
