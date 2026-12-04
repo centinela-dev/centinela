@@ -414,7 +414,8 @@ function inlineCode(text = '', max = 200) {
     .slice(0, max)
     .trim();
   const fence = '`'.repeat(Math.max(0, ...[...clean.matchAll(/`+/g)].map(m => m[0].length)) + 1);
-  return `${fence}${clean}${fence}`;
+  const pad = clean.startsWith('`') || clean.endsWith('`') ? ' ' : '';
+  return `${fence}${pad}${clean}${pad}${fence}`;
 }
 
 function safeJsonFence(value) {
