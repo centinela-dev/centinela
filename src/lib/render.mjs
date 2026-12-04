@@ -527,7 +527,7 @@ function lines(items, language, ctx, formality = 'usted') {
   });
 }
 
-const HOME = 'https://github.com/johnny4young/centinela';
+const HOME = 'https://github.com/centinela-dev/centinela';
 
 export function renderComment({
   kind,
