@@ -69,6 +69,7 @@ import {
 import {
   answerThread,
   filterThreadsForDelta,
+  isAwaitingMaintainer,
   isCentinelaMention,
   isMaintainerFindingBody,
   partitionOpenThreads,
@@ -2076,4 +2077,13 @@ test('an incremental AI review keeps earlier summary findings on unchanged files
   assert.match(writes[1], /Unchecked input in a/, 'finding on the unchanged file is kept');
   assert.doesNotMatch(writes[1], /Race in b/, 'finding on the re-reviewed file is dropped');
   assert.equal(readAiFindings(writes[1]).length, 1);
+});
+
+test('only Centinela can mark a maintainer thread as awaiting a maintainer', () => {
+  const note = 'Looks addressed in `abc1234`. Leaving the thread open for a maintainer to confirm and resolve.';
+  const thread = author => ({ severity: 'maintainer', replies: [{ author, body: note }] });
+  assert.equal(isAwaitingMaintainer(thread('centinela'), 'centinela[bot]'), true);
+  assert.equal(isAwaitingMaintainer(thread('author1'), 'centinela[bot]'), false, 'a spoofed note by the author');
+  assert.equal(isAwaitingMaintainer(thread('centinela'), null), false);
+  assert.equal(isAwaitingMaintainer({ ...thread('centinela'), severity: 'suggestion' }, 'centinela[bot]'), false);
 });
