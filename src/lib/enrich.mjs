@@ -219,22 +219,35 @@ function isSafeRelativeFile(filename = '') {
   return parts.every(p => p !== '..' && p !== '.');
 }
 
-async function resolveAstGrepBinary({ requested, execImpl, timeoutMs }) {
-  if (requested) return requested;
+/** `rejected` marks a requested binary that exists but is not a working ast-grep, so its files stay visible. */
+async function resolveAstGrepBinary({ requested, execImpl, timeoutMs, log = () => {} }) {
+  if (requested) {
+    // Scans run in a temp dir, so a relative path is pinned to where it was given.
+    const bin = /[\\/]/.test(requested) ? path.resolve(requested) : requested;
+    try {
+      const { stdout, stderr } = await execImpl(bin, ['--version'], { timeout: Math.min(timeoutMs, 5000) });
+      if (/ast-grep/i.test(`${stdout ?? ''}${stderr ?? ''}`)) return { binary: bin, rejected: false };
+      log(`ast-grep: ${requested} does not identify as ast-grep`);
+    } catch (error) {
+      if (error?.code === 'ENOENT') return { binary: null, rejected: false };
+      log(`ast-grep: ${requested} could not be run (${error?.code ?? error?.message})`);
+    }
+    return { binary: null, rejected: true };
+  }
   // Prefer `ast-grep` over `sg` because Linux runners preinstall `/usr/bin/sg` (shadow-utils).
   try {
     await execImpl('ast-grep', ['--version'], { timeout: Math.min(timeoutMs, 5000) });
-    return 'ast-grep';
+    return { binary: 'ast-grep', rejected: false };
   } catch (error) {
-    if (error.code !== 'ENOENT') return 'ast-grep';
+    if (error.code !== 'ENOENT') return { binary: 'ast-grep', rejected: false };
   }
   try {
     const { stdout } = await execImpl('sg', ['--version'], { timeout: Math.min(timeoutMs, 5000) });
-    if (/ast-grep/i.test(String(stdout ?? ''))) return 'sg';
+    if (/ast-grep/i.test(String(stdout ?? ''))) return { binary: 'sg', rejected: false };
   } catch {
     // sg unavailable or not ast-grep.
   }
-  return null;
+  return { binary: null, rejected: false };
 }
 
 /** The strongest severity among the rules that missed a file, capped at maintainer: a person decides. */
@@ -246,7 +259,8 @@ function uncheckedSeverity(rules) {
  * Runs optional structural ast-grep rules defined in base-branch config against regular changed
  * files materialized inside an isolated temp directory (<=500 KB per file, no symlinks, 15s timeout).
  * Files a rule wanted but could not check come back as `ast-grep-unchecked` findings, never silently.
- * Returns `null` when the `ast-grep` binary is unavailable so callers degrade cleanly.
+ * Returns `null` when no `ast-grep` binary is found so callers degrade cleanly; a requested binary that is not
+ * ast-grep reports every wanted file as unchecked instead.
  */
 export async function findAstGrepFindings({
   files = [],
@@ -273,16 +287,6 @@ export async function findAstGrepFindings({
   const wanted = [...new Set(matchedByRule.flatMap(m => m.matched))];
   if (!wanted.length) return [];
 
-  const resolvedBinary = await resolveAstGrepBinary({
-    requested: binary,
-    execImpl,
-    timeoutMs,
-  });
-  if (!resolvedBinary) {
-    if (required) throw new Error(`centinela: ast-grep binary not found (${binary ?? 'ast-grep'})`);
-    return null;
-  }
-
   // Each file a rule wanted but could not check, with the rules that missed it.
   const unchecked = new Map();
   const miss = (filename, missedRules) => {
@@ -291,6 +295,26 @@ export async function findAstGrepFindings({
     unchecked.set(filename, set);
   };
   const wantedBy = filename => matchedByRule.filter(m => m.matched.some(f => f.filename === filename)).map(m => m.rule);
+  const uncheckedFindings = () =>
+    [...unchecked].map(([filename, missedRules]) => ({
+      id: 'ast-grep-unchecked',
+      severity: uncheckedSeverity([...missedRules]),
+      file: filename,
+      params: {},
+    }));
+
+  const { binary: resolvedBinary, rejected } = await resolveAstGrepBinary({
+    requested: binary,
+    execImpl,
+    timeoutMs,
+    log,
+  });
+  if (!resolvedBinary) {
+    if (required) throw new Error(`centinela: ast-grep binary not found (${binary ?? 'ast-grep'} is missing or is not ast-grep)`);
+    if (!rejected) return null;
+    for (const file of wanted) miss(file.filename, wantedBy(file.filename));
+    return uncheckedFindings();
+  }
   const checkable = [];
   for (const file of wanted) {
     // Unsafe names (traversal, backslashes) and a root sgconfig.yml, which ast-grep would read as its own
@@ -385,8 +409,6 @@ export async function findAstGrepFindings({
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
-  for (const [filename, missedRules] of unchecked) {
-    findings.push({ id: 'ast-grep-unchecked', severity: uncheckedSeverity([...missedRules]), file: filename, params: {} });
-  }
+  findings.push(...uncheckedFindings());
   return findings;
 }
