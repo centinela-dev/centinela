@@ -208,3 +208,147 @@ export async function findTypos({
     await rm(dir, { recursive: true, force: true });
   }
 }
+
+const MAX_AST_GREP_BYTES = 500 * 1024;
+const MAX_AST_GREP_FILES = 40;
+
+function isSafeRelativeFile(filename = '') {
+  if (!filename || typeof filename !== 'string') return false;
+  if (filename.includes('\0') || filename.startsWith('/') || filename.startsWith('\\')) return false;
+  const parts = filename.split(/[\\/]/);
+  return parts.every(p => p !== '..' && p !== '.');
+}
+
+async function resolveAstGrepBinary({ requested, execImpl, timeoutMs }) {
+  if (requested) return requested;
+  // Prefer `ast-grep` over `sg` because Linux runners preinstall `/usr/bin/sg` (shadow-utils).
+  try {
+    await execImpl('ast-grep', ['--version'], { timeout: Math.min(timeoutMs, 5000) });
+    return 'ast-grep';
+  } catch (error) {
+    if (error.code !== 'ENOENT') return 'ast-grep';
+  }
+  try {
+    const { stdout } = await execImpl('sg', ['--version'], { timeout: Math.min(timeoutMs, 5000) });
+    if (/ast-grep/i.test(String(stdout ?? ''))) return 'sg';
+  } catch {
+    // sg unavailable or not ast-grep.
+  }
+  return null;
+}
+
+/**
+ * Runs optional structural ast-grep rules defined in base-branch config against regular changed
+ * files materialized inside an isolated temp directory (<=500 KB per file, no symlinks, 15s timeout).
+ * Returns `null` when the `ast-grep` binary is unavailable so callers degrade cleanly.
+ */
+export async function findAstGrepFindings({
+  files = [],
+  fileAt,
+  headSha,
+  rules = [],
+  binary = process.env.AST_GREP_BIN || null,
+  timeoutMs = 15_000,
+  execImpl = run,
+}) {
+  if (!rules.length || !files.length || typeof fileAt !== 'function') return [];
+  const candidateFiles = files.filter(
+    f => f?.filename && f.status !== 'removed' && isSafeRelativeFile(f.filename)
+  );
+  if (!candidateFiles.length) return [];
+
+  // Match rule globs before applying the per-run file cap so unrelated files never crowd out targets.
+  const matchedByRule = rules.map(rule => {
+    const inPaths = rule.paths?.length ? matcher(rule.paths) : () => true;
+    const excluded = matcher(rule.exclude ?? []);
+    const matched = candidateFiles.filter(f => inPaths(f.filename) && !excluded(f.filename));
+    return { rule, matched };
+  });
+  const neededFiles = [...new Set(matchedByRule.flatMap(m => m.matched))].slice(0, MAX_AST_GREP_FILES);
+  if (!neededFiles.length) return [];
+
+  const resolvedBinary = await resolveAstGrepBinary({
+    requested: binary,
+    execImpl,
+    timeoutMs,
+  });
+  if (!resolvedBinary) return null;
+
+  const dir = await mkdtemp(path.join(tmpdir(), 'centinela-sg-'));
+  const addedByFile = new Map();
+  const relByOriginal = new Map();
+  try {
+    for (const file of neededFiles) {
+      const added = new Set(addedLines(file.patch).map(l => l.line));
+      if (!added.size) continue;
+      // ast-grep reads sgconfig.yml from its working directory, so a contributed one could reconfigure the run.
+      if (/^sgconfig\.ya?ml$/i.test(file.filename)) continue;
+      const target = path.resolve(dir, file.filename);
+      if (!target.startsWith(`${dir}${path.sep}`)) continue;
+      const content = await fileAt(file.filename, headSha).catch(() => null);
+      if (typeof content !== 'string' || Buffer.byteLength(content, 'utf8') > MAX_AST_GREP_BYTES) {
+        continue;
+      }
+      try {
+        await mkdir(path.dirname(target), { recursive: true });
+        await writeFile(target, content, 'utf8');
+      } catch {
+        // Names the local filesystem cannot hold (e.g. ENAMETOOLONG) are skipped, never fatal.
+        continue;
+      }
+      const rel = path.relative(dir, target).split(path.sep).join('/');
+      relByOriginal.set(file.filename, rel);
+      addedByFile.set(rel, added);
+    }
+    if (!relByOriginal.size) return [];
+
+    const findings = [];
+    for (const { rule, matched } of matchedByRule) {
+      const targets = matched
+        .map(f => relByOriginal.get(f.filename))
+        .filter(Boolean);
+      if (!targets.length) continue;
+      let stdout = '';
+      try {
+        ({ stdout } = await execImpl(
+          resolvedBinary,
+          [
+            'run',
+            `--pattern=${rule.pattern}`,
+            `--lang=${rule.language}`,
+            '--json=stream',
+            '--',
+            ...targets,
+          ],
+          { cwd: dir, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }
+        ));
+      } catch (error) {
+        if (error.code === 'ENOENT') return null;
+        stdout = error.stdout ?? '';
+        if (!stdout && error.killed) continue;
+      }
+      for (const rawLine of String(stdout).split(/\r?\n/).filter(Boolean)) {
+        let match;
+        try {
+          match = JSON.parse(rawLine);
+        } catch {
+          continue;
+        }
+        const file = String(match.file ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+        const line = (match.range?.start?.line ?? 0) + 1;
+        const added = addedByFile.get(file);
+        if (!added || !added.has(line)) continue;
+        findings.push({
+          id: rule.id,
+          severity: rule.severity,
+          file,
+          line,
+          params: { message: rule.message },
+        });
+      }
+    }
+    return findings;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}

@@ -2,6 +2,7 @@
 /**
  * Unified Centinela CLI (`npx centinela <command>`):
  *   centinela init [flags]          Scaffold .github/centinela.json and workflow
+ *   centinela review [flags]        Review local git changes (text, json, or agent prompt)
  *   centinela check-config [path]   Validate a Centinela config file locally
  */
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
@@ -10,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseConfig } from './lib/config.mjs';
 import { runInitCli } from './cli-init.mjs';
+import { runReviewCli } from './cli-review.mjs';
 
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
@@ -19,6 +21,7 @@ Usage:
   centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|github-models|wif|none]
                  [--formality usted|tu] [--output auto|en|es] [--maintainer <login>]
                  [--shared <owner/repo@ref>] [--extends <owner/repo/path.json@ref>] [--schedule] [--write]
+  centinela review [--dir .] [--staged | --base <ref>] [--format text|json|prompt] [--ai] [--config <path>] [--no-fail]
   centinela check-config [path]   Validate .github/centinela.json (or a given file)
   centinela --version
   centinela --help`;
@@ -61,6 +64,9 @@ export function runCli(argv = process.argv.slice(2), log = console.log) {
     runInitCli(rest, log);
     return 0;
   }
+  if (cmd === 'review') {
+    return runReviewCli(rest, log);
+  }
   if (cmd === 'check-config') {
     let parsed;
     try {
@@ -91,10 +97,11 @@ export function runCli(argv = process.argv.slice(2), log = console.log) {
 }
 
 if (isDirectExecution(import.meta.url)) {
-  try {
-    process.exit(runCli());
-  } catch (error) {
-    console.error(error.message);
-    process.exit(1);
-  }
+  Promise.resolve()
+    .then(() => runCli())
+    .then(code => process.exit(code ?? 0))
+    .catch(error => {
+      console.error(error.message);
+      process.exit(1);
+    });
 }

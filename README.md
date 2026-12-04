@@ -41,6 +41,8 @@ The author or a maintainer can comment on a pull request or issue:
 
 - `/centinela recheck` runs the checks again, for example after a dependency is old enough or the template changed.
 - `/centinela review` asks AI for a deep agentic review (maintainers only; pass `--full` to bypass incremental diffing or `--again` to re-run on the same commit).
+- `/centinela pause` stops automatic reviews on a pull request, and `/centinela resume` restarts them and re-checks it (maintainers only).
+- `/centinela resolve` resolves Centinela's outdated or addressed review threads; `--all` resolves every open one (maintainers only).
 - `/centinela triage` runs AI issue triage: duplicates, already-fixed checks and contribution direction (maintainers only).
 - `/centinela learn` harvests recent maintainer reviews and opens/updates a learnings PR (maintainers only).
 - `/centinela help` lists the commands.
@@ -55,7 +57,7 @@ Replying to a Centinela review thread or mentioning `@centinela` answers questio
 - **3-tier multi-project self-learning (`learnings`):** merges shared global rules (`<shared>/learnings/global.json`), active stack rules (`<shared>/learnings/stacks/<stack>.json`), and local repo rules (`.github/centinela/learnings.json`). Harvests maintainer review comments and reactions, routes candidates by scope (`global` / `stack` / `repo`) with strict privacy isolation (`shareScope: "public-only"`), retires noisy rules, and promotes repeated patterns to deterministic rules. See [examples/centinela-memory/learnings/global.json](./examples/centinela-memory/learnings/global.json).
 - **Fleet onboarding & Tier 2 execution:** use the reusable workflow ([reusable-centinela.yml](./.github/workflows/reusable-centinela.yml)), config `"extends"`, `npm run init -- --maintainer <login> --shared <owner>/centinela-memory@main --write`, and the isolated opt-in Tier 2 template ([examples/centinela-execute.yml](./examples/centinela-execute.yml)). Run `npm run eval` to verify precision and recall against historical fixtures.
 
-A maintainer applies the `centinela: ai-review` label to a pull request, or comments `/centinela review`, to have Claude do a deep review: freezes, memory leaks and performance first, then bugs and edge cases, security, workarounds that hide a problem, departures from your written rules, missing or hollow tests, and duplication. It reads the diff, the full new version of the changed files, the unchanged files they import (relative and `@/` imports) and your project rules. Findings that sit on a changed line are posted as review comments on that line, in a review that only comments and never requests changes, with a one-click suggestion when the fix is a small edit of those lines; the rest, with a summary, go in a separate comment in the author's language. Centinela removes the label when it finishes, so applying it again after a new commit asks for another review; with the comment, `--again` reviews the same commit once more.
+A maintainer applies the `centinela: ai-review` label to a pull request, or comments `/centinela review`, to have Claude do a deep review: freezes, memory leaks and performance first, then bugs and edge cases, security, workarounds that hide a problem, departures from your written rules, missing or hollow tests, and duplication. It reads the diff, the full new version of the changed files, the unchanged files they import (relative and `@/` imports) and your project rules. Findings that sit on a changed line are posted as review comments on that line (with the default `ai.profile: "chill"`, only the ones worth a maintainer look; suggestions stay folded in the summary), in a review that only comments and never requests changes, with a one-click suggestion when the fix is a small edit of those lines; the rest, with a summary, go in a separate comment in the author's language. When the pull request closes a same-repo issue (`Closes #123`), that comment also says whether each linked issue is met, partial or unmet. Centinela removes the label when it finishes, so applying it again after a new commit asks for another review; with the comment, `--again` reviews the same commit once more.
 
 - Only maintainers can ask for it, and it runs once per commit, so its cost stays in your hands.
 - The diff and description are passed as untrusted data, the model has no tools, and its findings never change the Centinela status.
@@ -90,7 +92,10 @@ To onboard another repository in one step with the CLI:
 ```bash
 npx github:johnny4young/centinela init --dir ../<repo> --mode all --provider anthropic --write
 npx github:johnny4young/centinela check-config ../<repo>/.github/centinela.json
+npx github:johnny4young/centinela review --staged --format prompt
 ```
+
+Run `centinela review` locally before opening a PR (`--staged` reads directly from the git index, `--base main` diffs against a branch, `--ai` enables BYOK AI review, and `--format prompt` outputs a structured prompt for coding agents such as Claude Code, Cursor or Antigravity).
 
 Use `--mode team` for private/internal repositories (generates a safer `pull_request` workflow), `--mode external` for outside-contributor triage, or `--mode all` for both. Add `--schedule` if you also want daily stale reminders and backfill. With `pull_request`, the workflow file comes from the pull request branch, so `team` trusts every same-repo author not to edit it.
 
@@ -121,7 +126,7 @@ The exception is `paths.sensitive`, which always keeps the built-in floor (workf
 | `mode`                                                   | `"external"` (default), `"team"` (internal PRs only), or `"all"` (every PR)                 |
 | `maintainers`                                            | Logins whose identity is protected and whose pull requests count as team contributions      |
 | `license`                                                | Your license, named when a dependency license is rejected                                   |
-| `pullRequest.conventionalTitle`, `relaxForTeam`          | Require Conventional Commit titles; downgrade template/screenshot blockers for team members |
+| `pullRequest.conventionalTitle`, `relaxForTeam`, `walkthrough` | Require Conventional Commit titles; relax template/screenshot blockers for team; collapsible layer walkthrough + effort (1–5) + validated Mermaid |
 | `pullRequest.sections`                                   | `"template"` reads them from your pull request template; or a list with names per language  |
 | `paths.ui`, `source`, `tests`                            | Globs that decide when screenshots and tests are needed                                     |
 | `paths.sensitive`                                        | Extra paths that always need a maintainer                                                   |
@@ -132,10 +137,11 @@ The exception is `paths.sensitive`, which always keeps the built-in floor (workf
 | `language.localeParity`                                  | `{ "dir": "src/locales", "languages": ["en", "es"] }` flags keys missing in a language      |
 | `stack`                                                  | `"auto"` detects the stack packs below from the base branch; a list forces them             |
 | `rules.workflows`                                        | Check changed workflows for injection, privileged checkouts, pins and timeouts              |
-| `rules.custom`                                           | Your own rules; see [Project rules](#project-rules)                                         |
+| `rules.custom`, `rules.astGrep`                          | Regex rules and optional structural `ast-grep` (`sg`) rules from the base branch            |
 | `deps`                                                   | Minimum release age in days and blocked license prefixes                                    |
 | `issues.productName`, `bugLabel`                         | Names used in bug report checks                                                             |
 | `ai.provider`, `model`, `effort`, `rules`, `inline`      | Provider (`auto`/`anthropic`/`openai`/`gemini`/`github-models`), model, rules and inline    |
+| `ai.profile`, `ai.agentPrompt`                           | Noise profile (`"chill"` collapses suggestions; `"assertive"` posts all inline) and collapsible Prompt for AI Agents (`"auto"`/`"always"`/`"off"`) |
 | `ai.pathInstructions`                                    | Glob-scoped review instructions `{ paths, instructions }` injected when matching files edit |
 | `ai.incremental`, `maxAutoReviewsPerHour`, `maxAutoReviewsPerPr` | Per-file `blobSha` incremental reviews and hourly/per-PR auto-review caps           |
 | `ai.maxInputTokens`, `maxFileTokens`, `maxRelatedTokens` | Input limit, and how much of it changed and imported files may use                          |

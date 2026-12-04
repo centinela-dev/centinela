@@ -1,14 +1,34 @@
 export const MAINTAINER_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const WRITE_PERMISSIONS = new Set(['admin', 'maintain', 'write']);
-const COMMANDS = ['recheck', 'review', 'triage', 'learn', 'draft-pr', 'fix-nits', 'help'];
-const MAINTAINER_ONLY = new Set(['review', 'triage', 'learn', 'draft-pr', 'fix-nits']);
+const COMMANDS = [
+  'recheck',
+  'review',
+  'pause',
+  'resume',
+  'resolve',
+  'triage',
+  'learn',
+  'draft-pr',
+  'fix-nits',
+  'help',
+];
+const MAINTAINER_ONLY = new Set([
+  'review',
+  'pause',
+  'resume',
+  'resolve',
+  'triage',
+  'learn',
+  'draft-pr',
+  'fix-nits',
+]);
 
 /** The command on the first line of a comment, `/centinela <name>`, or null. */
 export function parseCommand(body = '') {
   const match = body
     .slice(0, 200)
     .trimStart()
-    .match(/^\/centinela(?:[ \t]+([a-z][a-z-]*)(?:[ \t]+(?:--(?:again|full)|[0-9a-f]{40}))*)?[ \t]*(?:\r?\n|$)/i);
+    .match(/^\/centinela(?:[ \t]+([a-z][a-z-]*)(?:[ \t]+(?:--(?:again|full|all)|[0-9a-f]{40}))*)?[ \t]*(?:\r?\n|$)/i);
   if (!match) return null;
   return (match[1] ?? 'help').toLowerCase();
 }
@@ -53,12 +73,19 @@ export const wantsAgain = (body = '') =>
 export const wantsFull = (body = '') =>
   /^\s*\/centinela[ \t]+\S+(?:[ \t]+--\S+)*[ \t]+--full\b/i.test(body);
 
+/** `--all` asks `/centinela resolve` to resolve every open Centinela thread on the PR. */
+export const wantsAll = (body = '') =>
+  /^\s*\/centinela[ \t]+\S+(?:[ \t]+--\S+)*[ \t]+--all\b/i.test(body);
+
 const HELP = {
   en: [
     'Commands Centinela understands, from the author or a maintainer:',
     '',
     '- `/centinela recheck` runs the checks again.',
     '- `/centinela review` asks AI for a deep agentic review (maintainers only; pass `--full` or `--again`).',
+    '- `/centinela pause` pauses automatic Centinela reviews on this pull request (maintainers only).',
+    '- `/centinela resume` resumes automatic reviews and re-checks this pull request (maintainers only).',
+    '- `/centinela resolve` resolves outdated or addressed Centinela review threads (maintainers only; pass `--all` for all open Centinela threads).',
     '- `/centinela triage` runs AI issue triage for duplicates, already-fixed checks and direction (maintainers only).',
     '- `/centinela learn` harvests recent maintainer reviews and updates learned rules (maintainers only).',
     '- `/centinela draft-pr` opens a Draft PR from an issue via Tier 2 execution (maintainers only).',
@@ -70,6 +97,9 @@ const HELP = {
     '',
     '- `/centinela recheck` ejecuta los chequeos de nuevo.',
     '- `/centinela review` pide una revisión agéntica profunda con IA (solo mantenedores; agregue `--full` o `--again`).',
+    '- `/centinela pause` pausa las revisiones automáticas de Centinela en esta pull request (solo mantenedores).',
+    '- `/centinela resume` reanuda las revisiones automáticas y vuelve a revisar esta pull request (solo mantenedores).',
+    '- `/centinela resolve` resuelve los hilos de Centinela desactualizados o atendidos (solo mantenedores; agregue `--all` para resolver todos los hilos abiertos de Centinela).',
     '- `/centinela triage` ejecuta triage con IA en el issue: duplicados, ya resuelto en main y guía (solo mantenedores).',
     '- `/centinela learn` cosecha revisiones recientes y propone actualizar los aprendizajes (solo mantenedores).',
     '- `/centinela draft-pr` abre un Draft PR desde un issue con Tier 2 (solo mantenedores).',
@@ -79,7 +109,9 @@ const HELP = {
 };
 
 const HELP_ES_TU = HELP.es.map(line =>
-  line.replace('agregue `--full`', 'agrega `--full`').replace('que revisó con', 'que revisaste con')
+  line
+    .replaceAll('agregue `--', 'agrega `--')
+    .replace('que revisó con', 'que revisaste con')
 );
 
 export const helpText = (language, formality = 'usted') =>

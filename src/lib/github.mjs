@@ -310,6 +310,8 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
       request('POST', `/{repo}/issues/comments/${commentId}/reactions`, { body: { content } }),
     comment: (number, body) =>
       request('POST', `/{repo}/issues/${number}/comments`, { body: { body } }),
+    createReviewComment: (number, body) =>
+      request('POST', `/{repo}/pulls/${number}/comments`, { body }),
     close: (number, pull, reason = 'not_planned') =>
       request('PATCH', `/{repo}/issues/${number}`, {
         body: pull ? { state: 'closed' } : { state: 'closed', state_reason: reason },

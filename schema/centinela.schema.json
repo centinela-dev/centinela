@@ -31,7 +31,18 @@
     "overrideLabel": { "type": "string", "default": "triage: approved" },
     "statusContext": { "type": "string", "default": "centinela" },
     "license": { "type": ["string", "null"] },
-    "labels": { "type": "object" },
+    "labels": {
+      "type": "object",
+      "properties": {
+        "paused": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "color": { "type": "string" }
+          }
+        }
+      }
+    },
     "size": {
       "type": "object",
       "properties": {
@@ -50,6 +61,11 @@
           "type": "boolean",
           "default": true,
           "description": "Downgrade description and screenshot blockers to suggestions for verified write+ team members."
+        },
+        "walkthrough": {
+          "type": "boolean",
+          "default": true,
+          "description": "Include a collapsible layer-ordered walkthrough, effort score (1-5) and validated Mermaid diagram on non-trivial PRs."
         },
         "sections": {
           "oneOf": [
@@ -140,6 +156,24 @@
               "tests": { "type": "boolean" }
             }
           }
+        },
+        "astGrep": {
+          "type": "array",
+          "description": "Optional structural AST rules executed with ast-grep (sg) when installed.",
+          "items": {
+            "type": "object",
+            "required": ["id", "severity", "language", "pattern", "message"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" },
+              "severity": { "type": "string", "enum": ["blocking", "maintainer", "suggestion"] },
+              "language": { "type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_+-]{0,29}$" },
+              "pattern": { "type": "string", "minLength": 1, "maxLength": 2000, "pattern": "\\S" },
+              "message": { "type": ["string", "object"] },
+              "paths": { "type": "array", "items": { "type": "string", "minLength": 1, "pattern": "\\S" } },
+              "exclude": { "type": "array", "items": { "type": "string", "minLength": 1, "pattern": "\\S" } }
+            }
+          }
         }
       }
     },
@@ -208,6 +242,18 @@
               }
             }
           }
+        },
+        "profile": {
+          "type": "string",
+          "enum": ["chill", "assertive"],
+          "default": "chill",
+          "description": "Review noise profile: chill posts inline comments only for maintainer-severity defects and collapses suggestions; assertive posts all inline findings."
+        },
+        "agentPrompt": {
+          "type": "string",
+          "enum": ["auto", "always", "off"],
+          "default": "auto",
+          "description": "Whether to attach a collapsible deterministic Prompt for AI Agents block (auto enables it only in team mode on same-repo PRs)."
         },
         "inline": { "type": "boolean" }
       }

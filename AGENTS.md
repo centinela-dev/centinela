@@ -4,7 +4,7 @@
 
 - `src/lib/*` is the runtime-agnostic core shared by the GitHub Action (`src/centinela.mjs`), the CLI (`src/cli-*.mjs`), and a future multi-tenant Cloudflare Worker / hosted GitHub App.
 - Never reference GitHub Actions runner globals (`GITHUB_EVENT_PATH`, `GITHUB_ACTIONS`, `GITHUB_STEP_SUMMARY`), CLI process globals (`process.argv`, `process.exit`), or uninjected `fs` reads of repository files inside `src/lib/*`.
-- Pass external boundaries explicitly (`client`, `fetchImpl`, `env`, `now`) so every module in `src/lib/*` stays deterministic, unit-testable with plain mocks, and portable to WinterCG/Workers runtimes. (`src/lib/enrich.mjs` `findTypos` is the sole local-binary helper and must degrade cleanly to `null` when unavailable.)
+- Pass external boundaries explicitly (`client`, `fetchImpl`, `env`, `now`) so every module in `src/lib/*` stays deterministic, unit-testable with plain mocks, and portable to WinterCG/Workers runtimes. (`src/lib/enrich.mjs` `findTypos` and `findAstGrepFindings` are the only local-binary helpers and must degrade cleanly to `null` when unavailable.)
 
 ## Security & Untrusted-Input Invariants
 

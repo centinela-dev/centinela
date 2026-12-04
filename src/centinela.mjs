@@ -13,7 +13,7 @@ import {
   reviewKey,
   sha256,
 } from './lib/core.mjs';
-import { dependencyChanges, findTypos, localeGaps } from './lib/enrich.mjs';
+import { dependencyChanges, findAstGrepFindings, findTypos, localeGaps } from './lib/enrich.mjs';
 import { createClient } from './lib/github.mjs';
 import { collectHygiene } from './lib/hygiene.mjs';
 import { applyStack, detectStack } from './lib/packs.mjs';
@@ -28,6 +28,7 @@ import {
   knownCommand,
   parseCommand,
   wantsAgain,
+  wantsAll,
   wantsFull,
 } from './lib/commands.mjs';
 import {
@@ -65,6 +66,7 @@ import {
 import {
   ISSUE_AI_MARKER,
   issueAiKey,
+  loadLinkedIssues,
   readIssueAiKey,
   renderIssueAiComment,
   triageIssueWithAi,
@@ -95,6 +97,7 @@ import {
 } from './lib/learnings.mjs';
 import { lastActivity, lifecycleAction, lifecycleComment, reminderAt } from './lib/lifecycle.mjs';
 import { AI_PROVIDERS, invalidProviderSetting, resolveModelForProvider } from './lib/providers.mjs';
+import { buildWalkthrough } from './lib/walkthrough.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const FIRST_TIMERS = new Set(['FIRST_TIME_CONTRIBUTOR', 'FIRST_TIMER']);
@@ -290,6 +293,7 @@ export function parseTarget(argv, env) {
             itemAuthor: event.issue.user?.login,
             again: wantsAgain(event.comment?.body),
             full: wantsFull(event.comment?.body),
+            all: wantsAll(event.comment?.body),
             language: detectLanguage(event.comment?.body ?? ''),
           }
         : null,
@@ -466,12 +470,16 @@ export async function triagePullRequest({
   const labels = pr.labels.map(label => label.name);
   if (pr.state !== 'open' && !force) return log(`#${number} is ${pr.state}; nothing to do`);
   const isForkPr = Boolean(
-    pr.head?.repo?.full_name &&
-      pr.base?.repo?.full_name &&
-      pr.head.repo.full_name !== pr.base.repo.full_name
+    pr.base?.repo?.full_name &&
+      (!pr.head?.repo?.full_name ||
+        pr.head.repo.full_name.toLowerCase() !== pr.base.repo.full_name.toLowerCase())
   );
   if (env.GITHUB_EVENT_NAME === 'pull_request' && isForkPr && !dryRun && !force) {
     return log(`#${number} skipped: fork pull request on read-only pull_request trigger`);
+  }
+  const pausedLabel = config.labels?.paused?.name;
+  if (pausedLabel && labels.includes(pausedLabel) && !force && !recheck) {
+    return log(`#${number} paused by maintainer (${pausedLabel})`);
   }
   if (pr.draft && !force) return log(`#${number} skipped: draft`);
   const lowerAuthor = String(pr.user?.login ?? '').toLowerCase();
@@ -590,7 +598,7 @@ export async function triagePullRequest({
     const content = workflows.length < 30 ? await fileAt(file.filename, pr.head.sha) : null;
     workflows.push({ file: file.filename, content });
   }
-  const [gaps, dependencies, typos, hygiene, learned] = await Promise.all([
+  const [gaps, dependencies, typos, astGrepFindings, hygiene, learned] = await Promise.all([
     localeGaps({ files, fileAt, headSha: pr.head.sha, parity: config.language.localeParity }),
     dependencyChanges({ files, fileAt, baseSha: pr.base.sha, headSha: pr.head.sha }),
     config.language.typos
@@ -600,6 +608,14 @@ export async function triagePullRequest({
           ignoreWords: config.language.typosIgnoreWords ?? [],
           spanishEnabled: Boolean(config.language.spanishRegister),
           required: process.env.CENTINELA_REQUIRE_TYPOS === '1',
+        })
+      : [],
+    effective.rules?.astGrep?.length
+      ? findAstGrepFindings({
+          files,
+          fileAt,
+          headSha: pr.head.sha,
+          rules: effective.rules.astGrep,
         })
       : [],
     collectHygiene({
@@ -619,6 +635,7 @@ export async function triagePullRequest({
     }),
   ]);
   if (typos === null) log('typos binary not found; spelling check skipped');
+  if (astGrepFindings === null) log('ast-grep (sg) binary not found; structural rules skipped');
 
   const rawFindings = applyTeamRelaxation(
     [
@@ -638,6 +655,7 @@ export async function triagePullRequest({
         dependencies,
         typos: typos ?? [],
       }),
+      ...(astGrepFindings ?? []),
       ...hygiene.findings,
     ],
     { isTeamMember: authorIsMaintainer, config: effective }
@@ -764,6 +782,7 @@ export async function triagePullRequest({
     }
   }
 
+  const walkthrough = buildWalkthrough({ files, config: effective, language });
   const body = renderComment({
     kind: 'pr',
     repo,
@@ -781,6 +800,7 @@ export async function triagePullRequest({
     resolved: compared.resolved,
     threadProgress,
     welcome,
+    walkthrough,
   });
   const size = sizeOf(files, config);
   const description =
@@ -1109,6 +1129,83 @@ export async function runCommand({ command, options, kind, env = process.env }) 
     });
     return react(learned ? '+1' : 'confused');
   }
+  if (command.name === 'pause') {
+    if (kind !== 'pr') return react('confused');
+    const pausedDef = config.labels?.paused ?? { name: 'centinela: paused', color: '94a3b8' };
+    if (!dryRun) {
+      await client.ensureLabel?.(pausedDef);
+      await client.addLabels?.(options.number, [pausedDef.name]);
+    }
+    const tu = config.language?.formality === 'tu';
+    const msg =
+      command.language === 'es'
+        ? tu
+          ? `Revisiones automáticas pausadas en esta pull request (\`${pausedDef.name}\`). Comenta \`/centinela resume\` cuando quieras reanudarlas.`
+          : `Revisiones automáticas pausadas en esta pull request (\`${pausedDef.name}\`). Comente \`/centinela resume\` cuando desee reanudarlas.`
+        : `Automatic reviews paused on this pull request (\`${pausedDef.name}\`). Comment \`/centinela resume\` when ready to resume.`;
+    if (dryRun) log(msg);
+    else await client.comment?.(options.number, msg);
+    await react('+1');
+    return { paused: true, label: pausedDef.name };
+  }
+  if (command.name === 'resume') {
+    if (kind !== 'pr') return react('confused');
+    const pausedName = config.labels?.paused?.name ?? 'centinela: paused';
+    if (!dryRun && client.removeLabel) {
+      try {
+        await client.removeLabel(options.number, pausedName);
+      } catch (error) {
+        log(`could not remove paused label (${pausedName}): ${error.message}`);
+        return react('confused');
+      }
+    }
+    const result = await triagePullRequest({ ...options, recheck: true, env });
+    await react('+1');
+    return result;
+  }
+  if (command.name === 'resolve') {
+    if (kind !== 'pr') return react('confused');
+    const rawThreads = client.reviewThreads
+      ? await client.reviewThreads(options.number).catch(() => [])
+      : [];
+    const { ownOpen } = partitionOpenThreads(rawThreads, options.botLogin);
+    const targets = command.all
+      ? ownOpen
+      : ownOpen.filter(t => t.isOutdated || isAwaitingMaintainer(t, options.botLogin));
+    let resolvedCount = 0;
+    for (const thread of targets) {
+      if (dryRun) {
+        resolvedCount++;
+        continue;
+      }
+      if (client.resolveReviewThread) {
+        const ok = await client.resolveReviewThread(thread.id).catch(() => false);
+        if (ok) resolvedCount++;
+      }
+    }
+    const failedCount = targets.length - resolvedCount;
+    const checkPermissions = config.language?.formality === 'tu' ? 'verifica' : 'verifique';
+    const msg =
+      command.language === 'es'
+        ? targets.length === 0
+          ? 'No se encontraron hilos abiertos de Centinela listos para resolver.'
+          : resolvedCount === 0
+            ? `No se pudo resolver ninguno de los ${targets.length} hilos de Centinela (${checkPermissions} los permisos de la app o del token).`
+            : failedCount > 0
+              ? `Se resolvieron ${resolvedCount} de ${targets.length} hilos de Centinela (${failedCount} fallaron).`
+              : `${resolvedCount === 1 ? 'Se resolvió 1 hilo' : `Se resolvieron ${resolvedCount} hilos`} de Centinela.`
+        : targets.length === 0
+          ? 'No open Centinela review threads matched for resolution.'
+          : resolvedCount === 0
+            ? `Could not resolve any of the ${targets.length} matching Centinela review threads (check token permissions).`
+            : failedCount > 0
+              ? `Resolved ${resolvedCount} of ${targets.length} Centinela review threads (${failedCount} failed).`
+              : `Resolved ${resolvedCount} Centinela review ${resolvedCount === 1 ? 'thread' : 'threads'}.`;
+    if (dryRun) log(msg);
+    else await client.comment?.(options.number, msg);
+    await react(targets.length > 0 && resolvedCount === 0 ? 'confused' : '+1');
+    return { resolvedCount, failedCount, totalOwnOpen: ownOpen.length };
+  }
   if (command.name === 'draft-pr' || command.name === 'fix-nits') {
     log(`command /centinela ${command.name} is handled by the Tier 2 execution workflow`);
     return react('+1');
@@ -1135,6 +1232,11 @@ export async function runAiReview({
   const { client, config, number, dryRun, botLogin, log } = options;
   const pr = await client.pull(number);
   if (pr.state !== 'open' && !options.force) return log(`#${number} is ${pr.state}; no AI review`);
+  const prLabels = (pr.labels ?? []).map(label => (typeof label === 'string' ? label : label.name));
+  const pausedLabel = config.labels?.paused?.name;
+  if (automatic && pausedLabel && prLabels.includes(pausedLabel) && !options.force) {
+    return log(`#${number} paused by maintainer (${pausedLabel}); skipping auto AI review`);
+  }
   const language = resolveUiLanguage({ title: pr.title, body: pr.body ?? '', config });
   const existing =
     (await client.comments(number)).findLast(
@@ -1147,13 +1249,14 @@ export async function runAiReview({
     log(`#${number} already has an AI review for ${pr.head.sha}`);
     return true;
   }
-  const [files, rules, stack, rawReviewComments, rawCheckRuns] = await Promise.all([
+  const [files, rules, stack, rawReviewComments, rawCheckRuns, linkedIssues] = await Promise.all([
     client.pullFiles(number),
     // The base branch tip: trusted, and newer than the commit the pull request started from.
     loadProjectRules({ client, ref: pr.base.ref, paths: config.ai.rules }),
     detectStack({ client, ref: pr.base.sha, setting: config.stack, legacy: config.rules }),
     client.reviewComments ? client.reviewComments(number).catch(() => []) : [],
     client.checkRuns ? client.checkRuns(pr.head.sha).catch(() => []) : [],
+    loadLinkedIssues({ client, pr, repo: options.repo, limit: 3 }),
   ]);
 
   const previousBlobs =
@@ -1221,6 +1324,7 @@ export async function runAiReview({
     glossary: learned.glossary?.[language] ?? [],
     existingReviews,
     ciFailures,
+    linkedIssues,
     contents,
     related,
     stack: stack.packs,
@@ -1303,6 +1407,7 @@ export async function runAiReview({
           glossary: learned.glossary?.[language] ?? [],
           existingReviews,
           ciFailures,
+          linkedIssues,
           exploredContext: explored.context,
           contents,
           related,
@@ -1345,7 +1450,8 @@ export async function runAiReview({
     outcome.result = { ...outcome.result, findings: verified.findings };
   }
 
-  // Findings that sit on a diff line go out as one review; a later review never repeats them.
+  const profile = config.ai?.profile ?? 'chill';
+  // Line-level findings go out in one batch review; file-level fallbacks use the standalone PR comment API.
   let inline = [];
   if (outcome.result) {
     const plan = planInline({
@@ -1353,23 +1459,49 @@ export async function runAiReview({
       files: reviewFiles,
       posted: dryRun ? new Set() : postedFingerprints(rawReviewComments, botLogin),
       enabled: config.ai.inline,
+      profile,
     });
-    inline = plan.inline;
     const lines = plan.lines;
-    if (inline.length && !dryRun) {
-      await client
-        .createReview(number, {
-          commit_id: pr.head.sha,
-          event: 'COMMENT',
-          body: automatic
-            ? reviewBody(inline.length, language)
-            : `${reviewBody(inline.length, language)}\n\n${AI_MANUAL_MARKER}`,
-          comments: inline.map(f => reviewComment(f, lines.get(f.file), language)),
-        })
-        .catch(error => {
-          log(`inline review failed, keeping every finding in the summary: ${error.message}`);
-          inline = [];
-        });
+    const lineInline = plan.inline.filter(f => !f._fileLevel);
+    const fileInline = plan.inline.filter(f => f._fileLevel);
+    const postedLine = [...lineInline];
+    const postedFile = [];
+    if (dryRun) {
+      inline = [...lineInline, ...fileInline];
+    } else {
+      if (lineInline.length) {
+        const ok = await client
+          .createReview(number, {
+            commit_id: pr.head.sha,
+            event: 'COMMENT',
+            body: automatic
+              ? reviewBody(lineInline.length, language)
+              : `${reviewBody(lineInline.length, language)}\n\n${AI_MANUAL_MARKER}`,
+            comments: lineInline.map(f => reviewComment(f, lines.get(f.file), language)),
+          })
+          .then(() => true)
+          .catch(error => {
+            log(`inline review failed, keeping line findings in the summary: ${error.message}`);
+            return false;
+          });
+        if (!ok) postedLine.length = 0;
+      }
+      if (fileInline.length && typeof client.createReviewComment === 'function') {
+        for (const f of fileInline) {
+          const ok = await client
+            .createReviewComment(number, {
+              commit_id: pr.head.sha,
+              ...reviewComment(f, null, language),
+            })
+            .then(() => true)
+            .catch(error => {
+              log(`file-level review comment failed (${f.file}), keeping in summary: ${error.message}`);
+              return false;
+            });
+          if (ok) postedFile.push(f);
+        }
+      }
+      inline = [...postedLine, ...postedFile];
     }
   }
   const blobs = outcome.result
@@ -1389,10 +1521,22 @@ export async function runAiReview({
       : [];
   const posted = dryRun ? new Set() : postedFingerprints(rawReviewComments, botLogin);
   const shown = outcome.result ? [...validFindings(outcome.result, prompt.files), ...carried] : [];
+  // Fail closed: missing head/base repo metadata (e.g. deleted fork) is treated as an untrusted fork.
+  const isForkPr =
+    !pr.head?.repo?.full_name ||
+    !pr.base?.repo?.full_name ||
+    pr.head.repo.full_name.toLowerCase() !== pr.base.repo.full_name.toLowerCase();
+  const agentPromptMode = config.ai?.agentPrompt ?? 'auto';
+  const showAgentPrompt =
+    agentPromptMode === 'always' ||
+    (agentPromptMode === 'auto' && config.mode === 'team' && !isForkPr);
   const body = renderAiComment({
     head: pr.head.sha,
     language,
     formality: config.language?.formality,
+    profile,
+    linkedIssues,
+    showAgentPrompt,
     model: outcome.model ?? config.ai.model,
     outcome: carried.length ? { ...outcome, result: { ...outcome.result, findings: shown } } : outcome,
     files: [...prompt.files, ...new Set(carried.map(f => f.file))],
