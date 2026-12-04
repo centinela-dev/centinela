@@ -86,12 +86,14 @@ import {
 } from './lib/conversation.mjs';
 import {
   applySuppressions,
+  distillRegressionsWithAi,
   distillSignalsWithAi,
   harvestSignals,
   learningStacksFor,
   loadMultiProjectLearnings,
   parseLearningsDoc,
   planLearningUpdates,
+  renderLearnCommandReply,
   renderLearningPrBody,
   selectLearningsForFiles,
 } from './lib/learnings.mjs';
@@ -1125,10 +1127,28 @@ export async function runCommand({ command, options, kind, env = process.env }) 
     return react(triaged ? '+1' : 'confused');
   }
   if (command.name === 'learn') {
-    const learned = await runLearn({ options, openPr: !dryRun, env }).catch(error => {
-      log(`learning run failed: ${error.message}`);
-      return null;
-    });
+    const learnLang =
+      config.language?.output === 'en' || config.language?.output === 'es'
+        ? config.language.output
+        : command.language === 'es'
+          ? 'es'
+          : 'en';
+    const learned = await runLearn({ options, openPr: !dryRun, language: learnLang, env }).catch(
+      error => {
+        log(`learning run failed: ${error.message}`);
+        return null;
+      }
+    );
+    if (learned && !dryRun && options.number && client.comment) {
+      const reply = renderLearnCommandReply(learned, {
+        repo: options.repo,
+        language: learnLang,
+        formality: config.language?.formality,
+        localPrUrl: learned.localPrUrl ?? null,
+        sharedPrUrl: learned.sharedPrUrl ?? null,
+      });
+      await client.comment(options.number, reply).catch(() => null);
+    }
     return react(learned ? '+1' : 'confused');
   }
   if (command.name === 'pause') {
@@ -1705,11 +1725,26 @@ export async function runConversation({
 }
 
 /**
- * Self-learning pass: harvests maintainer reviews & feedback reactions, routes candidates to
- * local repo or shared multi-project memory, retires noisy rules, and opens/updates learning PRs.
+ * Self-learning pass: harvests maintainer reviews, feedback reactions & post-merge regressions,
+ * routes candidates to local repo or shared multi-project memory, retires noisy rules, and
+ * opens/updates learning PRs (keeping ast-grep / pathInstructions proposals strictly opt-in).
  */
-export async function runLearn({ options, openPr = false, env = process.env, model = null }) {
+export async function runLearn({
+  options,
+  openPr = false,
+  language = null,
+  now = Date.now(),
+  env = process.env,
+  model = null,
+}) {
   const { client, config, dryRun, botLogin, repo, log } = options;
+  const uiLanguage =
+    config.language?.output === 'en' || config.language?.output === 'es'
+      ? config.language.output
+      : language === 'es'
+        ? 'es'
+        : 'en';
+  const formality = config.language?.formality === 'tu' ? 'tu' : 'usted';
   const repoInfo = await client.repository().catch(() => ({ default_branch: 'main', private: false }));
   const baseBranch = repoInfo.default_branch ?? 'main';
   const isPrivate = repoInfo.private === true;
@@ -1728,6 +1763,7 @@ export async function runLearn({ options, openPr = false, env = process.env, mod
     botLogin,
     baseBranch,
     since: currentLocal.lastHarvestAt,
+    now,
   });
 
   const sharedRef = parseRemoteRef(config.learnings?.shared);
@@ -1744,26 +1780,51 @@ export async function runLearn({ options, openPr = false, env = process.env, mod
   }
 
   let distilled = null;
-  if (signals.maintainerComments.length && (model || aiConfigured(env, config))) {
+  let regressionCandidates = null;
+  const hasAiSignals = Boolean(signals.maintainerComments.length || signals.regressions?.length);
+  if (hasAiSignals && (model || aiConfigured(env, config))) {
     const existingLearnings = [
       ...currentLocal.learnings,
       ...[...currentShared.values()].flatMap(doc => doc.learnings),
     ];
     const activeModel = model ?? (await createModel(env, fetch, config));
-    const res = await distillSignalsWithAi({
-      model: activeModel,
-      signals,
-      existingLearnings,
-      stacks: activeStacks,
-      config,
-    }).catch(error => {
-      log(`AI distillation failed, falling back to heuristic routing: ${error.message}`);
-      return { candidates: null };
-    });
-    if (res.usage?.input) {
-      log(`learn distiller usage: ${res.usage.input} input, ${res.usage.output} output tokens`);
+    if (signals.maintainerComments.length) {
+      const res = await distillSignalsWithAi({
+        model: activeModel,
+        signals,
+        existingLearnings,
+        stacks: activeStacks,
+        config,
+      }).catch(error => {
+        log(`AI distillation failed, falling back to heuristic routing: ${error.message}`);
+        return { candidates: null };
+      });
+      if (res.usage?.input) {
+        log(`learn distiller usage: ${res.usage.input} input, ${res.usage.output} output tokens`);
+      }
+      if (Array.isArray(res.candidates)) distilled = res.candidates;
     }
-    if (Array.isArray(res.candidates)) distilled = res.candidates;
+    if (signals.regressions?.length) {
+      const regRes = await distillRegressionsWithAi({
+        model: activeModel,
+        regressions: signals.regressions,
+        existingLearnings,
+        existingAstGrep: config.rules?.astGrep ?? [],
+        existingPathInstructions: config.ai?.pathInstructions ?? [],
+        stacks: activeStacks,
+        config,
+        repo,
+      }).catch(error => {
+        log(`regression distillation failed, keeping deterministic summary: ${error.message}`);
+        return null;
+      });
+      if (regRes?.usage?.input) {
+        log(
+          `regression distiller usage: ${regRes.usage.input} input, ${regRes.usage.output} output tokens`
+        );
+      }
+      if (regRes && !regRes.error) regressionCandidates = regRes;
+    }
   }
 
   const plan = planLearningUpdates({
@@ -1771,20 +1832,32 @@ export async function runLearn({ options, openPr = false, env = process.env, mod
     currentShared,
     signals,
     candidates: distilled,
+    regressionCandidates,
     stacks: activeStacks,
     repo,
     isPrivate,
     config,
   });
-  const body = renderLearningPrBody(plan, { repo });
+  const body = renderLearningPrBody(plan, { repo, language: uiLanguage, formality });
   log(
-    `learn: scanned ${signals.scannedPrs} PRs · +${plan.addedLocal.length} local, +${plan.addedShared.length} shared, -${plan.retirements.length} retired, ${plan.promotions.length} promotable`
+    `learn: scanned ${signals.scannedPrs} PRs, ${plan.regressions.length} regression(s) · +${plan.addedLocal.length} local, +${plan.addedShared.length} shared, -${plan.retirements.length} retired, ${plan.promotions.length} promotable, ${plan.astGrepProposals.length} ast-grep, ${plan.pathInstructionProposals.length} path-instruction`
   );
   if (dryRun || !openPr) {
-    if (plan.addedLocal.length || plan.addedShared.length || plan.retirements.length) log(body);
-    return plan;
+    if (
+      plan.addedLocal.length ||
+      plan.addedShared.length ||
+      plan.retirements.length ||
+      plan.regressions.length ||
+      plan.astGrepProposals.length ||
+      plan.pathInstructionProposals.length
+    ) {
+      log(body);
+    }
+    return { ...plan, body, localPrUrl: null, sharedPrUrl: null };
   }
 
+  let localPrUrl = null;
+  let sharedPrUrl = null;
   const branch = 'chore/centinela-learnings';
   if ((plan.addedLocal.length || plan.retirements.length) && client.ensureBranch) {
     await client.ensureBranch({ targetRepo: repo, branch, from: baseBranch });
@@ -1795,16 +1868,18 @@ export async function runLearn({ options, openPr = false, env = process.env, mod
       branch,
       message: 'chore(centinela): update local learned rules',
     });
-    await client.openOrUpdatePull({
+    const pr = await client.openOrUpdatePull({
       targetRepo: repo,
       head: branch,
       base: baseBranch,
       title: 'chore(centinela): update learned rules',
       body,
     });
+    localPrUrl = pr?.html_url ?? null;
   }
   if (sharedRef && plan.sharedUpdates.size && client.ensureBranch) {
-    const sharedBranch = `chore/centinela-learnings-${repo.split('/').pop()}`;
+    const sourceLabel = isPrivate ? 'private' : repo.split('/').pop();
+    const sharedBranch = `chore/centinela-learnings-${sourceLabel}`;
     const prefix = sharedRef.path ? `${sharedRef.path.replace(/\/+$/, '')}/` : 'learnings/';
     await client.ensureBranch({
       targetRepo: sharedRef.repo,
@@ -1817,18 +1892,32 @@ export async function runLearn({ options, openPr = false, env = process.env, mod
         filePath: `${prefix}${key}`,
         content: `${JSON.stringify(doc, null, 2)}\n`,
         branch: sharedBranch,
-        message: `chore(centinela): update ${key} from ${repo.split('/').pop()}`,
+        message: `chore(centinela): update ${key} from ${sourceLabel}`,
       });
     }
-    await client.openOrUpdatePull({
+    const sharedBody = renderLearningPrBody(
+      {
+        addedLocal: [],
+        addedShared: plan.addedShared,
+        retirements: [],
+        promotions: [],
+        regressions: [],
+        astGrepProposals: [],
+        pathInstructionProposals: [],
+        postMergeFixes: [],
+      },
+      { repo: isPrivate ? 'private repository' : repo, language: uiLanguage, formality }
+    );
+    const sharedPr = await client.openOrUpdatePull({
       targetRepo: sharedRef.repo,
       head: sharedBranch,
       base: sharedRef.ref,
-      title: `chore(centinela): fleet learnings from ${repo.split('/').pop()}`,
-      body,
+      title: `chore(centinela): fleet learnings from ${sourceLabel}`,
+      body: sharedBody,
     });
+    sharedPrUrl = sharedPr?.html_url ?? null;
   }
-  return plan;
+  return { ...plan, body, localPrUrl, sharedPrUrl };
 }
 
 /**

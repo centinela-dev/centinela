@@ -268,7 +268,19 @@
         "privatePatterns": { "type": "array", "items": { "type": "string", "minLength": 1 } },
         "retireThreshold": { "type": "number", "minimum": 0, "maximum": 1 },
         "retireMinSamples": { "type": "integer", "minimum": 1 },
-        "weeklyPr": { "type": "boolean" }
+        "weeklyPr": { "type": "boolean" },
+        "harvestRegressions": {
+          "type": "boolean",
+          "default": true,
+          "description": "Scan recent merged revert and hotfix pull requests during /centinela learn to synthesize prevention rules."
+        },
+        "regressionLookbackDays": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 180,
+          "default": 30,
+          "description": "Number of days of merged pull request history scanned for post-merge regressions."
+        }
       }
     },
     "conversation": {
