@@ -89,6 +89,7 @@ import {
   selectLearningsForFiles,
 } from './lib/learnings.mjs';
 import { lastActivity, lifecycleAction, lifecycleComment, reminderAt } from './lib/lifecycle.mjs';
+import { resolveModelForProvider } from './lib/providers.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const FIRST_TIMERS = new Set(['FIRST_TIME_CONTRIBUTOR', 'FIRST_TIMER']);
@@ -1126,6 +1127,22 @@ export async function runAiReview({
     config,
   });
   const modeTag = delta.incremental ? 'incremental' : 'full';
+  const logUsage = (phase, model, usage) => {
+    if (!usage || !(usage.input || usage.output)) return;
+    const line = `usage (${phase}, ${model}, ${tier}/${modeTag}): ${formatUsageTelemetry({
+      model,
+      usage,
+      provider: activeModel?.provider,
+    })}`;
+    log(line);
+    if (!dryRun && env.GITHUB_STEP_SUMMARY) {
+      try {
+        appendFileSync(env.GITHUB_STEP_SUMMARY, `- PR #${number} ${line}\n`);
+      } catch {
+        // Step summary is best-effort.
+      }
+    }
+  };
   log(
     `#${number} AI review (${tier}/${modeTag}) prompt: ~${prompt.tokens} tokens, ${prompt.files.length} files, ${prompt.fullFiles} in full, ${prompt.relatedFiles} related, ${selectedLearnings.length} learnings${rules.length ? `, rules from ${rules.map(r => r.file).join(', ')}` : ''}`
   );
@@ -1166,6 +1183,14 @@ export async function runAiReview({
     if (explored.context) {
       exploredSummary = explored.context;
       log(`agentic exploration: ${explored.steps} tool call(s)`);
+      logUsage(
+        'explore',
+        resolveModelForProvider(config.ai.fastModel || config.ai.model, {
+          provider: activeModel?.provider,
+          tier: 'fast',
+        }),
+        explored.usage
+      );
       prompt = await verifyPromptLimit(
         buildPrompt({
           pr,
@@ -1191,21 +1216,7 @@ export async function runAiReview({
   const outcome = prompt.tooLarge
     ? { tooLarge: true }
     : await askClaude({ model: activeModel, prompt, config, tier });
-  if (outcome.usage) {
-    const telemetry = `usage (${outcome.model ?? config.ai.model}, ${tier}/${modeTag}): ${formatUsageTelemetry({
-      model: outcome.model ?? config.ai.model,
-      usage: outcome.usage,
-      provider: activeModel?.provider,
-    })}`;
-    log(telemetry);
-    if (!dryRun && env.GITHUB_STEP_SUMMARY) {
-      try {
-        appendFileSync(env.GITHUB_STEP_SUMMARY, `- PR #${number} ${telemetry}\n`);
-      } catch {
-        // Step summary is best-effort.
-      }
-    }
-  }
+  logUsage('review', outcome.model ?? config.ai.model, outcome.usage);
 
   // Phase 2: Critic / verifier removes false positives and duplicates before posting.
   if (outcome.result?.findings?.length && activeModel) {
@@ -1221,6 +1232,14 @@ export async function runAiReview({
       config,
     });
     if (verified.dropped > 0) log(`verifier filtered ${verified.dropped} low-signal finding(s)`);
+    logUsage(
+      'verify',
+      resolveModelForProvider(config.ai.verifierModel || config.ai.fastModel || config.ai.model, {
+        provider: activeModel?.provider,
+        tier: 'fast',
+      }),
+      verified.usage
+    );
     outcome.result = { ...outcome.result, findings: verified.findings };
   }
 
@@ -1255,7 +1274,8 @@ export async function runAiReview({
         previousBlobs: delta.incremental ? previousBlobs : null,
       })
     : null;
-  const runTimestamps = outcome.result
+  // Refused, truncated and unreadable outcomes are still paid calls, so they count toward the quota.
+  const runTimestamps = outcome.result || outcome.error
     ? [...readAiRunTimestamps(existing?.body), Date.now()]
     : readAiRunTimestamps(existing?.body);
   const body = renderAiComment({
@@ -1380,9 +1400,15 @@ export async function runConversation({
   });
   if (!response.result) return log('could not generate thread reply');
   // Never let a non-maintainer conversationally auto-resolve a maintainer-severity thread.
+  const ownRoot =
+    rootComment?.user?.type === 'Bot' &&
+    (!botLogin || rootComment.user.login === botLogin) &&
+    String(rootComment.body ?? '').includes('<!-- centinela-ai-finding');
   const canResolve =
     maintainer ||
-    (!isMaintainerFindingBody(rootComment?.body) && !isMaintainerFindingBody(parentComment?.body));
+    (ownRoot &&
+      !isMaintainerFindingBody(rootComment.body) &&
+      !isMaintainerFindingBody(parentComment?.body));
   const effectiveResponse =
     conversation.isReviewComment && !canResolve && response.result.outcome === 'dismissed'
       ? {

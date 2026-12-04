@@ -131,7 +131,7 @@ runs:
         private-key: ${{ inputs.app-private-key }}
         repositories: ${{ inputs.shared-memory-repo != '' && format('{0},{1}', steps.repo.outputs.name, inputs.shared-memory-repo) || steps.repo.outputs.name }}
         # Grant contents:write only when learning PRs, GraphQL PR thread resolution, or PR permission checks can run.
-        permission-contents: ${{ (inputs.allow-learning-prs == 'true' || github.event_name == 'pull_request' || github.event_name == 'pull_request_target' || github.event_name == 'pull_request_review_comment' || (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)) && 'write' || 'read' }}
+        permission-contents: ${{ (inputs.allow-learning-prs == 'true' || github.event_name == 'pull_request' || github.event_name == 'pull_request_target' || github.event_name == 'pull_request_review' || github.event_name == 'pull_request_review_comment' || (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)) && 'write' || 'read' }}
         permission-checks: read
         permission-issues: write
         permission-pull-requests: write

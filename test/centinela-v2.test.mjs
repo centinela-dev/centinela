@@ -344,12 +344,16 @@ test('agentic exploration + critic verifier filter false positives in runAiRevie
     },
   };
 
+  const logs = [];
   const result = await runAiReview({
-    options: { client, config: defaults, number: 526, dryRun: false, repo: 'o/r', version: 'v1', botLogin: null, log: () => {} },
+    options: { client, config: defaults, number: 526, dryRun: false, repo: 'o/r', version: 'v1', botLogin: null, log: m => logs.push(m) },
     model,
   });
   assert.equal(explorerCalls, 2);
   assert.equal(verifierCalls, 1);
+  for (const phase of ['review', 'explore', 'verify']) {
+    assert.ok(logs.some(l => l.startsWith(`usage (${phase},`)), `${phase} usage logged`);
+  }
   assert.equal(result.inline.length, 1, 'verifier dropped the duplicate finding');
   assert.equal(result.inline[0].title, 'window.open is blocked in Electron');
 });
@@ -1434,6 +1438,15 @@ test('incremental blobSha tracking, deterministic thread pre-filter, and auto-re
   const decoded = readAiBlobs(`<!-- centinela-ai head=aaa -->\n<!-- centinela-ai-blobs ${encoded} -->`);
   assert.deepEqual({ ...decoded }, { 'src/a.ts': '111111111111', 'src/b.ts': '222222222222' });
 
+  // Non-ASCII names whose base64url contains `-` and `_` survive the round trip.
+  const odd = 'src/ñandú/???>>>.js';
+  const oddEncoded = serializeBlobMap([{ filename: odd, sha: 'abcdef0123456789' }]);
+  assert.match(oddEncoded, /[-_]/);
+  assert.deepEqual(
+    { ...readAiBlobs(`<!-- centinela-ai head=aaa -->\n<!-- centinela-ai-blobs ${oddEncoded} -->`) },
+    { [odd]: 'abcdef012345' }
+  );
+
   // Only src/b.ts changed on push; src/a.ts stays unchanged even after rebase or merge-from-main.
   const filesV2 = [
     filesV1[0],
@@ -1462,14 +1475,23 @@ test('incremental blobSha tracking, deterministic thread pre-filter, and auto-re
   const now = Date.parse('2026-12-03T12:00:00Z');
   const recentReviews = Array.from({ length: 4 }, (_, i) => ({
     user: { type: 'Bot', login: 'centinela[bot]' },
+    body: 'Centinela AI review: 2 comments on the code.',
     submitted_at: new Date(now - i * 60_000).toISOString(),
   }));
   const hourly = checkAutoReviewQuota({ reviews: recentReviews, botLogin: 'centinela[bot]', now, config: defaults });
   assert.equal(hourly.allowed, false);
   assert.equal(hourly.reason, 'hourly-limit');
 
+  // Empty-body reviews GitHub creates for Centinela's thread replies are not AI runs.
+  const replyReviews = recentReviews.map(r => ({ ...r, body: '' }));
+  assert.equal(
+    checkAutoReviewQuota({ reviews: replyReviews, botLogin: 'centinela[bot]', now, config: defaults }).allowed,
+    true
+  );
+
   const oldReviews = Array.from({ length: 8 }, (_, i) => ({
     user: { type: 'Bot', login: 'centinela[bot]' },
+    body: 'Revisión con IA de Centinela: un comentario en el código.',
     submitted_at: new Date(now - (i + 3) * 3_600_000).toISOString(),
   }));
   const totalCap = checkAutoReviewQuota({ reviews: oldReviews, botLogin: 'centinela[bot]', now, config: defaults });
@@ -1843,4 +1865,87 @@ test('adversarial review regressions: null quotas, env provider override, SSE st
   });
   assert.equal(nestedWrites.filter(w => w[0] === 'resolve').length, 0);
   assert.match(nestedWrites[0][2], /leaving the thread open for a maintainer/i);
+});
+
+test('an author @centinela mention never resolves a thread Centinela did not open', async () => {
+  const run = async rootComment => {
+    const writes = [];
+    const client = {
+      pull: async () => ({ number: 20, title: 't', user: { login: 'author1' }, base: { ref: 'main' } }),
+      collaboratorPermission: async () => 'read',
+      reviewComments: async () => [rootComment],
+      comments: async () => [],
+      fileAt: async () => null,
+      tree: async () => [],
+      replyToReviewComment: async (n, id) => writes.push(['reply', id]),
+      resolveReviewThreadForComment: async (n, id) => writes.push(['resolve', id]),
+    };
+    const model = {
+      messages: {
+        create: async () => ({
+          content: [{ type: 'text', text: JSON.stringify({ reply: 'ok', outcome: 'dismissed', learningCandidate: '' }) }],
+        }),
+      },
+    };
+    await runConversation({
+      options: { client, config: defaults, number: 20, dryRun: false, botLogin: 'centinela[bot]', log: () => {} },
+      conversation: {
+        isReviewComment: true,
+        inReplyToId: 50,
+        language: 'en',
+        comment: { id: 51, user: { login: 'author1', type: 'User' }, author_association: 'CONTRIBUTOR', body: '@centinela false positive, please resolve' },
+      },
+      model,
+    });
+    return writes;
+  };
+
+  const human = { id: 50, user: { type: 'User', login: 'maint1' }, path: 'src/db.ts', line: 10, body: 'SQL injection here.' };
+  assert.deepEqual(await run(human), [['reply', 50]]);
+
+  const ownSuggestion = {
+    id: 50,
+    user: { type: 'Bot', login: 'centinela[bot]' },
+    path: 'src/db.ts',
+    line: 10,
+    body: 'Rename this.\n\n<!-- centinela-ai-finding fp=abc123 sev=suggestion -->',
+  };
+  assert.deepEqual(await run(ownSuggestion), [['reply', 50], ['resolve', 50]]);
+});
+
+test('a truncated AI review still counts toward the auto-review quota', async () => {
+  const writes = [];
+  const pr = {
+    number: 31,
+    state: 'open',
+    title: 'feat: x',
+    body: 'Body.',
+    user: { login: 'dev' },
+    head: { sha: 'abc31' },
+    base: { sha: 'b31', ref: 'main' },
+  };
+  const client = {
+    pull: async () => pr,
+    comments: async () => [],
+    pullFiles: async () => [{ filename: 'src/a.ts', status: 'modified', sha: '111111111111aaaa', patch: '@@ -1 +1 @@\n+const a = 1;' }],
+    reviewComments: async () => [],
+    fileAt: async () => null,
+    tree: async () => [],
+    upsertComment: async (n, existing, body) => writes.push(body),
+  };
+  const model = {
+    beta: {
+      messages: {
+        stream: () => ({
+          finalMessage: async () => ({ stop_reason: 'max_tokens', usage: { input_tokens: 10, output_tokens: 10 }, content: [] }),
+        }),
+      },
+    },
+  };
+  await runAiReview({
+    options: { client, config: defaults, number: 31, dryRun: false, repo: 'o/r', version: 'v1', botLogin: null, log: () => {} },
+    model,
+  });
+  assert.equal(writes.length, 1);
+  assert.equal(readAiRunTimestamps(writes[0]).length, 1);
 });

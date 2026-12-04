@@ -380,6 +380,18 @@ const numbered = text =>
     .map((line, index) => `${String(index + 1).padStart(5)}| ${line}`)
     .join('\n');
 
+const toBase64Url = text => {
+  let binary = '';
+  for (const byte of new TextEncoder().encode(text)) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+};
+
+const fromBase64Url = value => {
+  const padded = value.replace(/-/g, '+').replace(/_/g, '/');
+  const binary = atob(padded + '='.repeat((4 - (padded.length % 4)) % 4));
+  return new TextDecoder().decode(Uint8Array.from(binary, c => c.charCodeAt(0)));
+};
+
 /** Encodes per-file git blob SHAs (or `removed` sentinel) for incremental reviews immune to merges/rebases. */
 export function serializeBlobMap(files = [], { includedFiles = null, previousBlobs = null } = {}) {
   const included = includedFiles ? new Set(includedFiles) : null;
@@ -408,7 +420,7 @@ export function serializeBlobMap(files = [], { includedFiles = null, previousBlo
     count++;
   }
   if (!count) return null;
-  return Buffer.from(JSON.stringify(entries), 'utf8').toString('base64url');
+  return toBase64Url(JSON.stringify(entries));
 }
 
 const VALID_BLOB_VALUE = /^(?:[a-f0-9]{12}|removed)$/;
@@ -421,7 +433,7 @@ export function readAiBlobs(body = '') {
   );
   if (!match) return null;
   try {
-    const parsed = JSON.parse(Buffer.from(match[1], 'base64url').toString('utf8'));
+    const parsed = JSON.parse(fromBase64Url(match[1]));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     const clean = Object.create(null);
     let count = 0;
@@ -487,7 +499,8 @@ function isCentinelaReview(review, botLogin) {
     return false;
   }
   const body = String(review.body ?? '');
-  return !body || /Centinela|<!-- centinela-ai/i.test(body);
+  // Empty-body reviews are the containers GitHub creates for thread replies, not AI runs.
+  return /Centinela|<!-- centinela-ai/i.test(body);
 }
 
 /**
