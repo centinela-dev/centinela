@@ -4454,6 +4454,10 @@ test('regression learning keeps provenance honest and never drops or collides pr
   });
   assert.ok(body.includes('pattern ``<script\\b`x``'), body);
   assert.ok(!body.includes('&lt;script'));
+  const edge = renderLearningPrBody({
+    promotions: [{ id: 'p2', pattern: '`tick`', severity: 'suggestion', message: 'm' }],
+  });
+  assert.ok(edge.includes('pattern `` `tick` ``'), 'a leading or trailing backtick is padded so the span still parses');
 
   // Proposal-only runs reach the step summary and private sources get distinct hub branches.
   const model = {
