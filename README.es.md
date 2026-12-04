@@ -81,11 +81,13 @@ Una vez al día también da una primera revisión a las contribuciones abiertas 
 Para agregar Centinela a otro repositorio en un solo paso con el CLI:
 
 ```bash
-npx github:johnny4young/centinela init --dir ../<repo> --mode all --provider anthropic --formality tu --write
-npx github:johnny4young/centinela check-config ../<repo>/.github/centinela.json
-npx github:johnny4young/centinela doctor --dir ../<repo>
-npx github:johnny4young/centinela review --staged --format prompt
+npx centinela-dev init --dir ../<repo> --mode all --provider anthropic --formality tu --write
+npx centinela-dev check-config ../<repo>/.github/centinela.json
+npx centinela-dev doctor --dir ../<repo>
+npx centinela-dev review --staged --format prompt
 ```
+
+También puede instalarlo globalmente (`npm i -g centinela-dev`) para ejecutar `centinela init`, `centinela doctor` y `centinela review` directamente (o usar `npx github:centinela-dev/centinela ...` directo desde GitHub).
 
 Ejecute `centinela doctor` para diagnosticar versión de Node, configuración, credenciales BYOK locales, binarios `typos`/`ast-grep` y alineación del workflow. Ejecute `centinela review` localmente antes de abrir un PR (`--staged` lee solo el índice de git, `--base main` compara contra una rama, `--ai` activa revisión con IA BYOK y `--format prompt` genera un prompt estructurado para agentes como Claude Code, Cursor o Antigravity).
 
@@ -110,7 +112,7 @@ Con `mode: "external"` (por defecto), las contribuciones de mantenedores se omit
 
 ## Configuración
 
-`.github/centinela.json` se combina sobre [src/defaults.json](./src/defaults.json) y ofrece autocompletado con `"$schema": "https://raw.githubusercontent.com/johnny4young/centinela/v1/schema/centinela.schema.json"`: los objetos se combinan clave por clave y las listas reemplazan la lista por defecto.
+`.github/centinela.json` se combina sobre [src/defaults.json](./src/defaults.json) y ofrece autocompletado con `"$schema": "https://raw.githubusercontent.com/centinela-dev/centinela/v1/schema/centinela.schema.json"`: los objetos se combinan clave por clave y las listas reemplazan la lista por defecto.
 La excepción es `paths.sensitive`, que siempre conserva la base incluida (workflows, lockfiles, `CODEOWNERS`, licencias, política de seguridad, `.npmrc`).
 También soporta `ai.pathInstructions` (instrucciones por glob), `ai.profile` (`chill` colapsa sugerencias menores y `assertive` comenta todo en línea), `ai.agentPrompt` (prompt estructurado para agentes en `mode: "team"`), `pullRequest.walkthrough` (recorrido colapsable por capas con esfuerzo `1–5` y diagrama Mermaid validado), verificación de issues enlazados (`Closes #123` del mismo repositorio), comandos `/centinela pause|resume|resolve`, reglas estructurales `rules.astGrep` (active `ast-grep: 'true'` en el workflow para instalar `ast-grep` verificado con SHA256; marcan para un mantenedor los archivos que `ast-grep` no pudo revisar) y `language.output` / `language.formality` (`usted` o `tu`) / `language.reviewLanguage`.
 La tabla completa de claves está en el [README en inglés](./README.md#configuration).
@@ -134,7 +136,7 @@ Centinela usa módulos nativos de Node.js y el SDK oficial de Claude, que solo s
 
 ## Versiones
 
-Fije `johnny4young/centinela@v1` para la última versión compatible, o un SHA completo para revisar usted mismo cada actualización.
+Fije `centinela-dev/centinela@v1` para la última versión compatible, o un SHA completo para revisar usted mismo cada actualización.
 Una regla o un mensaje nuevo cambia la versión de las reglas, así que cada contribución abierta se revisa una vez más después de actualizar.
 
 ## Licencia

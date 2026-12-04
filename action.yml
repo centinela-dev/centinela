@@ -1,6 +1,6 @@
 name: Centinela
 description: Polite first-pass review of pull requests and issues from outside contributors.
-author: johnny4young
+author: centinela-dev
 branding:
   icon: shield
   color: orange

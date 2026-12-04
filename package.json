@@ -1,14 +1,14 @@
 {
-  "name": "centinela",
+  "name": "centinela-dev",
   "version": "1.13.0",
   "description": "Zero-checkout GitHub Action and BYOK AI code reviewer for pull requests and issues.",
   "license": "Apache-2.0",
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "https://github.com/johnny4young/centinela.git"
+    "url": "https://github.com/centinela-dev/centinela.git"
   },
-  "homepage": "https://github.com/johnny4young/centinela#readme",
+  "homepage": "https://github.com/centinela-dev/centinela#readme",
   "keywords": [
     "github-action",
     "code-review",
@@ -64,6 +64,7 @@
   },
   "bin": {
     "centinela": "src/cli.mjs",
+    "centinela-dev": "src/cli.mjs",
     "centinela-init": "src/cli-init.mjs"
   },
   "dependencies": {
