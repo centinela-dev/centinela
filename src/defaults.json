@@ -139,7 +139,9 @@
     "privatePatterns": [],
     "retireThreshold": 0.4,
     "retireMinSamples": 5,
-    "weeklyPr": false
+    "weeklyPr": false,
+    "harvestRegressions": true,
+    "regressionLookbackDays": 30
   },
   "conversation": {
     "enabled": true,

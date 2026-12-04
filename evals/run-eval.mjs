@@ -10,7 +10,7 @@ import { askClaude, buildPrompt, createModel, validFindings } from '../src/lib/a
 import { checkIssue, checkPullRequest } from '../src/lib/checks.mjs';
 import { parseConfig, resolveConfig } from '../src/lib/config.mjs';
 import { checkBranchState, checkCiFailures, checkMigrationCollisions, checkPrOverlap } from '../src/lib/hygiene.mjs';
-import { applySuppressions } from '../src/lib/learnings.mjs';
+import { applySuppressions, detectRegressionPulls, planLearningUpdates } from '../src/lib/learnings.mjs';
 import { applyStack } from '../src/lib/packs.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -23,6 +23,57 @@ export function evaluateCase(entry) {
   });
 
   let actual = [];
+  if (entry.kind === 'regression-learn') {
+    const detected =
+      config.learnings?.harvestRegressions === false
+        ? []
+        : detectRegressionPulls(entry.pulls ?? [], {
+            repo: entry.repo ?? 'owner/repo',
+            now: Date.parse(entry.now ?? '2026-12-04T00:00:00Z'),
+            lookbackDays: config.learnings?.regressionLookbackDays ?? 30,
+          });
+    const regressions = detected.map(r => ({
+      kind: r.kind,
+      reason: r.reason,
+      mergedAt: r.mergedAt,
+      revertedCommit: r.revertedCommit,
+      fixPr: { number: r.pr, title: r.title, body: '', files: [], diff: '' },
+      regressedPr: r.targetPr ? { number: r.targetPr, title: '', body: '', files: [], diff: '' } : null,
+      paths: [],
+    }));
+    const foundIds = new Set(
+      detected.map(r => (r.targetPr ? `${r.kind}:#${r.pr}->#${r.targetPr}` : `${r.kind}:#${r.pr}`))
+    );
+    if (entry.regressionCandidates) {
+      const plan = planLearningUpdates({
+        signals: { maintainerComments: [], feedback: [], regressions },
+        regressionCandidates: entry.regressionCandidates,
+        stacks: entry.stacks ?? [],
+        repo: entry.repo ?? 'owner/repo',
+        isPrivate: entry.isPrivate === true,
+        config,
+      });
+      for (const item of plan.addedLocal) foundIds.add(`learning-local:${item.id}`);
+      for (const item of plan.addedShared) foundIds.add(`learning-shared:${item.entry.id}`);
+      for (const item of plan.astGrepProposals) foundIds.add(`ast-grep:${item.rule.id}`);
+      for (const item of plan.pathInstructionProposals) {
+        foundIds.add(`path-instruction:${item.entry.paths.join(',')}`);
+      }
+    }
+    const mustFind = entry.expect?.mustFind ?? [];
+    const mustNotFind = entry.expect?.mustNotFind ?? [];
+    const truePositives = mustFind.filter(id => foundIds.has(id));
+    const falseNegatives = mustFind.filter(id => !foundIds.has(id));
+    const falsePositives = mustNotFind.filter(id => foundIds.has(id));
+    return {
+      id: entry.id,
+      passed: falseNegatives.length === 0 && falsePositives.length === 0,
+      truePositives,
+      falseNegatives,
+      falsePositives,
+      found: [...foundIds],
+    };
+  }
   if (entry.kind === 'issue') {
     actual = checkIssue({
       title: entry.title,
@@ -78,8 +129,14 @@ export function evaluateCase(entry) {
   };
 }
 
-export function runSuite(fixturePath = path.join(here, 'fixtures/puntovivo-cases.json')) {
-  const cases = JSON.parse(readFileSync(fixturePath, 'utf8'));
+const DEFAULT_FIXTURES = [
+  path.join(here, 'fixtures/puntovivo-cases.json'),
+  path.join(here, 'fixtures/regression-learning-cases.json'),
+];
+
+export function runSuite(fixturePath = DEFAULT_FIXTURES) {
+  const paths = Array.isArray(fixturePath) ? fixturePath : [fixturePath];
+  const cases = paths.flatMap(file => JSON.parse(readFileSync(file, 'utf8')));
   const results = cases.map(evaluateCase);
   const tp = results.reduce((n, r) => n + r.truePositives.length, 0);
   const fn = results.reduce((n, r) => n + r.falseNegatives.length, 0);

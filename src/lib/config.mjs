@@ -177,6 +177,18 @@ export function resolveConfig(project = {}) {
   ) {
     throw new Error('centinela: learnings.privatePatterns must be a list of non-empty strings');
   }
+  if (typeof config.learnings.harvestRegressions !== 'boolean') {
+    throw new Error('centinela: learnings.harvestRegressions must be a boolean');
+  }
+  if (
+    !(
+      Number.isInteger(config.learnings.regressionLookbackDays) &&
+      config.learnings.regressionLookbackDays >= 1 &&
+      config.learnings.regressionLookbackDays <= 180
+    )
+  ) {
+    throw new Error('centinela: learnings.regressionLookbackDays must be an integer between 1 and 180');
+  }
   if (
     config.conversation?.maxAuthorReplies !== undefined &&
     config.conversation.maxAuthorReplies !== null &&

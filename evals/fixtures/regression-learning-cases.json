@@ -1,0 +1,191 @@
+[
+  {
+    "id": "regression-learn-reverts-and-noise-filtering",
+    "kind": "regression-learn",
+    "repo": "acme/service",
+    "now": "2026-12-04T12:00:00Z",
+    "config": {
+      "learnings": { "harvestRegressions": true, "regressionLookbackDays": 30 }
+    },
+    "pulls": [
+      {
+        "number": 410,
+        "title": "feat(api): add batch import endpoint",
+        "body": "Adds batch import.",
+        "merged_at": "2026-11-28T10:00:00Z",
+        "merge_commit_sha": "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"
+      },
+      {
+        "number": 415,
+        "title": "Revert \"feat(api): add batch import endpoint (#410)\"",
+        "body": "Reverts acme/service#410 because batch imports exceeded memory budget.",
+        "merged_at": "2026-11-29T08:00:00Z",
+        "merge_commit_sha": "1111111222222233333334444444555555566666"
+      },
+      {
+        "number": 416,
+        "title": "chore(api): roll back timeout removal",
+        "body": "This reverts commit deadbeef1234567890abcdef1234567890abcdef.",
+        "merged_at": "2026-12-01T09:00:00Z",
+        "merge_commit_sha": "2222222333333344444445555555666666677777"
+      },
+      {
+        "number": 411,
+        "title": "refactor(http): simplify fetch wrapper",
+        "body": "Drops redundant abort wrapper.",
+        "merged_at": "2026-11-30T09:00:00Z",
+        "merge_commit_sha": "deadbeef1234567890abcdef1234567890abcdef"
+      },
+      {
+        "number": 417,
+        "title": "Revert \"feat(ui): experimental theme (#409)\"",
+        "body": "Reverts #409",
+        "merged_at": null
+      },
+      {
+        "number": 418,
+        "title": "test(auth): add regression test for #399",
+        "body": "Adds unit coverage so the bug stays fixed.",
+        "merged_at": "2026-12-02T12:00:00Z"
+      },
+      {
+        "number": 419,
+        "title": "Revert \"feat(old): stale revert (#200)\"",
+        "body": "Reverts #200",
+        "merged_at": "2026-10-01T12:00:00Z"
+      },
+      {
+        "number": 420,
+        "title": "fix(auth): fix regression from other/repo#410",
+        "body": "Cross-repo reference should never be harvested.",
+        "merged_at": "2026-12-03T12:00:00Z"
+      },
+      {
+        "number": 412,
+        "title": "feat(cache): add response cache",
+        "body": "Adds a response cache.",
+        "merged_at": "2026-11-30T11:00:00Z",
+        "merge_commit_sha": "cafe00112233445566778899aabbccddeeff0011"
+      },
+      {
+        "number": 422,
+        "title": "chore(cache): roll back response cache",
+        "body": "This reverts commit cafe00112233.",
+        "merged_at": "2026-12-03T13:00:00Z",
+        "merge_commit_sha": "3333333444444455555556666666777777788888"
+      }
+    ],
+    "expect": {
+      "mustFind": ["revert:#415->#410", "revert:#416->#411", "revert:#422->#412"],
+      "mustNotFind": [
+        "revert:#417->#409",
+        "hotfix:#418->#399",
+        "revert:#419->#200",
+        "hotfix:#420->#410"
+      ]
+    }
+  },
+  {
+    "id": "regression-learn-hotfix-and-candidate-routing",
+    "kind": "regression-learn",
+    "repo": "acme/private-app",
+    "isPrivate": true,
+    "stacks": ["typescript", "node-server"],
+    "now": "2026-12-04T12:00:00Z",
+    "config": {
+      "learnings": {
+        "harvestRegressions": true,
+        "regressionLookbackDays": 30,
+        "shareScope": "public-only",
+        "privatePatterns": ["internal-billing"]
+      }
+    },
+    "pulls": [
+      {
+        "number": 520,
+        "title": "fix(auth): restore session refresh guard",
+        "body": "Fixes regression in #512 when refresh tokens expire concurrently.",
+        "merged_at": "2026-12-02T15:00:00Z"
+      },
+      {
+        "number": 521,
+        "title": "hotfix(db): hotfix for #515 missing timeout",
+        "body": "Adds AbortSignal.timeout to outbound webhook calls.",
+        "merged_at": "2026-12-03T15:00:00Z"
+      },
+      {
+        "number": 522,
+        "title": "fix(ui): fixes #401 align header",
+        "body": "Closes #401",
+        "merged_at": "2026-12-03T16:00:00Z"
+      },
+      {
+        "number": 523,
+        "title": "fix(api): regression from #523",
+        "body": "Self reference must be ignored.",
+        "merged_at": "2026-12-03T17:00:00Z"
+      }
+    ],
+    "regressionCandidates": {
+      "learnings": [
+        {
+          "id": "webhook-explicit-timeout",
+          "scope": "stack",
+          "stacks": ["javascript"],
+          "paths": ["src/webhooks/**"],
+          "category": "freeze",
+          "severity": "maintainer",
+          "rule": "Pass AbortSignal.timeout on every outbound fetch call.",
+          "pattern": "",
+          "sourcePr": 521,
+          "regressedPr": 515
+        }
+      ],
+      "astGrepCandidates": [
+        {
+          "id": "require-fetch-timeout",
+          "severity": "maintainer",
+          "language": "typescript",
+          "pattern": "fetch($URL)",
+          "message": "Pass an explicit AbortSignal.timeout option to fetch.",
+          "paths": ["src/webhooks/**"],
+          "sourcePr": 521,
+          "regressedPr": 515
+        },
+        {
+          "id": "INVALID ID WITH SPACES",
+          "severity": "maintainer",
+          "language": "typescript",
+          "pattern": "bad()",
+          "message": "Should be rejected by strict schema validation.",
+          "paths": ["../escape/**"],
+          "sourcePr": 521,
+          "regressedPr": 515
+        }
+      ],
+      "pathInstructionCandidates": [
+        {
+          "paths": ["src/auth/**"],
+          "instructions": "Verify concurrent refresh-token requests share a single in-flight promise so expired tokens cannot race.",
+          "sourcePr": 520,
+          "regressedPr": 512
+        }
+      ]
+    },
+    "expect": {
+      "mustFind": [
+        "hotfix:#520->#512",
+        "hotfix:#521->#515",
+        "ast-grep:require-fetch-timeout",
+        "path-instruction:src/auth/**",
+        "learning-local:webhook-explicit-timeout"
+      ],
+      "mustNotFind": [
+        "hotfix:#522->#401",
+        "hotfix:#523->#523",
+        "ast-grep:INVALID ID WITH SPACES",
+        "learning-shared:webhook-explicit-timeout"
+      ]
+    }
+  }
+]
