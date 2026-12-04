@@ -1,0 +1,97 @@
+#!/usr/bin/env node
+/**
+ * Unified Centinela CLI (`npx centinela <command>`):
+ *   centinela init [flags]          Scaffold .github/centinela.json and workflow
+ *   centinela check-config [path]   Validate a Centinela config file locally
+ */
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { parseConfig } from './lib/config.mjs';
+import { runInitCli } from './cli-init.mjs';
+
+const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+
+const USAGE = `centinela v${pkg.version}
+
+Usage:
+  centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|github-models|wif|none]
+                 [--formality usted|tu] [--output auto|en|es] [--maintainer <login>]
+                 [--shared <owner/repo@ref>] [--extends <owner/repo/path.json@ref>] [--schedule] [--write]
+  centinela check-config [path]   Validate .github/centinela.json (or a given file)
+  centinela --version
+  centinela --help`;
+
+const CHECK_CONFIG_USAGE = `Usage:
+  centinela check-config [path]   Validate .github/centinela.json (or a given file)`;
+
+function isDirectExecution(metaUrl) {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(metaUrl));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(metaUrl);
+  }
+}
+
+export function checkConfigFile(filePath = '.github/centinela.json') {
+  const resolved = path.resolve(filePath);
+  if (!existsSync(resolved)) {
+    throw new Error(`centinela: config file not found: ${filePath}`);
+  }
+  const text = readFileSync(resolved, 'utf8');
+  return parseConfig(text);
+}
+
+export function runCli(argv = process.argv.slice(2), log = console.log) {
+  const [cmd, ...rest] = argv;
+  if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') {
+    log(USAGE);
+    return 0;
+  }
+  if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
+    log(pkg.version);
+    return 0;
+  }
+  if (cmd === 'init') {
+    runInitCli(rest, log);
+    return 0;
+  }
+  if (cmd === 'check-config') {
+    let parsed;
+    try {
+      parsed = parseArgs({
+        args: rest,
+        strict: true,
+        allowPositionals: true,
+        options: {
+          help: { type: 'boolean', short: 'h', default: false },
+        },
+      });
+    } catch (error) {
+      throw new Error(`centinela check-config: ${error.message}`);
+    }
+    if (parsed.values.help) {
+      log(CHECK_CONFIG_USAGE);
+      return 0;
+    }
+    if (parsed.positionals.length > 1) {
+      throw new Error('centinela check-config: expected at most one config file path');
+    }
+    const target = parsed.positionals[0] || '.github/centinela.json';
+    const config = checkConfigFile(target);
+    log(`OK ${target} (mode=${config.mode}, ai.provider=${config.ai.provider}, ai.autoReview=${config.ai.autoReview})`);
+    return 0;
+  }
+  throw new Error(`centinela: unknown command "${cmd}". Run "centinela --help".`);
+}
+
+if (isDirectExecution(import.meta.url)) {
+  try {
+    process.exit(runCli());
+  } catch (error) {
+    console.error(error.message);
+    process.exit(1);
+  }
+}

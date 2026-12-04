@@ -1,6 +1,13 @@
 import { linkFor } from './config.mjs';
-import { markerFor } from './core.mjs';
+import { detectLanguage, markerFor } from './core.mjs';
 import { packName } from './packs.mjs';
+
+/** Resolves UI comment language (`en` or `es`) honoring `language.output` override. */
+export function resolveUiLanguage({ title = '', body = '', config = {} } = {}) {
+  const configured = config?.language?.output;
+  if (configured === 'en' || configured === 'es') return configured;
+  return detectLanguage(title, body);
+}
 
 const code = value => `\`${String(value).replace(/`/g, "'").replace(/\s+/g, ' ')}\``;
 const list = values => values.map(code).join(', ');
@@ -299,6 +306,45 @@ const MESSAGES = {
       return `Hay chequeos de CI fallando (${list(p.checks)}${p.total > p.checks.length ? ` y ${p.total - p.checks.length} más` : ''})${digest}. Por favor revise los logs y suba la corrección.`;
     },
   },
+  esTu: {
+    'title-lines': p => `Por favor escribe el título en una sola línea: ${code(p.title)}.`,
+    description: p =>
+      `Por favor completa estas secciones de la plantilla: ${sectionNames(p, 'es')}.`,
+    size: p =>
+      `Esta pull request cambia ${p.lines} líneas (${p.label}). Si puede dividirse en pull requests más pequeñas e independientes, la revisión será más rápida; si no, explica en **Por qué** la razón para integrarla junta.`,
+    screenshots: p =>
+      `Cambia la interfaz visible (${list(p.files.slice(0, 5))}). Por favor adjunta capturas de antes y después, o una grabación corta.`,
+    reproduction: () =>
+      'Para una corrección, enlaza el issue o agrega pasos numerados para reproducir el error en **Cómo probar**.',
+    tests: p =>
+      `Agrega ${p.lines} líneas de código sin tocar pruebas. Por favor agrega o actualiza pruebas que cubran el cambio.`,
+    'security-report': (p, ctx) =>
+      `Si esto describe una vulnerabilidad de seguridad, por favor repórtala de forma privada como se explica en la [política de seguridad](${ctx.security('es')}) y retira los detalles de este issue.`,
+    'issue-empty': () =>
+      'Por favor describe el problema o la idea en unas frases para poder entenderlo.',
+    'issue-incomplete': (p, ctx) =>
+      `Para reproducirlo, por favor agrega: ${p.missing.map(m => field('es', m, ctx)).join(', ')}.`,
+    'merge-conflict': p =>
+      `Esta rama tiene conflictos con ${code(p.base)}. Por favor haz rebase o merge de ${code(p.base)} y resuélvelos.`,
+    'migration-collision': p =>
+      `La migración ${code(p.prefix)} choca con o precede a ${code(p.latest)} en la rama base. Por favor haz rebase sobre main y regenérala como ${code(p.next)}.`,
+    'pr-overlap': p =>
+      `Esta rama trae un commit (${code(p.subject)}) que ya está en la pull request abierta #${p.number}. Por favor haz rebase para mantener cada pull request independiente.`,
+    'ci-failure': p => {
+      const digest = p.highlights?.length ? ` — ${p.highlights.map(code).join('; ')}` : '';
+      return `Hay chequeos de CI fallando (${list(p.checks)}${p.total > p.checks.length ? ` y ${p.total - p.checks.length} más` : ''})${digest}. Por favor revisa los logs y sube la corrección.`;
+    },
+  },
+};
+
+const TEXT_ES_TU = {
+  thanksPr: author =>
+    `¡Gracias por tu contribución, @${author}! Ejecuté los chequeos automáticos sobre esta pull request.`,
+  thanksIssue: author => `¡Gracias por abrir este issue, @${author}!`,
+  welcome: link =>
+    `¡Te damos la bienvenida y gracias por tu primera contribución aquí!${link ? ` La [guía de contribución](${link}) explica cómo trabajamos.` : ''}`,
+  footer: pr =>
+    `${pr ? 'Al subir un commit nuevo o editar la descripción, los chequeos se ejecutan de nuevo.' : 'Al editar el issue, los chequeos se ejecutan de nuevo.'} Si algo aquí parece incorrecto, responde abajo y un mantenedor lo revisará.`,
 };
 
 const TEXT = {
@@ -356,15 +402,19 @@ const TEXT = {
 };
 
 /** Group repeated location-only findings so one rule never floods the comment. */
-function lines(items, language, ctx) {
+function lines(items, language, ctx, formality = 'usted') {
   const seen = new Map();
   for (const item of items) {
     const custom = item.params?.message;
+    const msgFn =
+      language === 'es' && formality === 'tu' && MESSAGES.esTu[item.id]
+        ? MESSAGES.esTu[item.id]
+        : MESSAGES[language][item.id];
     const text = custom
       ? typeof custom === 'string'
         ? custom
         : (custom[language] ?? custom.en)
-      : MESSAGES[language][item.id](item.params, ctx);
+      : msgFn(item.params, ctx);
     const group = seen.get(text) ?? { item, locations: [], isNew: false };
     group.isNew ||= item.isNew === true;
     if (item.file) group.locations.push(item.line ? `${item.file}:${item.line}` : item.file);
@@ -400,7 +450,8 @@ export function renderComment({
   welcome = null,
   stack = [],
 }) {
-  const text = TEXT[language];
+  const formality = config?.language?.formality === 'tu' ? 'tu' : 'usted';
+  const text = language === 'es' && formality === 'tu' ? { ...TEXT.es, ...TEXT_ES_TU } : TEXT[language];
   const repoUrl = `https://github.com/${repo}`;
   const url = file => `${repoUrl}/blob/HEAD/${file.split('/').map(encodeURIComponent).join('/')}`;
   const ctx = {
@@ -427,7 +478,7 @@ export function renderComment({
   for (const severity of ['blocking', 'maintainer', 'suggestion']) {
     const items = findings.filter(f => f.severity === severity);
     if (!items.length) continue;
-    out.push(`**${text[severity]}**`, '', ...lines(items, language, ctx), '');
+    out.push(`**${text[severity]}**`, '', ...lines(items, language, ctx, formality), '');
   }
   if (
     pr &&

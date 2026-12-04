@@ -1,8 +1,10 @@
 import { strict as assert } from 'node:assert';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   checkBranchState,
   checkCiFailures,
@@ -30,7 +32,9 @@ import {
   readAiBlobs,
   readAiFindings,
   readAiRunTimestamps,
+  resolveReviewLanguage,
   selectIncrementalFiles,
+  selectPathInstructions,
   selectReviewTier,
   serializeBlobMap,
   verifyFindings,
@@ -73,17 +77,27 @@ import {
   renderThreadReply,
   verifyOpenThreads,
 } from '../src/lib/conversation.mjs';
-import { renderComment } from '../src/lib/render.mjs';
+import { renderComment, resolveUiLanguage } from '../src/lib/render.mjs';
 import { applyStack, detectPacks } from '../src/lib/packs.mjs';
-import { scaffoldForRepo, suggestCustomRulesFromMarkdown } from '../src/cli-init.mjs';
 import {
+  SCHEMA_URL,
+  runInitCli,
+  scaffoldForRepo,
+  suggestCustomRulesFromMarkdown,
+} from '../src/cli-init.mjs';
+import { checkConfigFile, runCli } from '../src/cli.mjs';
+import {
+  applyTeamRelaxation,
   loadConfig,
   nativeReviewApprovalFor,
   parseTarget,
   runAiReview,
+  runBackfill,
   runConversation,
   runLearn,
+  shouldSkip,
   triageIssue,
+  triagePullRequest,
 } from '../src/centinela.mjs';
 import { evaluateAiCase, runSuite } from '../evals/run-eval.mjs';
 
@@ -2003,4 +2017,310 @@ test('an incremental AI review keeps earlier summary findings on unchanged files
   assert.match(writes[1], /Unchecked input in a/, 'finding on the unchanged file is kept');
   assert.doesNotMatch(writes[1], /Race in b/, 'finding on the re-reviewed file is dropped');
   assert.equal(readAiFindings(writes[1]).length, 1);
+});
+
+test('Phase 2: audience modes, team relaxation, pull_request base.sha safety, pathInstructions, i18n formality, CLI, and JSON Schema', async () => {
+  // 1. Audience modes: external (default), team, and all; drafts and bots always skipped.
+  const extCfg = resolveConfig({ mode: 'external', maintainers: ['alice'] });
+  const teamCfg = resolveConfig({ mode: 'team', maintainers: ['alice'] });
+  const allCfg = resolveConfig({ mode: 'all', maintainers: ['alice'] });
+
+  assert.equal(shouldSkip({ author: 'alice', association: 'OWNER', labels: [], draft: false, config: extCfg }), 'maintainer without opt-in label');
+  assert.equal(shouldSkip({ author: 'bob', association: 'CONTRIBUTOR', labels: [], draft: false, config: extCfg }), null);
+
+  assert.equal(shouldSkip({ author: 'alice', association: 'OWNER', labels: [], draft: false, config: teamCfg }), null);
+  assert.equal(shouldSkip({ author: 'bob', association: 'CONTRIBUTOR', labels: [], draft: false, config: teamCfg }), 'external contributor without opt-in label');
+  assert.equal(shouldSkip({ author: 'bob', association: 'CONTRIBUTOR', labels: ['triage'], draft: false, config: teamCfg }), null);
+
+  assert.equal(shouldSkip({ author: 'alice', association: 'OWNER', labels: [], draft: false, config: allCfg }), null);
+  assert.equal(shouldSkip({ author: 'bob', association: 'CONTRIBUTOR', labels: [], draft: false, config: allCfg }), null);
+  assert.equal(shouldSkip({ author: 'dependabot[bot]', association: 'NONE', labels: [], draft: false, config: allCfg }), 'automation author');
+
+  // 2. Role-based relaxation downgrades only description/screenshots for team members, preserving security/title blockers.
+  const sampleFindings = [
+    { id: 'description', severity: 'blocking' },
+    { id: 'screenshots', severity: 'blocking' },
+    { id: 'secret', severity: 'blocking' },
+    { id: 'title', severity: 'blocking' },
+  ];
+  const relaxed = applyTeamRelaxation(sampleFindings, { isTeamMember: true, config: allCfg });
+  assert.deepEqual(
+    relaxed.map(f => [f.id, f.severity]),
+    [
+      ['description', 'suggestion'],
+      ['screenshots', 'suggestion'],
+      ['secret', 'blocking'],
+      ['title', 'blocking'],
+    ]
+  );
+  const strictForExternal = applyTeamRelaxation(sampleFindings, { isTeamMember: false, config: allCfg });
+  assert.equal(strictForExternal[0].severity, 'blocking');
+
+  // 3. pull_request event reads ref from pr.base.sha, never GITHUB_SHA (PR merge commit).
+  const tmpDir = await mkdtemp(path.join(tmpdir(), 'centinela-phase2-'));
+  try {
+    const evtFile = path.join(tmpDir, 'pr-event.json');
+    await writeFile(
+      evtFile,
+      JSON.stringify({
+        action: 'opened',
+        pull_request: { number: 7, base: { sha: 'base1111' }, head: { sha: 'head2222' } },
+      })
+    );
+    const target = parseTarget([], {
+      GITHUB_EVENT_NAME: 'pull_request',
+      GITHUB_EVENT_PATH: evtFile,
+      GITHUB_SHA: 'mergecommit9999',
+    });
+    assert.equal(target.ref, 'base1111');
+
+    // 4. pathInstructions match only touched globs and enter prompt.
+    const pathCfg = resolveConfig({
+      $schema: SCHEMA_URL,
+      ai: {
+        pathInstructions: [
+          { paths: ['src/api/**'], instructions: 'Validate tenantId on every handler.' },
+          { paths: ['src/billing/**'], instructions: 'Use integer minor units for currency.' },
+        ],
+      },
+    });
+    const matched = selectPathInstructions({
+      pathInstructions: pathCfg.ai.pathInstructions,
+      files: [{ filename: 'src/api/users.ts' }],
+    });
+    assert.equal(matched.length, 1);
+    assert.match(matched[0].instructions, /tenantId/);
+    const prompt = buildPrompt({
+      pr: { title: 'feat: api', body: '' },
+      files: [{ filename: 'src/api/users.ts', status: 'modified', patch: '@@ -1 +1 @@\n+export const x = 1;' }],
+      stack: [],
+      language: 'es',
+      config: resolveConfig({
+        ...pathCfg,
+        language: { formality: 'tu', reviewLanguage: 'Portuguese' },
+      }),
+    });
+    assert.match(prompt.user, /<path_instructions paths="src\/api\/\*\*">/);
+    assert.doesNotMatch(prompt.user, /minor units/);
+    assert.match(prompt.user, /Write summary, title and detail in Portuguese\./);
+
+    // 5. Language output override, Spanish tú formality, and reviewLanguage resolution.
+    assert.equal(resolveUiLanguage({ title: 'fix: bug', body: 'english text', config: resolveConfig({ language: { output: 'es' } }) }), 'es');
+    assert.equal(resolveReviewLanguage({ language: 'es', config: resolveConfig({ language: { formality: 'tu' } }) }), 'neutral Latin American Spanish, tú register (never voseo)');
+    const tuComment = renderComment({
+      kind: 'pr',
+      repo: 'owner/repo',
+      config: resolveConfig({ language: { formality: 'tu' } }),
+      author: 'dev',
+      findings: [{ id: 'description', severity: 'blocking', params: { labels: [{ en: 'What', es: 'Qué' }] } }],
+      language: 'es',
+      key: 'abc',
+      rulesVersion: '12345678',
+      approved: false,
+      approvedSha: null,
+    });
+    assert.match(tuComment, /Gracias por tu contribución/);
+    assert.match(tuComment, /Por favor completa estas secciones/);
+    assert.match(tuComment, /responde abajo/);
+
+    // 6. CLI init risk-appropriate workflows (team -> pull_request, no daily schedule unless --schedule) + check-config.
+    const teamPlan = scaffoldForRepo({ dir: tmpDir, mode: 'team', provider: 'github-models', formality: 'tu' });
+    assert.equal(teamPlan.config.$schema, SCHEMA_URL);
+    assert.equal(teamPlan.config.mode, 'team');
+    assert.equal(teamPlan.config.ai.provider, 'github-models');
+    assert.equal(teamPlan.config.language.formality, 'tu');
+    assert.match(teamPlan.workflow, /\n  pull_request:\n/);
+    assert.doesNotMatch(teamPlan.workflow, /pull_request_target/);
+    assert.doesNotMatch(teamPlan.workflow, /schedule:/);
+    assert.match(teamPlan.workflow, /models: read/);
+    resolveConfig(teamPlan.config);
+
+    const extPlan = scaffoldForRepo({ dir: tmpDir, mode: 'all', provider: 'anthropic', schedule: true });
+    assert.match(extPlan.workflow, /\n  pull_request_target:\n/);
+    assert.match(extPlan.workflow, /schedule:/);
+
+    const cfgPath = path.join(tmpDir, 'centinela.json');
+    await writeFile(cfgPath, JSON.stringify(teamPlan.config, null, 2));
+    assert.equal(checkConfigFile(cfgPath).mode, 'team');
+    const cliOut = [];
+    assert.equal(runCli(['check-config', cfgPath], msg => cliOut.push(msg)), 0);
+    assert.match(cliOut[0], /^OK .*mode=team/);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+
+  // 7. Shipped JSON Schema parses cleanly and covers every top-level key in src/defaults.json.
+  const schema = JSON.parse(await readFile(new URL('../schema/centinela.schema.json', import.meta.url), 'utf8'));
+  const rawDefaults = JSON.parse(await readFile(new URL('../src/defaults.json', import.meta.url), 'utf8'));
+  for (const key of Object.keys(rawDefaults)) {
+    assert.ok(Object.hasOwn(schema.properties, key), `schema missing top-level key "${key}"`);
+  }
+  assert.throws(() => resolveConfig({ mode: 'invalid' }), /mode must be/);
+  assert.throws(() => resolveConfig({ language: { formality: 'vos' } }), /formality/);
+  assert.throws(() => resolveConfig({ ai: { pathInstructions: [{ paths: [], instructions: 'x' }] } }), /pathInstructions/);
+});
+
+test('Phase 2 adversarial regressions: symlink CLI, strict parseArgs, fork PR guard, budget loop, strict config/schema, and workflow permissions', async () => {
+  // 1. Symlinked CLI execution (like npx / node_modules/.bin/centinela) works instead of silently exiting.
+  const tmpDir = await mkdtemp(path.join(tmpdir(), 'centinela-cli-link-'));
+  try {
+    const cliTarget = fileURLToPath(new URL('../src/cli.mjs', import.meta.url));
+    const linkPath = path.join(tmpDir, 'centinela');
+    await symlink(cliTarget, linkPath);
+    const out = execFileSync(process.execPath, [linkPath, '--version'], { encoding: 'utf8' }).trim();
+    assert.match(out, /^\d+\.\d+\.\d+$/);
+
+    // 2. Strict CLI flag parsing: supports --flag=value, per-subcommand --help, rejects unknown flags and eaten flags.
+    const helpLines = [];
+    assert.equal(runCli(['init', '--help'], msg => helpLines.push(msg)), 0);
+    assert.match(helpLines[0], /--shared/);
+    assert.match(helpLines[0], /--extends/);
+
+    const checkHelp = [];
+    assert.equal(runCli(['check-config', '--help'], msg => checkHelp.push(msg)), 0);
+    assert.match(checkHelp[0], /centinela check-config/);
+
+    const initOut = [];
+    const planEq = runInitCli([`--dir=${tmpDir}`, '--mode=team', '--provider=anthropic'], msg => initOut.push(msg));
+    assert.equal(planEq.config.mode, 'team');
+    assert.equal(planEq.config.ai.provider, 'anthropic');
+    assert.match(planEq.workflow, /reusable-centinela\.yml@v1/);
+    assert.match(planEq.workflow, /id-token: write/);
+
+    const ghModelsPlan = scaffoldForRepo({ dir: tmpDir, mode: 'team', provider: 'github-models' });
+    assert.match(ghModelsPlan.workflow, /uses: johnny4young\/centinela@v1/);
+    assert.match(ghModelsPlan.workflow, /models: read/);
+    assert.match(ghModelsPlan.workflow, /github-models-token: \$\{\{ secrets\.GITHUB_TOKEN \}\}/);
+    assert.match(ghModelsPlan.workflow, /head\.repo\.full_name == github\.repository/);
+
+    assert.throws(() => runInitCli(['--mde', 'team']), /Unknown option/);
+    assert.throws(() => runInitCli(['--maintainer', '--write']), /--maintainer/);
+    assert.throws(() => runCli(['check-config', 'a.json', 'b.json']), /at most one/);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+
+  // 3. Fork PRs on read-only pull_request trigger skip cleanly without write API calls; drafts skip before collaboratorPermission.
+  const calls = [];
+  const forkLogs = [];
+  await triagePullRequest({
+    client: {
+      pull: async () => ({
+        number: 42,
+        state: 'open',
+        draft: false,
+        labels: [],
+        user: { login: 'contrib' },
+        author_association: 'CONTRIBUTOR',
+        head: { sha: 'h1', repo: { full_name: 'contrib/repo' } },
+        base: { sha: 'b1', ref: 'main', repo: { full_name: 'owner/repo' } },
+      }),
+      collaboratorPermission: async () => {
+        calls.push('collaboratorPermission');
+        return 'read';
+      },
+      setStatus: async () => calls.push('setStatus'),
+    },
+    config: resolveConfig({ mode: 'team' }),
+    number: 42,
+    dryRun: false,
+    force: false,
+    repo: 'owner/repo',
+    version: 'v1',
+    env: { GITHUB_EVENT_NAME: 'pull_request' },
+    log: msg => forkLogs.push(msg),
+  });
+  assert.deepEqual(calls, []);
+  assert.match(forkLogs[0], /fork pull request on read-only pull_request trigger/);
+
+  const draftCalls = [];
+  await triagePullRequest({
+    client: {
+      pull: async () => ({
+        number: 43,
+        state: 'open',
+        draft: true,
+        labels: [],
+        user: { login: 'alice' },
+        author_association: 'MEMBER',
+        head: { sha: 'h2', repo: { full_name: 'owner/repo' } },
+        base: { sha: 'b2', ref: 'main', repo: { full_name: 'owner/repo' } },
+      }),
+      collaboratorPermission: async () => {
+        draftCalls.push('collaboratorPermission');
+        return 'write';
+      },
+    },
+    config: resolveConfig({ mode: 'team' }),
+    number: 43,
+    dryRun: false,
+    force: false,
+    repo: 'owner/repo',
+    version: 'v1',
+    env: { GITHUB_EVENT_NAME: 'pull_request' },
+    log: () => {},
+  });
+  assert.deepEqual(draftCalls, []);
+
+  // 4. selectPathInstructions skips oversized intermediate rules so smaller subsequent rules still fit, and respects small maxChars.
+  const selected = selectPathInstructions({
+    pathInstructions: [
+      { paths: ['src/**'], instructions: '   ' },
+      { paths: ['src/**'], instructions: '1234567890' },
+      { paths: ['src/**'], instructions: 'X'.repeat(50) },
+      { paths: ['src/**'], instructions: 'small-rule' },
+    ],
+    files: [{ filename: 'src/a.ts' }],
+    maxChars: 25,
+  });
+  assert.equal(selected.length, 2);
+  assert.equal(selected[0].instructions, '1234567890');
+  assert.equal(selected[1].instructions, 'small-rule');
+
+  const tinyBudget = selectPathInstructions({
+    pathInstructions: [{ paths: ['src/**'], instructions: 'A'.repeat(100) }],
+    files: [{ filename: 'src/a.ts' }],
+    maxChars: 30,
+  });
+  assert.equal(tinyBudget[0].instructions.length, 30);
+
+  // 5. resolveConfig rejects null values, empty sanitized reviewLanguage, and unknown top-level keys.
+  assert.throws(() => resolveConfig({ mode: null }), /mode must be/);
+  assert.throws(() => resolveConfig({ pullRequest: null }), /pullRequest must be an object/);
+  assert.throws(() => resolveConfig({ pullRequest: { relaxForTeam: null } }), /relaxForTeam/);
+  assert.throws(() => resolveConfig({ language: null }), /language must be an object/);
+  assert.throws(() => resolveConfig({ language: { output: null } }), /language\.output/);
+  assert.throws(() => resolveConfig({ language: { formality: null } }), /language\.formality/);
+  assert.throws(() => resolveConfig({ language: { reviewLanguage: '<>' } }), /reviewLanguage/);
+  assert.throws(() => resolveConfig({ modes: 'team' }), /unknown config key "modes"/);
+  assert.equal(
+    resolveReviewLanguage({ language: 'en', config: { language: { reviewLanguage: '<>' } } }),
+    'English'
+  );
+
+  // 6. runBackfill resolves verified maintainer permissions consistently with triagePullRequest.
+  const backfillTouched = [];
+  await runBackfill({
+    client: {
+      openItems: async () => [
+        {
+          number: 99,
+          pull_request: {},
+          draft: false,
+          labels: [],
+          user: { login: 'readonly-member' },
+          author_association: 'MEMBER',
+        },
+      ],
+      collaboratorPermission: async () => 'read',
+      comments: async () => {
+        backfillTouched.push('comments');
+        return [{ user: { type: 'Bot', login: 'centinela[bot]' }, body: '<!-- centinela ... -->' }];
+      },
+    },
+    config: resolveConfig({ mode: 'team' }),
+    botLogin: 'centinela[bot]',
+    log: () => {},
+  });
+  assert.deepEqual(backfillTouched, [], 'read-only MEMBER is treated as external and skipped in team-mode backfill');
 });

@@ -76,11 +76,14 @@ Una vez al día también da una primera revisión a las contribuciones abiertas 
 
 ## Instalación
 
-Para agregar Centinela a otro repositorio en un solo paso desde una copia local de Centinela:
+Para agregar Centinela a otro repositorio en un solo paso con el CLI:
 
 ```bash
-npm run init -- --dir ../<repo> --extends <owner>/centinela-memory/base.json@main --write
+npx centinela init --dir ../<repo> --mode all --provider anthropic --formality tu --write
+npx centinela check-config ../<repo>/.github/centinela.json
 ```
+
+Use `--mode team` para repositorios privados o internos (genera un workflow más seguro con `pull_request`), `--mode external` para contribuciones externas o `--mode all` para ambos. Agregue `--schedule` si desea recordatorios diarios.
 
 O configúrelo manualmente:
 
@@ -97,13 +100,14 @@ O configúrelo manualmente:
 
 4. Después de la primera ejecución, marque el estado `centinela` como chequeo obligatorio en las reglas de la rama.
 
-Las contribuciones de mantenedores se omiten salvo que lleven la etiqueta `triage`. Los borradores y los bots se omiten.
+Con `mode: "external"` (por defecto), las contribuciones de mantenedores se omiten salvo que lleven la etiqueta `triage`. Use `"mode": "team"` o `"mode": "all"` para revisar automáticamente las PRs internas del equipo (con `pullRequest.relaxForTeam: true`, las faltas de plantilla o capturas bajan a sugerencia para miembros con permiso `write+`). Los borradores y los bots siempre se omiten.
 
 ## Configuración
 
-`.github/centinela.json` se combina sobre [src/defaults.json](./src/defaults.json): los objetos se combinan clave por clave y las listas reemplazan la lista por defecto.
+`.github/centinela.json` se combina sobre [src/defaults.json](./src/defaults.json) y ofrece autocompletado con `"$schema": "https://raw.githubusercontent.com/johnny4young/centinela/v1/schema/centinela.schema.json"`: los objetos se combinan clave por clave y las listas reemplazan la lista por defecto.
 La excepción es `paths.sensitive`, que siempre conserva la base incluida (workflows, lockfiles, `CODEOWNERS`, licencias, política de seguridad, `.npmrc`).
-La tabla de claves está en el [README en inglés](./README.md#configuration).
+También soporta `ai.pathInstructions` (instrucciones por glob inyectadas solo cuando cambian archivos coincidentes) y `language.output` / `language.formality` (`usted` o `tu`) / `language.reviewLanguage`.
+La tabla completa de claves está en el [README en inglés](./README.md#configuration).
 
 Las secciones obligatorias salen de su plantilla de pull request: una sección con un comentario que guía al autor es obligatoria, y las listas de verificación o secciones como Screenshots o Notes son opcionales. Se aceptan sinónimos (Verification o Checks llenan Testing) y títulos en español.
 

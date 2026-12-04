@@ -1,12 +1,51 @@
 #!/usr/bin/env node
 /**
  * Onboarding CLI for adopting Centinela across repositories:
- *   node src/cli-init.mjs [--dir .] [--shared owner/centinela-memory@main] [--maintainer login] [--write]
+ *   centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|github-models|wif|none]
+ *                  [--formality usted|tu] [--output auto|en|es] [--maintainer login] [--shared owner/centinela-memory@main]
+ *                  [--extends owner/repo/base.json@main] [--schedule] [--write]
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import { detectPacks } from './lib/packs.mjs';
+
+export const SCHEMA_URL =
+  'https://raw.githubusercontent.com/johnny4young/centinela/v1/schema/centinela.schema.json';
+
+const INIT_USAGE = `Usage:
+  centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|github-models|wif|none]
+                 [--formality usted|tu] [--output auto|en|es] [--maintainer <login>]
+                 [--shared <owner/repo@ref>] [--extends <owner/repo/path.json@ref>] [--schedule] [--write]`;
+
+const INIT_CLI_OPTIONS = {
+  dir: { type: 'string' },
+  mode: { type: 'string' },
+  provider: { type: 'string' },
+  formality: { type: 'string' },
+  output: { type: 'string' },
+  maintainer: { type: 'string' },
+  shared: { type: 'string' },
+  extends: { type: 'string' },
+  schedule: { type: 'boolean', default: false },
+  write: { type: 'boolean', default: false },
+  help: { type: 'boolean', short: 'h', default: false },
+};
+
+function isDirectExecution(metaUrl) {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(metaUrl));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(metaUrl);
+  }
+}
+
+const VALID_MODES = new Set(['external', 'team', 'all']);
+const VALID_PROVIDERS = new Set(['auto', 'anthropic', 'openai', 'gemini', 'github-models', 'wif', 'none']);
+const VALID_FORMALITIES = new Set(['usted', 'tu']);
+const VALID_OUTPUTS = new Set(['auto', 'en', 'es']);
 
 function walkShallow(root, maxDepth = 3, prefix = '') {
   const out = [];
@@ -63,8 +102,98 @@ export function suggestCustomRulesFromMarkdown(markdownText = '') {
   return rules;
 }
 
-/** Generates a tailored `.github/centinela.json` and minimal reusable workflow stub for a repo. */
-export function scaffoldForRepo({ dir, maintainer = null, shared = null, extendsRef = null }) {
+function buildWorkflow({ mode = 'external', provider = 'auto', schedule = false } = {}) {
+  const prEvent = mode === 'team' ? 'pull_request' : 'pull_request_target';
+  const scheduleBlock = schedule
+    ? `  schedule:\n    - cron: '23 9 * * *'\n`
+    : '';
+  const triggerBlock = `name: Centinela
+
+on:
+  ${prEvent}:
+    types: [opened, reopened, synchronize, edited, ready_for_review, labeled, unlabeled]
+  issues:
+    types: [opened, reopened, edited, labeled, unlabeled]
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+${scheduleBlock}  workflow_dispatch:
+
+permissions: {}`;
+
+  if (provider === 'github-models') {
+    const sameRepoGuard =
+      mode === 'team'
+        ? `    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository\n`
+        : '';
+    return `${triggerBlock}
+
+jobs:
+  centinela:
+${sameRepoGuard}    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      statuses: write
+      checks: read
+      models: read
+    steps:
+      - uses: johnny4young/centinela@v1
+        with:
+          ai-provider: github-models
+          github-models-token: \${{ secrets.GITHUB_TOKEN }}
+`;
+  }
+
+  // Keep id-token: write aligned with reusable-centinela.yml job permissions so Actions accepts callers.
+  return `${triggerBlock}
+
+jobs:
+  centinela:
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      statuses: write
+      checks: read
+      id-token: write
+    uses: johnny4young/centinela/.github/workflows/reusable-centinela.yml@v1
+    secrets: inherit
+`;
+}
+
+/** Generates a tailored `.github/centinela.json` and risk-appropriate reusable workflow stub for a repo. */
+export function scaffoldForRepo({
+  dir,
+  mode = 'external',
+  provider = 'auto',
+  formality = null,
+  output = null,
+  maintainer = null,
+  shared = null,
+  extendsRef = null,
+  schedule = false,
+}) {
+  if (!VALID_MODES.has(mode)) {
+    throw new Error(`centinela init: invalid --mode "${mode}" (expected external, team, or all)`);
+  }
+  if (!VALID_PROVIDERS.has(provider)) {
+    throw new Error(
+      `centinela init: invalid --provider "${provider}" (expected auto, anthropic, openai, gemini, github-models, wif, or none)`
+    );
+  }
+  if (formality && !VALID_FORMALITIES.has(formality)) {
+    throw new Error(`centinela init: invalid --formality "${formality}" (expected usted or tu)`);
+  }
+  if (output && !VALID_OUTPUTS.has(output)) {
+    throw new Error(`centinela init: invalid --output "${output}" (expected auto, en, or es)`);
+  }
+
   const paths = walkShallow(dir, 3);
   const manifests = paths
     .filter(p => p === 'package.json' || p.endsWith('/package.json'))
@@ -93,77 +222,76 @@ export function scaffoldForRepo({ dir, maintainer = null, shared = null, extends
   const suggestedCustom = suggestCustomRulesFromMarkdown(prose);
   const security = ['SECURITY.md', 'docs/SECURITY.md'].find(f => paths.includes(f)) ?? null;
 
+  const aiConfig = {
+    ...(provider === 'none'
+      ? { autoReview: 'off' }
+      : {
+          ...(provider !== 'auto' && provider !== 'wif' ? { provider } : {}),
+          autoReview: 'tiered',
+        }),
+    ...(ruleFiles.length ? { rules: ruleFiles } : {}),
+  };
+
+  const languageConfig = {
+    ...(output ? { output } : {}),
+    ...(formality ? { formality } : {}),
+  };
+
   const config = {
+    $schema: SCHEMA_URL,
     ...(extendsRef ? { extends: extendsRef } : {}),
+    ...(mode !== 'external' ? { mode } : {}),
     ...(maintainer ? { maintainers: [maintainer] } : {}),
     stack: 'auto',
+    ...(Object.keys(languageConfig).length ? { language: languageConfig } : {}),
     rules: {
       ui: true,
       comments: true,
       ...(suggestedCustom.length ? { custom: suggestedCustom } : {}),
     },
-    ai: {
-      autoReview: 'tiered',
-      ...(ruleFiles.length ? { rules: ruleFiles } : {}),
-    },
+    ai: aiConfig,
     ...(shared ? { learnings: { shared, shareScope: 'public-only', weeklyPr: true } } : {}),
     ...(security ? { links: { security } } : {}),
   };
 
-  const workflow = `name: Centinela
-
-on:
-  pull_request_target:
-    types: [opened, reopened, synchronize, edited, ready_for_review, labeled, unlabeled]
-  issues:
-    types: [opened, reopened, edited, labeled, unlabeled]
-  issue_comment:
-    types: [created]
-  pull_request_review_comment:
-    types: [created]
-  pull_request_review:
-    types: [submitted]
-  schedule:
-    - cron: '23 9 * * *'
-  workflow_dispatch:
-
-permissions: {}
-
-jobs:
-  centinela:
-    permissions:
-      contents: write
-      issues: write
-      pull-requests: write
-      statuses: write
-      checks: read
-      id-token: write
-    uses: johnny4young/centinela/.github/workflows/reusable-centinela.yml@v1
-    secrets: inherit
-`;
-
+  const workflow = buildWorkflow({ mode, provider, schedule });
   return { packs, config, workflow };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const argv = process.argv.slice(2);
-  const get = flag => {
-    const idx = argv.indexOf(flag);
-    return idx >= 0 ? argv[idx + 1] : null;
-  };
-  const dir = path.resolve(get('--dir') || '.');
-  const write = argv.includes('--write');
+export function runInitCli(argv = process.argv.slice(2), log = console.log) {
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args: argv,
+      strict: true,
+      allowPositionals: false,
+      options: INIT_CLI_OPTIONS,
+    }));
+  } catch (error) {
+    throw new Error(`centinela init: ${error.message}`);
+  }
+  if (values.help) {
+    log(INIT_USAGE);
+    return null;
+  }
+  const dir = path.resolve(values.dir || '.');
+  const write = Boolean(values.write);
   const plan = scaffoldForRepo({
     dir,
-    maintainer: get('--maintainer'),
-    shared: get('--shared'),
-    extendsRef: get('--extends'),
+    mode: values.mode || 'external',
+    provider: values.provider || 'auto',
+    formality: values.formality ?? null,
+    output: values.output ?? null,
+    maintainer: values.maintainer ?? null,
+    shared: values.shared ?? null,
+    extendsRef: values.extends ?? null,
+    schedule: Boolean(values.schedule),
   });
   if (!write) {
-    console.log(`Detected stack packs: ${plan.packs.join(', ') || 'none'}`);
-    console.log('\n--- .github/centinela.json ---\n' + JSON.stringify(plan.config, null, 2));
-    console.log('\n--- .github/workflows/centinela.yml ---\n' + plan.workflow);
-    console.log('Pass --write to write these files.');
+    log(`Detected stack packs: ${plan.packs.join(', ') || 'none'}`);
+    log('\n--- .github/centinela.json ---\n' + JSON.stringify(plan.config, null, 2));
+    log('\n--- .github/workflows/centinela.yml ---\n' + plan.workflow);
+    log('Pass --write to write these files.');
   } else {
     mkdirSync(path.join(dir, '.github/workflows'), { recursive: true });
     writeFileSync(
@@ -171,6 +299,16 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       `${JSON.stringify(plan.config, null, 2)}\n`
     );
     writeFileSync(path.join(dir, '.github/workflows/centinela.yml'), plan.workflow);
-    console.log(`Wrote .github/centinela.json and .github/workflows/centinela.yml (${plan.packs.join(', ') || 'generic'})`);
+    log(`Wrote .github/centinela.json and .github/workflows/centinela.yml (${plan.packs.join(', ') || 'generic'})`);
+  }
+  return plan;
+}
+
+if (isDirectExecution(import.meta.url)) {
+  try {
+    runInitCli();
+  } catch (error) {
+    console.error(error.message);
+    process.exit(1);
   }
 }

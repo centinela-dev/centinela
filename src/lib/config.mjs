@@ -43,9 +43,26 @@ export function parseRemoteRef(spec) {
   return { repo, path: parts.slice(2).join('/'), ref: ref || 'main' };
 }
 
+const ALLOWED_TOP_LEVEL_KEYS = new Set(Object.keys(DEFAULTS));
+
 export function resolveConfig(project = {}) {
   if (!isObject(project)) throw new Error('centinela: the config must be a JSON object');
-  const config = merge(DEFAULTS, project);
+  const { $schema: _schema, ...rest } = project;
+  for (const key of Object.keys(rest)) {
+    if (!ALLOWED_TOP_LEVEL_KEYS.has(key)) {
+      throw new Error(`centinela: unknown config key "${key}"`);
+    }
+  }
+  const config = merge(DEFAULTS, rest);
+  if (!['external', 'team', 'all'].includes(config.mode)) {
+    throw new Error('centinela: mode must be external, team or all');
+  }
+  if (!isObject(config.pullRequest)) {
+    throw new Error('centinela: pullRequest must be an object');
+  }
+  if (!isObject(config.language)) {
+    throw new Error('centinela: language must be an object');
+  }
   config.paths.sensitive = [...new Set([...SENSITIVE_FLOOR, ...(config.paths.sensitive ?? [])])];
   validateStack(config.stack);
   const sections = config.pullRequest.sections;
@@ -64,6 +81,24 @@ export function resolveConfig(project = {}) {
     throw new Error(
       'centinela: pullRequest.verifyMaintainerSignatures must be maintainer, suggestion or off'
     );
+  }
+  if (typeof config.pullRequest.relaxForTeam !== 'boolean') {
+    throw new Error('centinela: pullRequest.relaxForTeam must be a boolean');
+  }
+  if (!['auto', 'en', 'es'].includes(config.language.output)) {
+    throw new Error('centinela: language.output must be auto, en or es');
+  }
+  if (!['usted', 'tu'].includes(config.language.formality)) {
+    throw new Error('centinela: language.formality must be usted or tu');
+  }
+  if (
+    config.language.reviewLanguage !== null &&
+    config.language.reviewLanguage !== undefined &&
+    (typeof config.language.reviewLanguage !== 'string' ||
+      config.language.reviewLanguage.length > 60 ||
+      !config.language.reviewLanguage.replace(/[\r\n<>]/g, ' ').trim())
+  ) {
+    throw new Error('centinela: language.reviewLanguage must be a short string or null');
   }
   config.rules.custom = (config.rules.custom ?? []).map(validateRule);
   if (
@@ -97,6 +132,30 @@ export function resolveConfig(project = {}) {
   }
   if (!Array.isArray(config.ai.rules) || !config.ai.rules.every(p => typeof p === 'string'))
     throw new Error('centinela: ai.rules must be a list of repository paths');
+  if (config.ai.pathInstructions !== undefined) {
+    if (!Array.isArray(config.ai.pathInstructions)) {
+      throw new Error('centinela: ai.pathInstructions must be a list of { paths, instructions } entries');
+    }
+    config.ai.pathInstructions.forEach((entry, index) => {
+      if (
+        !isObject(entry) ||
+        !Array.isArray(entry.paths) ||
+        !entry.paths.length ||
+        !entry.paths.every(p => typeof p === 'string' && p.trim().length > 0)
+      ) {
+        throw new Error(`centinela: ai.pathInstructions[${index}].paths must be a non-empty list of globs`);
+      }
+      if (
+        typeof entry.instructions !== 'string' ||
+        !entry.instructions.trim() ||
+        entry.instructions.length > 4000
+      ) {
+        throw new Error(
+          `centinela: ai.pathInstructions[${index}].instructions must be a non-empty string (<= 4000 chars)`
+        );
+      }
+    });
+  }
   if (!['public-only', 'all', 'off'].includes(config.learnings.shareScope))
     throw new Error('centinela: learnings.shareScope must be public-only, all or off');
   if (
