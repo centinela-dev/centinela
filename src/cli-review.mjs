@@ -61,14 +61,31 @@ function isDirectExecution(metaUrl) {
   }
 }
 
-function unquoteGitPath(raw = '') {
+const GIT_ESCAPES = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 };
+
+/** Decodes a git C-quoted path (`"a\tb"`, octal UTF-8 bytes) back to the real file name. */
+export function unquoteGitPath(raw = '') {
   const trimmed = String(raw).trim();
-  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    return trimmed
-      .slice(1, -1)
-      .replace(/\\(["\\])/g, '$1');
+  if (!(trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"'))) return trimmed;
+  const inner = Array.from(trimmed.slice(1, -1));
+  const bytes = [];
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch !== '\\' || i === inner.length - 1) {
+      bytes.push(...Buffer.from(ch, 'utf8'));
+      continue;
+    }
+    const next = inner[i + 1];
+    const octal = inner.slice(i + 1, i + 4).join('');
+    if (/^[0-7]{3}$/.test(octal)) {
+      bytes.push(parseInt(octal, 8));
+      i += 3;
+    } else {
+      bytes.push(...(next in GIT_ESCAPES ? [GIT_ESCAPES[next]] : Buffer.from(`\\${next}`, 'utf8')));
+      i += 1;
+    }
   }
-  return trimmed;
+  return Buffer.from(bytes).toString('utf8');
 }
 
 function parseDiffHeaderPaths(header = '') {
@@ -115,10 +132,10 @@ export function parseUnifiedDiff(diffText = '') {
       } else if (line.startsWith('rename to ')) {
         status = 'renamed';
         filename = unquoteGitPath(line.slice('rename to '.length));
-      } else if (line.startsWith('--- a/')) {
-        previous = unquoteGitPath(line.slice('--- a/'.length));
-      } else if (line.startsWith('+++ b/')) {
-        filename = unquoteGitPath(line.slice('+++ b/'.length));
+      } else if (line.startsWith('--- a/') || line.startsWith('--- "a/')) {
+        previous = unquoteGitPath(line.slice(4)).slice(2);
+      } else if (line.startsWith('+++ b/') || line.startsWith('+++ "b/')) {
+        filename = unquoteGitPath(line.slice(4)).slice(2);
       } else if (line.startsWith('Binary files ') || line.startsWith('GIT binary patch')) {
         isBinary = true;
       }
@@ -147,6 +164,23 @@ export function parseUnifiedDiff(diffText = '') {
     });
   }
   return files;
+}
+
+/** A `pullFiles` entry for an untracked file: every line added, or no patch when unreadable or binary. */
+function untrackedEntry(filename, content) {
+  if (typeof content !== 'string' || content.includes('\0')) {
+    return { filename, status: 'added', additions: 0, deletions: 0, changes: 0, binary: true };
+  }
+  const lines = content.replace(/\r?\n$/, '').split(/\r?\n/);
+  const additions = content.length ? lines.length : 0;
+  return {
+    filename,
+    status: 'added',
+    additions,
+    deletions: 0,
+    changes: additions,
+    ...(additions ? { patch: `@@ -0,0 +1,${additions} @@\n${lines.map(l => `+${l}`).join('\n')}` } : {}),
+  };
 }
 
 function runGit(dir, args) {
@@ -218,6 +252,15 @@ export function createGitLocalSource({ dir = '.', staged = false, base = null } 
     }
   };
 
+  const untrackedFiles = () => {
+    try {
+      const raw = runGit(root, ['-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard', '-z']);
+      return raw.split('\0').filter(Boolean);
+    } catch {
+      return [];
+    }
+  };
+
   return {
     root,
     mode,
@@ -254,7 +297,15 @@ export function createGitLocalSource({ dir = '.', staged = false, base = null } 
       } else {
         args = [...diffPrefix, '--cached'];
       }
-      return parseUnifiedDiff(runGit(root, args));
+      const files = parseUnifiedDiff(runGit(root, args));
+      if (staged || base) return files;
+      // `git diff` never lists untracked files, yet they are part of the uncommitted change.
+      const known = new Set(files.map(f => f.filename));
+      for (const filename of untrackedFiles()) {
+        if (known.has(filename)) continue;
+        files.push(untrackedEntry(filename, readWorktreeFile(filename)));
+      }
+      return files;
     },
     async fileAt(filePath, ref = 'head') {
       const clean = String(filePath ?? '').replace(/^\/+/, '');

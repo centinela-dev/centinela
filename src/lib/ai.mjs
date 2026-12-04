@@ -690,7 +690,10 @@ export function buildPrompt({
   const sanitizeIssueText = value =>
     String(value ?? '')
       .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
-      .replace(/<\/?\s*untrusted_issue_data\b[^>]*>/gi, '[redacted-tag]');
+      .replace(
+        /<\s*\/?\s*(?:untrusted_issue_data|pull_request|diff|files|related_files|project_rules|path_instructions|project_learnings|explored_context|existing_reviews|ci_failures)\b[^>]*>/gi,
+        '[redacted-tag]'
+      );
   const issueBlocks = (linkedIssues ?? [])
     .slice(0, 3)
     .map(

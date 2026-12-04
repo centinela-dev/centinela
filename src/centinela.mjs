@@ -1184,12 +1184,13 @@ export async function runCommand({ command, options, kind, env = process.env }) 
       }
     }
     const failedCount = targets.length - resolvedCount;
+    const checkPermissions = config.language?.formality === 'tu' ? 'verifica' : 'verifique';
     const msg =
       command.language === 'es'
         ? targets.length === 0
           ? 'No se encontraron hilos abiertos de Centinela listos para resolver.'
           : resolvedCount === 0
-            ? `No se pudo resolver ninguno de los ${targets.length} hilos de Centinela (verifica permisos de la app/token).`
+            ? `No se pudo resolver ninguno de los ${targets.length} hilos de Centinela (${checkPermissions} los permisos de la app o del token).`
             : failedCount > 0
               ? `Se resolvieron ${resolvedCount} de ${targets.length} hilos de Centinela (${failedCount} fallaron).`
               : `${resolvedCount === 1 ? 'Se resolvió 1 hilo' : `Se resolvieron ${resolvedCount} hilos`} de Centinela.`

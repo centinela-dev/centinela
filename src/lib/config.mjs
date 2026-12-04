@@ -199,6 +199,10 @@ export function resolveConfig(project = {}) {
     if (days !== null && !(Number.isInteger(days) && days > 0))
       throw new Error(`centinela: lifecycle.${key} must be a positive number of days or null`);
   }
+  const paused = config.labels.paused;
+  if (!isObject(paused) || typeof paused.name !== 'string' || !paused.name.trim()) {
+    throw new Error('centinela: labels.paused.name must be a non-empty label name');
+  }
   const sizes = Object.keys(config.labels.size);
   if (!sizes.includes(config.size.justifyFrom)) {
     throw new Error(`centinela: size.justifyFrom must be one of ${sizes.join(', ')}`);
@@ -241,6 +245,7 @@ function validateRule(rule, index) {
 }
 
 const SAFE_AST_LANG = /^[a-z][a-z0-9_+-]{0,29}$/i;
+const AST_GREP_KEYS = new Set(['id', 'severity', 'language', 'pattern', 'message', 'paths', 'exclude']);
 
 function isValidMessage(value) {
   if (typeof value === 'string') return value.trim().length > 0;
@@ -252,6 +257,8 @@ function isValidMessage(value) {
 function validateAstGrepRule(rule, index) {
   const where = `rules.astGrep[${index}]`;
   if (!isObject(rule)) throw new Error(`centinela: ${where} must be an object`);
+  const unknown = Object.keys(rule).find(key => !AST_GREP_KEYS.has(key));
+  if (unknown) throw new Error(`centinela: ${where}.${unknown} is not a known key`);
   if (!/^[a-z0-9][a-z0-9-]*$/.test(rule.id ?? ''))
     throw new Error(`centinela: ${where}.id must be lowercase words joined by hyphens`);
   if (!SEVERITIES.includes(rule.severity))

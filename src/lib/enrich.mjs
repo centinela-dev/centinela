@@ -281,14 +281,21 @@ export async function findAstGrepFindings({
     for (const file of neededFiles) {
       const added = new Set(addedLines(file.patch).map(l => l.line));
       if (!added.size) continue;
+      // ast-grep reads sgconfig.yml from its working directory, so a contributed one could reconfigure the run.
+      if (/^sgconfig\.ya?ml$/i.test(file.filename)) continue;
       const target = path.resolve(dir, file.filename);
       if (!target.startsWith(`${dir}${path.sep}`)) continue;
       const content = await fileAt(file.filename, headSha).catch(() => null);
       if (typeof content !== 'string' || Buffer.byteLength(content, 'utf8') > MAX_AST_GREP_BYTES) {
         continue;
       }
-      await mkdir(path.dirname(target), { recursive: true });
-      await writeFile(target, content, 'utf8');
+      try {
+        await mkdir(path.dirname(target), { recursive: true });
+        await writeFile(target, content, 'utf8');
+      } catch {
+        // Names the local filesystem cannot hold (e.g. ENAMETOOLONG) are skipped, never fatal.
+        continue;
+      }
       const rel = path.relative(dir, target).split(path.sep).join('/');
       relByOriginal.set(file.filename, rel);
       addedByFile.set(rel, added);

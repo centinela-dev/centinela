@@ -505,7 +505,7 @@ function lines(items, language, ctx, formality = 'usted') {
     const text = custom
       ? typeof custom === 'string'
         ? custom
-        : (custom[language] ?? custom.en)
+        : (custom[language] ?? custom.en ?? Object.values(custom)[0])
       : msgFn(item.params, ctx);
     const group = seen.get(text) ?? { item, locations: [], isNew: false };
     group.isNew ||= item.isNew === true;
