@@ -234,8 +234,15 @@ const clean = (text = '', max = 900) =>
     .replace(/</g, '&lt;')
     .trim();
 
-export function renderIssueAiComment({ issue, result, closed = false, language = 'en' }) {
+export function renderIssueAiComment({
+  issue,
+  result,
+  closed = false,
+  language = 'en',
+  formality = 'usted',
+}) {
   const es = language === 'es';
+  const tu = es && formality === 'tu';
   const out = [`${ISSUE_AI_MARKER} key=${issueAiKey(issue)} -->`];
   out.push(clean(result.summary, 900), '');
 
@@ -243,10 +250,10 @@ export function renderIssueAiComment({ issue, result, closed = false, language =
     out.push(
       closed
         ? es
-          ? `**Resuelto y cerrado:** la PR mergeada #${result.fixedByPr} ya atendió esto en la rama principal. Si el problema sigue ocurriendo en la última versión, comente aquí y lo reabriremos.`
+          ? `**Resuelto y cerrado:** la PR mergeada #${result.fixedByPr} ya atendió esto en la rama principal. Si el problema sigue ocurriendo en la última versión, ${tu ? 'comenta' : 'comente'} aquí y lo reabriremos.`
           : `**Resolved and closed:** merged PR #${result.fixedByPr} already addressed this on the default branch. If you can still reproduce it on the latest build, comment here and we will reopen it.`
         : es
-          ? `**Posiblemente ya resuelto:** parece que la PR #${result.fixedByPr} ya atendió esto en la rama principal. Si el problema sigue ocurriendo en la última versión, por favor comente abajo.`
+          ? `**Posiblemente ya resuelto:** parece que la PR #${result.fixedByPr} ya atendió esto en la rama principal. Si el problema sigue ocurriendo en la última versión, por favor ${tu ? 'comenta' : 'comente'} abajo.`
           : `**Likely already fixed:** PR #${result.fixedByPr} appears to have addressed this on the default branch. If you can still reproduce it on the latest build, please reply below.`,
       ''
     );

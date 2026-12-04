@@ -78,4 +78,9 @@ const HELP = {
   ],
 };
 
-export const helpText = language => HELP[language].join('\n');
+const HELP_ES_TU = HELP.es.map(line =>
+  line.replace('agregue `--full`', 'agrega `--full`').replace('que revisó con', 'que revisaste con')
+);
+
+export const helpText = (language, formality = 'usted') =>
+  (language === 'es' && formality === 'tu' ? HELP_ES_TU : HELP[language]).join('\n');

@@ -334,8 +334,99 @@ const MESSAGES = {
       const digest = p.highlights?.length ? ` — ${p.highlights.map(code).join('; ')}` : '';
       return `Hay chequeos de CI fallando (${list(p.checks)}${p.total > p.checks.length ? ` y ${p.total - p.checks.length} más` : ''})${digest}. Por favor revisa los logs y sube la corrección.`;
     },
+    typo: p =>
+      `Posible error de escritura ${code(p.typo)}${p.corrections?.length ? `; ¿quisiste decir ${list(p.corrections)}?` : '.'}`,
+    'hidden-unicode': () =>
+      'Contiene caracteres Unicode invisibles o bidireccionales, que pueden ocultar lo que realmente hace el código. Por favor elimínalos.',
+    secret: () =>
+      'Parece una credencial o clave privada. Por favor elimínala y revócala si era real.',
+    'electron-preload-node': () =>
+      'El script de preload importa un módulo de Node.js. El renderer está aislado, así que el preload solo puede usar `contextBridge` e `ipcRenderer.invoke`; mueve el trabajo al proceso principal detrás de un handler de IPC.',
+    'electron-remote': () =>
+      'Usa el módulo remote, que da al renderer acceso directo al proceso principal. Por favor usa un handler de IPC.',
+    'electron-sync-ipc': () =>
+      'Usa IPC síncrono (`sendSync`), que congela la ventana hasta que responde el proceso principal. Por favor usa `ipcRenderer.invoke`.',
+    'electron-main-sync-io': () =>
+      'Agrega trabajo síncrono de archivos o procesos en el proceso principal, que congela todas las ventanas mientras corre. Por favor usa la versión asíncrona.',
+    'react-async-effect': () =>
+      'Una función `async` pasada directamente a `useEffect` no puede devolver una limpieza, así que un resultado tardío puede actualizar un componente desmontado. Por favor llama una función asíncrona dentro del efecto e ignora los resultados viejos.',
+    'server-sync-io': () =>
+      'Agrega trabajo síncrono de archivos o procesos en el servidor, que bloquea todas las peticiones hasta que termina. Por favor usa la versión asíncrona.',
+    'sql-interpolation': () =>
+      'Arma SQL con interpolación de texto, lo que puede permitir inyección SQL. Por favor usa parámetros.',
+    'swift-unchecked-sendable': () =>
+      'Agrega `@unchecked Sendable` sin comentario. Por favor explica en la misma línea por qué el tipo es seguro entre hilos.',
+    'swift-main-sync': () =>
+      'Llama `DispatchQueue.main.sync`, que bloquea la app si corre en el hilo principal y detiene a quien lo llama en los demás casos. Por favor usa `await MainActor.run`.',
+    'swift-force-try': () =>
+      'Usa `try!` en código de producción, lo que cierra la app si ocurre un error. Por favor maneja o propaga el error.',
+    'swift-silent-try-optional': () =>
+      'Descarta en silencio un error de persistencia/escritura con `try?`. Por favor registra o propaga el fallo.',
+    'swift-sleep': () =>
+      'Duerme el hilo. En el main actor esto congela la interfaz; por favor usa `try await Task.sleep`.',
+    'swift-xcodeproj-edit': () =>
+      'Modifica el proyecto de Xcode, que se genera desde `project.yml` con XcodeGen. Por favor haz el cambio en `project.yml` y regenera el proyecto.',
+    'go-http-default-client': () =>
+      'Usa `http.DefaultClient` o helpers del paquete sin timeout. Por favor usa un `http.Client` con timeout explícito y contexto.',
+    'go-sql-concat': () =>
+      'Construye SQL con `fmt.Sprintf`, lo que puede permitir inyección SQL. Por favor usa parámetros enlazados.',
+    'go-ignored-error': () =>
+      'Descarta con `_ = ...` el error de una operación de escritura/cierre/commit. Por favor verifica o registra el error.',
+    'go-goroutine-no-ctx': () =>
+      'Lanza una goroutine sin `context.Context` ni cancelación explícita. Confirma que no pueda fugarse al cerrar.',
+    'shell-eval': () =>
+      'Usa `eval` en un script de shell. Por favor evita la evaluación dinámica o confirma que la entrada está controlada.',
+    'ui-left-accent-bar': () =>
+      'Agrega una barra de acento lateral izquierda. Por favor indica selección o énfasis con fondo sutil, ícono, peso tipográfico o borde completo.',
+    'internal-comment-ref': () =>
+      'Los comentarios en el código no deben incluir IDs internos de tickets ni decisiones de planeación; deja solo la restricción técnica.',
+    'rust-unsafe': () =>
+      'Agrega código `unsafe`. Un mantenedor debe revisarlo; por favor documenta las invariantes que lo hacen correcto.',
+    'workflow-injection': () =>
+      'Expande texto que controla un colaborador (un título, cuerpo, nombre de rama o mensaje) dentro de un script `run:`, lo que permite inyectar comandos. Por favor pásalo por `env:` y usa la variable entre comillas.',
+    'workflow-write-all': () =>
+      'Otorga `permissions: write-all`. Por favor otorga solo los permisos que el job necesita.',
+    'workflow-unpinned-action': () =>
+      'Usa una action de terceros por tag o rama. Por favor fíjala a un SHA completo para que un tag movido no cambie lo que se ejecuta.',
+    'workflow-timeout': p =>
+      `El job ${code(p.job)} no tiene \`timeout-minutes\`, así que una ejecución colgada puede ocupar un runner por horas. Por favor define uno.`,
+    obfuscation: () =>
+      'Contiene un bloque largo codificado o escapado. Por favor explica qué es o reemplázalo por código legible.',
   },
 };
+
+// These read the same in tú and usted, so the tú catalog reuses them.
+const ES_NEUTRAL = [
+  'title',
+  'dialect',
+  'locale-parity',
+  'glossary',
+  'sensitive-paths',
+  'incomplete-diff',
+  'binary',
+  'lifecycle-script',
+  'authorship',
+  'electron-hardening',
+  'electron-open-external',
+  'react-dangerous-html',
+  'swift-nonisolated-unsafe',
+  'swift-untracked-task',
+  'workflow-pr-target-checkout',
+  'workflow-unread',
+  'dynamic-code',
+  'process-spawn',
+  'pipe-to-shell',
+  'impersonation',
+  'dep-license',
+  'dep-age',
+  'dependency',
+  'issue-media',
+  'branch-behind',
+];
+for (const id of ES_NEUTRAL) MESSAGES.esTu[id] = MESSAGES.es[id];
+
+/** Spanish finding ids with no tú variant; kept empty so `formality: "tu"` never mixes registers. */
+export const tuCoverageGaps = () => Object.keys(MESSAGES.es).filter(id => !MESSAGES.esTu[id]);
 
 const TEXT_ES_TU = {
   thanksPr: author =>

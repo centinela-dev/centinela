@@ -81,7 +81,9 @@ import {
   renderThreadReply,
   verifyOpenThreads,
 } from '../src/lib/conversation.mjs';
-import { renderComment, resolveUiLanguage } from '../src/lib/render.mjs';
+import { renderComment, resolveUiLanguage, tuCoverageGaps } from '../src/lib/render.mjs';
+import { renderAiComment } from '../src/lib/ai.mjs';
+import { helpText } from '../src/lib/commands.mjs';
 import { applyStack, detectPacks } from '../src/lib/packs.mjs';
 import {
   SCHEMA_URL,
@@ -2492,6 +2494,55 @@ test('init and check-config reject what would fail at runtime', () => {
   assert.throws(() => checkConfigFile('.'), /not a config file/);
   assert.throws(() => resolveConfig({ maintainers: 'alice' }), /maintainers must be a list of logins/);
   assert.throws(() => resolveConfig({ skipAuthors: [1] }), /skipAuthors must be a list of logins/);
+});
+
+test('tú formality covers every Spanish message so comments never mix registers', () => {
+  assert.deepEqual(tuCoverageGaps(), []);
+  const config = resolveConfig({ language: { formality: 'tu' } });
+  const comment = renderComment({
+    kind: 'pr',
+    repo: 'owner/repo',
+    config,
+    author: 'dev',
+    findings: [
+      { id: 'secret', severity: 'blocking', file: 'a.js', line: 1 },
+      { id: 'typo', severity: 'suggestion', params: { typo: 'teh', corrections: ['the'] } },
+      { id: 'binary', severity: 'maintainer', file: 'logo.bin' },
+    ],
+    language: 'es',
+    key: 'abc',
+    rulesVersion: '12345678',
+    approved: false,
+    approvedSha: null,
+  });
+  assert.match(comment, /elimínala y revócala/);
+  assert.match(comment, /¿quisiste decir/);
+  assert.match(comment, /confirmar su origen/);
+  assert.doesNotMatch(comment, /elimínela|quiso decir|responda abajo/);
+
+  assert.match(helpText('es', 'tu'), /agrega `--full`/);
+  assert.match(helpText('es', 'tu'), /que revisaste con Tier 2/);
+  assert.match(helpText('es'), /agregue `--full`/);
+
+  const ai = renderAiComment({
+    head: 'abc1234',
+    language: 'es',
+    model: 'm',
+    outcome: { error: 'truncated' },
+    formality: 'tu',
+  });
+  assert.match(ai, /Inténtalo de nuevo/);
+  assert.match(ai, /aplica otra vez la etiqueta/);
+
+  const issue = { number: 3, title: 't', body: 'b', updated_at: '2026-01-01T00:00:00Z' };
+  const triaged = renderIssueAiComment({
+    issue,
+    result: { summary: 'Listo.', fixedByPr: 7, questions: [], labels: [] },
+    closed: true,
+    language: 'es',
+    formality: 'tu',
+  });
+  assert.match(triaged, /comenta aquí y lo reabriremos/);
 });
 
 test('only Centinela can mark a maintainer thread as awaiting a maintainer', () => {
