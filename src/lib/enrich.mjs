@@ -220,7 +220,15 @@ function isSafeRelativeFile(filename = '') {
 }
 
 async function resolveAstGrepBinary({ requested, execImpl, timeoutMs }) {
-  if (requested) return requested;
+  // A requested path must identify as ast-grep too, or a shadow-utils `sg` would leave every file unchecked.
+  if (requested) {
+    try {
+      const { stdout, stderr } = await execImpl(requested, ['--version'], { timeout: Math.min(timeoutMs, 5000) });
+      return /ast-grep/i.test(`${stdout ?? ''}${stderr ?? ''}`) ? requested : null;
+    } catch {
+      return null;
+    }
+  }
   // Prefer `ast-grep` over `sg` because Linux runners preinstall `/usr/bin/sg` (shadow-utils).
   try {
     await execImpl('ast-grep', ['--version'], { timeout: Math.min(timeoutMs, 5000) });
@@ -246,7 +254,7 @@ function uncheckedSeverity(rules) {
  * Runs optional structural ast-grep rules defined in base-branch config against regular changed
  * files materialized inside an isolated temp directory (<=500 KB per file, no symlinks, 15s timeout).
  * Files a rule wanted but could not check come back as `ast-grep-unchecked` findings, never silently.
- * Returns `null` when the `ast-grep` binary is unavailable so callers degrade cleanly.
+ * Returns `null` when no usable `ast-grep` binary is found so callers degrade cleanly.
  */
 export async function findAstGrepFindings({
   files = [],
@@ -279,7 +287,7 @@ export async function findAstGrepFindings({
     timeoutMs,
   });
   if (!resolvedBinary) {
-    if (required) throw new Error(`centinela: ast-grep binary not found (${binary ?? 'ast-grep'})`);
+    if (required) throw new Error(`centinela: ast-grep binary not found (${binary ?? 'ast-grep'} is missing or is not ast-grep)`);
     return null;
   }
 

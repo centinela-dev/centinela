@@ -3282,7 +3282,8 @@ test('Phase 3 adversarial regressions: file-level comment split, non-ast-grep sg
     headSha: 'abc',
     rules: [{ id: 'no-eval', severity: 'blocking', language: 'typescript', pattern: 'eval($X)', message: 'No eval.' }],
     binary: 'ast-grep',
-    execImpl: async () => {
+    execImpl: async (bin, args) => {
+      if (args?.[0] === '--version') return { stdout: 'ast-grep 0.51.3\n' };
       throw new Error('must not execute ast-grep on deletion-only files');
     },
   });
@@ -3446,7 +3447,8 @@ test('Phase 3 adversarial regressions: file-level comment split, non-ast-grep sg
 test('ast-grep reports files it could not check', async () => {
   const rule = { id: 'no-eval', severity: 'blocking', language: 'typescript', pattern: 'eval($X)', message: 'No eval.' };
   const ts = name => ({ filename: name, status: 'added', additions: 1, patch: '@@ -0,0 +1 @@\n+eval(x)' });
-  const sg = (code = 0) => async () => {
+  const sg = (code = 0) => async (bin, args) => {
+    if (args?.[0] === '--version') return { stdout: 'ast-grep 0.51.3\n' };
     if (code === 0) return { stdout: '' };
     const error = new Error(`exit ${code}`);
     error.code = code;
@@ -3454,6 +3456,7 @@ test('ast-grep reports files it could not check', async () => {
     throw error;
   };
   const base = { fileAt: async () => 'eval(x)\n', headSha: 'abc', binary: 'ast-grep' };
+  const withVersion = impl => async (bin, args, opts) => (args?.[0] === '--version' ? { stdout: 'ast-grep 0.51.3\n' } : impl(bin, args, opts));
   const unchecked = list => list.filter(f => f.id === 'ast-grep-unchecked').map(f => f.file);
 
   // Past the 40-file cap, and a large diff GitHub sent without a patch.
@@ -3476,19 +3479,19 @@ test('ast-grep reports files it could not check', async () => {
     ...base,
     files: [ts('src/a.ts')],
     rules: [rule, { ...rule, id: 'bad-pattern', severity: 'suggestion', pattern: '((' }],
-    execImpl: async (bin, args) => {
+    execImpl: withVersion(async (bin, args) => {
       if (args.includes('--pattern=((')) throw Object.assign(new Error('exit 2'), { code: 2, stdout: '' });
       return { stdout: '' };
-    },
+    }),
   });
   assert.deepEqual(mixed, [{ id: 'ast-grep-unchecked', severity: 'suggestion', file: 'src/a.ts', params: {} }], 'only the rule that failed sets the gap severity');
   const timedOut = await findAstGrepFindings({
     ...base,
     files: [ts('src/a.ts')],
     rules: [rule],
-    execImpl: async () => {
+    execImpl: withVersion(async () => {
       throw Object.assign(new Error('killed'), { code: null, killed: true, stdout: `${JSON.stringify({ file: 'src/a.ts', range: { start: { line: 0 } } })}\n` });
-    },
+    }),
   });
   assert.deepEqual(timedOut.map(f => f.id), ['no-eval', 'ast-grep-unchecked'], 'matches streamed before a timeout still count');
   const logged = [];
@@ -3768,4 +3771,27 @@ test('the public barrel never imports node:fs or node:child_process', async () =
   assert.ok(seen.size > 10, 'walked the barrel graph');
   assert.ok(!builtins.has('node:fs'), 'node:fs reachable from the barrel');
   assert.ok(!builtins.has('node:child_process'), 'node:child_process reachable from the barrel');
+});
+
+test('a requested ast-grep binary must identify as ast-grep', async () => {
+  const input = {
+    files: [{ filename: 'src/a.ts', status: 'added', additions: 1, patch: '@@ -0,0 +1 @@\n+eval(x)' }],
+    fileAt: async () => 'eval(x)\n',
+    headSha: 'abc',
+    rules: [{ id: 'no-eval', severity: 'blocking', language: 'typescript', pattern: 'eval($X)', message: 'No eval.' }],
+    binary: '/usr/bin/sg',
+  };
+  const scans = [];
+  const shadowSg = async (bin, args) => {
+    if (args[0] === '--version') throw Object.assign(new Error('exit 2'), { code: 2, stdout: '', stderr: 'Usage: sg [-] [group [[-c ] command]]\n' });
+    scans.push(bin);
+    return { stdout: '' };
+  };
+  assert.equal(await findAstGrepFindings({ ...input, execImpl: shadowSg }), null);
+  await assert.rejects(() => findAstGrepFindings({ ...input, execImpl: shadowSg, required: true }), /is missing or is not ast-grep/);
+  assert.deepEqual(scans, [], 'a binary that is not ast-grep never scans');
+
+  const realSg = async (bin, args) => (args[0] === '--version' ? { stdout: 'ast-grep 0.51.3\n' } : (scans.push(bin), { stdout: '' }));
+  assert.deepEqual(await findAstGrepFindings({ ...input, execImpl: realSg }), []);
+  assert.deepEqual(scans, ['/usr/bin/sg']);
 });
