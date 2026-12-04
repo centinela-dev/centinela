@@ -73,6 +73,7 @@ import {
   answerThread,
   countBotReplies,
   filterThreadsForDelta,
+  isAwaitingMaintainer,
   isCentinelaMention,
   isMaintainerFindingBody,
   partitionOpenThreads,
@@ -608,8 +609,11 @@ export async function triagePullRequest({
       const renamedFrom = deltaFiles.map(f => f.previous_filename).filter(Boolean);
       changedDeltaPaths = [...deltaFiles.map(f => f.filename), ...revertedPaths, ...renamedFrom];
     }
+    // A maintainer thread whose last reply is Centinela's "looks addressed" note waits on a human.
+    const awaiting = new Set(ownOpen.filter(isAwaitingMaintainer).map(t => t.id));
+    remainingOwn = ownOpen.map(t => (awaiting.has(t.id) ? { ...t, pendingMaintainer: true } : t));
     const candidateThreads = filterThreadsForDelta({
-      threads: ownOpen,
+      threads: ownOpen.filter(t => !awaiting.has(t.id)),
       changedPaths: changedDeltaPaths,
       bodyChanged: action === 'edited',
     });
@@ -627,13 +631,14 @@ export async function triagePullRequest({
         log(`thread verification failed: ${error.message}`);
         return { resolved: [], stillOpen: candidateThreads, usage: null };
       });
+      if (check.error) log(`thread verification: ${check.error}`);
       if (check.usage?.input) {
         log(
           `#${number} thread verification usage: ${check.usage.input} input, ${check.usage.output} output tokens`
         );
       }
       const checkedIds = new Set(candidateThreads.map(t => t.id));
-      remainingOwn = [...ownOpen.filter(t => !checkedIds.has(t.id)), ...check.stillOpen];
+      remainingOwn = [...remainingOwn.filter(t => !checkedIds.has(t.id)), ...check.stillOpen];
       if (check.resolved.length && !dryRun) {
         const shortSha = pr.head.sha.slice(0, 7);
         for (const t of check.resolved) {
@@ -659,7 +664,7 @@ export async function triagePullRequest({
               .catch(() => null);
           }
           if (needsMaintainer) {
-            remainingOwn = [...remainingOwn, t];
+            remainingOwn = [...remainingOwn, { ...t, pendingMaintainer: true }];
           } else if (client.resolveReviewThread) {
             const ok = await client
               .resolveReviewThread(t.id)
@@ -672,7 +677,13 @@ export async function triagePullRequest({
           }
         }
       } else {
-        resolvedNow = check.resolved;
+        resolvedNow = check.resolved.filter(t => t.severity !== 'maintainer');
+        remainingOwn = [
+          ...remainingOwn,
+          ...check.resolved
+            .filter(t => t.severity === 'maintainer')
+            .map(t => ({ ...t, pendingMaintainer: true })),
+        ];
       }
     }
     if (resolvedNow.length || remainingOwn.length || otherOpen.length) {
@@ -721,9 +732,9 @@ export async function triagePullRequest({
   const { labels: names } = config;
   const sizeLabels = Object.keys(names.size).map(label => `size/${label}`);
   const hasCiFailure = findings.some(f => f.id === 'ci-failure');
-  // Only maintainer-severity open Centinela threads keep waiting-on-author; suggestions never stall a PR.
+  // Only maintainer-severity threads the author still has to fix keep waiting-on-author.
   const hasOpenMaintainerThreads = Boolean(
-    threadProgress?.ownOpen?.some(t => t.severity === 'maintainer')
+    threadProgress?.ownOpen?.some(t => t.severity === 'maintainer' && !t.pendingMaintainer)
   );
   const wanted = new Set([`size/${size.label}`]);
   if (result.blocking || (!approved && hasOpenMaintainerThreads)) {
@@ -1716,10 +1727,6 @@ export async function runLabeledAiReview(options) {
 
 export async function main(argv = process.argv.slice(2), env = process.env, log = console.log) {
   const target = parseTarget(argv, env);
-  const badProvider = invalidProviderSetting(env);
-  if (badProvider) {
-    log(`centinela: ignoring CENTINELA_AI_PROVIDER="${badProvider}" (expected ${AI_PROVIDERS.join(', ')}); using auto`);
-  }
   const repo = env.GITHUB_REPOSITORY;
   const token = env.GITHUB_TOKEN ?? env.GH_TOKEN;
   const config = await loadConfig({
@@ -1727,6 +1734,10 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     file: target.configFile,
     ref: target.ref,
   });
+  const badProvider = invalidProviderSetting(env);
+  if (badProvider && (config.ai?.provider ?? 'auto') === 'auto') {
+    log(`centinela: CENTINELA_AI_PROVIDER="${badProvider}" is not one of ${AI_PROVIDERS.join(', ')}; AI stays off until it is fixed`);
+  }
   const client = createClient({ token, repo, statusContext: config.statusContext });
   const botLogin =
     env.CENTINELA_BOT_LOGIN || (env.GITHUB_ACTIONS === 'true' ? 'github-actions[bot]' : null);

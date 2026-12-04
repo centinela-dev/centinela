@@ -156,6 +156,14 @@ export function threadRootComment(comments = [], startComment = null) {
   return current;
 }
 
+const PENDING_MAINTAINER_REPLY = /^(Looks addressed in|Parece resuelto en) `/;
+
+/** True when a maintainer thread's last reply is Centinela's note asking a maintainer to confirm. */
+export function isAwaitingMaintainer(thread) {
+  const last = thread?.replies?.at(-1);
+  return thread?.severity === 'maintainer' && PENDING_MAINTAINER_REPLY.test(String(last?.body ?? ''));
+}
+
 /** Counts prior Centinela conversational replies on an item to enforce non-maintainer reply caps. */
 export function countBotReplies(comments = [], botLogin = null) {
   return comments.filter(
@@ -243,7 +251,13 @@ export async function verifyOpenThreads(args) {
       stillOpen.push(...batch);
       continue;
     }
-    const result = await verifyThreadBatch({ ...args, threads: batch });
+    // A failed batch stays open without discarding verdicts already paid for in earlier batches.
+    const result = await verifyThreadBatch({ ...args, threads: batch }).catch(err => ({
+      resolved: [],
+      stillOpen: batch,
+      usage: null,
+      error: err.message,
+    }));
     resolved.push(...result.resolved);
     stillOpen.push(...result.stillOpen);
     if (result.usage) {

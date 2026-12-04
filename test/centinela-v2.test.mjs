@@ -2008,7 +2008,29 @@ test('manual AI reviews, batched thread checks and an invalid provider env behav
 
   assert.equal(invalidProviderSetting({ CENTINELA_AI_PROVIDER: 'google' }), 'google');
   assert.equal(invalidProviderSetting({ CENTINELA_AI_PROVIDER: 'gemini' }), null);
-  assert.equal(resolveProvider({ CENTINELA_AI_PROVIDER: 'google', GEMINI_API_KEY: 'k' }), 'gemini');
+  assert.equal(resolveProvider({ CENTINELA_AI_PROVIDER: 'google', ANTHROPIC_API_KEY: 'k' }), null, 'a mistyped pin fails closed');
+  assert.equal(resolveProvider({ CENTINELA_AI_PROVIDER: ' Gemini ', GEMINI_API_KEY: 'k', ANTHROPIC_API_KEY: 'k' }), 'gemini');
+  assert.equal(
+    resolveProvider({ CENTINELA_AI_PROVIDER: 'google', OPENAI_API_KEY: 'k' }, { ai: { provider: 'openai' } }),
+    'openai',
+    'a config pin overrides the env value'
+  );
+
+  // A failing batch keeps its threads open without discarding earlier verdicts.
+  let batchCalls = 0;
+  const flaky = {
+    messages: {
+      create: async args => {
+        batchCalls++;
+        if (batchCalls === 2) throw new Error('rate limited');
+        return model.messages.create(args);
+      },
+    },
+  };
+  const partial = await verifyOpenThreads({ model: flaky, pr: { number: 1, title: 't', head: { sha: 'abc' } }, threads, files: [], language: 'en', config: defaults });
+  assert.equal(partial.resolved.length, 15);
+  assert.equal(partial.stillOpen.length, 5);
+  assert.equal(partial.error, 'rate limited');
 });
 
 test('an incremental AI review keeps earlier summary findings on unchanged files', async () => {
