@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -3818,16 +3818,36 @@ test('a requested ast-grep binary must identify as ast-grep', async () => {
 });
 
 test('tracked files point at the centinela-dev org and never at the unrelated centinela npm package', async () => {
+  const REPO = 'centinela-dev/centinela';
   const root = fileURLToPath(new URL('..', import.meta.url));
+  const read = rel => readFile(path.join(root, rel), 'utf8');
+
+  const pkg = JSON.parse(await read('package.json'));
+  assert.equal(pkg.repository.url, `https://github.com/${REPO}.git`);
+  assert.equal(pkg.homepage, `https://github.com/${REPO}#readme`);
+  assert.equal(SCHEMA_URL, `https://raw.githubusercontent.com/${REPO}/v1/schema/centinela.schema.json`);
+  assert.equal(JSON.parse(await read('schema/centinela.schema.json')).$id, SCHEMA_URL);
+
+  // Every Action or reusable-workflow reference in shipped templates names the current owner.
+  const templates = ['action.yml', 'src/cli-init.mjs', '.github/workflows/reusable-centinela.yml', 'examples/centinela.yml', 'examples/centinela-execute.yml'];
+  let refs = 0;
+  for (const rel of templates) {
+    for (const [, owner] of (await read(rel)).matchAll(/uses:\s*([\w.-]+)\/centinela[@/]/g)) {
+      refs++;
+      assert.equal(owner, REPO.split('/')[0], `${rel} uses ${owner}/centinela`);
+    }
+  }
+  assert.ok(refs >= 7, 'found the template references');
+
   const oldOwner = new RegExp(`${['johnny4young', 'centinela'].join('/')}(?!-memory)`);
   const unscopedNpx = new RegExp(`npx ${'centinela'}(?![-\\w])`);
   const files = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' })
     .split('\0')
-    .filter(f => f && !f.endsWith('package-lock.json') && existsSync(path.join(root, f)));
+    .filter(f => f && !f.endsWith('package-lock.json') && existsSync(path.join(root, f)) && statSync(path.join(root, f)).isFile());
   assert.ok(files.length > 20, 'listed the tracked files');
   const hits = [];
   for (const file of files) {
-    const text = await readFile(path.join(root, file), 'utf8');
+    const text = await read(file);
     if (oldOwner.test(text)) hits.push(`${file}: old owner`);
     if (unscopedNpx.test(text)) hits.push(`${file}: unscoped npx`);
   }
