@@ -85,11 +85,14 @@ Once a day it also gives a first review to open contributions it never saw, such
 
 ## Setup
 
-To onboard another repository in one step from a Centinela checkout:
+To onboard another repository in one step with the CLI:
 
 ```bash
-npm run init -- --dir ../<repo> --extends <owner>/centinela-memory/base.json@main --write
+npx github:johnny4young/centinela init --dir ../<repo> --mode all --provider anthropic --write
+npx github:johnny4young/centinela check-config ../<repo>/.github/centinela.json
 ```
+
+Use `--mode team` for private/internal repositories (generates a safer `pull_request` workflow), `--mode external` for outside-contributor triage, or `--mode all` for both. Add `--schedule` if you also want daily stale reminders and backfill. With `pull_request`, the workflow file comes from the pull request branch, so `team` trusts every same-repo author not to edit it.
 
 Or set it up manually:
 
@@ -106,23 +109,25 @@ Or set it up manually:
 
 4. After the first run, make the `centinela` status a required check in the branch rules.
 
-Maintainer contributions are skipped unless they carry the `triage` label. Drafts and bots are skipped.
+In default `mode: "external"`, maintainer contributions are skipped unless they carry the `triage` label. Set `"mode": "team"` or `"mode": "all"` to review internal team PRs automatically (with `pullRequest.relaxForTeam: true` relaxing missing template/screenshot blockers to suggestions for verified `write+` team members). Drafts and bots are always skipped.
 
 ## Configuration
 
-`.github/centinela.json` is merged over [src/defaults.json](./src/defaults.json): objects merge key by key, and lists replace the default list.
+`.github/centinela.json` is merged over [src/defaults.json](./src/defaults.json) and supports editor autocomplete via `"$schema": "https://raw.githubusercontent.com/johnny4young/centinela/v1/schema/centinela.schema.json"`: objects merge key by key, and lists replace the default list.
 The exception is `paths.sensitive`, which always keeps the built-in floor (workflows, lockfiles, `CODEOWNERS`, licenses, security policy, `.npmrc`).
 
 | Key                                                      | Purpose                                                                                     |
 | -------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `maintainers`                                            | Logins whose identity is protected and whose pull requests are skipped                      |
+| `mode`                                                   | `"external"` (default), `"team"` (internal PRs only), or `"all"` (every PR)                 |
+| `maintainers`                                            | Logins whose identity is protected and whose pull requests count as team contributions      |
 | `license`                                                | Your license, named when a dependency license is rejected                                   |
-| `pullRequest.conventionalTitle`                          | Require a Conventional Commit title                                                         |
+| `pullRequest.conventionalTitle`, `relaxForTeam`          | Require Conventional Commit titles; downgrade template/screenshot blockers for team members |
 | `pullRequest.sections`                                   | `"template"` reads them from your pull request template; or a list with names per language  |
 | `paths.ui`, `source`, `tests`                            | Globs that decide when screenshots and tests are needed                                     |
 | `paths.sensitive`                                        | Extra paths that always need a maintainer                                                   |
 | `size`                                                   | Files left out of the size, and the bucket from which a split is suggested                  |
 | `language.typos`, `typosExclude`                         | Typo check on added lines                                                                   |
+| `language.output`, `formality`, `reviewLanguage`         | Pin UI language (`auto`/`en`/`es`), Spanish register (`usted`/`tu`) and AI review language  |
 | `language.spanishRegister`                               | `{ "register": "usted" or "tu", "paths": [...] }` flags voseo, and tú in usted copy         |
 | `language.localeParity`                                  | `{ "dir": "src/locales", "languages": ["en", "es"] }` flags keys missing in a language      |
 | `stack`                                                  | `"auto"` detects the stack packs below from the base branch; a list forces them             |
@@ -130,7 +135,9 @@ The exception is `paths.sensitive`, which always keeps the built-in floor (workf
 | `rules.custom`                                           | Your own rules; see [Project rules](#project-rules)                                         |
 | `deps`                                                   | Minimum release age in days and blocked license prefixes                                    |
 | `issues.productName`, `bugLabel`                         | Names used in bug report checks                                                             |
-| `ai.model`, `effort`, `rules`, `inline`                  | Model, effort (`xhigh`), rule files and inline comments for the AI review                   |
+| `ai.provider`, `model`, `effort`, `rules`, `inline`      | Provider (`auto`/`anthropic`/`openai`/`gemini`/`github-models`), model, rules and inline    |
+| `ai.pathInstructions`                                    | Glob-scoped review instructions `{ paths, instructions }` injected when matching files edit |
+| `ai.incremental`, `maxAutoReviewsPerHour`, `maxAutoReviewsPerPr` | Per-file `blobSha` incremental reviews and hourly/per-PR auto-review caps           |
 | `ai.maxInputTokens`, `maxFileTokens`, `maxRelatedTokens` | Input limit, and how much of it changed and imported files may use                          |
 | `lifecycle.remindAfterDays`, `closeAfterDays`            | Days before the reminder (`null` turns it off) and before closing after it (off by default) |
 | `links.security`, `rules`, `contributing`                | Repository paths, one string or one per language, linked from the comment                   |

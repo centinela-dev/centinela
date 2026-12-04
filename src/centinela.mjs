@@ -19,7 +19,7 @@ import { collectHygiene } from './lib/hygiene.mjs';
 import { applyStack, detectStack } from './lib/packs.mjs';
 import { findContributing, loadTemplateSections } from './lib/template.mjs';
 import { isWorkflow } from './lib/workflows.mjs';
-import { renderComment } from './lib/render.mjs';
+import { renderComment, resolveUiLanguage } from './lib/render.mjs';
 import {
   MAINTAINER_ASSOCIATIONS,
   canRun,
@@ -247,7 +247,7 @@ export function parseTarget(argv, env) {
       dryRun,
       force: false,
       configFile,
-      ref: env.GITHUB_SHA ?? null,
+      ref: event.pull_request?.base?.sha ?? env.GITHUB_SHA ?? null,
       action: event.action ?? null,
       eventHeadSha: event.pull_request?.head?.sha ?? null,
       eventLabel: null,
@@ -260,7 +260,7 @@ export function parseTarget(argv, env) {
       dryRun,
       force: false,
       configFile,
-      ref: env.GITHUB_SHA ?? null,
+      ref: event.pull_request?.base?.sha ?? env.GITHUB_SHA ?? null,
       action: event.action ?? null,
       conversation: {
         isReviewComment: true,
@@ -312,8 +312,8 @@ export function parseTarget(argv, env) {
     dryRun,
     force: false,
     configFile,
-    // pull_request_target and issues both run on the base branch tip.
-    ref: env.GITHUB_SHA ?? null,
+    // Always read config from pr.base.sha on pull_request and pull_request_target, never PR merge/head SHA.
+    ref: event.pull_request?.base?.sha ?? env.GITHUB_SHA ?? null,
     action: event.action ?? null,
     // The head the maintainer saw when they applied a label, immune to a later push.
     eventHeadSha: event.pull_request?.head?.sha ?? null,
@@ -321,13 +321,44 @@ export function parseTarget(argv, env) {
   };
 }
 
-export function shouldSkip({ author, association, labels, draft, config }) {
+export function shouldSkip({
+  author,
+  association,
+  labels = [],
+  draft = false,
+  config,
+  isMaintainerOverride = null,
+}) {
   if (draft) return 'draft';
-  if (config.skipAuthors.includes(author)) return 'automation author';
+  const lowerAuthor = String(author ?? '').toLowerCase();
+  if ((config.skipAuthors ?? []).some(a => String(a).toLowerCase() === lowerAuthor)) {
+    return 'automation author';
+  }
   const maintainer =
-    MAINTAINER_ASSOCIATIONS.has(association) || config.maintainers.includes(author);
+    isMaintainerOverride !== null
+      ? Boolean(isMaintainerOverride)
+      : MAINTAINER_ASSOCIATIONS.has(association) ||
+        (config.maintainers ?? []).some(m => String(m).toLowerCase() === lowerAuthor);
+  const mode = config.mode ?? 'external';
+  if (mode === 'all') return null;
+  if (mode === 'team') {
+    if (!maintainer && !labels.includes(config.optInLabel)) {
+      return 'external contributor without opt-in label';
+    }
+    return null;
+  }
   if (maintainer && !labels.includes(config.optInLabel)) return 'maintainer without opt-in label';
   return null;
+}
+
+const TEAM_RELAXED_IDS = new Set(['description', 'screenshots']);
+
+/** Downgrades onboarding prose/screenshot blockers to suggestions for verified internal team members. */
+export function applyTeamRelaxation(findings = [], { isTeamMember = false, config = {} } = {}) {
+  if (!isTeamMember || config.pullRequest?.relaxForTeam === false) return findings;
+  return findings.map(f =>
+    f.severity === 'blocking' && TEAM_RELAXED_IDS.has(f.id) ? { ...f, severity: 'suggestion' } : f
+  );
 }
 
 /**
@@ -434,18 +465,52 @@ export async function triagePullRequest({
   const pr = await client.pull(number);
   const labels = pr.labels.map(label => label.name);
   if (pr.state !== 'open' && !force) return log(`#${number} is ${pr.state}; nothing to do`);
+  const isForkPr = Boolean(
+    pr.head?.repo?.full_name &&
+      pr.base?.repo?.full_name &&
+      pr.head.repo.full_name !== pr.base.repo.full_name
+  );
+  if (env.GITHUB_EVENT_NAME === 'pull_request' && isForkPr && !dryRun && !force) {
+    return log(`#${number} skipped: fork pull request on read-only pull_request trigger`);
+  }
+  if (pr.draft && !force) return log(`#${number} skipped: draft`);
+  const lowerAuthor = String(pr.user?.login ?? '').toLowerCase();
+  const isAutomation = (config.skipAuthors ?? []).some(
+    a => String(a).toLowerCase() === lowerAuthor
+  );
+  if (isAutomation && !force) {
+    if (!dryRun) {
+      await client
+        .setStatus(pr.head.sha, 'success', 'Skipped: automation author')
+        .catch(error => log(`could not set the skipped status: ${error.message}`));
+    }
+    return log(`#${number} skipped: automation author`);
+  }
+  const authorIsMaintainer = await isVerifiedMaintainer({
+    client,
+    login: pr.user.login,
+    association: pr.author_association,
+    config,
+  });
   const skip = shouldSkip({
     author: pr.user.login,
     association: pr.author_association,
     labels,
     draft: pr.draft,
     config,
+    isMaintainerOverride: authorIsMaintainer,
   });
   if (skip && !force) {
     // A required triage status must not leave skipped pull requests pending forever.
     if (skip !== 'draft' && !dryRun) {
+      // Untrusted authors in team mode wait for a maintainer's opt-in instead of passing the gate.
+      const awaitingOptIn = skip === 'external contributor without opt-in label';
       await client
-        .setStatus(pr.head.sha, 'success', `Skipped: ${skip}`)
+        .setStatus(
+          pr.head.sha,
+          awaitingOptIn ? 'pending' : 'success',
+          awaitingOptIn ? `Waiting for the ${config.optInLabel} label` : `Skipped: ${skip}`
+        )
         .catch(error => log(`could not set the skipped status: ${error.message}`));
     }
     return log(`#${number} skipped: ${skip}`);
@@ -555,25 +620,28 @@ export async function triagePullRequest({
   ]);
   if (typos === null) log('typos binary not found; spelling check skipped');
 
-  const rawFindings = [
-    ...checkPullRequest({
-      totals: { files: pr.changed_files, commits: pr.commits },
-      title: pr.title,
-      body: pr.body ?? '',
-      author: pr.user.login,
-      files,
-      commits: mappedCommits,
-      config: effective,
-      rules,
-      workflows,
-      repo,
-      localeGaps: gaps,
-      glossary: learned.glossary,
-      dependencies,
-      typos: typos ?? [],
-    }),
-    ...hygiene.findings,
-  ];
+  const rawFindings = applyTeamRelaxation(
+    [
+      ...checkPullRequest({
+        totals: { files: pr.changed_files, commits: pr.commits },
+        title: pr.title,
+        body: pr.body ?? '',
+        author: pr.user.login,
+        files,
+        commits: mappedCommits,
+        config: effective,
+        rules,
+        workflows,
+        repo,
+        localeGaps: gaps,
+        glossary: learned.glossary,
+        dependencies,
+        typos: typos ?? [],
+      }),
+      ...hygiene.findings,
+    ],
+    { isTeamMember: authorIsMaintainer, config: effective }
+  );
   const compared = compareFindings(
     applySuppressions(rawFindings, learned.suppressions),
     previous?.seen ?? null
@@ -590,7 +658,7 @@ export async function triagePullRequest({
   });
   const approved = approvedSha !== null;
   const result = outcome(findings, approved);
-  const language = detectLanguage(pr.title, pr.body ?? '');
+  const language = resolveUiLanguage({ title: pr.title, body: pr.body ?? '', config: effective });
 
   // Verify Centinela's own open review threads against the new head and auto-resolve fixed ones.
   let threadProgress = null;
@@ -822,6 +890,12 @@ export async function triageIssue({
     labels,
     draft: false,
     config,
+    isMaintainerOverride: await isVerifiedMaintainer({
+      client,
+      login: issue.user.login,
+      association: issue.author_association,
+      config,
+    }),
   });
   if (skip && !force && !runAi) return log(`#${number} skipped: ${skip}`);
 
@@ -855,7 +929,7 @@ export async function triageIssue({
       config,
       author: issue.user.login,
       findings,
-      language: detectLanguage(issue.title, issue.body ?? ''),
+      language: resolveUiLanguage({ title: issue.title, body: issue.body ?? '', config }),
       key,
       rulesVersion: version,
       approved: false,
@@ -905,7 +979,7 @@ export async function triageIssue({
       paths: stack.paths,
       config,
     });
-    const language = detectLanguage(issue.title, issue.body ?? '');
+    const language = resolveUiLanguage({ title: issue.title, body: issue.body ?? '', config });
     const aiModel = model ?? (await createModel(env, fetch, config));
     const outcome = await triageIssueWithAi({
       model: aiModel,
@@ -1060,7 +1134,7 @@ export async function runAiReview({
   const { client, config, number, dryRun, botLogin, log } = options;
   const pr = await client.pull(number);
   if (pr.state !== 'open' && !options.force) return log(`#${number} is ${pr.state}; no AI review`);
-  const language = detectLanguage(pr.title, pr.body ?? '');
+  const language = resolveUiLanguage({ title: pr.title, body: pr.body ?? '', config });
   const existing =
     (await client.comments(number)).findLast(
       c =>
@@ -1619,11 +1693,25 @@ export async function runBackfill(options, { limit = 10, scan = 50 } = {}) {
   for (const item of (await client.openItems()).slice(0, scan)) {
     if (reviewed >= limit) break;
     const author = item.user?.login;
+    const itemLabels = (item.labels ?? []).map(l => (typeof l === 'string' ? l : l.name));
+    if (item.draft === true) continue;
+    const lowerAuthor = String(author ?? '').toLowerCase();
+    if ((config.skipAuthors ?? []).some(a => String(a).toLowerCase() === lowerAuthor)) continue;
+    const authorIsMaintainer = await isVerifiedMaintainer({
+      client,
+      login: author,
+      association: item.author_association,
+      config,
+    });
     if (
-      item.draft ||
-      config.skipAuthors.includes(author) ||
-      MAINTAINER_ASSOCIATIONS.has(item.author_association) ||
-      config.maintainers.includes(author)
+      shouldSkip({
+        author,
+        association: item.author_association,
+        labels: itemLabels,
+        draft: false,
+        config,
+        isMaintainerOverride: authorIsMaintainer,
+      })
     )
       continue;
     if (ownComment(await client.comments(item.number), botLogin)) continue;
@@ -1665,7 +1753,8 @@ export async function runLifecycle({ client, config, dryRun, botLogin, log, now 
       association: item.author_association,
       labels,
       draft: item.draft === true,
-      config,
+      // Reminders target contributors only, so maintainers are skipped in every mode.
+      config: { ...config, mode: 'external' },
     });
     if (held || skip) continue;
     const timeline = await client.timeline(item.number);
@@ -1674,11 +1763,12 @@ export async function runLifecycle({ client, config, dryRun, botLogin, log, now 
     const action = lifecycleAction({ now, activity, reminderAt: reminded, settings });
     if (!action) continue;
     const days = Math.floor((now - (action === 'close' ? reminded : activity)) / 86_400_000);
-    const body = lifecycleComment(action, detectLanguage(item.title, item.body ?? ''), {
-      author: item.user.login,
-      days,
-      closeAfterDays: settings.closeAfterDays,
-    });
+    const body = lifecycleComment(
+      action,
+      resolveUiLanguage({ title: item.title, body: item.body ?? '', config }),
+      { author: item.user.login, days, closeAfterDays: settings.closeAfterDays },
+      config.language?.formality
+    );
     actions.push({ number: item.number, action });
     if (dryRun) {
       log(`#${item.number} ${action}\n${body}`);

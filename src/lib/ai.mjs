@@ -122,7 +122,51 @@ const EXPLORER_SYSTEM = `You gather missing repository context for a code review
 
 const VERIFIER_SYSTEM = `You are a skeptical staff engineer auditing candidate code-review findings before they are posted to a contributor. Reject any finding that: (a) is factually wrong against the shown code/diff, (b) already appears in <existing_reviews>, (c) is pure style/nitpicking not backed by a bug or explicit rule, or (d) points at code not changed or worsened by this PR. Keep only high-signal, provable findings.`;
 
-const LANGUAGE = { en: 'English', es: 'neutral Latin American Spanish, usted register' };
+const LANGUAGE = {
+  en: 'English',
+  es: 'neutral Latin American Spanish, usted register',
+  es_tu: 'neutral Latin American Spanish, tú register (never voseo)',
+};
+
+/** Resolves the LLM output language instruction, honoring reviewLanguage and Spanish formality. */
+export function resolveReviewLanguage({ language = 'en', config = {} } = {}) {
+  const custom = config?.language?.reviewLanguage;
+  if (typeof custom === 'string') {
+    const clean = custom.replace(/[\r\n<>]/g, ' ').trim().slice(0, 60);
+    if (clean) return clean;
+  }
+  if (language === 'es') {
+    return config?.language?.formality === 'tu' ? LANGUAGE.es_tu : LANGUAGE.es;
+  }
+  return LANGUAGE.en;
+}
+
+/** Selects path-scoped review instructions matching files touched by the PR. */
+export function selectPathInstructions({ pathInstructions = [], files = [], maxChars = 12_000 }) {
+  const filenames = files.map(f => (typeof f === 'string' ? f : f.filename)).filter(Boolean);
+  if (!pathInstructions.length || !filenames.length || maxChars <= 0) return [];
+  const selected = [];
+  let used = 0;
+  for (const entry of pathInstructions) {
+    if (!entry?.paths?.length || !entry?.instructions) continue;
+    const text = String(entry.instructions).trim();
+    if (!text) continue;
+    const match = matcher(entry.paths);
+    const matchedFiles = filenames.filter(name => match(name));
+    if (!matchedFiles.length) continue;
+    const remaining = maxChars - used;
+    if (remaining <= 0) break;
+    if (text.length > remaining && selected.length > 0) continue;
+    const clipped = text.slice(0, remaining);
+    selected.push({
+      paths: entry.paths,
+      instructions: clipped,
+      matchedFiles,
+    });
+    used += clipped.length;
+  }
+  return selected;
+}
 
 export const AGENTIC_TOOLS = [
   {
@@ -597,6 +641,7 @@ export function buildPrompt({
   files,
   unchangedFiles = [],
   rules = [],
+  pathInstructions = [],
   learnings = [],
   glossary = [],
   existingReviews = [],
@@ -628,8 +673,16 @@ export function buildPrompt({
     .slice(0, 60)
     .map(f => `- ${f.filename} (${f.status ?? 'modified'})`);
 
+  const matchedPathRules = pathInstructions.length
+    ? pathInstructions
+    : selectPathInstructions({ pathInstructions: config.ai?.pathInstructions ?? [], files: reviewed });
+  const pathInstructionBlocks = matchedPathRules.map(
+    p => `<path_instructions paths="${p.paths.join(', ')}">\n${p.instructions}\n</path_instructions>`
+  );
+
   const staticParts = [
     ...rules.map(r => `<project_rules file="${r.file}">\n${r.text}\n</project_rules>`),
+    ...pathInstructionBlocks,
     learningLines.length
       ? `<project_learnings>\n${learningLines.join('\n')}\n</project_learnings>`
       : '',
@@ -651,7 +704,8 @@ export function buildPrompt({
     skipped.length ? `Not shown (generated, binary or too large): ${skipped.join(', ')}.` : '',
     `<diff>\n${diff}\n</diff>`,
   ].filter(Boolean);
-  const tail = `Write summary, title and detail in ${LANGUAGE[language]}. Keep each detail under 90 words and the summary under 120.`;
+  const targetLanguage = resolveReviewLanguage({ language, config });
+  const tail = `Write summary, title and detail in ${targetLanguage}. Keep each detail under 90 words and the summary under 120.`;
   const effectiveLimitTokens = Math.min(
     config.ai.maxInputTokens,
     maxInputTokens ?? config.ai.maxInputTokens

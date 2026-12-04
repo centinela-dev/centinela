@@ -1,5 +1,6 @@
 {
   "extends": null,
+  "mode": "external",
   "maintainers": [],
   "skipAuthors": ["dependabot[bot]", "renovate[bot]", "github-actions[bot]", "release-please[bot]"],
   "optInLabel": "triage",
@@ -44,6 +45,7 @@
     "singleLineTitle": "blocking",
     "requireScreenshots": "blocking",
     "verifyMaintainerSignatures": "maintainer",
+    "relaxForTeam": true,
     "sections": "template"
   },
   "paths": {
@@ -76,7 +78,10 @@
     "typosExclude": [],
     "typosIgnoreWords": [],
     "spanishRegister": null,
-    "localeParity": null
+    "localeParity": null,
+    "output": "auto",
+    "formality": "usted",
+    "reviewLanguage": null
   },
   "stack": "auto",
   "rules": {
@@ -118,6 +123,7 @@
     "maxFileTokens": 60000,
     "maxRelatedTokens": 20000,
     "rules": ["AGENTS.md", "CLAUDE.md"],
+    "pathInstructions": [],
     "inline": true
   },
   "learnings": {

@@ -1,19 +1,41 @@
 {
   "name": "centinela",
   "version": "1.12.1",
-  "private": true,
-  "description": "Polite first-pass review of pull requests and issues from outside contributors.",
+  "description": "Zero-checkout GitHub Action and BYOK AI code reviewer for pull requests and issues.",
   "license": "Apache-2.0",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/johnny4young/centinela.git"
+  },
+  "homepage": "https://github.com/johnny4young/centinela#readme",
+  "keywords": [
+    "github-action",
+    "code-review",
+    "ai-code-review",
+    "pull-request",
+    "byok",
+    "triage"
+  ],
+  "files": [
+    "schema/",
+    "src/",
+    "action.yml",
+    "README.md",
+    "README.es.md",
+    "LICENSE"
+  ],
   "engines": {
     "node": ">=26.13.1"
   },
   "scripts": {
     "test": "node --test test/",
     "eval": "node evals/run-eval.mjs",
-    "init": "node src/cli-init.mjs"
+    "init": "node src/cli-init.mjs",
+    "check-config": "node src/cli.mjs check-config"
   },
   "bin": {
+    "centinela": "src/cli.mjs",
     "centinela-init": "src/cli-init.mjs"
   },
   "dependencies": {

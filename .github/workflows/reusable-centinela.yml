@@ -24,7 +24,10 @@ jobs:
       (github.event_name == 'pull_request_review' &&
       github.event.review.state == 'approved' &&
       github.event.review.user.type != 'Bot') ||
-      ((github.event_name == 'pull_request_target' || github.event_name == 'issues') &&
+      (((github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository) ||
+      github.event_name == 'pull_request_target' ||
+      github.event_name == 'issues') &&
       ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
       contains(fromJSON('["triage", "triage: approved", "bug"]'), github.event.label.name) ||
       (github.event.action == 'labeled' &&
