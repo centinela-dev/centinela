@@ -469,11 +469,11 @@ export async function triagePullRequest({
   const pr = await client.pull(number);
   const labels = pr.labels.map(label => label.name);
   if (pr.state !== 'open' && !force) return log(`#${number} is ${pr.state}; nothing to do`);
-  // Fail closed: missing head/base repo metadata (e.g. deleted fork) is treated as an untrusted fork.
-  const isForkPr =
-    !pr.head?.repo?.full_name ||
-    !pr.base?.repo?.full_name ||
-    pr.head.repo.full_name.toLowerCase() !== pr.base.repo.full_name.toLowerCase();
+  const isForkPr = Boolean(
+    pr.base?.repo?.full_name &&
+      (!pr.head?.repo?.full_name ||
+        pr.head.repo.full_name.toLowerCase() !== pr.base.repo.full_name.toLowerCase())
+  );
   if (env.GITHUB_EVENT_NAME === 'pull_request' && isForkPr && !dryRun && !force) {
     return log(`#${number} skipped: fork pull request on read-only pull_request trigger`);
   }
