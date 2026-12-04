@@ -31,6 +31,7 @@ import {
   wantsFull,
 } from './lib/commands.mjs';
 import {
+  AI_MANUAL_MARKER,
   AI_MARKER,
   aiConfigured,
   askClaude,
@@ -72,6 +73,7 @@ import {
   answerThread,
   countBotReplies,
   filterThreadsForDelta,
+  isAwaitingMaintainer,
   isCentinelaMention,
   isMaintainerFindingBody,
   partitionOpenThreads,
@@ -92,7 +94,7 @@ import {
   selectLearningsForFiles,
 } from './lib/learnings.mjs';
 import { lastActivity, lifecycleAction, lifecycleComment, reminderAt } from './lib/lifecycle.mjs';
-import { resolveModelForProvider } from './lib/providers.mjs';
+import { AI_PROVIDERS, invalidProviderSetting, resolveModelForProvider } from './lib/providers.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const FIRST_TIMERS = new Set(['FIRST_TIME_CONTRIBUTOR', 'FIRST_TIMER']);
@@ -669,8 +671,11 @@ export async function triagePullRequest({
       const renamedFrom = deltaFiles.map(f => f.previous_filename).filter(Boolean);
       changedDeltaPaths = [...deltaFiles.map(f => f.filename), ...revertedPaths, ...renamedFrom];
     }
+    // A maintainer thread whose last reply is Centinela's "looks addressed" note waits on a human.
+    const awaiting = new Set(ownOpen.filter(t => isAwaitingMaintainer(t, botLogin)).map(t => t.id));
+    remainingOwn = ownOpen.map(t => (awaiting.has(t.id) ? { ...t, pendingMaintainer: true } : t));
     const candidateThreads = filterThreadsForDelta({
-      threads: ownOpen,
+      threads: ownOpen.filter(t => !awaiting.has(t.id)),
       changedPaths: changedDeltaPaths,
       bodyChanged: action === 'edited',
     });
@@ -688,30 +693,41 @@ export async function triagePullRequest({
         log(`thread verification failed: ${error.message}`);
         return { resolved: [], stillOpen: candidateThreads, usage: null };
       });
+      if (check.error) log(`thread verification: ${check.error}`);
       if (check.usage?.input) {
         log(
           `#${number} thread verification usage: ${check.usage.input} input, ${check.usage.output} output tokens`
         );
       }
       const checkedIds = new Set(candidateThreads.map(t => t.id));
-      remainingOwn = [...ownOpen.filter(t => !checkedIds.has(t.id)), ...check.stillOpen];
+      remainingOwn = [...remainingOwn.filter(t => !checkedIds.has(t.id)), ...check.stillOpen];
       if (check.resolved.length && !dryRun) {
         const shortSha = pr.head.sha.slice(0, 7);
         for (const t of check.resolved) {
           const alreadyReplied = t.replies?.some(
             r =>
-              r.body?.includes(`\`${shortSha}\``) && /^(Addressed in|Resuelto en) `/i.test(r.body)
+              r.body?.includes(`\`${shortSha}\``) &&
+              /^(Addressed in|Resuelto en|Looks addressed in|Parece resuelto en) `/i.test(r.body)
           );
+          // Maintainer-severity findings need a human to confirm; an LLM verdict only proposes it.
+          const needsMaintainer = t.severity === 'maintainer';
           if (t.rootCommentId && client.replyToReviewComment && !alreadyReplied) {
             await client
               .replyToReviewComment(
                 number,
                 t.rootCommentId,
-                renderThreadResolvedReply({ sha: pr.head.sha, reason: t.reason, language })
+                renderThreadResolvedReply({
+                  sha: pr.head.sha,
+                  reason: t.reason,
+                  language,
+                  pendingMaintainer: needsMaintainer,
+                })
               )
               .catch(() => null);
           }
-          if (client.resolveReviewThread) {
+          if (needsMaintainer) {
+            remainingOwn = [...remainingOwn, { ...t, pendingMaintainer: true }];
+          } else if (client.resolveReviewThread) {
             const ok = await client
               .resolveReviewThread(t.id)
               .catch(error => {
@@ -723,7 +739,13 @@ export async function triagePullRequest({
           }
         }
       } else {
-        resolvedNow = check.resolved;
+        resolvedNow = check.resolved.filter(t => t.severity !== 'maintainer');
+        remainingOwn = [
+          ...remainingOwn,
+          ...check.resolved
+            .filter(t => t.severity === 'maintainer')
+            .map(t => ({ ...t, pendingMaintainer: true })),
+        ];
       }
     }
     if (resolvedNow.length || remainingOwn.length || otherOpen.length) {
@@ -772,9 +794,9 @@ export async function triagePullRequest({
   const { labels: names } = config;
   const sizeLabels = Object.keys(names.size).map(label => `size/${label}`);
   const hasCiFailure = findings.some(f => f.id === 'ci-failure');
-  // Only maintainer-severity open Centinela threads keep waiting-on-author; suggestions never stall a PR.
+  // Only maintainer-severity threads the author still has to fix keep waiting-on-author.
   const hasOpenMaintainerThreads = Boolean(
-    threadProgress?.ownOpen?.some(t => t.severity === 'maintainer')
+    threadProgress?.ownOpen?.some(t => t.severity === 'maintainer' && !t.pendingMaintainer)
   );
   const wanted = new Set([`size/${size.label}`]);
   if (result.blocking || (!approved && hasOpenMaintainerThreads)) {
@@ -829,6 +851,7 @@ export async function triagePullRequest({
         tier,
         env,
         model: sharedAiModel,
+        automatic: true,
       }).catch(error => log(`auto AI review (${tier}) failed: ${error.message}`));
     }
   }
@@ -1094,6 +1117,7 @@ export async function runAiReview({
   tier = 'deep',
   env = process.env,
   model = null,
+  automatic = false,
 }) {
   const { client, config, number, dryRun, botLogin, log } = options;
   const pr = await client.pull(number);
@@ -1324,7 +1348,9 @@ export async function runAiReview({
         .createReview(number, {
           commit_id: pr.head.sha,
           event: 'COMMENT',
-          body: reviewBody(inline.length, language),
+          body: automatic
+            ? reviewBody(inline.length, language)
+            : `${reviewBody(inline.length, language)}\n\n${AI_MANUAL_MARKER}`,
           comments: inline.map(f => reviewComment(f, lines.get(f.file), language)),
         })
         .catch(error => {
@@ -1340,7 +1366,7 @@ export async function runAiReview({
       })
     : null;
   // Refused, truncated and unreadable outcomes are still paid calls, so they count toward the quota.
-  const runTimestamps = outcome.result || outcome.error
+  const runTimestamps = automatic && (outcome.result || outcome.error)
     ? [...readAiRunTimestamps(existing?.body), Date.now()]
     : readAiRunTimestamps(existing?.body);
   // An incremental summary keeps earlier findings on files whose blob did not change.
@@ -1784,6 +1810,10 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     file: target.configFile,
     ref: target.ref,
   });
+  const badProvider = invalidProviderSetting(env);
+  if (badProvider && (config.ai?.provider ?? 'auto') === 'auto') {
+    log(`centinela: CENTINELA_AI_PROVIDER="${badProvider}" is not one of ${AI_PROVIDERS.join(', ')}; AI stays off until it is fixed`);
+  }
   const client = createClient({ token, repo, statusContext: config.statusContext });
   const botLogin =
     env.CENTINELA_BOT_LOGIN || (env.GITHUB_ACTIONS === 'true' ? 'github-actions[bot]' : null);

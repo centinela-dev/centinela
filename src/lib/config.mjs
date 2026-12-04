@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { AI_PROVIDERS } from './providers.mjs';
 
 export const DEFAULTS = JSON.parse(
   readFileSync(new URL('../defaults.json', import.meta.url), 'utf8')
@@ -102,11 +103,9 @@ export function resolveConfig(project = {}) {
   }
   config.rules.custom = (config.rules.custom ?? []).map(validateRule);
   if (
-    !['auto', 'anthropic', 'openai', 'gemini', 'github-models'].includes(
-      config.ai.provider ?? 'auto'
-    )
+    !AI_PROVIDERS.includes(config.ai.provider ?? 'auto')
   ) {
-    throw new Error('centinela: ai.provider must be auto, anthropic, openai, gemini or github-models');
+    throw new Error(`centinela: ai.provider must be ${AI_PROVIDERS.join(', ')}`);
   }
   for (const key of ['effort', 'fastEffort']) {
     if (config.ai[key] && !['low', 'medium', 'high', 'xhigh', 'max'].includes(config.ai[key]))

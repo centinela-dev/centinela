@@ -12,7 +12,7 @@ A maintainer still reviews every contribution.
 
 - **$0 per seat, BYOK:** hosted AI review platforms charge $24–$72 per developer per month. Centinela has no seat fees: deterministic checks run for $0, and optional AI reviews bill straight to your own model account or workspace spend cap at raw token cost.
 - **Zero code custody, zero checkout:** your private diffs go directly from your GitHub runner to your model provider without passing through a third-party review SaaS, and contributed code is never checked out or executed.
-- **Signal over comment spam:** deterministic gates catch missing context, workflow hazards and risky dependencies before spending a token; a critic pass drops low-signal AI findings before posting, and resolved threads close automatically on push.
+- **Signal over comment spam:** deterministic gates catch missing context, workflow hazards and risky dependencies before spending a token; a critic pass drops low-signal AI findings before posting, and suggestion threads close automatically once a push fixes them, while maintainer findings stay open for a maintainer to confirm.
 
 ## What it checks
 

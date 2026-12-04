@@ -91,11 +91,20 @@ export function estimateCostUsd({ model = '', usage = null, provider = null } = 
   return { usd, input, output, cacheRead, cacheWrite };
 }
 
+export const AI_PROVIDERS = ['auto', 'anthropic', 'openai', 'gemini', 'github-models'];
+
+const envProvider = env => String(env.CENTINELA_AI_PROVIDER ?? '').trim().toLowerCase();
+
+/** The CENTINELA_AI_PROVIDER value when it is set but not a known provider, else null. */
+export function invalidProviderSetting(env = {}) {
+  const value = envProvider(env);
+  return value && !AI_PROVIDERS.includes(value) ? env.CENTINELA_AI_PROVIDER : null;
+}
+
 export function resolveProvider(env = {}, config = {}) {
-  const configured =
-    config?.ai?.provider && config.ai.provider !== 'auto'
-      ? config.ai.provider
-      : env.CENTINELA_AI_PROVIDER || 'auto';
+  const pinned = config?.ai?.provider && config.ai.provider !== 'auto' ? config.ai.provider : null;
+  // An unknown pin resolves to null below, so diffs never reach a provider nobody chose.
+  const configured = pinned ?? (envProvider(env) || 'auto');
   const hasWif = Boolean(
     env.ANTHROPIC_FEDERATION_RULE_ID &&
       env.ANTHROPIC_ORGANIZATION_ID &&
