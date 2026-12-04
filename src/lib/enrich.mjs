@@ -237,9 +237,15 @@ async function resolveAstGrepBinary({ requested, execImpl, timeoutMs }) {
   return null;
 }
 
+/** The strongest severity among the rules that wanted a file, capped at maintainer: a person decides. */
+function uncheckedSeverity(rules) {
+  return rules.some(rule => rule.severity !== 'suggestion') ? 'maintainer' : 'suggestion';
+}
+
 /**
  * Runs optional structural ast-grep rules defined in base-branch config against regular changed
  * files materialized inside an isolated temp directory (<=500 KB per file, no symlinks, 15s timeout).
+ * Files a rule wanted but could not check come back as `ast-grep-unchecked` findings, never silently.
  * Returns `null` when the `ast-grep` binary is unavailable so callers degrade cleanly.
  */
 export async function findAstGrepFindings({
@@ -247,6 +253,7 @@ export async function findAstGrepFindings({
   fileAt,
   headSha,
   rules = [],
+  testPaths = [],
   binary = process.env.AST_GREP_BIN || null,
   timeoutMs = 15_000,
   execImpl = run,
@@ -258,14 +265,18 @@ export async function findAstGrepFindings({
   if (!candidateFiles.length) return [];
 
   // Match rule globs before applying the per-run file cap so unrelated files never crowd out targets.
+  // Like custom rules, test files are skipped unless the rule sets `tests: true`.
+  const isTest = matcher(testPaths);
   const matchedByRule = rules.map(rule => {
     const inPaths = rule.paths?.length ? matcher(rule.paths) : () => true;
     const excluded = matcher(rule.exclude ?? []);
-    const matched = candidateFiles.filter(f => inPaths(f.filename) && !excluded(f.filename));
+    const matched = candidateFiles.filter(
+      f => inPaths(f.filename) && !excluded(f.filename) && (rule.tests === true || !isTest(f.filename))
+    );
     return { rule, matched };
   });
-  const neededFiles = [...new Set(matchedByRule.flatMap(m => m.matched))].slice(0, MAX_AST_GREP_FILES);
-  if (!neededFiles.length) return [];
+  const wanted = [...new Set(matchedByRule.flatMap(m => m.matched))];
+  if (!wanted.length) return [];
 
   const resolvedBinary = await resolveAstGrepBinary({
     requested: binary,
@@ -274,39 +285,46 @@ export async function findAstGrepFindings({
   });
   if (!resolvedBinary) return null;
 
+  const unchecked = new Set();
+  const checkable = [];
+  for (const file of wanted) {
+    // ast-grep reads sgconfig.yml from its working directory, so a contributed one could reconfigure the run.
+    if (/^sgconfig\.ya?ml$/i.test(file.filename)) continue;
+    const added = new Set(addedLines(file.patch).map(l => l.line));
+    if (added.size) checkable.push({ file, added });
+    // GitHub drops the patch of very large diffs; binary and deletion-only files have nothing to check.
+    else if (!file.patch && file.additions > 0) unchecked.add(file.filename);
+  }
+  for (const { file } of checkable.slice(MAX_AST_GREP_FILES)) unchecked.add(file.filename);
+
   const dir = await mkdtemp(path.join(tmpdir(), 'centinela-sg-'));
   const addedByFile = new Map();
   const relByOriginal = new Map();
+  const findings = [];
   try {
-    for (const file of neededFiles) {
-      const added = new Set(addedLines(file.patch).map(l => l.line));
-      if (!added.size) continue;
-      // ast-grep reads sgconfig.yml from its working directory, so a contributed one could reconfigure the run.
-      if (/^sgconfig\.ya?ml$/i.test(file.filename)) continue;
+    for (const { file, added } of checkable.slice(0, MAX_AST_GREP_FILES)) {
       const target = path.resolve(dir, file.filename);
       if (!target.startsWith(`${dir}${path.sep}`)) continue;
       const content = await fileAt(file.filename, headSha).catch(() => null);
       if (typeof content !== 'string' || Buffer.byteLength(content, 'utf8') > MAX_AST_GREP_BYTES) {
+        unchecked.add(file.filename);
         continue;
       }
       try {
         await mkdir(path.dirname(target), { recursive: true });
         await writeFile(target, content, 'utf8');
       } catch {
-        // Names the local filesystem cannot hold (e.g. ENAMETOOLONG) are skipped, never fatal.
+        // Names the local filesystem cannot hold (e.g. ENAMETOOLONG) are reported, never fatal.
+        unchecked.add(file.filename);
         continue;
       }
       const rel = path.relative(dir, target).split(path.sep).join('/');
       relByOriginal.set(file.filename, rel);
       addedByFile.set(rel, added);
     }
-    if (!relByOriginal.size) return [];
 
-    const findings = [];
     for (const { rule, matched } of matchedByRule) {
-      const targets = matched
-        .map(f => relByOriginal.get(f.filename))
-        .filter(Boolean);
+      const targets = matched.filter(f => relByOriginal.has(f.filename));
       if (!targets.length) continue;
       let stdout = '';
       try {
@@ -318,14 +336,18 @@ export async function findAstGrepFindings({
             `--lang=${rule.language}`,
             '--json=stream',
             '--',
-            ...targets,
+            ...targets.map(f => relByOriginal.get(f.filename)),
           ],
           { cwd: dir, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }
         ));
       } catch (error) {
         if (error.code === 'ENOENT') return null;
+        // Exit 1 only means no match; anything else (bad pattern, timeout) left these files unchecked.
+        if (error.code !== 1) {
+          for (const f of targets) unchecked.add(f.filename);
+          continue;
+        }
         stdout = error.stdout ?? '';
-        if (!stdout && error.killed) continue;
       }
       for (const rawLine of String(stdout).split(/\r?\n/).filter(Boolean)) {
         let match;
@@ -347,8 +369,12 @@ export async function findAstGrepFindings({
         });
       }
     }
-    return findings;
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+  for (const filename of unchecked) {
+    const wantedBy = matchedByRule.filter(m => m.matched.some(f => f.filename === filename)).map(m => m.rule);
+    findings.push({ id: 'ast-grep-unchecked', severity: uncheckedSeverity(wantedBy), file: filename, params: {} });
+  }
+  return findings;
 }

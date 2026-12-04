@@ -137,7 +137,7 @@ The exception is `paths.sensitive`, which always keeps the built-in floor (workf
 | `language.localeParity`                                  | `{ "dir": "src/locales", "languages": ["en", "es"] }` flags keys missing in a language      |
 | `stack`                                                  | `"auto"` detects the stack packs below from the base branch; a list forces them             |
 | `rules.workflows`                                        | Check changed workflows for injection, privileged checkouts, pins and timeouts              |
-| `rules.custom`, `rules.astGrep`                          | Regex rules and optional structural `ast-grep` (`sg`) rules from the base branch            |
+| `rules.custom`, `rules.astGrep`                          | Regex rules and optional structural `ast-grep` (`sg`) rules from the base branch; both skip test files unless a rule sets `tests: true`, and files `ast-grep` cannot check are flagged for a maintainer |
 | `deps`                                                   | Minimum release age in days and blocked license prefixes                                    |
 | `issues.productName`, `bugLabel`                         | Names used in bug report checks                                                             |
 | `ai.provider`, `model`, `effort`, `rules`, `inline`      | Provider (`auto`/`anthropic`/`openai`/`gemini`/`github-models`), model, rules and inline    |

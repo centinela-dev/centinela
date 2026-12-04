@@ -3010,7 +3010,12 @@ test('Phase 3: /centinela pause, resume, resolve commands and safe ast-grep exec
   assert.ok(capturedCalls[0].args.includes('--'));
   assert.ok(capturedCalls[0].args.includes('--pattern=eval($X)'));
   assert.deepEqual(capturedCalls[0].args.slice(capturedCalls[0].args.indexOf('--') + 1), ['src/app.ts']);
-  assert.equal(sgFindings.length, 1);
+  assert.equal(sgFindings.length, 2);
+  assert.deepEqual(
+    sgFindings.find(f => f.id === 'ast-grep-unchecked'),
+    { id: 'ast-grep-unchecked', severity: 'maintainer', file: 'src/huge.ts', params: {} },
+    'a file too large to check is reported, not skipped silently'
+  );
   assert.equal(sgFindings[0].id, 'no-eval');
   assert.equal(sgFindings[0].line, 2);
 
@@ -3033,7 +3038,7 @@ test('Phase 3: /centinela pause, resume, resolve commands and safe ast-grep exec
   });
   assert.equal(sgDirs[0].hasConfig, false, 'contributed sgconfig.yml never reaches the ast-grep working directory');
   assert.deepEqual(sgDirs[0].targets, ['src/app.ts']);
-  assert.equal(guarded.length, 1);
+  assert.deepEqual(guarded.map(f => f.id), ['no-eval', 'ast-grep-unchecked'], 'an unwritable name is reported as unchecked');
 
   const missingSg = await findAstGrepFindings({
     files: [{ filename: 'src/app.ts', status: 'modified', patch: '@@ -1 +1 @@\n+eval(x)' }],
@@ -3153,8 +3158,12 @@ test('Phase 3: local CLI `centinela review` reads staged index strictly, outputs
     /language/
   );
   assert.throws(
-    () => resolveConfig({ rules: { astGrep: [{ id: 'no-eval', severity: 'blocking', language: 'ts', pattern: 'eval($A)', message: 'm', tests: false }] } }),
-    /astGrep\[0\]\.tests is not a known key/
+    () => resolveConfig({ rules: { astGrep: [{ id: 'no-eval', severity: 'blocking', language: 'ts', pattern: 'eval($A)', message: 'm', bogus: 1 }] } }),
+    /astGrep\[0\]\.bogus is not a known key/
+  );
+  assert.throws(
+    () => resolveConfig({ rules: { astGrep: [{ id: 'no-eval', severity: 'blocking', language: 'ts', pattern: 'eval($A)', message: 'm', tests: 'yes' }] } }),
+    /astGrep\[0\]\.tests must be a boolean/
   );
   assert.throws(() => resolveConfig({ labels: { paused: null } }), /labels\.paused\.name/);
   assert.throws(() => resolveConfig({ labels: { paused: { name: ' ' } } }), /labels\.paused\.name/);
@@ -3432,4 +3441,61 @@ test('Phase 3 adversarial regressions: file-level comment split, non-ast-grep sg
   });
   assert.equal(res.failedCount, 1);
   assert.equal(reactions.at(-1), 'confused');
+});
+
+test('ast-grep reports files it could not check and skips test files like custom rules', async () => {
+  const rule = { id: 'no-eval', severity: 'blocking', language: 'typescript', pattern: 'eval($X)', message: 'No eval.' };
+  const ts = name => ({ filename: name, status: 'added', additions: 1, patch: '@@ -0,0 +1 @@\n+eval(x)' });
+  const runs = [];
+  const sg = (code = 0) => async (bin, args) => {
+    runs.push(args.slice(args.indexOf('--') + 1));
+    if (code === 0) return { stdout: '' };
+    const error = new Error(`exit ${code}`);
+    error.code = code;
+    error.stdout = '';
+    throw error;
+  };
+  const base = { fileAt: async () => 'eval(x)\n', headSha: 'abc', binary: 'ast-grep', testPaths: ['**/*.test.*'] };
+  const unchecked = list => list.filter(f => f.id === 'ast-grep-unchecked').map(f => f.file);
+
+  // Past the 40-file cap, and a large diff GitHub sent without a patch.
+  const padded = Array.from({ length: 40 }, (_, i) => ts(`src/a${String(i).padStart(2, '0')}.ts`));
+  const capped = await findAstGrepFindings({
+    ...base,
+    files: [{ filename: 'logo.png', status: 'added', additions: 0 }, ...padded, ts('src/z-bad.ts'), { filename: 'src/huge-diff.ts', status: 'modified', additions: 900 }],
+    rules: [rule],
+    execImpl: sg(0),
+  });
+  assert.deepEqual(unchecked(capped).sort(), ['src/huge-diff.ts', 'src/z-bad.ts'], 'binary files neither use the cap nor count as gaps');
+  assert.equal(capped.find(f => f.file === 'src/z-bad.ts').severity, 'maintainer');
+
+  // Exit 1 means no match; any other failure (bad pattern, timeout) leaves the files unchecked.
+  assert.deepEqual(unchecked(await findAstGrepFindings({ ...base, files: [ts('src/a.ts')], rules: [rule], execImpl: sg(1) })), []);
+  assert.deepEqual(unchecked(await findAstGrepFindings({ ...base, files: [ts('src/a.ts')], rules: [rule], execImpl: sg(2) })), ['src/a.ts']);
+  const suggestionOnly = await findAstGrepFindings({ ...base, files: [ts('src/a.ts')], rules: [{ ...rule, severity: 'suggestion' }], execImpl: sg(8) });
+  assert.equal(suggestionOnly[0].severity, 'suggestion', 'suggestion-only rules report gaps as suggestions');
+
+  // Test files are skipped unless the rule opts in.
+  runs.length = 0;
+  await findAstGrepFindings({ ...base, files: [ts('src/a.test.ts'), ts('src/a.ts')], rules: [rule], execImpl: sg(0) });
+  assert.deepEqual(runs, [['src/a.ts']]);
+  runs.length = 0;
+  await findAstGrepFindings({ ...base, files: [ts('src/a.test.ts')], rules: [{ ...rule, tests: true }], execImpl: sg(0) });
+  assert.deepEqual(runs, [['src/a.test.ts']]);
+
+  for (const language of ['en', 'es']) {
+    const body = renderComment({
+      kind: 'pr',
+      repo: 'o/r',
+      config: defaults,
+      author: 'dev',
+      findings: [{ id: 'ast-grep-unchecked', severity: 'maintainer', file: 'src/z-bad.ts', params: {} }],
+      language,
+      key: 'k',
+      rulesVersion: '12345678',
+      approved: false,
+      approvedSha: null,
+    });
+    assert.match(body, language === 'en' ? /`src\/z-bad\.ts`: Structural rules \(ast-grep\) could not check/ : /reglas estructurales \(ast-grep\) no pudieron/);
+  }
 });

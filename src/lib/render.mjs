@@ -174,6 +174,8 @@ const MESSAGES = {
       const digest = p.highlights?.length ? ` — ${p.highlights.map(code).join('; ')}` : '';
       return `CI checks are failing (${list(p.checks)}${p.total > p.checks.length ? ` and ${p.total - p.checks.length} more` : ''})${digest}. Please inspect the logs and push a fix.`;
     },
+    'ast-grep-unchecked': () =>
+      'Structural rules (ast-grep) could not check this: it is too large, past the 40-file limit, missing from the GitHub diff, or ast-grep failed. A maintainer should review it by hand.',
   },
   es: {
     title: p =>
@@ -306,6 +308,8 @@ const MESSAGES = {
       const digest = p.highlights?.length ? ` — ${p.highlights.map(code).join('; ')}` : '';
       return `Hay chequeos de CI fallando (${list(p.checks)}${p.total > p.checks.length ? ` y ${p.total - p.checks.length} más` : ''})${digest}. Por favor revise los logs y suba la corrección.`;
     },
+    'ast-grep-unchecked': () =>
+      'Las reglas estructurales (ast-grep) no pudieron revisar esto: es muy grande, supera el límite de 40 archivos, no viene en el diff de GitHub o ast-grep falló. Un mantenedor debe revisarlo a mano.',
   },
   esTu: {
     'title-lines': p => `Por favor escribe el título en una sola línea: ${code(p.title)}.`,
@@ -398,6 +402,7 @@ const MESSAGES = {
 
 // These read the same in tú and usted, so the tú catalog reuses them.
 const ES_NEUTRAL = [
+  'ast-grep-unchecked',
   'title',
   'dialect',
   'locale-parity',

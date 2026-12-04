@@ -171,7 +171,8 @@
               "pattern": { "type": "string", "minLength": 1, "maxLength": 2000, "pattern": "\\S" },
               "message": { "type": ["string", "object"] },
               "paths": { "type": "array", "items": { "type": "string", "minLength": 1, "pattern": "\\S" } },
-              "exclude": { "type": "array", "items": { "type": "string", "minLength": 1, "pattern": "\\S" } }
+              "exclude": { "type": "array", "items": { "type": "string", "minLength": 1, "pattern": "\\S" } },
+              "tests": { "type": "boolean", "description": "Also check files matching paths.tests (skipped by default, like custom rules)." }
             }
           }
         }
