@@ -1,0 +1,30 @@
+# Changelog
+
+All notable changes to Centinela are documented in this file.
+
+## [1.13.0] - 2026-12-04
+
+### Added
+- **Zero-SDK BYOK multi-provider support (`src/lib/providers.mjs`):** native `fetch` adapters for Anthropic (`ANTHROPIC_API_KEY`), OpenAI & OpenAI-compatible endpoints (`OPENAI_API_KEY` + `OPENAI_BASE_URL`), Google Gemini (`GEMINI_API_KEY` via `x-goog-api-key` header only), and GitHub Models (`GITHUB_MODELS_TOKEN` with `models: read`), alongside secretless Anthropic Workload Identity Federation (WIF).
+- **Incremental reviews & cost controls:** per-file `blobSha` tracking immune to `git merge main` and rebases, immutable auto-review quotas (`maxAutoReviewsPerHour`, `maxAutoReviewsPerPr`, exempting manual maintainer reviews), deterministic thread pre-filter, intra-model prompt caching, slim hunk-based `verifyFindings`, and estimated USD usage telemetry in `GITHUB_STEP_SUMMARY`.
+- **Audience modes & role-based relaxation:** `mode: "external" | "team" | "all"` (backwards-compatible default `"external"`) and `pullRequest.relaxForTeam` to downgrade template/screenshot blockers to suggestions for verified `write+` team members.
+- **Path-scoped instructions & i18n:** `ai.pathInstructions`, `language.output` (`auto | en | es`), full Latin American Spanish `tú` copy (`language.formality: "tu"`), and `language.reviewLanguage` for AI review prose in any language.
+- **Unified CLI & JSON Schema:** `centinela init`, `centinela review` (`--staged` reading strictly from git index, `--base <ref>`, `--format text|json|prompt`, optional `--ai`), `centinela doctor`, `centinela check-config`, and Draft 2020-12 `schema/centinela.schema.json`.
+- **Walkthrough, linked issues, noise profiles, commands, and structural AST rules:**
+  - Collapsible layer-ordered `<details>` walkthrough inside Centinela's sticky comment (never mutating `pr.body`) with deterministic `1–5` effort score, exported symbol changes, validated Mermaid diagram, and `55,000`-char comment budget.
+  - Deterministic **Prompt for AI Agents** (`buildAgentPrompt`) gated by `ai.agentPrompt`.
+  - Same-repo linked issue verification (`Closes/Fixes/Resolves #N`) with `Met | Partial | Unmet` assessments.
+  - `ai.profile: "chill" | "assertive"` (default `chill` posts inline comments only for `maintainer` defects, with standalone file-level comment fallback, and collapses `suggestion` findings).
+  - Maintainer commands `/centinela pause`, `/centinela resume`, and `/centinela resolve [--all]`.
+  - Optional structural `rules.astGrep` with fail-closed `ast-grep-unchecked` coverage reporting and opt-in SHA256-verified 4-platform `ast-grep` (`0.51.3`) + `typos` (`v1.51.1`) installers in `action.yml`.
+- **Public runtime-agnostic core exports:** `src/lib/index.mjs` and `package.json` `exports` enabling external/Worker reuse without pulling Actions or CLI globals. The `exports` map also closes deep imports such as `centinela/src/centinela.mjs`; use the listed subpaths.
+
+### Security
+- Restricted `@centinela` conversations to verified `write+` maintainers and PR authors (with reply caps), and prohibited non-maintainers from auto-resolving `maintainer`-severity threads.
+- Hardened Tier 2 execution (`reusable-centinela-execute.yml`) against TOCTOU head movement and untrusted fork PRs.
+- Always reads `.github/centinela.json` from `pr.base.sha` on both `pull_request` and `pull_request_target`, guards fork PRs on `pull_request`, and fails closed on missing fork metadata for `agentPrompt`.
+- Switched license to **Apache-2.0**.
+
+## [1.12.1] - 2026-12-03
+
+- Verified oversized heuristic prompts with `countTokens` before skipping and raised default input limit to 180k tokens.

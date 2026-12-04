@@ -105,6 +105,7 @@ import {
   suggestCustomRulesFromMarkdown,
 } from '../src/cli-init.mjs';
 import { checkConfigFile, runCli } from '../src/cli.mjs';
+import { diagnoseRepo, formatDoctorReport, runDoctorCli } from '../src/cli-doctor.mjs';
 import { createGitLocalSource, parseUnifiedDiff, reviewLocalRepo, runReviewCli, unquoteGitPath } from '../src/cli-review.mjs';
 import {
   applyTeamRelaxation,
@@ -3515,4 +3516,256 @@ test('ast-grep reports files it could not check', async () => {
     });
     assert.match(body, language === 'en' ? /`src\/z-bad\.ts`: Structural rules \(ast-grep\) could not check/ : /reglas estructurales \(ast-grep\) no pudieron/);
   }
+});
+
+test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor, Open-Core exports, and v1.13.0 release metadata', async () => {
+  // 1. findAstGrepFindings fails closed when required=true and binary is absent.
+  await assert.rejects(
+    () =>
+      findAstGrepFindings({
+        files: [{ filename: 'src/a.ts', status: 'added', additions: 1, patch: '@@ -0,0 +1 @@\n+eval(x)' }],
+        fileAt: async () => 'eval(x)\n',
+        headSha: 'abc',
+        rules: [{ id: 'no-eval', severity: 'blocking', language: 'typescript', pattern: 'eval($X)', message: 'No eval.' }],
+        required: true,
+        execImpl: async () => {
+          const err = new Error('not found');
+          err.code = 'ENOENT';
+          throw err;
+        },
+      }),
+    /ast-grep binary not found/
+  );
+
+  // 2. action.yml and reusable-centinela.yml expose opt-in SHA256-verified ast-grep installer.
+  const actionYml = await readFile(new URL('../action.yml', import.meta.url), 'utf8');
+  assert.match(actionYml, /\n  ast-grep:\n/);
+  assert.match(actionYml, /AST_GREP_VERSION: 0\.51\.3/);
+  assert.match(actionYml, /CENTINELA_REQUIRE_AST_GREP:/);
+  assert.match(actionYml, /eb8eb81d91cc7a90284068bc69ed0c2427174ba6d3ac60139cf4018d7641e6c6/);
+  assert.match(actionYml, /7954eab1e2803d1485f263377be7f359db6d3915312b5d773cd575eb009330b1/);
+  const reusableYml = await readFile(new URL('../.github/workflows/reusable-centinela.yml', import.meta.url), 'utf8');
+  assert.match(reusableYml, /ast-grep: \$\{\{ inputs\.ast-grep \}\}/);
+
+  // 3. centinela doctor: healthy repo vs misconfigured repo, never leaking secret values.
+  const tmpDir = await mkdtemp(path.join(tmpdir(), 'centinela-doctor-'));
+  try {
+    const fsPromises = await import('node:fs/promises');
+    await fsPromises.mkdir(path.join(tmpDir, '.github/workflows'), { recursive: true });
+    await writeFile(
+      path.join(tmpDir, '.github/centinela.json'),
+      JSON.stringify({
+        mode: 'team',
+        ai: { provider: 'anthropic' },
+        rules: {
+          astGrep: [{ id: 'no-eval', severity: 'blocking', language: 'typescript', pattern: 'eval($X)', message: 'No eval.' }],
+        },
+      })
+    );
+    await writeFile(
+      path.join(tmpDir, '.github/workflows/centinela.yml'),
+      'on:\n  pull_request:\njobs:\n  centinela:\n    permissions:\n      id-token: write\n    uses: johnny4young/centinela/.github/workflows/reusable-centinela.yml@v1\n    with:\n      ast-grep: \'true\'\n'
+    );
+    const fakeSecret = 'test-fake-token-never-echo-9999';
+    const healthy = diagnoseRepo({
+      dir: tmpDir,
+      env: { ANTHROPIC_API_KEY: fakeSecret },
+      nodeVersion: '26.14.0',
+      execImpl: bin => {
+        if (bin === 'git') return `${tmpDir}\n`;
+        if (bin === 'typos') return 'typos-cli 1.51.1\n';
+        if (bin === 'ast-grep') return 'ast-grep 0.51.3\n';
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+    });
+    assert.equal(healthy.ok, true);
+    assert.ok(healthy.checks.every(c => c.status === 'ok'));
+    const textReport = formatDoctorReport(healthy, false);
+    assert.doesNotMatch(textReport, new RegExp(fakeSecret), 'doctor must never echo secret values');
+
+    // Misconfigured repo: old Node, invalid CENTINELA_AI_PROVIDER, reusable workflow missing id-token: write, shadow-utils sg.
+    await writeFile(
+      path.join(tmpDir, '.github/workflows/centinela.yml'),
+      'on:\n  pull_request_target:\njobs:\n  centinela:\n    uses: johnny4young/centinela/.github/workflows/reusable-centinela.yml@v1\n'
+    );
+    const broken = diagnoseRepo({
+      dir: tmpDir,
+      env: { CENTINELA_AI_PROVIDER: 'typo-provider' },
+      nodeVersion: '22.0.0',
+      execImpl: bin => {
+        if (bin === 'git') return `${tmpDir}\n`;
+        if (bin === 'sg') return 'Usage: sg [-] [group]\n';
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+    });
+    assert.equal(broken.ok, false);
+    assert.equal(broken.checks.find(c => c.name === 'node').status, 'fail');
+    assert.equal(broken.checks.find(c => c.name === 'workflow').status, 'fail');
+    assert.equal(broken.checks.find(c => c.name === 'ast-grep').status, 'warn');
+
+    const jsonLogs = [];
+    const exitCode = runDoctorCli(['--dir', tmpDir, '--json'], msg => jsonLogs.push(msg), {
+      env: {},
+      nodeVersion: '26.14.0',
+      execImpl: bin => {
+        if (bin === 'git') return `${tmpDir}\n`;
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+    });
+    assert.equal(exitCode, 1);
+    const parsedJson = JSON.parse(jsonLogs[0]);
+    assert.equal(parsedJson.ok, false);
+
+    const helpLogs = [];
+    assert.equal(runCli(['doctor', '--help'], msg => helpLogs.push(msg)), 0);
+    assert.match(helpLogs[0], /centinela doctor/);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+
+  // 4. Open-Core barrel (`src/lib/index.mjs`) and package.json `exports` + CHANGELOG release metadata.
+  const core = await import('../src/lib/index.mjs');
+  for (const fn of ['resolveConfig', 'checkPullRequest', 'buildPrompt', 'resolveProvider', 'buildWalkthrough', 'buildAgentPrompt', 'renderComment']) {
+    assert.equal(typeof core[fn], 'function', `core barrel missing ${fn}`);
+  }
+  const indexSrc = await readFile(new URL('../src/lib/index.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(indexSrc, /from\s+['"]\.\/enrich\.mjs['"]/, 'Worker-safe top-level barrel excludes child_process enrich helper');
+  assert.equal(core.findAstGrepFindings, undefined);
+
+  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  const fs = await import('node:fs');
+  for (const [subpath, target] of Object.entries(pkg.exports)) {
+    const abs = fileURLToPath(new URL(`../${target}`, import.meta.url));
+    assert.ok(fs.existsSync(abs), `package.json export "${subpath}" -> "${target}" must exist`);
+  }
+  const changelog = await readFile(new URL('../CHANGELOG.md', import.meta.url), 'utf8');
+  assert.match(changelog, new RegExp(`## \\[${pkg.version.replace(/\./g, '\\.')}\\]`));
+
+  // 5. Phase 4 adversarial regressions: YAML comments, nonexistent --dir, empty --config, env forwarding, non-ast-grep AST_GREP_BIN, malformed nodeVersion, and scoped AST_GREP_BIN output.
+  assert.match(actionYml, /echo "bin=\$RUNNER_TEMP\/ast-grep\/ast-grep" >> "\$GITHUB_OUTPUT"/);
+  assert.match(actionYml, /CENTINELA_AST_GREP_INSTALLED_BIN: \$\{\{ steps\.ast_grep\.outputs\.bin \}\}/);
+  assert.match(actionYml, /::error::Unsupported runner platform/);
+
+  const missingDirReport = diagnoseRepo({ dir: path.join(tmpdir(), 'centinela-does-not-exist-99999'), nodeVersion: '26.14.0' });
+  assert.equal(missingDirReport.ok, false);
+  assert.equal(missingDirReport.checks.find(c => c.name === 'dir').status, 'fail');
+
+  const regDir = await mkdtemp(path.join(tmpdir(), 'centinela-doctor-adv-'));
+  try {
+    const fsPromises = await import('node:fs/promises');
+    await fsPromises.mkdir(path.join(regDir, '.github/workflows'), { recursive: true });
+    await writeFile(
+      path.join(regDir, '.github/centinela.json'),
+      JSON.stringify({
+        mode: 'team',
+        rules: { astGrep: [{ id: 'no-eval', severity: 'blocking', language: 'typescript', pattern: 'eval($X)', message: 'No eval.' }] },
+      })
+    );
+    // Commented-out id-token and unquoted ast-grep must NOT pass; warnings must stay visible alongside errors.
+    await writeFile(
+      path.join(regDir, '.github/workflows/centinela.yml'),
+      'on: [pull_request_target]\njobs:\n  centinela:\n    permissions:\n      # id-token: write\n      contents: read\n    uses: johnny4young/centinela/.github/workflows/reusable-centinela.yml@v1\n    with:\n      ast-grep: true\n'
+    );
+    let capturedEnv = null;
+    const advReport = diagnoseRepo({
+      dir: regDir,
+      configFile: '',
+      env: { PATH: '/custom/bin', AST_GREP_BIN: '/usr/bin/sg', TYPOS_BIN: '/missing/typos' },
+      nodeVersion: 'unparseable',
+      execImpl: (bin, args, opts) => {
+        capturedEnv = opts?.env ?? null;
+        if (bin === 'git') return `${regDir}\n`;
+        if (bin === '/usr/bin/sg') return 'Usage: sg [-] [group]\n';
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+    });
+    assert.equal(advReport.ok, false);
+    assert.equal(capturedEnv?.PATH, '/custom/bin', 'custom env forwarded to execImpl');
+    assert.equal(advReport.checks.find(c => c.name === 'node').status, 'fail', 'unparseable nodeVersion fails closed');
+    assert.equal(advReport.checks.find(c => c.name === 'config').status, 'fail', 'empty --config fails explicitly');
+    assert.equal(advReport.checks.find(c => c.name === 'typos').status, 'fail', 'broken explicit TYPOS_BIN fails');
+
+    // Re-run with valid config file so workflow & AST_GREP_BIN checks run against the team/astGrep config.
+    const wfReport = diagnoseRepo({
+      dir: regDir,
+      env: { AST_GREP_BIN: '/usr/bin/sg' },
+      nodeVersion: '26.14.0',
+      execImpl: bin => {
+        if (bin === 'git') return `${regDir}\n`;
+        if (bin === '/usr/bin/sg') return 'Usage: sg [-] [group]\n';
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+    });
+    const wfCheck = wfReport.checks.find(c => c.name === 'workflow');
+    assert.equal(wfCheck.status, 'fail');
+    assert.match(wfCheck.detail, /id-token: write/, 'commented-out # id-token: write is ignored');
+    assert.match(wfCheck.detail, /pull_request_target/, 'warnings are preserved alongside errors');
+    assert.match(wfCheck.detail, /quoted/, 'unquoted ast-grep: true flagged for reusable workflow');
+    assert.equal(wfReport.checks.find(c => c.name === 'ast-grep').status, 'fail', 'non-ast-grep AST_GREP_BIN fails');
+  } finally {
+    await rm(regDir, { recursive: true, force: true });
+  }
+});
+
+test('the Action keeps a caller-set AST_GREP_BIN unless it installed ast-grep itself', async () => {
+  const actionYml = await readFile(new URL('../action.yml', import.meta.url), 'utf8');
+  const reviewStep = actionYml.slice(actionYml.indexOf('- name: Review'));
+  assert.doesNotMatch(reviewStep, /^\s+AST_GREP_BIN:/m, 'the Review step env must not set AST_GREP_BIN');
+  const line = reviewStep.split('\n').find(l => l.includes('export AST_GREP_BIN'));
+  assert.ok(line, 'the Review step exports the installed binary');
+  const run = installed =>
+    execFileSync('bash', ['-c', `${line.trim()}\nprintf %s "$AST_GREP_BIN"`], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH, AST_GREP_BIN: '/opt/caller/ast-grep', CENTINELA_AST_GREP_INSTALLED_BIN: installed },
+    });
+  assert.equal(run(''), '/opt/caller/ast-grep');
+  assert.equal(run('/runner/temp/ast-grep/ast-grep'), '/runner/temp/ast-grep/ast-grep');
+});
+
+test('centinela doctor accepts write-all and flow-style id-token permissions', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'centinela-doctor-perms-'));
+  try {
+    await (await import('node:fs/promises')).mkdir(path.join(dir, '.github/workflows'), { recursive: true });
+    const workflows = {
+      'write-all': 'on: [pull_request]\njobs:\n  centinela:\n    permissions: write-all\n    uses: johnny4young/centinela/.github/workflows/reusable-centinela.yml@v1\n',
+      flow: 'on: [pull_request]\njobs:\n  centinela:\n    permissions: {id-token: write, contents: read}\n    uses: johnny4young/centinela/.github/workflows/reusable-centinela.yml@v1\n',
+      missing: 'on: [pull_request]\njobs:\n  centinela:\n    permissions: {contents: read}\n    uses: johnny4young/centinela/.github/workflows/reusable-centinela.yml@v1\n',
+    };
+    const statusFor = async yml => {
+      await writeFile(path.join(dir, '.github/workflows/centinela.yml'), yml);
+      const report = diagnoseRepo({
+        dir,
+        nodeVersion: '26.14.0',
+        env: {},
+        execImpl: bin => {
+          if (bin === 'git') return `${dir}\n`;
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        },
+      });
+      return report.checks.find(c => c.name === 'workflow').status;
+    };
+    assert.equal(await statusFor(workflows['write-all']), 'ok');
+    assert.equal(await statusFor(workflows.flow), 'ok');
+    assert.equal(await statusFor(workflows.missing), 'fail');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the public barrel never imports node:fs or node:child_process', async () => {
+  const seen = new Set();
+  const builtins = new Set();
+  const visit = async url => {
+    if (seen.has(url.href)) return;
+    seen.add(url.href);
+    const src = await readFile(url, 'utf8');
+    for (const [, spec] of src.matchAll(/^\s*(?:import|export)\b[^'"]*?from\s+['"]([^'"]+)['"]/gm)) {
+      if (spec.startsWith('node:')) builtins.add(spec);
+      else if (spec.startsWith('.') && spec.endsWith('.mjs')) await visit(new URL(spec, url));
+    }
+  };
+  await visit(new URL('../src/lib/index.mjs', import.meta.url));
+  assert.ok(seen.size > 10, 'walked the barrel graph');
+  assert.ok(!builtins.has('node:fs'), 'node:fs reachable from the barrel');
+  assert.ok(!builtins.has('node:child_process'), 'node:child_process reachable from the barrel');
 });

@@ -25,6 +25,10 @@ inputs:
     description: Check added lines for typos with crate-ci/typos.
     required: false
     default: 'true'
+  ast-grep:
+    description: Install ast-grep (0.51.3, SHA256-verified) to evaluate optional rules.astGrep structural rules.
+    required: false
+    default: 'false'
   shared-memory-repo:
     description: Optional repo name (same owner) holding shared Centinela config/learnings (e.g. centinela-memory).
     required: false
@@ -138,6 +142,52 @@ runs:
         echo "TYPOS_BIN=$RUNNER_TEMP/typos/typos" >> "$GITHUB_ENV"
         echo "installed=true" >> "$GITHUB_OUTPUT"
 
+    - name: Install ast-grep
+      id: ast_grep
+      if: ${{ inputs.ast-grep == 'true' }}
+      shell: bash
+      env:
+        AST_GREP_VERSION: 0.51.3
+      run: |
+        os="$(uname -s)"
+        arch="$(uname -m)"
+        case "${os}/${arch}" in
+          Linux/x86_64)
+            target="x86_64-unknown-linux-musl"
+            expected="eb8eb81d91cc7a90284068bc69ed0c2427174ba6d3ac60139cf4018d7641e6c6"
+            ;;
+          Linux/aarch64|Linux/arm64)
+            target="aarch64-unknown-linux-musl"
+            expected="9398d5c057aa9638a67f9fbe75ebe2c68ebce7bce90e65db288e9b11ba6a7b59"
+            ;;
+          Darwin/arm64|Darwin/aarch64)
+            target="aarch64-apple-darwin"
+            expected="7954eab1e2803d1485f263377be7f359db6d3915312b5d773cd575eb009330b1"
+            ;;
+          Darwin/x86_64)
+            target="x86_64-apple-darwin"
+            expected="af04ed50179e51316a0139b8bb39502a3841d6c8e9fd9a4bac40987a8c7c3acd"
+            ;;
+          *)
+            echo "::error::Unsupported runner platform (${os}/${arch}) for opt-in ast-grep install."
+            exit 1
+            ;;
+        esac
+        archive="$RUNNER_TEMP/ast-grep.zip"
+        curl -fsSL -o "$archive" "https://github.com/ast-grep/ast-grep/releases/download/${AST_GREP_VERSION}/app-${target}.zip"
+        if command -v sha256sum >/dev/null 2>&1; then
+          echo "${expected}  $archive" | sha256sum -c
+        else
+          echo "${expected}  $archive" | shasum -a 256 -c
+        fi
+        rm -rf "$RUNNER_TEMP/ast-grep"
+        mkdir -p "$RUNNER_TEMP/ast-grep"
+        unzip -o -q "$archive" ast-grep -d "$RUNNER_TEMP/ast-grep"
+        rm -f "$archive"
+        chmod +x "$RUNNER_TEMP/ast-grep/ast-grep"
+        echo "bin=$RUNNER_TEMP/ast-grep/ast-grep" >> "$GITHUB_OUTPUT"
+        echo "installed=true" >> "$GITHUB_OUTPUT"
+
     - name: Repository name
       id: repo
       shell: bash
@@ -164,6 +214,8 @@ runs:
         GITHUB_TOKEN: ${{ steps.app.outputs.token || inputs.github-token }}
         CENTINELA_BOT_LOGIN: ${{ steps.app.outputs.app-slug && format('{0}[bot]', steps.app.outputs.app-slug) || 'github-actions[bot]' }}
         CENTINELA_REQUIRE_TYPOS: ${{ steps.typos.outputs.installed == 'true' && '1' || '0' }}
+        CENTINELA_AST_GREP_INSTALLED_BIN: ${{ steps.ast_grep.outputs.bin }}
+        CENTINELA_REQUIRE_AST_GREP: ${{ steps.ast_grep.outputs.installed == 'true' && '1' || '0' }}
         CENTINELA_AI_PROVIDER: ${{ inputs.ai-provider }}
         ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
         OPENAI_API_KEY: ${{ inputs.openai-api-key }}
@@ -174,4 +226,7 @@ runs:
         ANTHROPIC_ORGANIZATION_ID: ${{ inputs.anthropic-organization-id }}
         ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ inputs.anthropic-service-account-id }}
         ANTHROPIC_WORKSPACE_ID: ${{ inputs.anthropic-workspace-id }}
-      run: node "$GITHUB_ACTION_PATH/src/centinela.mjs"
+      run: |
+        # Only an installed binary overrides AST_GREP_BIN, so a caller-set path still reaches the review.
+        if [ -n "$CENTINELA_AST_GREP_INSTALLED_BIN" ]; then export AST_GREP_BIN="$CENTINELA_AST_GREP_INSTALLED_BIN"; fi
+        node "$GITHUB_ACTION_PATH/src/centinela.mjs"
