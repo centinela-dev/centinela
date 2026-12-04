@@ -3787,17 +3787,29 @@ test('a requested ast-grep binary must identify as ast-grep', async () => {
     scans.push(bin);
     return { stdout: '' };
   };
+  const gap = [{ id: 'ast-grep-unchecked', severity: 'maintainer', file: 'src/a.ts', params: {} }];
   const logged = [];
-  assert.equal(await findAstGrepFindings({ ...input, execImpl: shadowSg, log: msg => logged.push(msg) }), null);
+  assert.deepEqual(await findAstGrepFindings({ ...input, execImpl: shadowSg, log: msg => logged.push(msg) }), gap, 'a rejected binary leaves its files visible as unchecked');
   assert.deepEqual(logged, ['ast-grep: /usr/bin/sg could not be run (2)'], 'the rejection says why');
   const quiet = [];
   const notSg = async (bin, args) => (args[0] === '--version' ? { stdout: 'sg (shadow-utils) 4.13\n' } : { stdout: '' });
-  assert.equal(await findAstGrepFindings({ ...input, execImpl: notSg, log: msg => quiet.push(msg) }), null);
+  assert.deepEqual(await findAstGrepFindings({ ...input, execImpl: notSg, log: msg => quiet.push(msg) }), gap);
   assert.deepEqual(quiet, ['ast-grep: /usr/bin/sg does not identify as ast-grep']);
+  await assert.rejects(() => findAstGrepFindings({ ...input, execImpl: notSg, required: true }), /is missing or is not ast-grep/);
+  const missing = async () => {
+    throw Object.assign(new Error('not found'), { code: 'ENOENT' });
+  };
+  assert.equal(await findAstGrepFindings({ ...input, execImpl: missing }), null, 'a missing requested binary still degrades to null');
   await assert.rejects(() => findAstGrepFindings({ ...input, execImpl: shadowSg, required: true }), /is missing or is not ast-grep/);
   assert.deepEqual(scans, [], 'a binary that is not ast-grep never scans');
 
   const realSg = async (bin, args) => (args[0] === '--version' ? { stdout: 'ast-grep 0.51.3\n' } : (scans.push(bin), { stdout: '' }));
   assert.deepEqual(await findAstGrepFindings({ ...input, execImpl: realSg }), []);
   assert.deepEqual(scans, ['/usr/bin/sg']);
+
+  // Scans run in a temp dir, so a relative path is resolved where it was given, for the probe and the scan alike.
+  const used = [];
+  const relative = async (bin, args) => (used.push(bin), args[0] === '--version' ? { stdout: 'ast-grep 0.51.3\n' } : { stdout: '' });
+  assert.deepEqual(await findAstGrepFindings({ ...input, binary: './tools/ast-grep', execImpl: relative }), []);
+  assert.deepEqual(used, [path.resolve('tools/ast-grep'), path.resolve('tools/ast-grep')]);
 });
