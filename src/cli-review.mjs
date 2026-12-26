@@ -358,11 +358,18 @@ function normalizeDeterministicFinding(f) {
             : f.id === 'typo'
           ? `Possible typo "${f.params?.typo}"${f.params?.corrections?.length ? ` (suggestions: ${f.params.corrections.join(', ')})` : ''}.`
           : `Deterministic rule "${f.id}" matched.`;
+  const candidateFiles = f.file
+    ? []
+    : [
+        ...(Array.isArray(f.params?.files) ? f.params.files : []),
+        ...(Array.isArray(f.params?.unread) ? f.params.unread : []),
+      ].filter(item => typeof item === 'string' && item.trim());
   return {
     id: f.id,
     category: f.id,
     severity: f.severity,
     file: f.file ?? null,
+    ...(candidateFiles.length ? { files: candidateFiles } : {}),
     line: f.line ?? null,
     title: f.id,
     detail,

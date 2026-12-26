@@ -7,6 +7,9 @@ export const SARIF_SCHEMA_URI = 'https://json.schemastore.org/sarif-2.1.0.json';
 export const SARIF_VERSION = '2.1.0';
 export const DEFAULT_TOOL_NAME = 'Centinela';
 export const DEFAULT_INFORMATION_URI = 'https://github.com/centinela-dev/centinela';
+export const DEFAULT_FALLBACK_URI = '.github/centinela.json';
+
+const DEPENDENCY_RULE_IDS = new Set(['dependency', 'dep-license', 'dep-age']);
 
 export const SEVERITY_TO_SARIF_LEVEL = Object.freeze({
   blocking: 'error',
@@ -94,7 +97,7 @@ function resolveLevel(severity) {
     : 'note';
 }
 
-function buildProperties(finding) {
+function buildProperties(finding, locationFallback = false) {
   const props = {};
   if (typeof finding.source === 'string' && finding.source.trim()) {
     props.source = finding.source.trim();
@@ -105,11 +108,56 @@ function buildProperties(finding) {
   if (typeof finding.severity === 'string' && finding.severity.trim()) {
     props.severity = finding.severity.trim();
   }
+  if (locationFallback) {
+    props.locationFallback = true;
+  }
   return Object.keys(props).length ? props : null;
+}
+
+function extractFilePath(entry) {
+  if (typeof entry === 'string') return entry;
+  if (entry && typeof entry === 'object' && typeof entry.filename === 'string') {
+    return entry.filename;
+  }
+  return null;
+}
+
+function collectNormalizedUris(entries) {
+  if (!Array.isArray(entries)) return [];
+  const uris = [];
+  const seen = new Set();
+  for (const entry of entries) {
+    const uri = normalizeSarifUri(extractFilePath(entry));
+    if (!uri || seen.has(uri)) continue;
+    seen.add(uri);
+    uris.push(uri);
+  }
+  return uris;
+}
+
+function resolveAnchorUri(finding, ruleId, resultUris, safeFallbackUri) {
+  const findingUris = collectNormalizedUris([
+    ...(Array.isArray(finding.files) ? finding.files : []),
+    ...(Array.isArray(finding.params?.files) ? finding.params.files : []),
+    ...(Array.isArray(finding.params?.unread) ? finding.params.unread : []),
+  ]);
+  if (findingUris.length) return findingUris[0];
+
+  if (DEPENDENCY_RULE_IDS.has(ruleId) && resultUris.length) {
+    const rootManifest = resultUris.find(uri => uri === 'package.json');
+    if (rootManifest) return rootManifest;
+    const nestedManifest = resultUris.find(uri => uri.endsWith('/package.json'));
+    if (nestedManifest) return nestedManifest;
+  }
+
+  if (resultUris.length) return resultUris[0];
+  return safeFallbackUri;
 }
 
 /**
  * Formats Centinela review results (or a findings array) as a SARIF 2.1.0 log object.
+ * Every emitted result includes a Code-Scanning-compatible artifactLocation.uri by anchoring
+ * repo-level or unlocated findings to a relevant changed/manifest file or safe fallback URI.
  */
 export function formatSarif(
   result,
@@ -117,6 +165,7 @@ export function formatSarif(
     toolName = DEFAULT_TOOL_NAME,
     toolVersion = null,
     informationUri = DEFAULT_INFORMATION_URI,
+    fallbackUri = DEFAULT_FALLBACK_URI,
   } = {}
 ) {
   const findings = Array.isArray(result)
@@ -124,6 +173,8 @@ export function formatSarif(
     : Array.isArray(result?.findings)
       ? result.findings
       : [];
+  const resultUris = collectNormalizedUris(Array.isArray(result?.files) ? result.files : []);
+  const safeFallbackUri = normalizeSarifUri(fallbackUri) ?? DEFAULT_FALLBACK_URI;
 
   const rules = [];
   const ruleIndexById = new Map();
@@ -147,27 +198,24 @@ export function formatSarif(
       rules[ruleIndex].defaultConfiguration.level = level;
     }
 
-    const uri = normalizeSarifUri(finding.file);
-    const region = uri ? buildRegion(finding) : null;
-    const properties = buildProperties(finding);
+    const directUri = normalizeSarifUri(finding.file);
+    const uri = directUri ?? resolveAnchorUri(finding, ruleId, resultUris, safeFallbackUri);
+    const region = directUri ? buildRegion(finding) : null;
+    const properties = buildProperties(finding, !directUri);
 
     results.push({
       ruleId,
       ruleIndex,
       level,
       message: { text: resolveResultMessage(finding, ruleId) },
-      ...(uri
-        ? {
-            locations: [
-              {
-                physicalLocation: {
-                  artifactLocation: { uri },
-                  ...(region ? { region } : {}),
-                },
-              },
-            ],
-          }
-        : {}),
+      locations: [
+        {
+          physicalLocation: {
+            artifactLocation: { uri },
+            ...(region ? { region } : {}),
+          },
+        },
+      ],
       ...(properties ? { properties } : {}),
     });
   }

@@ -7,6 +7,7 @@ import test from 'node:test';
 import { runCli } from '../src/cli.mjs';
 import { formatReviewOutput, runReviewCli, shouldFailReview } from '../src/cli-review.mjs';
 import {
+  DEFAULT_FALLBACK_URI,
   formatSarif,
   normalizeSarifUri,
   SARIF_SCHEMA_URI,
@@ -198,6 +199,8 @@ test('formatSarif maps severities, deduplicates rules, escalates rule level, and
 });
 
 test('formatSarif builds valid SARIF 2.1.0 locations and positive line regions', () => {
+  assert.equal(DEFAULT_FALLBACK_URI, '.github/centinela.json');
+
   const sarif = formatSarif({
     findings: [
       { id: 'size', severity: 'maintainer', file: null, line: null, title: 'size', detail: 'PR is large.' },
@@ -267,12 +270,20 @@ test('formatSarif builds valid SARIF 2.1.0 locations and positive line regions',
 
   const byMsg = Object.fromEntries(sarif.runs[0].results.map(r => [r.message.text, r]));
 
-  assert.equal('locations' in byMsg['PR is large.'], false);
-  assert.equal('locations' in byMsg['Unsafe.'], false);
+  // Without result.files, locationless/unsafe-path findings fall back to DEFAULT_FALLBACK_URI without region.
+  assert.deepEqual(byMsg['PR is large.'].locations, [
+    { physicalLocation: { artifactLocation: { uri: DEFAULT_FALLBACK_URI } } },
+  ]);
+  assert.equal(byMsg['PR is large.'].properties.locationFallback, true);
+  assert.deepEqual(byMsg['Unsafe.'].locations, [
+    { physicalLocation: { artifactLocation: { uri: DEFAULT_FALLBACK_URI } } },
+  ]);
+  assert.equal(byMsg['Unsafe.'].properties.locationFallback, true);
 
   assert.deepEqual(byMsg['No line.'].locations, [
     { physicalLocation: { artifactLocation: { uri: 'src/no-line.ts' } } },
   ]);
+  assert.equal('locationFallback' in (byMsg['No line.'].properties ?? {}), false);
   assert.deepEqual(byMsg['Line 12.'].locations, [
     { physicalLocation: { artifactLocation: { uri: 'src/single.ts' }, region: { startLine: 12 } } },
   ]);
@@ -299,6 +310,130 @@ test('formatSarif builds valid SARIF 2.1.0 locations and positive line regions',
   assert.deepEqual(byMsg['Uses positive startLine.'].locations, [
     { physicalLocation: { artifactLocation: { uri: 'src/start-only.ts' }, region: { startLine: 7 } } },
   ]);
+});
+
+test('formatSarif anchors repo-level findings to the most relevant changed or manifest file for Code Scanning', () => {
+  const sarif = formatSarif({
+    files: [
+      'README.md',
+      { filename: 'packages/app/package.json' },
+      'migrations/001_init.sql',
+      'dist/bundle.min.js',
+    ],
+    findings: [
+      {
+        id: 'sensitive-paths',
+        severity: 'maintainer',
+        file: null,
+        files: ['../unsafe.sql', 'migrations/001_init.sql'],
+        title: 'sensitive-paths',
+        detail: 'Sensitive path modified.',
+        source: 'deterministic',
+      },
+      {
+        id: 'incomplete-diff',
+        severity: 'maintainer',
+        file: null,
+        params: { files: [10, 20], unread: ['dist/bundle.min.js'] },
+        title: 'incomplete-diff',
+        detail: 'Unread file in diff.',
+        source: 'deterministic',
+      },
+      {
+        id: 'dependency',
+        severity: 'maintainer',
+        file: null,
+        title: 'dependency',
+        detail: 'New dependency added.',
+        source: 'deterministic',
+      },
+      {
+        id: 'dep-license',
+        severity: 'blocking',
+        file: null,
+        title: 'dep-license',
+        detail: 'Blocked license.',
+        source: 'deterministic',
+      },
+      {
+        id: 'dep-age',
+        severity: 'blocking',
+        file: null,
+        title: 'dep-age',
+        detail: 'Package too new.',
+        source: 'deterministic',
+      },
+      {
+        id: 'size',
+        severity: 'suggestion',
+        file: null,
+        title: 'size',
+        detail: 'Large change.',
+        source: 'deterministic',
+      },
+    ],
+  });
+
+  const byRule = Object.fromEntries(sarif.runs[0].results.map(r => [r.ruleId, r]));
+  assert.equal(
+    byRule['sensitive-paths'].locations[0].physicalLocation.artifactLocation.uri,
+    'migrations/001_init.sql'
+  );
+  assert.equal(
+    byRule['incomplete-diff'].locations[0].physicalLocation.artifactLocation.uri,
+    'dist/bundle.min.js'
+  );
+  assert.equal(
+    byRule.dependency.locations[0].physicalLocation.artifactLocation.uri,
+    'packages/app/package.json'
+  );
+  assert.equal(
+    byRule['dep-license'].locations[0].physicalLocation.artifactLocation.uri,
+    'packages/app/package.json'
+  );
+  assert.equal(
+    byRule['dep-age'].locations[0].physicalLocation.artifactLocation.uri,
+    'packages/app/package.json'
+  );
+  assert.equal(byRule.size.locations[0].physicalLocation.artifactLocation.uri, 'README.md');
+
+  for (const r of sarif.runs[0].results) {
+    const uri = r.locations?.[0]?.physicalLocation?.artifactLocation?.uri;
+    assert.ok(typeof uri === 'string' && uri.length > 0, `missing URI for ${r.ruleId}`);
+    assert.equal(uri.startsWith('/'), false);
+    assert.equal(uri.includes('..'), false);
+    assert.equal('region' in r.locations[0].physicalLocation, false);
+    assert.equal(r.properties.locationFallback, true);
+  }
+
+  // Prefer root package.json over nested package.json for dependency rules.
+  const rootManifestSarif = formatSarif({
+    files: ['packages/app/package.json', 'package.json'],
+    findings: [{ id: 'dependency', severity: 'maintainer', file: null, detail: 'Added dep.' }],
+  });
+  assert.equal(
+    rootManifestSarif.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri,
+    'package.json'
+  );
+
+  // Custom fallbackUri is honored when safe and ignored when unsafe.
+  const customFallback = formatSarif(
+    { findings: [{ id: 'size', severity: 'suggestion', file: null, detail: 'Large.' }] },
+    { fallbackUri: 'docs/manifest.json' }
+  );
+  assert.equal(
+    customFallback.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri,
+    'docs/manifest.json'
+  );
+
+  const unsafeFallback = formatSarif(
+    { findings: [{ id: 'size', severity: 'suggestion', file: null, detail: 'Large.' }] },
+    { fallbackUri: '../escape.json' }
+  );
+  assert.equal(
+    unsafeFallback.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri,
+    DEFAULT_FALLBACK_URI
+  );
 });
 
 test('formatSarif namespaces AI findings without colliding with deterministic rule IDs', () => {
@@ -556,6 +691,90 @@ test('centinela review CLI supports --format sarif, --fail-on, and pure stdout',
     // 8. formatReviewOutput supports direct 'sarif' formatting with default package version.
     const direct = JSON.parse(formatReviewOutput({ findings: [] }, 'sarif'));
     assert.equal(direct.runs[0].tool.driver.version, pkg.version);
+
+    // 9. Repo-level findings in CLI SARIF output (size, sensitive-paths, dependency) always have Code-Scanning URIs.
+    const repoLevelConfigPath = path.join(repoDir, 'centinela-repo-level.json');
+    await writeFile(
+      repoLevelConfigPath,
+      JSON.stringify({
+        language: { typos: false },
+        paths: { sensitive: ['migrations/**'] },
+        size: { justifyFrom: 'S' },
+      })
+    );
+    const bigLines = Array.from({ length: 60 }, (_, i) => `+export const n${i} = ${i};`).join('\n');
+    const repoLevelSource = {
+      root: repoDir,
+      mode: 'working-tree',
+      async pullFiles() {
+        return [
+          {
+            filename: 'README.md',
+            status: 'modified',
+            additions: 60,
+            deletions: 0,
+            patch: `@@ -1,0 +1,60 @@\n${bigLines}`,
+          },
+          {
+            filename: 'migrations/001_init.sql',
+            status: 'added',
+            additions: 1,
+            deletions: 0,
+            patch: '@@ -0,0 +1,1 @@\n+CREATE TABLE t (id INT);',
+          },
+          {
+            filename: 'package.json',
+            status: 'modified',
+            additions: 1,
+            deletions: 0,
+            patch: '@@ -1,1 +1,2 @@\n {"dependencies":{"left-pad":"1.3.0"}}',
+          },
+        ];
+      },
+      async tree() {
+        return ['README.md', 'migrations/001_init.sql', 'package.json'];
+      },
+      async fileAt(file, ref) {
+        if (file === 'package.json' && ref === 'base') return '{"dependencies":{}}';
+        if (file === 'package.json' && ref === 'head') {
+          return '{"dependencies":{"local-pkg":"workspace:*"}}';
+        }
+        return null;
+      },
+      async repository() {
+        return { default_branch: 'main' };
+      },
+    };
+    const repoLevelOut = [];
+    const repoLevelCode = await runReviewCli(
+      ['--dir', repoDir, '--format', 'sarif', '--fail-on', 'none', '--config', repoLevelConfigPath],
+      line => repoLevelOut.push(line),
+      { env: {}, source: repoLevelSource }
+    );
+    assert.equal(repoLevelCode, 0);
+    const repoLevelSarif = JSON.parse(repoLevelOut.join('\n'));
+    const byRuleId = Object.fromEntries(repoLevelSarif.runs[0].results.map(r => [r.ruleId, r]));
+    assert.ok(byRuleId.size, 'expected size finding');
+    assert.ok(byRuleId['sensitive-paths'], 'expected sensitive-paths finding');
+    assert.ok(byRuleId.dependency, 'expected dependency finding');
+    assert.equal(
+      byRuleId.size.locations[0].physicalLocation.artifactLocation.uri,
+      'README.md'
+    );
+    assert.equal(
+      byRuleId['sensitive-paths'].locations[0].physicalLocation.artifactLocation.uri,
+      'migrations/001_init.sql'
+    );
+    assert.equal(
+      byRuleId.dependency.locations[0].physicalLocation.artifactLocation.uri,
+      'package.json'
+    );
+    for (const r of repoLevelSarif.runs[0].results) {
+      const uri = r.locations?.[0]?.physicalLocation?.artifactLocation?.uri;
+      assert.ok(typeof uri === 'string' && uri.length > 0);
+      assert.equal(uri.startsWith('/'), false);
+      assert.equal(uri.includes('..'), false);
+    }
   } finally {
     await rm(repoDir, { recursive: true, force: true });
   }
