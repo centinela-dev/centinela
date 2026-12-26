@@ -61,7 +61,7 @@ Un mantenedor aplica la etiqueta `centinela: ai-review` a una pull request, o co
 
 - Solo los mantenedores pueden pedirla y corre una vez por commit, así que el gasto queda en sus manos.
 - El diff y la descripción se pasan como datos no confiables, el modelo no tiene herramientas y sus hallazgos nunca cambian el estado de Centinela.
-- Lee los archivos de `ai.rules` (`AGENTS.md` y `CLAUDE.md` por defecto) de la rama base como reglas del proyecto.
+- Lee los archivos de `ai.rules` (`REVIEW.md`, `AGENTS.md` y `CLAUDE.md` por defecto) de la rama base como reglas del proyecto.
 - Los archivos completos se agregan hasta `ai.maxFileTokens` (60.000 por defecto); un diff por encima de `ai.maxInputTokens` (180.000) no se envía. Revisar una pull request mediana cuesta algunos centavos de dólar.
 - Una revisión posterior nunca repite un comentario en línea que ya publicó.
 
@@ -144,7 +144,7 @@ La política es una lista de permitidos para ese archivo: debe incluir todos los
 ## Configuración
 
 `.github/centinela.json` se combina sobre [src/defaults.json](./src/defaults.json) y ofrece autocompletado con `"$schema": "https://raw.githubusercontent.com/centinela-dev/centinela/v1/schema/centinela.schema.json"`: los objetos se combinan clave por clave y las listas reemplazan la lista por defecto.
-La excepción es `paths.sensitive`, que siempre conserva la base incluida (workflows, lockfiles, `CODEOWNERS`, licencias, política de seguridad, `.npmrc`).
+La excepción es `paths.sensitive`, que siempre conserva la base incluida (workflows, lockfiles, `CODEOWNERS`, licencias, política de seguridad, archivos de reglas por defecto `REVIEW.md`, `AGENTS.md` y `CLAUDE.md`, `.npmrc`) y cada ruta listada en `ai.rules`.
 También soporta `ai.pathInstructions` (instrucciones por glob), `ai.profile` (`chill` colapsa sugerencias menores y `assertive` comenta todo en línea), `ai.agentPrompt` (prompt estructurado para agentes en `mode: "team"`), `pullRequest.walkthrough` (recorrido colapsable por capas con esfuerzo `1–5` y diagrama Mermaid validado), verificación de issues enlazados (`Closes #123` del mismo repositorio), comandos `/centinela pause|resume|resolve`, aprendizaje desde regresiones post-merge (`learnings.harvestRegressions` y `learnings.regressionLookbackDays`), reglas estructurales `rules.astGrep` (active `ast-grep: 'true'` en el workflow para instalar `ast-grep` verificado con SHA256; marcan para un mantenedor los archivos que `ast-grep` no pudo revisar) y `language.output` / `language.formality` (`usted` o `tu`) / `language.reviewLanguage`.
 La tabla completa de claves está en el [README en inglés](./README.md#configuration).
 

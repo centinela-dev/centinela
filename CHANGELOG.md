@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Default project rule file `REVIEW.md` and rule-file protection (`src/defaults.json`, `src/lib/config.mjs`, `src/cli-init.mjs`, `schema/centinela.schema.json`):** `ai.rules` now defaults to `["REVIEW.md", "AGENTS.md", "CLAUDE.md"]` (read from the base branch in priority order) and `centinela init` detects root `REVIEW.md` and extracts custom rules from it. Default project rule files (`REVIEW.md`, `AGENTS.md`, `CLAUDE.md`) are now part of `SENSITIVE_FLOOR`, and every path configured in `ai.rules` is merged into `paths.sensitive` (escaped literally), so PRs editing project rule files require a maintainer and trigger deep AI review. Repositories with an unrelated root `REVIEW.md` will now send it to the model unless they override `ai.rules`.
+
 ### Fixed
 - **Pull request checkouts started by a comment (`src/lib/workflows.mjs`, `src/lib/render.mjs`):** `workflow-pr-target-checkout` now covers `issue_comment` workflows, which run with the base repository's token and secrets. Fetching `refs/pull/N`, `pull/N/head` or `gh pr checkout` blocks, and a `ref` computed in an earlier step needs a maintainer. Before, only `pull_request_target` and `workflow_run` were checked.
 - **Actions in the workflow checks (`src/lib/workflows.mjs`, `src/centinela.mjs`, `src/cli-review.mjs`):** changed `action.yml` files get the script injection, pull request checkout and pinning checks. Before, moving a step from a workflow to a composite action hid it from them.

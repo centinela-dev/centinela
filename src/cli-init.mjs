@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { EVENT_POLICY_DOCS } from './cli-doctor.mjs';
-import { resolveConfig } from './lib/config.mjs';
+import { DEFAULTS, resolveConfig } from './lib/config.mjs';
 import { detectPacks } from './lib/packs.mjs';
 
 export const EVENT_POLICY_WARNING = `Public repositories: GitHub blocks pull_request_target unless an Actions policy allows it (Settings > Actions > Policies). Run \`centinela doctor\` after pushing the workflow. See ${EVENT_POLICY_DOCS}`;
@@ -96,7 +96,7 @@ const MARKDOWN_RULE_DETECTORS = [
   },
 ];
 
-/** Extracts deterministic `rules.custom` suggestions from AGENTS.md / CLAUDE.md prose. */
+/** Extracts deterministic `rules.custom` suggestions from REVIEW.md / AGENTS.md / CLAUDE.md prose. */
 export function suggestCustomRulesFromMarkdown(markdownText = '') {
   if (!markdownText) return [];
   const rules = [];
@@ -243,9 +243,11 @@ export function scaffoldForRepo({
     })
     .filter(Boolean);
   const packs = detectPacks({ paths, manifests });
-  const ruleFiles = ['AGENTS.md', 'CLAUDE.md', '.github/triage/REVIEW.md', 'CONTRIBUTING.md'].filter(
-    f => paths.includes(f)
-  );
+  const ruleFiles = [
+    ...DEFAULTS.ai.rules,
+    '.github/triage/REVIEW.md',
+    'CONTRIBUTING.md',
+  ].filter((f, index, list) => list.indexOf(f) === index && paths.includes(f));
   const prose = ruleFiles
     .map(file => {
       try {

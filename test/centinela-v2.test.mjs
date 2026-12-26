@@ -771,6 +771,23 @@ test('cli-init scaffolds valid config and reusable workflow, and eval suite pass
   assert.equal(evalResult.recall, 1);
 });
 
+test('cli-init includes root REVIEW.md first in ai.rules and extracts custom rules from it', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'centinela-init-review-'));
+  try {
+    await writeFile(path.join(dir, 'REVIEW.md'), 'Never use console.log in production code.\n');
+    await writeFile(path.join(dir, 'AGENTS.md'), '# Agent instructions\n');
+    const plan = scaffoldForRepo({ dir });
+    assert.deepEqual(plan.config.ai.rules, ['REVIEW.md', 'AGENTS.md']);
+    assert.ok(
+      plan.config.rules.custom.some(r => r.id === 'no-console-log'),
+      'suggests custom rules from REVIEW.md prose'
+    );
+    resolveConfig(plan.config);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('runLearn opens local and shared multi-project learning PRs', async () => {
   const writes = [];
   const client = {
