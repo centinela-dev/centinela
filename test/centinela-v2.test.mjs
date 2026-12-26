@@ -44,6 +44,8 @@ import {
   verifyFindings,
 } from '../src/lib/ai.mjs';
 import {
+  PROVIDER_CAPABILITIES,
+  createAnthropicFetchModel,
   createFetchProvider,
   estimateCostUsd,
   invalidProviderSetting,
@@ -4618,4 +4620,397 @@ test('tracked files point at the centinela-dev org and never at the unrelated ce
     if (unscopedNpx.test(text)) hits.push(`${file}: unscoped npx`);
   }
   assert.deepEqual(hits, []);
+});
+
+test('Anthropic fetch adapter forwards fallbacks only when server-side-fallback beta is present and exposes beta.messages.create', async () => {
+  assert.equal(PROVIDER_CAPABILITIES['anthropic-wif'].supportsServerFallback, true);
+  assert.equal(PROVIDER_CAPABILITIES.anthropic.supportsServerFallback, true);
+  assert.equal(PROVIDER_CAPABILITIES.openai.supportsServerFallback, false);
+  assert.equal(PROVIDER_CAPABILITIES.gemini.supportsServerFallback, false);
+  assert.equal(PROVIDER_CAPABILITIES['github-models'].supportsServerFallback, false);
+
+  const seen = [];
+  const sseBody = () =>
+    new ReadableStream({
+      start(ctrl) {
+        const events = [
+          'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":10}}}\n\n',
+          'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+          'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n',
+          'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}\n\n',
+        ].join('');
+        ctrl.enqueue(new TextEncoder().encode(events));
+        ctrl.close();
+      },
+    });
+  const model = createAnthropicFetchModel({
+    apiKey: 'sk-ant-test',
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(init.body);
+      seen.push({ url, headers: init.headers, body });
+      if (body.stream) return { ok: true, body: sseBody() };
+      return {
+        ok: true,
+        json: async () => ({
+          model: body.model,
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: 'ok' }],
+          usage: { input_tokens: 10, output_tokens: 5 },
+        }),
+      };
+    },
+  });
+
+  assert.equal(typeof model.beta.messages.create, 'function');
+
+  // 1. beta.messages.stream forwards fallbacks: 'default' + stream: true with beta header and strips betas from body.
+  await model.beta.messages
+    .stream({
+      model: 'claude-opus-5-5',
+      max_tokens: 64,
+      betas: ['server-side-fallback-2026-07-01'],
+      fallbacks: 'default',
+      messages: [{ role: 'user', content: 'hi' }],
+    })
+    .finalMessage();
+  assert.equal(seen[0].headers['anthropic-beta'], 'server-side-fallback-2026-07-01');
+  assert.equal(seen[0].body.fallbacks, 'default');
+  assert.equal(seen[0].body.stream, true);
+  assert.equal('betas' in seen[0].body, false);
+
+  // 2. beta.messages.create forwards explicit array fallbacks when server-side-fallback-* beta is set.
+  const customFallbacks = [{ model: 'claude-sonnet-5-5' }];
+  await model.beta.messages.create({
+    model: 'claude-opus-5-5',
+    max_tokens: 64,
+    betas: ['server-side-fallback-2026-07-01'],
+    fallbacks: customFallbacks,
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.equal(seen[1].headers['anthropic-beta'], 'server-side-fallback-2026-07-01');
+  assert.deepEqual(seen[1].body.fallbacks, customFallbacks);
+  assert.equal('betas' in seen[1].body, false);
+
+  // 3. messages.create forwards fallbacks when server-side-fallback-* beta is set, and omits when absent/other beta.
+  await model.messages.create({
+    model: 'claude-opus-5-5',
+    max_tokens: 64,
+    betas: ['server-side-fallback-2026-07-01'],
+    fallbacks: 'default',
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.equal(seen[2].body.fallbacks, 'default');
+
+  await model.messages.create({
+    model: 'claude-opus-5-5',
+    max_tokens: 64,
+    betas: ['unrelated-beta-2026-01-01'],
+    fallbacks: 'default',
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.equal(seen[3].headers['anthropic-beta'], 'unrelated-beta-2026-01-01');
+  assert.equal('fallbacks' in seen[3].body, false, 'omits fallbacks without server-side-fallback beta to avoid HTTP 400');
+
+  await model.messages.create({
+    model: 'claude-opus-5-5',
+    max_tokens: 64,
+    fallbacks: 'default',
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.equal(seen[4].headers['anthropic-beta'], undefined);
+  assert.equal('fallbacks' in seen[4].body, false);
+
+  // 4. Null/undefined fallbacks are omitted even when the beta header is present.
+  await model.beta.messages.create({
+    model: 'claude-opus-5-5',
+    max_tokens: 64,
+    betas: ['server-side-fallback-2026-07-01'],
+    fallbacks: null,
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.equal('fallbacks' in seen[5].body, false);
+
+  // 5. OpenAI and Gemini fetch adapters also expose beta.messages.create matching the SDK surface.
+  const openai = createFetchProvider({ provider: 'openai', env: { OPENAI_API_KEY: 'sk-o' }, fetchImpl: async () => ({ ok: true, json: async () => ({}) }) });
+  const gemini = createFetchProvider({ provider: 'gemini', env: { GEMINI_API_KEY: 'g-k' }, fetchImpl: async () => ({ ok: true, json: async () => ({}) }) });
+  assert.equal(typeof openai.beta.messages.create, 'function');
+  assert.equal(typeof gemini.beta.messages.create, 'function');
+  assert.equal(openai.capabilities.supportsServerFallback, false);
+  assert.equal(gemini.capabilities.supportsServerFallback, false);
+});
+
+test('parseAnthropicSse tracks fallback model on content_block_start fallback and message_delta.delta.model', async () => {
+  const toStream = events =>
+    new ReadableStream({
+      start(ctrl) {
+        ctrl.enqueue(new TextEncoder().encode(events.join('')));
+        ctrl.close();
+      },
+    });
+
+  const fallbackSse = await parseAnthropicSse({
+    body: toStream([
+      'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":40,"cache_read_input_tokens":5,"cache_creation_input_tokens":2}}}\n\n',
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"{\\"partial\\":"}}\n\n',
+      'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"fallback","from":{"model":"claude-opus-5-5"},"to":{"model":"claude-sonnet-5-5"},"trigger":{"type":"refusal","category":"cyber"}}}\n\n',
+      'event: content_block_start\ndata: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"{\\"summary\\":\\"Fallback review\\",\\"findings\\":[]}"}}\n\n',
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":95,"cache_read_input_tokens":15,"cache_creation_input_tokens":8,"output_tokens":20}}\n\n',
+    ]),
+  });
+  assert.equal(fallbackSse.model, 'claude-sonnet-5-5');
+  assert.equal(fallbackSse.content[1].type, 'fallback');
+  assert.equal(fallbackSse.content[2].text, '{"summary":"Fallback review","findings":[]}');
+  assert.deepEqual(fallbackSse.usage, {
+    input_tokens: 95,
+    output_tokens: 20,
+    cache_read_input_tokens: 15,
+    cache_creation_input_tokens: 8,
+  });
+
+  const deltaModelSse = await parseAnthropicSse({
+    body: toStream([
+      'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":10,"cache_read_input_tokens":4,"cache_creation_input_tokens":1}}}\n\n',
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n',
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"model":"claude-haiku-5-5","stop_reason":"end_turn"},"usage":{"input_tokens":null,"cache_read_input_tokens":null,"output_tokens":3}}\n\n',
+    ]),
+  });
+  assert.equal(deltaModelSse.model, 'claude-haiku-5-5');
+  assert.deepEqual(deltaModelSse.usage, {
+    input_tokens: 10,
+    output_tokens: 3,
+    cache_read_input_tokens: 4,
+    cache_creation_input_tokens: 1,
+  });
+});
+
+test('ai.serverFallback config option and server-side fallback handling across askClaude, verifyFindings, and exploreContext', async () => {
+  // 1. Config default and validation.
+  assert.equal(resolveConfig({}).ai.serverFallback, true);
+  assert.equal(resolveConfig({ ai: { serverFallback: false } }).ai.serverFallback, false);
+  assert.throws(
+    () => resolveConfig({ ai: { serverFallback: 'no' } }),
+    /centinela: ai\.serverFallback must be a boolean/
+  );
+
+  // 2. askClaude respects ai.serverFallback and provider capability, and picks post-fallback text + model.
+  const askReqs = [];
+  const makeAskModel = (capabilities, response) => ({
+    provider: capabilities?.supportsServerFallback === false ? 'openai' : 'anthropic',
+    capabilities,
+    beta: {
+      messages: {
+        stream: req => {
+          askReqs.push(req);
+          return { finalMessage: async () => response };
+        },
+      },
+    },
+  });
+  const fallbackResponse = {
+    model: 'claude-sonnet-5-5',
+    stop_reason: 'end_turn',
+    usage: { input_tokens: 100, output_tokens: 30 },
+    content: [
+      { type: 'text', text: '{"partial":' },
+      {
+        type: 'fallback',
+        from: { model: 'claude-opus-5-5' },
+        to: { model: 'claude-sonnet-5-5' },
+        trigger: { type: 'refusal', category: 'policy' },
+      },
+      { type: 'text', text: JSON.stringify({ summary: 'Recovered cleanly.', findings: [] }) },
+    ],
+  };
+
+  const onResult = await askClaude({
+    model: makeAskModel(PROVIDER_CAPABILITIES.anthropic, fallbackResponse),
+    prompt: { system: 'sys', user: 'diff' },
+    config: resolveConfig({}),
+    tier: 'deep',
+  });
+  assert.deepEqual(askReqs[0].betas, ['server-side-fallback-2026-07-01']);
+  assert.equal(askReqs[0].fallbacks, 'default');
+  assert.equal(onResult.model, 'claude-sonnet-5-5');
+  assert.equal(onResult.result.summary, 'Recovered cleanly.');
+
+  await askClaude({
+    model: makeAskModel(PROVIDER_CAPABILITIES.anthropic, fallbackResponse),
+    prompt: { system: 'sys', user: 'diff' },
+    config: resolveConfig({ ai: { serverFallback: false } }),
+    tier: 'deep',
+  });
+  assert.equal('betas' in askReqs[1], false);
+  assert.equal('fallbacks' in askReqs[1], false);
+
+  await askClaude({
+    model: makeAskModel(PROVIDER_CAPABILITIES.openai, fallbackResponse),
+    prompt: { system: 'sys', user: 'diff' },
+    config: resolveConfig({}),
+    tier: 'deep',
+  });
+  assert.equal('betas' in askReqs[2], false);
+  assert.equal('fallbacks' in askReqs[2], false);
+
+  // 3. verifyFindings uses beta.messages.create with fallback params when supported, falls back to messages.create otherwise, and slices post-fallback content.
+  const verifyBetaReqs = [];
+  const verifyStdReqs = [];
+  const sampleFinding = { file: 'src/a.js', startLine: 1, line: 1, category: 'correctness', severity: 'maintainer', title: 'Bug', detail: 'Detail' };
+  const verifiedOn = await verifyFindings({
+    model: {
+      provider: 'anthropic',
+      capabilities: PROVIDER_CAPABILITIES.anthropic,
+      messages: { create: async req => { verifyStdReqs.push(req); return { content: [] }; } },
+      beta: {
+        messages: {
+          create: async req => {
+            verifyBetaReqs.push(req);
+            return {
+              model: 'claude-haiku-5-5',
+              content: [
+                { type: 'text', text: '{"broken":' },
+                { type: 'fallback', from: { model: 'claude-sonnet-5-5' }, to: { model: 'claude-haiku-5-5' } },
+                { type: 'text', text: '{"decisions":[{"index":0,"keep":false,"reason":"false positive"}]}' },
+              ],
+            };
+          },
+        },
+      },
+    },
+    prompt: { user: 'diff' },
+    findings: [sampleFinding],
+    config: resolveConfig({}),
+  });
+  assert.equal(verifyBetaReqs.length, 1);
+  assert.equal(verifyStdReqs.length, 0);
+  assert.deepEqual(verifyBetaReqs[0].betas, ['server-side-fallback-2026-07-01']);
+  assert.equal(verifyBetaReqs[0].fallbacks, 'default');
+  assert.equal(verifiedOn.dropped, 1);
+
+  await verifyFindings({
+    model: {
+      provider: 'anthropic',
+      capabilities: PROVIDER_CAPABILITIES.anthropic,
+      messages: {
+        create: async req => {
+          verifyStdReqs.push(req);
+          return { content: [{ type: 'text', text: '{"decisions":[{"index":0,"keep":true,"reason":"ok"}]}' }] };
+        },
+      },
+      beta: { messages: { create: async req => { verifyBetaReqs.push(req); return { content: [] }; } } },
+    },
+    prompt: { user: 'diff' },
+    findings: [sampleFinding],
+    config: resolveConfig({ ai: { serverFallback: false } }),
+  });
+  assert.equal(verifyBetaReqs.length, 1);
+  assert.equal(verifyStdReqs.length, 1);
+  assert.equal('betas' in verifyStdReqs[0], false);
+  assert.equal('fallbacks' in verifyStdReqs[0], false);
+
+  // Legacy mock without beta.messages.create still calls messages.create without betas/fallbacks.
+  const verifyLegacyReqs = [];
+  await verifyFindings({
+    model: {
+      messages: {
+        create: async req => {
+          verifyLegacyReqs.push(req);
+          return { content: [{ type: 'text', text: '{"decisions":[{"index":0,"keep":true,"reason":"ok"}]}' }] };
+        },
+      },
+    },
+    prompt: { user: 'diff' },
+    findings: [sampleFinding],
+    config: resolveConfig({}),
+  });
+  assert.equal(verifyLegacyReqs.length, 1);
+  assert.equal('betas' in verifyLegacyReqs[0], false);
+  assert.equal('fallbacks' in verifyLegacyReqs[0], false);
+
+  // 4. exploreContext uses beta.messages.create, drops pre-fallback blocks, and preserves the fallback block in multi-turn history.
+  const exploreBetaReqs = [];
+  const toolFilesRead = [];
+  let turn = 0;
+  const explored = await exploreContext({
+    model: {
+      provider: 'anthropic',
+      capabilities: PROVIDER_CAPABILITIES.anthropic,
+      messages: { create: async () => { throw new Error('should use beta.messages.create'); } },
+      beta: {
+        messages: {
+          create: async req => {
+            exploreBetaReqs.push(structuredClone(req));
+            turn++;
+            if (turn === 1) {
+              return {
+                model: 'claude-haiku-5-5',
+                stop_reason: 'tool_use',
+                usage: { input_tokens: 50, output_tokens: 20 },
+                content: [
+                  { type: 'text', text: 'pre-refusal partial' },
+                  { type: 'tool_use', id: 'pre-1', name: 'read_file', input: { path: 'refused.js' } },
+                  { type: 'fallback', from: { model: 'claude-sonnet-5-5' }, to: { model: 'claude-haiku-5-5' } },
+                  { type: 'tool_use', id: 'post-1', name: 'read_file', input: { path: 'kept.js' } },
+                ],
+              };
+            }
+            return {
+              model: 'claude-haiku-5-5',
+              stop_reason: 'end_turn',
+              usage: { input_tokens: 70, output_tokens: 15 },
+              content: [{ type: 'text', text: 'Explored kept.js safely.' }],
+            };
+          },
+        },
+      },
+    },
+    prompt: { user: 'diff' },
+    client: {
+      fileAt: async filePath => {
+        toolFilesRead.push(filePath);
+        return 'export const ok = true;';
+      },
+    },
+    pr: { number: 1, base: { sha: 'a' }, head: { sha: 'b' } },
+    config: resolveConfig({}),
+    tier: 'deep',
+  });
+  assert.equal(exploreBetaReqs.length, 2);
+  assert.deepEqual(exploreBetaReqs[0].betas, ['server-side-fallback-2026-07-01']);
+  assert.equal(exploreBetaReqs[0].fallbacks, 'default');
+  assert.deepEqual(toolFilesRead, ['kept.js'], 'pre-fallback tool_use is never executed');
+  assert.equal(explored.context, 'Explored kept.js safely.');
+  const assistantTurn = exploreBetaReqs[1].messages.find(m => m.role === 'assistant');
+  assert.deepEqual(
+    assistantTurn.content.map(b => b.type),
+    ['fallback', 'tool_use'],
+    'multi-turn history keeps the fallback boundary and subsequent blocks while dropping pre-boundary blocks'
+  );
+  assert.equal(assistantTurn.content[1].id, 'post-1');
+
+  // exploreContext falls back to messages.create without betas/fallbacks when ai.serverFallback is false.
+  const exploreOffReqs = [];
+  await exploreContext({
+    model: {
+      provider: 'anthropic',
+      capabilities: PROVIDER_CAPABILITIES.anthropic,
+      messages: {
+        create: async req => {
+          exploreOffReqs.push(req);
+          return { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done' }], usage: { input_tokens: 10, output_tokens: 5 } };
+        },
+      },
+      beta: { messages: { create: async () => { throw new Error('should use messages.create when disabled'); } } },
+    },
+    prompt: { user: 'diff' },
+    client: {},
+    pr: { number: 1, base: { sha: 'a' }, head: { sha: 'b' } },
+    config: resolveConfig({ ai: { serverFallback: false } }),
+    tier: 'deep',
+  });
+  assert.equal(exploreOffReqs.length, 1);
+  assert.equal('betas' in exploreOffReqs[0], false);
+  assert.equal('fallbacks' in exploreOffReqs[0], false);
 });

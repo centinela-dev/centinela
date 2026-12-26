@@ -119,6 +119,7 @@
     "maxToolSteps": 6,
     "verify": true,
     "promptCaching": true,
+    "serverFallback": true,
     "incremental": true,
     "maxAutoReviewsPerHour": 4,
     "maxAutoReviewsPerPr": 8,
