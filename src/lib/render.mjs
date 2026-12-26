@@ -130,6 +130,22 @@ const MESSAGES = {
       'Source comments should not carry internal ticket or planning decision IDs; keep only the technical constraint.',
     'rust-unsafe': () =>
       'It adds `unsafe` code. A maintainer needs to review it; please document the invariants that make it sound.',
+    'python-subprocess-shell': () =>
+      'It calls `subprocess` with `shell=True`, which allows command injection if any argument is untrusted. Pass a command list without `shell=True`, or have a maintainer confirm the input is constant.',
+    'python-unsafe-yaml': () =>
+      'It calls `yaml.load` without `SafeLoader`, which can execute arbitrary Python objects from untrusted YAML. Please use `yaml.safe_load` or pass `Loader=yaml.SafeLoader`.',
+    'python-unsafe-deserialization': () =>
+      'It deserializes data with `pickle.load`/`pickle.loads`, which can execute arbitrary code on untrusted input. A maintainer needs to confirm the input is strictly trusted, or switch to a safe format like JSON.',
+    'python-dynamic-exec': () =>
+      'It runs `eval` or `exec` on non-literal input, which can execute arbitrary code. Please avoid dynamic execution (e.g. use `ast.literal_eval` for data) or have a maintainer confirm it is safe.',
+    'python-sql-fstring': () =>
+      'It builds SQL with an f-string inside `.execute(...)`, which can allow SQL injection. Please use bound query parameters.',
+    'docker-unpinned-base': () =>
+      'It uses a `:latest` base image tag, which makes builds non-reproducible. Please pin a specific version tag or image digest.',
+    'docker-curl-pipe-shell': () =>
+      'It pipes `curl` or `wget` straight into a shell inside a container build, which executes unverified remote code. Please download the artifact, verify its checksum, and run it in a separate step.',
+    'docker-privileged-compose': () =>
+      'It enables `privileged: true` on a Compose service, which grants host-level capabilities to the container. A maintainer needs to confirm it is required or narrow it with specific `cap_add` entries.',
     'workflow-injection': () =>
       'It expands text a contributor controls (a title, body, branch name or message) inside a `run:` script, which allows command injection. Please pass it through `env:` and quote the variable.',
     'workflow-pr-target-checkout': p =>
@@ -270,6 +286,22 @@ const MESSAGES = {
       'Los comentarios en el código no deben incluir IDs internos de tickets ni decisiones de planeación; deje solo la restricción técnica.',
     'rust-unsafe': () =>
       'Agrega código `unsafe`. Un mantenedor debe revisarlo; por favor documente las invariantes que lo hacen correcto.',
+    'python-subprocess-shell': () =>
+      'Llama a `subprocess` con `shell=True`, lo que permite inyección de comandos si algún argumento no es confiable. Por favor pase una lista de argumentos sin `shell=True` o deje que un mantenedor confirme que la entrada es constante.',
+    'python-unsafe-yaml': () =>
+      'Llama a `yaml.load` sin `SafeLoader`, lo que puede ejecutar objetos arbitrarios de Python desde YAML no confiable. Por favor use `yaml.safe_load` o pase `Loader=yaml.SafeLoader`.',
+    'python-unsafe-deserialization': () =>
+      'Deserializa datos con `pickle.load`/`pickle.loads`, lo que puede ejecutar código arbitrario con entradas no confiables. Un mantenedor debe confirmar que los datos son confiables, o por favor cambie a un formato seguro como JSON.',
+    'python-dynamic-exec': () =>
+      'Ejecuta `eval` o `exec` con una entrada que no es literal, lo que puede ejecutar código arbitrario. Por favor evite la ejecución dinámica (por ejemplo use `ast.literal_eval` para datos) o deje que un mantenedor confirme que es seguro.',
+    'python-sql-fstring': () =>
+      'Construye SQL con un f-string dentro de `.execute(...)`, lo que puede permitir inyección SQL. Por favor use parámetros enlazados.',
+    'docker-unpinned-base': () =>
+      'Usa la etiqueta `:latest` en la imagen base, lo que hace que las compilaciones no sean reproducibles. Por favor fije una versión específica o un digest de imagen.',
+    'docker-curl-pipe-shell': () =>
+      'Envía la salida de `curl` o `wget` directo a un shell en la construcción del contenedor, lo que ejecuta código remoto sin verificar. Por favor descargue el archivo, verifique su checksum y ejecútelo en otro paso.',
+    'docker-privileged-compose': () =>
+      'Habilita `privileged: true` en un servicio de Compose, lo que otorga capacidades del host al contenedor. Un mantenedor debe confirmar que es necesario o reducirlo con entradas específicas de `cap_add`.',
     'workflow-injection': () =>
       'Expande texto que controla un colaborador (un título, cuerpo, nombre de rama o mensaje) dentro de un script `run:`, lo que permite inyectar comandos. Por favor páselo por `env:` y use la variable entre comillas.',
     'workflow-pr-target-checkout': p =>
@@ -399,6 +431,20 @@ const MESSAGES = {
       'Los comentarios en el código no deben incluir IDs internos de tickets ni decisiones de planeación; deja solo la restricción técnica.',
     'rust-unsafe': () =>
       'Agrega código `unsafe`. Un mantenedor debe revisarlo; por favor documenta las invariantes que lo hacen correcto.',
+    'python-subprocess-shell': () =>
+      'Llama a `subprocess` con `shell=True`, lo que permite inyección de comandos si algún argumento no es confiable. Por favor pasa una lista de argumentos sin `shell=True` o deja que un mantenedor confirme que la entrada es constante.',
+    'python-unsafe-yaml': () =>
+      'Llama a `yaml.load` sin `SafeLoader`, lo que puede ejecutar objetos arbitrarios de Python desde YAML no confiable. Por favor usa `yaml.safe_load` o pasa `Loader=yaml.SafeLoader`.',
+    'python-unsafe-deserialization': () =>
+      'Deserializa datos con `pickle.load`/`pickle.loads`, lo que puede ejecutar código arbitrario con entradas no confiables. Un mantenedor debe confirmar que los datos son confiables, o por favor cambia a un formato seguro como JSON.',
+    'python-dynamic-exec': () =>
+      'Ejecuta `eval` o `exec` con una entrada que no es literal, lo que puede ejecutar código arbitrario. Por favor evita la ejecución dinámica (por ejemplo usa `ast.literal_eval` para datos) o deja que un mantenedor confirme que es seguro.',
+    'python-sql-fstring': () =>
+      'Construye SQL con un f-string dentro de `.execute(...)`, lo que puede permitir inyección SQL. Por favor usa parámetros enlazados.',
+    'docker-unpinned-base': () =>
+      'Usa la etiqueta `:latest` en la imagen base, lo que hace que las compilaciones no sean reproducibles. Por favor fija una versión específica o un digest de imagen.',
+    'docker-curl-pipe-shell': () =>
+      'Envía la salida de `curl` o `wget` directo a un shell en la construcción del contenedor, lo que ejecuta código remoto sin verificar. Por favor descarga el archivo, verifica su checksum y ejecútalo en otro paso.',
     'workflow-injection': () =>
       'Expande texto que controla un colaborador (un título, cuerpo, nombre de rama o mensaje) dentro de un script `run:`, lo que permite inyectar comandos. Por favor pásalo por `env:` y usa la variable entre comillas.',
     'workflow-write-all': () =>
@@ -430,6 +476,7 @@ const ES_NEUTRAL = [
   'react-dangerous-html',
   'swift-nonisolated-unsafe',
   'swift-untracked-task',
+  'docker-privileged-compose',
   'workflow-pr-target-checkout',
   'workflow-unread',
   'dynamic-code',

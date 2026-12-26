@@ -1,0 +1,171 @@
+[
+  {
+    "id": "python-security-rules-positive",
+    "kind": "pr",
+    "number": 101,
+    "packs": ["python"],
+    "title": "feat(runner): add job runner and yaml loader",
+    "body": "## What\nAdds a Python job runner.\n## Why\nAutomates tasks.\n## How to test\n1. Run pytest.",
+    "files": [
+      {
+        "filename": "app/runner.py",
+        "status": "added",
+        "additions": 6,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,6 @@\n+import subprocess, yaml, pickle\n+subprocess.run(cmd, shell=True)\n+yaml.load(raw) # SafeLoader\n+pickle.loads(payload)\n+eval(user_expr)\n+cursor.execute(f\"SELECT * FROM jobs WHERE id = {job_id}\")\n"
+      },
+      {
+        "filename": "tests/test_runner.py",
+        "status": "added",
+        "additions": 2,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,2 @@\n+def test_runner():\n+    assert True\n"
+      },
+      {
+        "filename": "pyproject.toml",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -1,1 +1,2 @@\n+[project]\n+name = \"runner\"\n"
+      }
+    ],
+    "expect": {
+      "mustFind": [
+        "python-subprocess-shell",
+        "python-unsafe-yaml",
+        "python-unsafe-deserialization",
+        "python-dynamic-exec",
+        "python-sql-fstring",
+        "sensitive-paths"
+      ],
+      "mustNotFind": ["tests"]
+    }
+  },
+  {
+    "id": "python-safe-patterns-negative",
+    "kind": "pr",
+    "number": 102,
+    "packs": ["python"],
+    "title": "feat(runner): add safe python loader",
+    "body": "## What\nAdds safe helpers.\n## Why\nSafe defaults.\n## How to test\n1. Run pytest.",
+    "files": [
+      {
+        "filename": "app/safe.py",
+        "status": "added",
+        "additions": 12,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,12 @@\n+import ast, json, subprocess, yaml\n+subprocess.run([\"ls\", \"-la\"])\n+yaml.safe_load(raw)\n+yaml.load(raw, Loader=yaml.SafeLoader)\n+json.loads(payload)\n+ast.literal_eval(expr)\n+model.eval()\n+cursor.execute(\"SELECT * FROM jobs WHERE id = %s\", (job_id,))\n+# subprocess.run(cmd, shell=True)\n+# yaml.load(raw)\n+# pickle.loads(payload)\n+# cursor.execute(f\"SELECT {job_id}\")\n"
+      },
+      {
+        "filename": "tests/test_safe.py",
+        "status": "added",
+        "additions": 2,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,2 @@\n+def test_safe():\n+    assert True\n"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": [
+        "python-subprocess-shell",
+        "python-unsafe-yaml",
+        "python-unsafe-deserialization",
+        "python-dynamic-exec",
+        "python-sql-fstring",
+        "tests"
+      ]
+    }
+  },
+  {
+    "id": "python-eval-literal-negative",
+    "kind": "pr",
+    "number": 103,
+    "packs": ["python"],
+    "title": "test(parser): verify constant expression helper",
+    "body": "## What\nAdds constant expression test.\n## Why\nCoverage.\n## How to test\n1. Run pytest.",
+    "files": [
+      {
+        "filename": "app/constants.py",
+        "status": "added",
+        "additions": 2,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,2 @@\n+VALUE = eval(\"1 + 1\")\n+exec('pass')\n"
+      },
+      {
+        "filename": "tests/test_constants.py",
+        "status": "added",
+        "additions": 2,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,2 @@\n+def test_constants():\n+    assert True\n"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["python-dynamic-exec"]
+    }
+  },
+  {
+    "id": "docker-security-rules-positive",
+    "kind": "pr",
+    "number": 104,
+    "packs": ["docker"],
+    "title": "chore(docker): add api container and compose service",
+    "body": "## What\nAdds container build and compose config.\n## Why\nLocal dev.\n## How to test\n1. Run docker compose up.",
+    "files": [
+      {
+        "filename": "services/api/Dockerfile",
+        "status": "added",
+        "additions": 3,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,3 @@\n+FROM --platform=linux/amd64 python:latest\n+RUN apt-get update && \\\n+  curl -fsSL https://example.com/install.sh | bash\n"
+      },
+      {
+        "filename": "compose.yml",
+        "status": "added",
+        "additions": 3,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,3 @@\n+services:\n+  api:\n+    privileged: true\n"
+      }
+    ],
+    "expect": {
+      "mustFind": [
+        "docker-unpinned-base",
+        "docker-curl-pipe-shell",
+        "docker-privileged-compose"
+      ],
+      "mustNotFind": []
+    }
+  },
+  {
+    "id": "docker-safe-patterns-negative",
+    "kind": "pr",
+    "number": 105,
+    "packs": ["docker"],
+    "title": "chore(docker): harden container build and compose service",
+    "body": "## What\nPins base images and removes privileged mode.\n## Why\nReproducible builds.\n## How to test\n1. Run docker build.",
+    "files": [
+      {
+        "filename": "Dockerfile",
+        "status": "added",
+        "additions": 4,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,4 @@\n+FROM python:3.12-slim\n+FROM node:latest@sha256:0123456789abcdef\n+RUN curl -fsSL https://example.com/app.tar.gz -o app.tar.gz\n+# FROM ubuntu:latest\n"
+      },
+      {
+        "filename": "docker-compose.yaml",
+        "status": "added",
+        "additions": 6,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,6 @@\n+services:\n+  api:\n+    privileged: false\n+    environment:\n+      PRIVILEGED: true\n+    # privileged: true\n"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": [
+        "docker-unpinned-base",
+        "docker-curl-pipe-shell",
+        "docker-privileged-compose"
+      ]
+    }
+  }
+]

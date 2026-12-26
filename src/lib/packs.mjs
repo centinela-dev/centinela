@@ -5,6 +5,9 @@
  */
 const MANIFEST_SKIP = /(^|\/)(node_modules|fixtures|examples|test|tests|e2e|vendor)\//;
 const NODE_SERVERS = ['fastify', 'express', '@trpc/server', 'koa', 'hono', '@nestjs/core'];
+const PYTHON_MANIFEST = /(?:^|\/)(?:pyproject\.toml|requirements\.txt|setup\.py|Pipfile)$/;
+const PYTHON_ROOT_MANIFESTS = ['pyproject.toml', 'requirements.txt', 'setup.py', 'Pipfile'];
+const DOCKER_FILE = /(?:^|\/)(?:Dockerfile[^/]*|(?:docker-)?compose[^/]*\.ya?ml)$/;
 
 export const PACKS = {
   electron: {
@@ -184,13 +187,95 @@ export const PACKS = {
       },
     ],
   },
+  python: {
+    name: 'Python',
+    detect: ({ paths }) => paths.some(p => !MANIFEST_SKIP.test(p) && PYTHON_MANIFEST.test(p)),
+    paths: {
+      source: ['**/*.py'],
+      tests: ['**/test_*.py', '**/*_test.py', '**/tests/**'],
+      sensitive: ['**/pyproject.toml', '**/requirements*.txt', '**/poetry.lock', '**/uv.lock'],
+    },
+    rules: [
+      {
+        id: 'python-subprocess-shell',
+        tests: true,
+        severity: 'maintainer',
+        paths: ['**/*.py'],
+        pattern: /\b(?:subprocess\.[A-Za-z_]\w*|Popen)\s*\([^\n]*\bshell\s*=\s*True\b/,
+        unless: /^\s*#/,
+      },
+      {
+        id: 'python-unsafe-yaml',
+        tests: true,
+        severity: 'maintainer',
+        paths: ['**/*.py'],
+        pattern: /\byaml\.load(?:_all)?\s*\(/,
+        unless:
+          /^\s*#|^[^#]*(?:,\s*(?:Loader\s*=\s*)?|\(\s*Loader\s*=\s*)(?:yaml\.)?(?:C?SafeLoader|C?BaseLoader)\b/,
+      },
+      {
+        id: 'python-unsafe-deserialization',
+        tests: true,
+        severity: 'maintainer',
+        paths: ['**/*.py'],
+        pattern: /\b(?:cP|_?p)ickle\.loads?\s*\(/,
+        unless: /^\s*#/,
+      },
+      {
+        id: 'python-dynamic-exec',
+        tests: true,
+        severity: 'maintainer',
+        paths: ['**/*.py'],
+        pattern:
+          /(?<![\w.])(?:eval|exec)\s*\((?!\s*(?:(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*)?\))/,
+        unless: /^\s*#/,
+      },
+      {
+        id: 'python-sql-fstring',
+        tests: true,
+        severity: 'maintainer',
+        paths: ['**/*.py'],
+        pattern: /\.execute(?:many)?\s*\(\s*(?:text\s*\(\s*)?(?:r?f|fr)["']/i,
+        unless: /^\s*#/,
+      },
+    ],
+  },
+  docker: {
+    name: 'Docker',
+    detect: ({ paths }) => paths.some(p => !MANIFEST_SKIP.test(p) && DOCKER_FILE.test(p)),
+    rules: [
+      {
+        id: 'docker-unpinned-base',
+        severity: 'suggestion',
+        paths: ['**/Dockerfile*'],
+        pattern: /^\s*FROM\s+(?:--[A-Za-z0-9_-]+=\S+\s+)?\S+:latest(?=\s|#|$)/i,
+      },
+      {
+        id: 'docker-curl-pipe-shell',
+        tests: true,
+        severity: 'blocking',
+        paths: ['**/Dockerfile*'],
+        pattern:
+          /\b(?:curl|wget)\b[^|\n]*\|\s*(?:sudo\s+)?(?:\/(?:usr\/)?bin\/)?(?:env\s+)?(?:ba|z|da|a)?sh\b/,
+        unless: /^\s*#/,
+      },
+      {
+        id: 'docker-privileged-compose',
+        tests: true,
+        severity: 'maintainer',
+        paths: ['**/docker-compose*.{yml,yaml}', '**/compose*.{yml,yaml}'],
+        pattern: /^\s*privileged\s*:\s*(?:true|True|TRUE)(?:\s|#|$)/,
+      },
+    ],
+  },
   shell: {
     name: 'Shell',
     detect: ({ paths }) =>
       paths.some(p => /^[^/]+\.sh$/.test(p)) &&
       !paths.includes('package.json') &&
       !paths.includes('go.mod') &&
-      !paths.includes('Cargo.toml'),
+      !paths.includes('Cargo.toml') &&
+      !PYTHON_ROOT_MANIFESTS.some(m => paths.includes(m)),
     paths: {
       source: ['**/*.sh', 'bin/**'],
     },
