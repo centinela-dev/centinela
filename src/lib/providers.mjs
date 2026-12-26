@@ -45,9 +45,9 @@ export const PROVIDER_CAPABILITIES = {
     supportsCaching: false,
     supportsEffort: false,
     supportsTools: true,
-    cacheReadMultiplier: 0.25,
-    defaultModel: 'gemini-2.5-pro',
-    defaultFastModel: 'gemini-2.5-flash',
+    cacheReadMultiplier: 0.1,
+    defaultModel: 'gemini-3.8-flash',
+    defaultFastModel: 'gemini-3.5-flash-lite',
   },
   'github-models': {
     maxInputTokens: 7_000,
@@ -79,6 +79,11 @@ const MODEL_PRICING = [
   [/haiku/i, { in: 1, out: 5, cacheRead: 0.1 }],
   [/gpt-4\.1-mini|gpt-4o-mini/i, { in: 0.4, out: 1.6, cacheRead: 0.5 }],
   [/gpt-5|gpt-4\.1|gpt-4o/i, { in: 2.5, out: 10, cacheRead: 0.5 }],
+  [/gemini-3\.8-flash(?!-lite)/i, { in: 1.5, out: 7.5, cacheRead: 0.1 }],
+  [/gemini-3\.5-flash-lite/i, { in: 0.3, out: 2.5, cacheRead: 0.1 }],
+  [/gemini-2\.5-pro/i, { in: 1.5, out: 7.5, cacheRead: 0.1 }],
+  [/gemini-2\.5-flash(?!-lite)/i, { in: 0.3, out: 2.5, cacheRead: 0.1 }],
+  [/gemini-2\.5-flash-lite/i, { in: 0.1, out: 0.4, cacheRead: 0.25 }],
   [/gemini.*flash-lite/i, { in: 0.1, out: 0.4, cacheRead: 0.25 }],
   [/gemini.*flash/i, { in: 0.3, out: 2.5, cacheRead: 0.25 }],
   [/gemini.*pro/i, { in: 1.25, out: 10, cacheRead: 0.25 }],
@@ -165,7 +170,10 @@ export function resolveModelForProvider(requested, { provider, tier = null } = {
   const caps = providerCapabilities(provider);
   const name = String(requested ?? '').trim();
   const inferredTier =
-    tier ?? (/sonnet|haiku|mini|flash|nano|lite/i.test(name) ? 'fast' : 'deep');
+    tier ??
+    (!/gemini-3\.8-flash(?!-lite)/i.test(name) && /sonnet|haiku|mini|flash|nano|lite/i.test(name)
+      ? 'fast'
+      : 'deep');
   const fallback = inferredTier === 'fast' ? caps.defaultFastModel : caps.defaultModel;
   if (!name) return fallback;
   if (!provider) return name;
@@ -539,6 +547,7 @@ const GEMINI_REFUSAL_REASONS = new Set([
 /** Zero-SDK Gemini REST adapter using `x-goog-api-key` header only (never URL query strings). */
 export function createGeminiFetchModel({ apiKey, baseUrl = GEMINI_API, fetchImpl = fetch }) {
   const caps = providerCapabilities('gemini');
+  let toolIdx = 0;
 
   function toGeminiContents(messages = []) {
     const toolNames = new Map();
@@ -552,8 +561,18 @@ export function createGeminiFetchModel({ apiKey, baseUrl = GEMINI_API, fetchImpl
       if (!Array.isArray(msg.content)) continue;
       const parts = [];
       for (const block of msg.content) {
-        if (block.type === 'text' && block.text) parts.push({ text: block.text });
-        else if (block.type === 'tool_use') {
+        if (block.type === 'text' && block.text) {
+          parts.push({
+            text: block.text,
+            ...(block.thoughtSignature ? { thoughtSignature: block.thoughtSignature } : {}),
+          });
+        } else if (block.type === 'thought_signature' && block.thoughtSignature) {
+          parts.push({
+            ...(block.thought ? { thought: true } : {}),
+            ...(typeof block.text === 'string' ? { text: block.text } : {}),
+            thoughtSignature: block.thoughtSignature,
+          });
+        } else if (block.type === 'tool_use') {
           if (block.id && block.name) toolNames.set(block.id, block.name);
           parts.push({
             functionCall: { name: block.name, args: block.input ?? {} },
@@ -620,11 +639,24 @@ export function createGeminiFetchModel({ apiKey, baseUrl = GEMINI_API, fetchImpl
     const candidate = data.candidates?.[0];
     const parts = candidate?.content?.parts ?? [];
     const content = [];
-    let toolIdx = 0;
     for (const part of parts) {
-      if (part.thought === true) continue;
+      if (part.thought === true) {
+        if (part.thoughtSignature) {
+          content.push({
+            type: 'thought_signature',
+            thought: true,
+            ...(typeof part.text === 'string' ? { text: part.text } : {}),
+            thoughtSignature: part.thoughtSignature,
+          });
+        }
+        continue;
+      }
       if (typeof part.text === 'string' && part.text) {
-        content.push({ type: 'text', text: part.text });
+        content.push({
+          type: 'text',
+          text: part.text,
+          ...(part.thoughtSignature ? { thoughtSignature: part.thoughtSignature } : {}),
+        });
       } else if (part.functionCall) {
         content.push({
           type: 'tool_use',
@@ -632,6 +664,12 @@ export function createGeminiFetchModel({ apiKey, baseUrl = GEMINI_API, fetchImpl
           name: part.functionCall.name,
           input: part.functionCall.args ?? {},
           ...(part.thoughtSignature ? { thoughtSignature: part.thoughtSignature } : {}),
+        });
+      } else if (part.thoughtSignature) {
+        content.push({
+          type: 'thought_signature',
+          ...(typeof part.text === 'string' ? { text: part.text } : {}),
+          thoughtSignature: part.thoughtSignature,
         });
       }
     }

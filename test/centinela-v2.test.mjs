@@ -1776,7 +1776,11 @@ test('adversarial review regressions: null quotas, env provider override, SSE st
     'gemini'
   );
   assert.equal(resolveModelForProvider('claude-sonnet-5-5', { provider: 'openai' }), 'gpt-4.1-mini');
-  assert.equal(resolveModelForProvider('gpt-5', { provider: 'gemini' }), 'gemini-2.5-pro');
+  assert.equal(resolveModelForProvider('gpt-5', { provider: 'gemini' }), 'gemini-3.8-flash');
+  assert.equal(resolveModelForProvider('claude-opus-5-5', { provider: 'gemini' }), 'gemini-3.8-flash');
+  assert.equal(resolveModelForProvider('claude-sonnet-5-5', { provider: 'gemini' }), 'gemini-3.5-flash-lite');
+  assert.equal(resolveModelForProvider('gemini-3.8-flash', { provider: 'anthropic' }), 'claude-opus-5-5');
+  assert.equal(resolveModelForProvider('gemini-3.5-flash-lite', { provider: 'anthropic' }), 'claude-sonnet-5-5');
 
   // 3. Anthropic SSE stream parser assembles text and usage without SDK.
   const sseText = [
@@ -1828,13 +1832,13 @@ test('adversarial review regressions: null quotas, env provider override, SSE st
       };
     },
   });
-  const t1 = await gemini.messages.create({ model: 'gemini-2.5-flash', messages: [{ role: 'user', content: 'hi' }] });
+  const t1 = await gemini.messages.create({ model: 'gemini-3.5-flash-lite', messages: [{ role: 'user', content: 'hi' }] });
   assert.equal(t1.stop_reason, 'tool_use');
   assert.equal(t1.content[0].thoughtSignature, 'sig-99');
   assert.equal(t1.usage.input_tokens, 600);
   assert.equal(t1.usage.output_tokens, 200);
   const t2 = await gemini.messages.create({
-    model: 'gemini-2.5-flash',
+    model: 'gemini-3.5-flash-lite',
     messages: [
       { role: 'user', content: 'hi' },
       { role: 'assistant', content: t1.content },
@@ -4618,4 +4622,191 @@ test('tracked files point at the centinela-dev org and never at the unrelated ce
     if (unscopedNpx.test(text)) hits.push(`${file}: unscoped npx`);
   }
   assert.deepEqual(hits, []);
+});
+
+test('Gemini 3.x preserves thoughtSignature parts, keeps tool IDs unique across turns, and surfaces 400 errors without key leakage', async () => {
+  const calls = [];
+  const gemini = createFetchProvider({
+    provider: 'gemini',
+    env: { GEMINI_API_KEY: 'secret-gem-key-roundtrip' },
+    fetchImpl: async (_url, init) => {
+      calls.push(JSON.parse(init.body));
+      if (calls.length === 1) {
+        return {
+          ok: true,
+          json: async () => ({
+            candidates: [
+              {
+                finishReason: 'STOP',
+                content: {
+                  parts: [
+                    { text: 'unsigned reasoning', thought: true },
+                    { text: 'signed reasoning', thought: true, thoughtSignature: 'sig-thought-1' },
+                    { text: 'checking callers', thoughtSignature: 'sig-text-1' },
+                    { text: '', thoughtSignature: 'sig-empty-1' },
+                    { functionCall: { name: 'read_file', args: { path: 'a.ts' } }, thoughtSignature: 'sig-fn-1' },
+                    { functionCall: { name: 'read_file', args: { path: 'b.ts' } } },
+                  ],
+                },
+              },
+            ],
+            usageMetadata: { promptTokenCount: 200, candidatesTokenCount: 40 },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  { functionCall: { name: 'read_file', args: { path: 'c.ts' } }, thoughtSignature: 'sig-fn-3' },
+                ],
+              },
+            },
+          ],
+          usageMetadata: { promptTokenCount: 300, candidatesTokenCount: 20 },
+        }),
+      };
+    },
+  });
+
+  const t1 = await gemini.messages.create({
+    model: 'gemini-3.8-flash',
+    messages: [{ role: 'user', content: 'inspect' }],
+  });
+  assert.equal(t1.stop_reason, 'tool_use');
+  assert.equal(t1.content.find(b => b.type === 'text')?.text, 'checking callers');
+  const t1Tools = t1.content.filter(b => b.type === 'tool_use');
+  assert.equal(t1Tools.length, 2);
+  assert.equal(t1Tools[0].id, 'gemini-call-1');
+  assert.equal(t1Tools[1].id, 'gemini-call-2');
+  assert.equal('thoughtSignature' in t1Tools[1], false);
+
+  const t2 = await gemini.messages.create({
+    model: 'gemini-3.8-flash',
+    messages: [
+      { role: 'user', content: 'inspect' },
+      { role: 'assistant', content: t1.content },
+      {
+        role: 'user',
+        content: t1Tools.map(u => ({ type: 'tool_result', tool_use_id: u.id, content: `body:${u.input.path}` })),
+      },
+    ],
+  });
+  const echoedParts = calls[1].contents[1].parts;
+  assert.deepEqual(echoedParts, [
+    { thought: true, text: 'signed reasoning', thoughtSignature: 'sig-thought-1' },
+    { text: 'checking callers', thoughtSignature: 'sig-text-1' },
+    { text: '', thoughtSignature: 'sig-empty-1' },
+    { functionCall: { name: 'read_file', args: { path: 'a.ts' } }, thoughtSignature: 'sig-fn-1' },
+    { functionCall: { name: 'read_file', args: { path: 'b.ts' } } },
+  ]);
+  assert.equal('thoughtSignature' in echoedParts[4], false);
+  const t2Tool = t2.content.find(b => b.type === 'tool_use');
+  assert.equal(t2Tool.id, 'gemini-call-3');
+
+  const failingGemini = createFetchProvider({
+    provider: 'gemini',
+    env: { GEMINI_API_KEY: 'secret-gem-key-400' },
+    fetchImpl: async () => ({
+      ok: false,
+      status: 400,
+      text: async () =>
+        JSON.stringify({
+          error: {
+            code: 400,
+            message: 'Function call is missing a thought_signature in functionCall parts.',
+            status: 'INVALID_ARGUMENT',
+          },
+        }),
+    }),
+  });
+  await assert.rejects(
+    failingGemini.messages.create({ model: 'gemini-3.8-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    err => {
+      assert.match(err.message, /400/);
+      assert.match(err.message, /thought_signature/);
+      assert.match(err.message, /INVALID_ARGUMENT/);
+      assert.doesNotMatch(err.message, /secret-gem-key-400/);
+      return true;
+    }
+  );
+});
+
+test('exploreContext returns skipped tool_result for excess parallel tool calls to preserve tool_use parity', async () => {
+  const bodies = [];
+  const readPaths = [];
+  const gemini = createFetchProvider({
+    provider: 'gemini',
+    env: { GEMINI_API_KEY: 'k-explore' },
+    fetchImpl: async (_url, init) => {
+      bodies.push(JSON.parse(init.body));
+      if (bodies.length === 1) {
+        return {
+          ok: true,
+          json: async () => ({
+            candidates: [
+              {
+                finishReason: 'STOP',
+                content: {
+                  parts: [
+                    { functionCall: { name: 'read_file', args: { path: 'f1.js' } }, thoughtSignature: 'sig-p1' },
+                    { functionCall: { name: 'read_file', args: { path: 'f2.js' } } },
+                    { functionCall: { name: 'read_file', args: { path: 'f3.js' } } },
+                    { functionCall: { name: 'read_file', args: { path: 'f4.js' } } },
+                    { functionCall: { name: 'read_file', args: { path: 'f5.js' } } },
+                  ],
+                },
+              },
+            ],
+            usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 30 },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: { parts: [{ text: 'Explored 4 files.' }] },
+            },
+          ],
+          usageMetadata: { promptTokenCount: 200, candidatesTokenCount: 15 },
+        }),
+      };
+    },
+  });
+
+  const out = await exploreContext({
+    model: gemini,
+    prompt: { user: 'diff' },
+    client: {
+      fileAt: async file => {
+        readPaths.push(file);
+        return `// ${file}`;
+      },
+    },
+    pr: { number: 7, base: { sha: 'base' }, head: { sha: 'head' } },
+    config: resolveConfig({ ai: { agentic: true, maxToolSteps: 2 } }),
+    tier: 'deep',
+  });
+
+  assert.deepEqual(readPaths, ['f1.js', 'f2.js', 'f3.js', 'f4.js']);
+  assert.equal(out.steps, 4);
+  assert.equal(out.context, 'Explored 4 files.');
+  assert.equal(bodies.length, 2);
+  const assistantParts = bodies[1].contents[1].parts;
+  const responseParts = bodies[1].contents[2].parts;
+  assert.equal(assistantParts.length, 5);
+  assert.equal(responseParts.length, 5);
+  assert.equal(assistantParts[0].thoughtSignature, 'sig-p1');
+  assert.equal('thoughtSignature' in assistantParts[1], false);
+  for (let i = 0; i < 5; i++) {
+    assert.equal(responseParts[i].functionResponse.name, 'read_file');
+  }
+  assert.match(responseParts[4].functionResponse.response.output, /Skipped: per-step tool call limit reached\./);
 });

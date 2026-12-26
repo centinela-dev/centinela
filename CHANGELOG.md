@@ -4,6 +4,12 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Gemini 3.x default models and pricing (`src/lib/providers.mjs`):** replaced deprecated `gemini-2.5-pro` / `gemini-2.5-flash` defaults with `gemini-3.8-flash` / `gemini-3.5-flash-lite` (90% context-cache read discount), added explicit published pricing for Gemini 3.x and auto-routed Gemini 2.5 models, and preserved deep-tier inference when remapping `gemini-3.8-flash` across providers.
+
+### Fixed
+- **Gemini 3.x `thoughtSignature` and parallel tool-call round-tripping (`src/lib/providers.mjs`, `src/lib/ai.mjs`):** preserved `thoughtSignature` across text, signed thought, empty-text, and function-call parts in positional order, kept generated Gemini tool-call IDs unique across turns, and returned skipped `tool_result` entries when `exploreContext` receives more than 4 parallel tool calls in a single turn.
+
 ## [1.16.2] - 2026-12-25
 
 ### Security
