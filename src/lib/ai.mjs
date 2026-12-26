@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { matcher, normalizeLogin, sha256 } from './core.mjs';
+import { isLongLivedBaseRef, sameRepository } from './hygiene.mjs';
 import {
   createFetchProvider,
   estimateCostUsd,
@@ -506,7 +507,7 @@ const VALID_BLOB_VALUE = /^(?:[a-f0-9]{12}|removed)$/;
 export function readAiBlobs(body = '') {
   const header = String(body ?? '').slice(0, MAX_HEADER_CHARS);
   const match = header.match(
-    /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-costs [0-9:.+-]+ -->\r?\n)?<!-- centinela-ai-blobs ([A-Za-z0-9_-]+) -->/
+    /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-costs [0-9:.+-]+ -->\r?\n)?(?:<!-- centinela-ai-stack [0-9,]+ -->\r?\n)?<!-- centinela-ai-blobs ([A-Za-z0-9_-]+) -->/
   );
   if (!match) return null;
   try {
@@ -547,7 +548,7 @@ export function readAiFindings(body = '') {
   const match = String(body ?? '')
     .slice(0, MAX_HEADER_CHARS)
     .match(
-      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-costs [0-9:.+-]+ -->\r?\n)?(?:<!-- centinela-ai-blobs [A-Za-z0-9_-]+ -->\r?\n)?<!-- centinela-ai-findings ([A-Za-z0-9_-]+) -->/
+      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-costs [0-9:.+-]+ -->\r?\n)?(?:<!-- centinela-ai-stack [0-9,]+ -->\r?\n)?(?:<!-- centinela-ai-blobs [A-Za-z0-9_-]+ -->\r?\n)?<!-- centinela-ai-findings ([A-Za-z0-9_-]+) -->/
     );
   if (!match) return [];
   try {
@@ -560,7 +561,7 @@ export function readAiFindings(body = '') {
   }
 }
 
-/** Reads stacked parent PR numbers anchored at the end of Centinela's AI comment header. */
+/** Reads stacked parent PR numbers anchored in Centinela's AI comment header. */
 export function readAiStack(body = '') {
   const match = String(body ?? '')
     .slice(0, MAX_HEADER_CHARS)
@@ -728,6 +729,36 @@ function blobsFromPullFiles(files) {
   return count ? map : null;
 }
 
+function ancestorTargetsBase(anc, targetBaseRef, ancestors, fallbackBaseRepo, defaultBranch) {
+  if (!anc?.base?.ref || !targetBaseRef) return false;
+  let cur = anc;
+  const visited = new Set(Number.isInteger(cur.number) ? [cur.number] : []);
+  while (cur?.base?.ref) {
+    if (cur.base.ref === targetBaseRef) return true;
+    const refDefault = cur.base?.repo?.default_branch ?? defaultBranch;
+    if (isLongLivedBaseRef(cur.base.ref, refDefault)) return false;
+    const next = ancestors.find(
+      other =>
+        other &&
+        !visited.has(other.number) &&
+        other.head?.ref === cur.base.ref &&
+        sameRepository(other.head?.repo, cur.base?.repo ?? fallbackBaseRepo)
+    );
+    if (!next) return false;
+    visited.add(next.number);
+    cur = next;
+  }
+  return false;
+}
+
+function isValidParentPassThrough(anc, ancAi, remainingAncestors) {
+  if (!ancAi || !anc?.head?.sha || readAiHead(ancAi.body) !== anc.head.sha) return false;
+  const ancStack = readAiStack(ancAi.body);
+  if (!ancStack.length) return false;
+  const remainingNums = new Set(remainingAncestors.map(a => a.number));
+  return ancStack.some(n => remainingNums.has(n));
+}
+
 /**
  * Loads reviewed file blobs and still-open finding fingerprints from open stacked parent PRs.
  * Fails soft on every parent API error so child PR reviews never abort.
@@ -752,18 +783,27 @@ export async function loadStackedParentContext({
   if (!immediateComments) return null;
   const immediateAi = findAiComment(immediateComments, botLogin);
   const immediateAiBlobs = readAiBlobs(immediateAi?.body);
-  if (!immediateAi || !immediateAiBlobs) return null;
+  if (
+    !immediateAi ||
+    (!immediateAiBlobs &&
+      !isValidParentPassThrough(immediate, immediateAi, stack.ancestors.slice(1)))
+  ) {
+    return null;
+  }
 
   let shouldOmitFiles = false;
-  if (stack.kind === 'commit-ancestor') {
-    if (pr?.base?.ref && pr.base.ref === immediate.base?.ref) {
-      shouldOmitFiles = true;
-    } else {
-      const defaultBranch = await resolveDefaultBranch({ client, pr });
-      shouldOmitFiles = defaultBranch
-        ? pr?.base?.ref === defaultBranch
-        : pr?.base?.ref === 'main' || pr?.base?.ref === 'master';
+  let defaultBranch = pr?.base?.repo?.default_branch ?? null;
+  if (stack.kind === 'commit-ancestor' && pr?.base?.ref) {
+    if (stack.ancestors.some(anc => anc?.base?.ref !== pr.base.ref)) {
+      defaultBranch = await resolveDefaultBranch({ client, pr });
     }
+    shouldOmitFiles = ancestorTargetsBase(
+      immediate,
+      pr.base.ref,
+      stack.ancestors,
+      pr.base?.repo,
+      defaultBranch
+    );
   }
 
   const loadHeadBlobs = async (anc, ancAi, ancAiBlobs) => {
@@ -803,10 +843,21 @@ export async function loadStackedParentContext({
       if (!ancComments) continue;
       ancAi = findAiComment(ancComments, botLogin);
       ancAiBlobs = readAiBlobs(ancAi?.body);
-      if (!ancAi || !ancAiBlobs) continue;
+      if (
+        !ancAi ||
+        (!ancAiBlobs && !isValidParentPassThrough(anc, ancAi, stack.ancestors.slice(i + 1)))
+      ) {
+        continue;
+      }
     }
 
-    if (shouldOmitFiles && immediateHeadBlobs) {
+    if (
+      shouldOmitFiles &&
+      immediateHeadBlobs &&
+      ancAiBlobs &&
+      (i === 0 ||
+        ancestorTargetsBase(anc, pr?.base?.ref, stack.ancestors, pr?.base?.repo, defaultBranch))
+    ) {
       const ancHeadBlobs =
         i === 0 ? immediateHeadBlobs : await loadHeadBlobs(anc, ancAi, ancAiBlobs);
       if (ancHeadBlobs) {
@@ -1983,19 +2034,18 @@ export function renderAiComment({
   const headerLines = [aiMarker(head)];
   const recentRuns = runTimestamps.filter(ts => Number.isFinite(ts) && ts > 0).slice(-MAX_RUN_TIMESTAMPS);
   if (recentRuns.length) headerLines.push(`${AI_RUNS_MARKER}${recentRuns.join(',')} -->`);
-  // Before the markers that grow with the pull request, so truncation never drops the spend.
+  // Before variable-length blob/finding markers so comment budget truncation never drops them.
   if (cost) {
     headerLines.push(
       `${AI_COSTS_MARKER}${cost.month}:${cost.usd.toFixed(6)}${cost.partial ? '+' : ''} -->`
     );
   }
-  if (blobs) headerLines.push(`${AI_BLOBS_MARKER}${blobs} -->`);
-  if (findingsMarker) headerLines.push(`${AI_FINDINGS_MARKER}${findingsMarker} -->`);
-  // Strictly last so existing header-anchored parsers keep matching unchanged.
   const stackIds = [
     ...new Set((stackedParents ?? []).filter(n => Number.isInteger(n) && n > 0)),
   ].sort((a, b) => a - b);
   if (stackIds.length) headerLines.push(`${AI_STACK_MARKER}${stackIds.join(',')} -->`);
+  if (blobs) headerLines.push(`${AI_BLOBS_MARKER}${blobs} -->`);
+  if (findingsMarker) headerLines.push(`${AI_FINDINGS_MARKER}${findingsMarker} -->`);
   headerLines.push(text.heading(model, head.slice(0, 7)));
 
   const sections = [{ key: 'header', text: headerLines.join('\n') }];
@@ -2010,7 +2060,7 @@ export function renderAiComment({
       sections.push({ key: 'summary', text: clean(outcome.result.summary, 1000) });
     }
     if (!findings.length && !outcome.result?.summary) {
-      if (parentOnly || (parentReviewed.length > 0 && files.length === 0)) {
+      if (parentOnly) {
         sections.push({ key: 'parent-only', text: text.parentOnly });
       } else {
         sections.push({ key: 'clean', text: text.clean });

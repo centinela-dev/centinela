@@ -338,5 +338,51 @@
       "mustFind": [],
       "mustNotFind": ["stacked-on:#18"]
     }
+  },
+  {
+    "id": "stacked-reject-commit-ancestor-long-lived-backmerge",
+    "kind": "pr",
+    "number": 21,
+    "repo": "acme/widget",
+    "title": "feat(api): add metrics endpoint",
+    "body": "Adds metrics endpoint.",
+    "pr": {
+      "base": {
+        "ref": "develop",
+        "sha": "0000000",
+        "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" }
+      },
+      "head": {
+        "ref": "feat/x",
+        "sha": "cccc333",
+        "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" }
+      }
+    },
+    "commits": [
+      { "sha": "aaaa111", "message": "chore: sync main" },
+      { "sha": "cccc333", "message": "feat(api): add metrics endpoint" }
+    ],
+    "openPulls": [
+      {
+        "number": 18,
+        "state": "open",
+        "title": "chore: back-merge main into develop",
+        "base": { "ref": "develop", "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" } },
+        "head": { "ref": "main", "sha": "aaaa111", "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" } }
+      }
+    ],
+    "files": [
+      {
+        "filename": "test/metrics.test.js",
+        "status": "added",
+        "additions": 10,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,2 @@\n+test('ok', () => {});\n"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["stacked-on:#18"]
+    }
   }
 ]

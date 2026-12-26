@@ -933,8 +933,10 @@ export async function triagePullRequest({
   const currentAncestors = new Set((hygiene.stack?.ancestors ?? []).map(a => a.number));
   const stackDropped =
     hygiene.openPullsOk && previousStack.some(n => !currentAncestors.has(n));
+  const exposedUnreviewed = previousStack.length === 0 && incremental && targetFiles.length > 0;
   const alreadyReviewed =
     !stackDropped &&
+    !exposedUnreviewed &&
     (readAiHead(previousAi?.body) === pr.head.sha || (incremental && !targetFiles.length));
   const willConsiderAutoAi =
     tier !== 'off' && !alreadyReviewed && !result.blocking && (sharedAiModel || aiConfigured(env, effective));
@@ -1582,18 +1584,27 @@ export async function runAiReview({
     }
   };
 
+  const previousBlobs =
+    !full && !again && config.ai?.incremental !== false ? readAiBlobs(existing?.body) : null;
+  let prefetchedFiles = null;
   if (existing && readAiHead(existing.body) === pr.head.sha && !again && !full) {
     if (previousStack.length > 0) await ensureStack();
     const currentAncestors = new Set((resolvedStack?.ancestors ?? []).map(a => a.number));
     const dropped =
       resolvedStackLookupOk === true && previousStack.some(n => !currentAncestors.has(n));
-    if (!dropped) {
+    let exposedUnreviewed = false;
+    if (!dropped && previousStack.length === 0 && previousBlobs && client.pullFiles) {
+      prefetchedFiles = await client.pullFiles(number);
+      const probe = selectIncrementalFiles({ files: prefetchedFiles, previousBlobs, config });
+      exposedUnreviewed = probe.incremental && probe.targetFiles.length > 0;
+    }
+    if (!dropped && !exposedUnreviewed) {
       log(`#${number} already has an AI review for ${pr.head.sha}`);
       return true;
     }
   }
   const [files, rules, stack, rawReviewComments, rawCheckRuns, linkedIssues] = await Promise.all([
-    client.pullFiles(number),
+    prefetchedFiles ?? client.pullFiles(number),
     // The base branch tip: trusted, and newer than the commit the pull request started from.
     loadProjectRules({ client, ref: pr.base.ref, paths: config.ai.rules }),
     detectStack({ client, ref: pr.base.sha, setting: config.stack, legacy: config.rules }),
@@ -1620,8 +1631,6 @@ export async function runAiReview({
   const parentOpenFps = parentContext?.parentOpenFps ?? new Set();
   const parentOpenFpOwners = parentContext?.parentOpenFpOwners ?? new Map();
 
-  const previousBlobs =
-    !full && !again && config.ai?.incremental !== false ? readAiBlobs(existing?.body) : null;
   const delta = selectIncrementalFiles({ files, previousBlobs, config });
   const stacked = parentBlobs
     ? selectStackedFiles({ files: delta.targetFiles, parentBlobs, config })
@@ -1652,18 +1661,30 @@ export async function runAiReview({
     return orderedNums.map(parentNumber => ({ number: parentNumber, files: byNum.get(parentNumber) }));
   })();
 
+  const previousCarried = delta.incremental
+    ? validFindings(
+        { findings: readAiFindings(existing?.body) },
+        unchangedFiles.map(f => f.filename)
+      )
+    : [];
+  const findingsVisibilityChanged = previousCarried.some(
+    f => (f.suppressed === true) !== parentOpenFps.has(findingFingerprint(f))
+  );
+
   if (
     delta.incremental &&
     reviewableRemaining.length === 0 &&
-    parentReviewedFiles.length === 0 &&
-    !stackDropped
+    !stackDropped &&
+    !findingsVisibilityChanged &&
+    (parentReviewedFiles.length === 0 || unchangedFiles.length > 0)
   ) {
     log(`#${number} no reviewable file blobs changed since last AI review; skipping`);
     return true;
   }
 
   const skipLlm =
-    reviewableRemaining.length === 0 && (parentReviewedFiles.length > 0 || stackDropped);
+    reviewableRemaining.length === 0 &&
+    (parentReviewedFiles.length > 0 || stackDropped || findingsVisibilityChanged);
   const modelCalls = [];
   let prompt;
   let outcome;
@@ -2010,10 +2031,7 @@ export async function runAiReview({
   // An incremental summary keeps earlier findings on files whose blob did not change.
   const carried =
     delta.incremental && outcome.result
-      ? validFindings(
-          { findings: readAiFindings(existing?.body) },
-          unchangedFiles.map(f => f.filename)
-        ).map(({ suppressed: _suppressed, ...rest }) => rest)
+      ? previousCarried.map(({ suppressed: _suppressed, ...rest }) => rest)
       : [];
   const posted = dryRun ? new Set() : postedFingerprints(rawReviewComments, botLogin);
   const freshFindings = outcome.result ? validFindings(outcome.result, prompt.files) : [];
@@ -2023,6 +2041,11 @@ export async function runAiReview({
     parentOpenFps.has(findingFingerprint(f)) ? { ...f, suppressed: true } : f
   );
   const stackedParentSet = new Set(parentReviewed.map(group => group.number));
+  if (!full && outcome.result && resolvedStack?.kind === 'base-branch') {
+    for (const anc of resolvedStack.ancestors ?? []) {
+      if (Number.isInteger(anc?.number) && anc.number > 0) stackedParentSet.add(anc.number);
+    }
+  }
   for (const f of allOwnFindings) {
     const fp = findingFingerprint(f);
     if (parentOpenFps.has(fp)) {
@@ -2052,7 +2075,13 @@ export async function runAiReview({
     outcome: outcome.result
       ? { ...outcome, result: { ...outcome.result, findings: visibleFindings } }
       : outcome,
-    files: [...prompt.files, ...new Set(visibleFindings.map(f => f.file))],
+    files: [
+      ...new Set([
+        ...prompt.files,
+        ...unchangedFiles.map(f => f.filename),
+        ...visibleFindings.map(f => f.file),
+      ]),
+    ],
     blobs,
     runTimestamps,
     tokens: prompt.tokens,
@@ -2066,6 +2095,7 @@ export async function runAiReview({
     parentReviewed,
     parentOnly:
       reviewableRemaining.length === 0 &&
+      unchangedFiles.length === 0 &&
       parentReviewedFiles.length > 0 &&
       visibleFindings.length === 0,
     stackedParents,

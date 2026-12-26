@@ -6,13 +6,13 @@ const INTEGRATION_BRANCH = /^(?:main|master|develop|development|staging|producti
 const RELEASE_BRANCH = /^release\//i;
 const MAX_STACK_ANCESTORS = 5;
 
-function isLongLivedBaseRef(ref, defaultBranch = null) {
+export function isLongLivedBaseRef(ref, defaultBranch = null) {
   if (!ref || typeof ref !== 'string') return true;
   if (defaultBranch && ref.toLowerCase() === String(defaultBranch).toLowerCase()) return true;
   return INTEGRATION_BRANCH.test(ref) || RELEASE_BRANCH.test(ref);
 }
 
-function sameRepository(headRepo, baseRepo, fallbackRepo = null) {
+export function sameRepository(headRepo, baseRepo, fallbackRepo = null) {
   // Fail closed: a deleted/missing fork repo must never match by branch name.
   if (!headRepo) return false;
   if (headRepo.id != null && baseRepo?.id != null) return headRepo.id === baseRepo.id;
@@ -64,13 +64,18 @@ export function detectStackedParent({ pr, commits = [], openPulls = [], repo = n
   commits.forEach((c, index) => {
     if (typeof c?.sha === 'string' && c.sha) commitIndex.set(c.sha, index);
   });
+  const defaultBranch = pr.base?.repo?.default_branch ?? null;
   const commitMatches = candidates
     .filter(
       other =>
         typeof other.head?.sha === 'string' &&
         other.head.sha &&
         other.head.sha !== pr.head?.sha &&
-        commitIndex.has(other.head.sha)
+        commitIndex.has(other.head.sha) &&
+        !(
+          sameRepository(other.head?.repo, pr.base?.repo, repo) &&
+          isLongLivedBaseRef(other.head?.ref, other.base?.repo?.default_branch ?? defaultBranch)
+        )
     )
     .sort((a, b) => commitIndex.get(b.head.sha) - commitIndex.get(a.head.sha) || a.number - b.number);
 

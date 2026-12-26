@@ -1390,5 +1390,677 @@ test('renderAiComment renders Spanish parent-reviewed singular/plural and parent
     model: makeMockModel([finding]).model,
   });
   assert.match(upserted[0], /Extract helper/);
-  assert.deepEqual(readAiStack(upserted[0]), []);
+  assert.equal(readAiFindings(upserted[0])[0].suppressed, undefined);
+  assert.deepEqual(readAiStack(upserted[0]), [10]);
+});
+
+test('base-branch stack records ancestor and retargeting after parent close triggers triagePullRequest and runAiReview', async () => {
+  const cfg = resolveConfig({
+    mode: 'all',
+    ai: { autoReview: 'tiered', agentic: false, inline: false },
+    pullRequest: { sections: [], conventionalTitle: false, requireScreenshots: 'off' },
+  });
+  const parentPr = {
+    number: 10,
+    state: 'open',
+    title: 'feat(auth): parent',
+    base: { ref: 'main', sha: '0000000', repo: BASE_REPO },
+    head: { ref: 'feat/parent', sha: SHA_A, repo: BASE_REPO },
+  };
+  const childFile = makeFile('src/child.js', BLOB_B);
+  const parentVulnFile = makeFile('src/parent-vuln.js', BLOB_A);
+  const childOnParent = {
+    number: 11,
+    state: 'open',
+    draft: false,
+    title: 'feat(auth): child',
+    body: 'Child PR body.',
+    user: { login: 'alice' },
+    author_association: 'CONTRIBUTOR',
+    labels: [],
+    base: { ref: 'feat/parent', sha: SHA_A, repo: BASE_REPO },
+    head: { ref: 'feat/child', sha: SHA_B, repo: BASE_REPO },
+  };
+
+  // Step 1: Review base-branch child #11 with 0 omitted files and 0 suppressed findings.
+  const firstUpserts = [];
+  const { model: m1 } = makeMockModel([]);
+  await runAiReview({
+    options: {
+      client: {
+        pull: async () => childOnParent,
+        pullFiles: async () => [childFile],
+        pullCommits: async () => [{ sha: SHA_B, commit: { message: 'feat: child' } }],
+        openPulls: async () => [parentPr],
+        comments: async () => [],
+        reviewComments: async () => [],
+        reviewThreads: async () => [],
+        tree: async () => [],
+        fileAt: async () => 'export const x = 1;\n',
+        upsertComment: async (_n, _e, body) => firstUpserts.push(body),
+      },
+      config: cfg,
+      number: 11,
+      dryRun: false,
+      botLogin: 'centinela[bot]',
+      repo: REPO,
+      log: () => {},
+    },
+    env: {},
+    model: m1,
+  });
+  assert.equal(firstUpserts.length, 1);
+  assert.deepEqual(readAiStack(firstUpserts[0]), [10]);
+
+  // Step 2a: Parent #10 closes and #11 retargets to main on the SAME head.sha; pullFiles gains src/parent-vuln.js.
+  const childRetargeted = {
+    ...childOnParent,
+    base: { ref: 'main', sha: '0000000', repo: BASE_REPO },
+  };
+  const triageUpserts = [];
+  const { model: m2, calls: calls2 } = makeMockModel([]);
+  await triagePullRequest({
+    client: {
+      pull: async () => childRetargeted,
+      pullFiles: async () => [parentVulnFile, childFile],
+      pullCommits: async () => [
+        { sha: SHA_A, commit: { message: 'feat: parent' } },
+        { sha: SHA_B, commit: { message: 'feat: child' } },
+      ],
+      openPulls: async () => [],
+      comments: async () => [
+        { id: 100, user: { login: 'centinela[bot]', type: 'Bot' }, body: firstUpserts[0] },
+      ],
+      reviews: async () => [],
+      reviewComments: async () => [],
+      reviewThreads: async () => [],
+      checkRuns: async () => [],
+      tree: async () => ['package.json'],
+      fileAt: async () => 'export const vuln = true;\n',
+      ensureLabel: async () => {},
+      addLabels: async () => {},
+      removeLabel: async () => {},
+      setStatus: async () => {},
+      upsertComment: async (_n, _e, body) => triageUpserts.push(body),
+    },
+    config: cfg,
+    number: 11,
+    dryRun: false,
+    botLogin: 'centinela[bot]',
+    repo: REPO,
+    version: 'test',
+    env: {},
+    model: m2,
+    log: () => {},
+  });
+  assert.equal(calls2.length, 1);
+  const aiUpsert = triageUpserts.find(body => readAiHead(body) === SHA_B);
+  assert.ok(aiUpsert, 'triagePullRequest should have triggered runAiReview');
+  assert.deepEqual(readAiStack(aiUpsert), []);
+  assert.ok(Object.hasOwn(readAiBlobs(aiUpsert), 'src/parent-vuln.js'));
+
+  // Step 2b: Even with a pre-existing AI comment lacking AI_STACK_MARKER, runAiReview reviews newly exposed files on unchanged head.sha.
+  const legacyBody = makeAiBody({ head: SHA_B, files: [childFile], stackedParents: [] });
+  const directUpserts = [];
+  const { model: m3, calls: calls3 } = makeMockModel([]);
+  const res3 = await runAiReview({
+    options: {
+      client: {
+        pull: async () => childRetargeted,
+        pullFiles: async () => [parentVulnFile, childFile],
+        pullCommits: async () => [
+          { sha: SHA_A, commit: { message: 'feat: parent' } },
+          { sha: SHA_B, commit: { message: 'feat: child' } },
+        ],
+        openPulls: async () => [],
+        comments: async () => [
+          { id: 101, user: { login: 'centinela[bot]', type: 'Bot' }, body: legacyBody },
+        ],
+        reviewComments: async () => [],
+        tree: async () => [],
+        fileAt: async () => 'export const vuln = true;\n',
+        upsertComment: async (_n, _e, body) => directUpserts.push(body),
+      },
+      config: cfg,
+      number: 11,
+      dryRun: false,
+      botLogin: 'centinela[bot]',
+      repo: REPO,
+      log: () => {},
+    },
+    env: {},
+    model: m3,
+  });
+  assert.equal(calls3.length, 1);
+  assert.deepEqual(res3.prompt.files, ['src/parent-vuln.js']);
+  assert.ok(Object.hasOwn(readAiBlobs(directUpserts[0]), 'src/parent-vuln.js'));
+});
+
+test('cross-base-branch commit-ancestor does not omit parent files when parent targets a different base branch', async () => {
+  const cfg = resolveConfig({ mode: 'all', ai: { agentic: false, inline: false } });
+  const authFile = makeFile('src/auth.js', BLOB_A);
+  const loginFile = makeFile('src/login.js', BLOB_B);
+  const parentOnRelease = {
+    number: 10,
+    state: 'open',
+    base: { ref: 'release/v1', sha: '0000000', repo: BASE_REPO },
+    head: { ref: 'feat/old-auth', sha: SHA_A, repo: FORK_REPO },
+  };
+  const childOnMain = {
+    number: 11,
+    state: 'open',
+    title: 'feat(auth): login',
+    body: '',
+    user: { login: 'contrib' },
+    labels: [],
+    base: { ref: 'main', sha: '0000000', repo: BASE_REPO },
+    head: { ref: 'feat/login', sha: SHA_B, repo: FORK_REPO },
+  };
+  const { model, calls } = makeMockModel([]);
+  const res = await runAiReview({
+    options: {
+      client: {
+        pull: async () => childOnMain,
+        pullFiles: async n => (n === 10 ? [authFile] : [authFile, loginFile]),
+        pullCommits: async () => [
+          { sha: SHA_A, commit: { message: 'parent on release/v1' } },
+          { sha: SHA_B, commit: { message: 'child on main' } },
+        ],
+        openPulls: async () => [parentOnRelease],
+        comments: async n =>
+          n === 10
+            ? [{ id: 1, user: { login: 'centinela[bot]', type: 'Bot' }, body: makeAiBody({ head: SHA_A, files: [authFile] }) }]
+            : [],
+        reviewComments: async () => [],
+        reviewThreads: async () => [],
+        tree: async () => [],
+        fileAt: async () => 'export const auth = () => {};\n',
+        upsertComment: async () => {},
+      },
+      config: cfg,
+      number: 11,
+      dryRun: true,
+      botLogin: 'centinela[bot]',
+      repo: REPO,
+      log: () => {},
+    },
+    env: {},
+    model,
+  });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(res.prompt.files, ['src/auth.js', 'src/login.js']);
+
+  // Hybrid chain: same-repo #10 (base=main) -> same-repo #11 (base=feat/p1) -> fork #12 (base=main) terminates at main and omits unchanged files.
+  const hybrid10 = {
+    number: 10,
+    state: 'open',
+    base: { ref: 'main', sha: '0000000', repo: BASE_REPO },
+    head: { ref: 'feat/p1', sha: SHA_A, repo: BASE_REPO },
+  };
+  const hybrid11 = {
+    number: 11,
+    state: 'open',
+    base: { ref: 'feat/p1', sha: SHA_A, repo: BASE_REPO },
+    head: { ref: 'feat/p2', sha: SHA_B, repo: BASE_REPO },
+  };
+  const hybrid12 = {
+    number: 12,
+    state: 'open',
+    title: 'feat(auth): fork on hybrid stack',
+    body: '',
+    user: { login: 'contrib' },
+    labels: [],
+    base: { ref: 'main', sha: '0000000', repo: BASE_REPO },
+    head: { ref: 'feat/p3', sha: SHA_C, repo: FORK_REPO },
+  };
+  const fileC = makeFile('src/c.js', BLOB_C);
+  const resHybrid = await runAiReview({
+    options: {
+      client: {
+        pull: async () => hybrid12,
+        pullFiles: async n => {
+          if (n === 10) return [authFile];
+          if (n === 11) return [authFile, loginFile];
+          return [authFile, loginFile, fileC];
+        },
+        pullCommits: async () => [
+          { sha: SHA_A, commit: { message: 'p1' } },
+          { sha: SHA_B, commit: { message: 'p2' } },
+          { sha: SHA_C, commit: { message: 'p3' } },
+        ],
+        openPulls: async () => [hybrid10, hybrid11],
+        comments: async n => {
+          if (n === 10) return [{ id: 1, user: { login: 'centinela[bot]', type: 'Bot' }, body: makeAiBody({ head: SHA_A, files: [authFile] }) }];
+          if (n === 11) return [{ id: 2, user: { login: 'centinela[bot]', type: 'Bot' }, body: makeAiBody({ head: SHA_B, files: [loginFile], stackedParents: [10] }) }];
+          return [];
+        },
+        reviewComments: async () => [],
+        reviewThreads: async () => [],
+        tree: async () => [],
+        fileAt: async () => 'export const c = 1;\n',
+        upsertComment: async () => {},
+      },
+      config: cfg,
+      number: 12,
+      dryRun: true,
+      botLogin: 'centinela[bot]',
+      repo: REPO,
+      log: () => {},
+    },
+    env: {},
+    model: makeMockModel([]).model,
+  });
+  assert.deepEqual(resHybrid.prompt.files, ['src/c.js']);
+
+  // Per-ancestor target-base check: grandparent #10 targets release/v1 while #11 and #12 target main -> #12 omits #11's loginFile but NOT #10's authFile.
+  const middleOnMain = {
+    number: 11,
+    state: 'open',
+    base: { ref: 'main', sha: '0000000', repo: BASE_REPO },
+    head: { ref: 'feat/mid', sha: SHA_B, repo: FORK_REPO },
+  };
+  const grandchildOnMain = {
+    number: 12,
+    state: 'open',
+    title: 'feat(auth): grandchild',
+    body: '',
+    user: { login: 'contrib' },
+    labels: [],
+    base: { ref: 'main', sha: '0000000', repo: BASE_REPO },
+    head: { ref: 'feat/grandchild', sha: SHA_C, repo: FORK_REPO },
+  };
+  const resPerAncestor = await runAiReview({
+    options: {
+      client: {
+        pull: async () => grandchildOnMain,
+        pullFiles: async n => {
+          if (n === 10) return [authFile];
+          if (n === 11) return [authFile, loginFile];
+          return [authFile, loginFile, fileC];
+        },
+        pullCommits: async () => [
+          { sha: SHA_A, commit: { message: 'p1' } },
+          { sha: SHA_B, commit: { message: 'p2' } },
+          { sha: SHA_C, commit: { message: 'p3' } },
+        ],
+        openPulls: async () => [parentOnRelease, middleOnMain],
+        comments: async n => {
+          if (n === 10) return [{ id: 1, user: { login: 'centinela[bot]', type: 'Bot' }, body: makeAiBody({ head: SHA_A, files: [authFile] }) }];
+          if (n === 11) return [{ id: 2, user: { login: 'centinela[bot]', type: 'Bot' }, body: makeAiBody({ head: SHA_B, files: [loginFile] }) }];
+          return [];
+        },
+        reviewComments: async () => [],
+        reviewThreads: async () => [],
+        tree: async () => [],
+        fileAt: async () => 'export const x = 1;\n',
+        upsertComment: async () => {},
+      },
+      config: cfg,
+      number: 12,
+      dryRun: true,
+      botLogin: 'centinela[bot]',
+      repo: REPO,
+      log: () => {},
+    },
+    env: {},
+    model: makeMockModel([]).model,
+  });
+  assert.deepEqual(resPerAncestor.prompt.files, ['src/auth.js', 'src/c.js']);
+});
+
+test('AI_STACK_MARKER survives comment budget truncation and stays backward-compatible with pre-existing header order', () => {
+  const manyFiles = Array.from({ length: 200 }, (_, i) => {
+    const pad = 'a'.repeat(205);
+    const filename = `src/${pad}-${String(i).padStart(3, '0')}.js`;
+    return makeFile(filename, BLOB_A);
+  });
+  const blobs = serializeBlobMap(manyFiles);
+  const rendered = renderAiComment({
+    head: SHA_B,
+    language: 'en',
+    model: 'claude-sonnet-4-6',
+    outcome: { result: { summary: 'Big PR.', findings: [] }, model: 'claude-sonnet-4-6' },
+    files: manyFiles.map(f => f.filename),
+    blobs,
+    runTimestamps: [1700000000000],
+    cost: { month: '2026-12', usd: 0.05, partial: false },
+    stackedParents: [10],
+  });
+  assert.ok(rendered.length <= 55_000);
+  assert.deepEqual(readAiStack(rendered), [10]);
+  assert.deepEqual(readAiCost(rendered), { month: '2026-12', usd: 0.05, partial: false });
+
+  // Backward compatibility: pre-existing comment without AI_STACK_MARKER and with legacy end-of-header AI_STACK_MARKER.
+  const oneFile = [makeFile('src/b.js', BLOB_B)];
+  const oneBlob = serializeBlobMap(oneFile);
+  const oneFinding = serializeFindings([
+    {
+      file: 'src/b.js',
+      line: 1,
+      category: 'correctness',
+      severity: 'maintainer',
+      title: 'Old finding',
+      detail: 'Detail.',
+    },
+  ]);
+  const legacyNoStack = [
+    `<!-- centinela-ai head=${SHA_B} -->`,
+    `<!-- centinela-ai-runs 1700000000000 -->`,
+    `<!-- centinela-ai-costs 2026-12:0.010000 -->`,
+    `<!-- centinela-ai-blobs ${oneBlob} -->`,
+    `<!-- centinela-ai-findings ${oneFinding} -->`,
+    '**AI Review**',
+  ].join('\n');
+  assert.deepEqual({ ...readAiBlobs(legacyNoStack) }, { 'src/b.js': BLOB_B.slice(0, 12) });
+  assert.equal(readAiFindings(legacyNoStack).length, 1);
+  assert.deepEqual(readAiStack(legacyNoStack), []);
+
+  const legacyEndStack = [
+    `<!-- centinela-ai head=${SHA_B} -->`,
+    `<!-- centinela-ai-runs 1700000000000 -->`,
+    `<!-- centinela-ai-costs 2026-12:0.010000 -->`,
+    `<!-- centinela-ai-blobs ${oneBlob} -->`,
+    `<!-- centinela-ai-findings ${oneFinding} -->`,
+    `<!-- centinela-ai-stack 10,11 -->`,
+    '**AI Review**',
+  ].join('\n');
+  assert.deepEqual({ ...readAiBlobs(legacyEndStack) }, { 'src/b.js': BLOB_B.slice(0, 12) });
+  assert.equal(readAiFindings(legacyEndStack).length, 1);
+  assert.deepEqual(readAiStack(legacyEndStack), [10, 11]);
+});
+
+test('non-reviewable push on commit-ancestor stacked PR does not overwrite clean review with parentOnly', async () => {
+  const cfg = resolveConfig({
+    mode: 'all',
+    size: { ignore: ['**/*.md'] },
+    ai: { agentic: false, inline: false },
+  });
+  const authFile = makeFile('src/auth.js', BLOB_A);
+  const loginFile = makeFile('src/login.js', BLOB_B);
+  const readmeFile = makeFile('README.md', BLOB_C, '@@ -1,0 +1,2 @@\n+# Docs\n');
+  const parentPr = {
+    number: 10,
+    state: 'open',
+    base: { ref: 'main', sha: '0000000', repo: BASE_REPO },
+    head: { ref: 'feat/auth', sha: SHA_A, repo: BASE_REPO },
+  };
+  const childPrRun1 = {
+    number: 11,
+    state: 'open',
+    title: 'feat(auth): login',
+    body: '',
+    user: { login: 'alice' },
+    labels: [],
+    base: { ref: 'main', sha: '0000000', repo: BASE_REPO },
+    head: { ref: 'feat/login', sha: SHA_B, repo: BASE_REPO },
+  };
+  const parentComment = makeAiBody({ head: SHA_A, files: [authFile] });
+  const upsertsRun1 = [];
+  const { model: m1 } = makeMockModel(() => ({
+    summary: 'Login handler looks solid.',
+    findings: [],
+    linkedIssues: [],
+  }));
+  await runAiReview({
+    options: {
+      client: {
+        pull: async () => childPrRun1,
+        pullFiles: async n => (n === 10 ? [authFile] : [authFile, loginFile]),
+        pullCommits: async () => [
+          { sha: SHA_A, commit: { message: 'feat: auth' } },
+          { sha: SHA_B, commit: { message: 'feat: login' } },
+        ],
+        openPulls: async () => [parentPr],
+        comments: async n =>
+          n === 10
+            ? [{ id: 1, user: { login: 'centinela[bot]', type: 'Bot' }, body: parentComment }]
+            : [],
+        reviewComments: async () => [],
+        reviewThreads: async () => [],
+        tree: async () => [],
+        fileAt: async () => 'export const login = () => true;\n',
+        upsertComment: async (_n, _e, body) => upsertsRun1.push(body),
+      },
+      config: cfg,
+      number: 11,
+      dryRun: false,
+      botLogin: 'centinela[bot]',
+      repo: REPO,
+      log: () => {},
+    },
+    env: {},
+    model: m1,
+  });
+  assert.equal(upsertsRun1.length, 1);
+  assert.match(upsertsRun1[0], /Login handler looks solid\./);
+
+  // Push 2 touches only README.md (non-reviewable): must NOT overwrite comment with parentOnly.
+  const childPrRun2 = {
+    ...childPrRun1,
+    head: { ref: 'feat/login', sha: SHA_C, repo: BASE_REPO },
+  };
+  const upsertsRun2 = [];
+  const { model: m2, calls: calls2 } = makeMockModel([]);
+  await runAiReview({
+    options: {
+      client: {
+        pull: async () => childPrRun2,
+        pullFiles: async n => (n === 10 ? [authFile] : [authFile, loginFile, readmeFile]),
+        pullCommits: async () => [
+          { sha: SHA_A, commit: { message: 'feat: auth' } },
+          { sha: SHA_B, commit: { message: 'feat: login' } },
+          { sha: SHA_C, commit: { message: 'docs: update README' } },
+        ],
+        openPulls: async () => [parentPr],
+        comments: async n =>
+          n === 10
+            ? [{ id: 1, user: { login: 'centinela[bot]', type: 'Bot' }, body: parentComment }]
+            : [{ id: 2, user: { login: 'centinela[bot]', type: 'Bot' }, body: upsertsRun1[0] }],
+        reviewComments: async () => [],
+        reviewThreads: async () => [],
+        tree: async () => [],
+        fileAt: async () => 'export const login = () => true;\n',
+        upsertComment: async (_n, _e, body) => upsertsRun2.push(body),
+      },
+      config: cfg,
+      number: 11,
+      dryRun: false,
+      botLogin: 'centinela[bot]',
+      repo: REPO,
+      log: () => {},
+    },
+    env: {},
+    model: m2,
+  });
+  assert.equal(calls2.length, 0);
+  assert.equal(upsertsRun2.length, 0);
+
+  // Also verify renderAiComment does not force parentOnly when explicitly false.
+  const rendered = renderAiComment({
+    head: SHA_C,
+    language: 'en',
+    model: 'claude-sonnet-4-6',
+    outcome: { result: { summary: '', findings: [] }, model: 'claude-sonnet-4-6' },
+    files: [],
+    parentReviewed: [{ number: 10, files: ['src/auth.js'] }],
+    parentOnly: false,
+    stackedParents: [10],
+  });
+  assert.doesNotMatch(rendered, /already under review in the parent pull request/);
+});
+
+test('3-PR stack preserves grandparent blobs and open findings through a parentOnly middle parent', async () => {
+  const cfg = resolveConfig({ mode: 'all', ai: { agentic: false, inline: false } });
+  const fileA = makeFile('src/a.js', BLOB_A);
+  const fileC = makeFile('src/c.js', BLOB_C);
+  const grandparentFinding = {
+    file: 'src/c.js',
+    line: 1,
+    startLine: 0,
+    category: 'security',
+    severity: 'maintainer',
+    title: 'Missing auth check',
+    detail: 'Verify session.',
+    suggestion: '',
+  };
+  const childFinding = {
+    file: 'src/c.js',
+    line: 2,
+    startLine: 0,
+    category: 'correctness',
+    severity: 'maintainer',
+    title: 'Child null deref',
+    detail: 'Guard against null.',
+    suggestion: '',
+  };
+  const pr10 = {
+    number: 10,
+    state: 'open',
+    base: { ref: 'main', sha: '000', repo: BASE_REPO },
+    head: { ref: 'feat/p1', sha: SHA_A, repo: BASE_REPO },
+  };
+  const pr11 = {
+    number: 11,
+    state: 'open',
+    base: { ref: 'main', sha: '000', repo: BASE_REPO },
+    head: { ref: 'feat/p2', sha: SHA_B, repo: BASE_REPO },
+  };
+  const pr12 = {
+    number: 12,
+    state: 'open',
+    title: 'feat: third',
+    body: '',
+    user: { login: 'alice' },
+    labels: [],
+    base: { ref: 'main', sha: '000', repo: BASE_REPO },
+    head: { ref: 'feat/p3', sha: SHA_C, repo: BASE_REPO },
+  };
+  const pr10Ai = makeAiBody({ head: SHA_A, files: [fileA], findings: [grandparentFinding] });
+  const pr11ParentOnlyAi = renderAiComment({
+    head: SHA_B,
+    language: 'en',
+    model: 'claude-sonnet-4-6',
+    outcome: { result: { summary: '', findings: [] }, model: 'claude-sonnet-4-6' },
+    files: [],
+    blobs: null,
+    parentReviewed: [{ number: 10, files: ['src/a.js'] }],
+    parentOnly: true,
+    stackedParents: [10],
+  });
+  assert.equal(readAiBlobs(pr11ParentOnlyAi), null);
+  assert.deepEqual(readAiStack(pr11ParentOnlyAi), [10]);
+
+  const upserted = [];
+  const { model } = makeMockModel([grandparentFinding, childFinding]);
+  const res = await runAiReview({
+    options: {
+      client: {
+        pull: async () => pr12,
+        pullFiles: async n => {
+          if (n === 10 || n === 11) return [fileA];
+          return [fileA, fileC];
+        },
+        pullCommits: async () => [
+          { sha: SHA_A, commit: { message: 'p1' } },
+          { sha: SHA_B, commit: { message: 'p2' } },
+          { sha: SHA_C, commit: { message: 'p3' } },
+        ],
+        openPulls: async () => [pr10, pr11],
+        comments: async n => {
+          if (n === 10) return [{ id: 10, user: { login: 'centinela[bot]', type: 'Bot' }, body: pr10Ai }];
+          if (n === 11) return [{ id: 11, user: { login: 'centinela[bot]', type: 'Bot' }, body: pr11ParentOnlyAi }];
+          return [];
+        },
+        reviewComments: async () => [],
+        reviewThreads: async () => [],
+        tree: async () => [],
+        fileAt: async () => 'export const c = 1;\nexport const d = 2;\n',
+        upsertComment: async (_n, _e, body) => upserted.push(body),
+      },
+      config: cfg,
+      number: 12,
+      dryRun: false,
+      botLogin: 'centinela[bot]',
+      repo: REPO,
+      log: () => {},
+    },
+    env: {},
+    model,
+  });
+  assert.deepEqual(res.prompt.files, ['src/c.js']);
+  assert.match(upserted[0], /Reviewed in parent #10 \(unchanged\): `src\/a\.js`\./);
+  assert.doesNotMatch(upserted[0], /Missing auth check/);
+  assert.match(upserted[0], /Child null deref/);
+  assert.deepEqual(readAiStack(upserted[0]), [10]);
+  const stored = readAiFindings(upserted[0]);
+  assert.equal(stored.filter(f => f.suppressed === true).length, 1);
+});
+
+test('commitMatches ignores same-repo long-lived integration/release PRs while allowing fork default-branch heads', () => {
+  const prBackmerge = {
+    number: 18,
+    state: 'open',
+    base: { ref: 'develop', sha: '000', repo: BASE_REPO },
+    head: { ref: 'main', sha: SHA_A, repo: BASE_REPO },
+  };
+  const prPromote = {
+    number: 19,
+    state: 'open',
+    base: { ref: 'main', sha: '000', repo: BASE_REPO },
+    head: { ref: 'develop', sha: SHA_A, repo: BASE_REPO },
+  };
+  const prRelease = {
+    number: 20,
+    state: 'open',
+    base: { ref: 'main', sha: '000', repo: BASE_REPO },
+    head: { ref: 'release/v1', sha: SHA_A, repo: BASE_REPO },
+  };
+  const featOnDevelop = {
+    number: 21,
+    base: { ref: 'develop', sha: '000', repo: BASE_REPO },
+    head: { ref: 'feat/x', sha: SHA_B, repo: BASE_REPO },
+  };
+  const featOnMain = {
+    number: 22,
+    base: { ref: 'main', sha: '000', repo: BASE_REPO },
+    head: { ref: 'feat/y', sha: SHA_B, repo: BASE_REPO },
+  };
+  const commits = [
+    { sha: SHA_A, message: 'base commit' },
+    { sha: SHA_B, message: 'feat commit' },
+  ];
+
+  assert.equal(
+    detectStackedParent({ pr: featOnDevelop, commits, openPulls: [prBackmerge], repo: REPO }),
+    null
+  );
+  assert.equal(
+    detectStackedParent({ pr: featOnMain, commits, openPulls: [prPromote], repo: REPO }),
+    null
+  );
+  assert.equal(
+    detectStackedParent({ pr: featOnMain, commits, openPulls: [prRelease], repo: REPO }),
+    null
+  );
+
+  // Fork PR opened from fork's main branch still matches as commit-ancestor.
+  const forkParent = {
+    number: 10,
+    state: 'open',
+    base: { ref: 'main', sha: '000', repo: BASE_REPO },
+    head: { ref: 'main', sha: SHA_A, repo: FORK_REPO },
+  };
+  const forkChild = {
+    number: 11,
+    base: { ref: 'main', sha: '000', repo: BASE_REPO },
+    head: { ref: 'feat/child', sha: SHA_B, repo: FORK_REPO },
+  };
+  const stackedFork = detectStackedParent({
+    pr: forkChild,
+    commits,
+    openPulls: [forkParent],
+    repo: REPO,
+  });
+  assert.equal(stackedFork?.number, 10);
+  assert.equal(stackedFork?.kind, 'commit-ancestor');
 });
