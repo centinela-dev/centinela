@@ -151,6 +151,28 @@ function checkWorkflowFile({ root, config }) {
       warnings.push('`rules.astGrep` is configured but workflow does not pass `ast-grep: \'true\'`');
     }
   }
+  const reviewTypes = workflowEventTypes(text, 'pull_request_review');
+  if (reviewTypes && !reviewTypes.includes('dismissed')) {
+    warnings.push(
+      '`pull_request_review` trigger is missing `dismissed` in `types`; use `types: [submitted, dismissed]` so dismissing a maintainer approval re-runs the status check'
+    );
+  }
+  if (!usesReusable && workflowEvents(text).includes('pull_request_review')) {
+    const jobsText = text.match(/^['"]?jobs['"]?\s*:[^\n]*(?:\n(?:[ \t]+[^\n]*|[ \t]*))*/m)?.[0] ?? '';
+    if (
+      /\bgithub\.event\.review\.state\b/.test(jobsText) &&
+      !/(?:github\.event\.review\.state\s*!=\s*['"]commented['"]|['"]commented['"]\s*!=\s*github\.event\.review\.state)/i.test(jobsText)
+    ) {
+      const missingStates = ['changes_requested', 'dismissed'].filter(
+        state => !new RegExp(`['"]${state}['"]`, 'i').test(jobsText)
+      );
+      if (missingStates.length) {
+        warnings.push(
+          `workflow filters \`github.event.review.state\` without ${missingStates.map(s => `\`${s}\``).join(' and ')}; requesting changes or dismissing an approval will leave the status green`
+        );
+      }
+    }
+  }
   const workflow = { rel, text };
   if (errors.length) {
     return { workflow, check: { name: 'workflow', status: 'fail', detail: `${rel}: ${[...errors, ...warnings].join('; ')}` } };
@@ -188,6 +210,164 @@ export function workflowEvents(text = '') {
     if (match) events.push(unquote(match[1]));
   }
   return events;
+}
+
+const unquoteYaml = value => value.trim().replace(/^['"]|['"]$/g, '');
+
+function parseFlowMapEntries(flowText) {
+  const inner = flowText.trim();
+  if (!inner.startsWith('{') || !inner.endsWith('}')) return [];
+  const body = inner.slice(1, -1);
+  const parts = [];
+  let start = 0;
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle && body[i - 1] !== '\\') inDouble = !inDouble;
+    else if (!inSingle && !inDouble) {
+      if (ch === '{' || ch === '[') depth++;
+      else if (ch === '}' || ch === ']') depth--;
+      else if (ch === ',' && depth === 0) {
+        parts.push(body.slice(start, i));
+        start = i + 1;
+      }
+    }
+  }
+  parts.push(body.slice(start));
+  const entries = [];
+  for (const part of parts) {
+    const colon = part.indexOf(':');
+    if (colon === -1) continue;
+    const key = unquoteYaml(part.slice(0, colon));
+    const value = part.slice(colon + 1).trim();
+    if (key) entries.push([key, value]);
+  }
+  return entries;
+}
+
+function collectBalancedFlow(firstChunk, restLines, openChar, closeChar) {
+  const chunks = [firstChunk];
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  const scan = chunk => {
+    for (let i = 0; i < chunk.length; i++) {
+      const ch = chunk[i];
+      if (ch === "'" && !inDouble) inSingle = !inSingle;
+      else if (ch === '"' && !inSingle && chunk[i - 1] !== '\\') inDouble = !inDouble;
+      else if (!inSingle && !inDouble) {
+        if (ch === openChar) depth++;
+        else if (ch === closeChar) depth--;
+      }
+    }
+  };
+  scan(firstChunk);
+  for (const line of restLines) {
+    if (depth <= 0) break;
+    chunks.push(line);
+    scan(line);
+  }
+  return chunks.join(' ').trim();
+}
+
+function parseFlowListOrScalar(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === 'null' || trimmed === '~') return null;
+  if (trimmed.startsWith('[')) {
+    const end = trimmed.lastIndexOf(']');
+    const inner = end === -1 ? trimmed.slice(1) : trimmed.slice(1, end);
+    return inner.split(',').map(unquoteYaml).filter(Boolean);
+  }
+  return [unquoteYaml(trimmed)];
+}
+
+function extractTypesFromFlowMap(flowMapText) {
+  const entry = parseFlowMapEntries(flowMapText).find(([key]) => key === 'types');
+  if (!entry) return null;
+  return parseFlowListOrScalar(entry[1]);
+}
+
+/**
+ * Lists the `types:` configured for a trigger event under `on:`, or `null` when the event is absent
+ * or has no `types:` filter (meaning GitHub subscribes to every activity type).
+ */
+export function workflowEventTypes(text = '', eventName = '') {
+  if (!eventName) return null;
+  const lines = stripYamlComments(text).split(/\r?\n/);
+  const idx = lines.findIndex(line => ON_KEY.test(line));
+  if (idx === -1) return null;
+  const inline = lines[idx].replace(ON_KEY, '').trim();
+  if (inline) {
+    if (!inline.startsWith('{')) return null;
+    const flowOn = collectBalancedFlow(inline, lines.slice(idx + 1), '{', '}');
+    const eventEntry = parseFlowMapEntries(flowOn).find(([key]) => key === eventName);
+    if (!eventEntry || !eventEntry[1].startsWith('{')) return null;
+    return extractTypesFromFlowMap(eventEntry[1]);
+  }
+
+  let eventIndent = null;
+  let isList = null;
+  for (let i = idx + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim()) continue;
+    const lead = line.search(/\S/);
+    const trimmed = line.trim();
+    const item = trimmed.startsWith('-');
+    if (lead === 0 && !item) break;
+    eventIndent ??= lead;
+    isList ??= item;
+    if (isList) return null;
+    if (lead !== eventIndent || item) continue;
+
+    const match = trimmed.match(/^(['"]?)([^\s:'"]+)\1\s*:(.*)$/);
+    if (!match || match[2] !== eventName) continue;
+
+    const rest = match[3].trim();
+    if (rest) {
+      if (!rest.startsWith('{')) return null;
+      const flowEvent = collectBalancedFlow(rest, lines.slice(i + 1), '{', '}');
+      return extractTypesFromFlowMap(flowEvent);
+    }
+
+    let childIndent = null;
+    for (let j = i + 1; j < lines.length; j++) {
+      const child = lines[j];
+      if (!child.trim()) continue;
+      const childLead = child.search(/\S/);
+      if (childLead <= eventIndent) break;
+      childIndent ??= childLead;
+      if (childLead !== childIndent) continue;
+
+      const typeMatch = child.trim().match(/^['"]?types['"]?\s*:(.*)$/);
+      if (!typeMatch) continue;
+      const val = typeMatch[1].trim();
+      if (val) {
+        if (val.startsWith('[')) {
+          const flowList = collectBalancedFlow(val, lines.slice(j + 1), '[', ']');
+          return parseFlowListOrScalar(flowList);
+        }
+        return parseFlowListOrScalar(val);
+      }
+      const items = [];
+      for (let k = j + 1; k < lines.length; k++) {
+        const entryLine = lines[k];
+        if (!entryLine.trim()) continue;
+        const entryLead = entryLine.search(/\S/);
+        const entryTrimmed = entryLine.trim();
+        if (entryLead < childIndent) break;
+        if (entryLead === childIndent && !entryTrimmed.startsWith('-')) break;
+        if (!entryTrimmed.startsWith('-')) break;
+        const itemVal = unquoteYaml(entryTrimmed.replace(/^-\s*/, ''));
+        if (itemVal) items.push(itemVal);
+      }
+      return items;
+    }
+    return null;
+  }
+  return null;
 }
 
 const REPO_PATTERN = /^[A-Za-z0-9-]+\/(?!\.\.?$)[A-Za-z0-9._-]+$/;

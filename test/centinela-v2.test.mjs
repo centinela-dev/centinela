@@ -114,7 +114,7 @@ import {
   suggestCustomRulesFromMarkdown,
 } from '../src/cli-init.mjs';
 import { checkConfigFile, runCli } from '../src/cli.mjs';
-import { diagnoseRepo, formatDoctorReport, runDoctorCli } from '../src/cli-doctor.mjs';
+import { diagnoseRepo, formatDoctorReport, runDoctorCli, workflowEventTypes } from '../src/cli-doctor.mjs';
 import { createGitLocalSource, parseUnifiedDiff, reviewLocalRepo, runReviewCli, unquoteGitPath } from '../src/cli-review.mjs';
 import {
   applyTeamRelaxation,
@@ -4618,4 +4618,192 @@ test('tracked files point at the centinela-dev org and never at the unrelated ce
     if (unscopedNpx.test(text)) hits.push(`${file}: unscoped npx`);
   }
   assert.deepEqual(hits, []);
+});
+
+test('native review approval and revocation stay in sync with every shipped workflow trigger and filter', async () => {
+  const cfg = resolveConfig({
+    maintainers: ['alice', 'bob'],
+    paths: { sensitive: ['src/auth/**'] },
+    language: { typos: false },
+    ai: { autoReview: 'off' },
+    pullRequest: {
+      sections: [],
+      checkMergeConflicts: false,
+      checkBranchSync: false,
+      checkChecks: false,
+      checkCommits: false,
+    },
+  });
+  const review = (login, state, commit = 'sha-1') => ({
+    commit_id: commit,
+    state,
+    author_association: 'OWNER',
+    user: { login, type: 'User' },
+  });
+
+  // 1. Behavioral matrix across all 5 GitHub pull_request_review states.
+  const ALL_STATES = ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED', 'COMMENTED', 'PENDING'];
+  assert.equal(nativeReviewApprovalFor({ headSha: 'sha-1', config: cfg, reviews: [review('alice', 'APPROVED')] }), 'sha-1');
+  assert.equal(
+    nativeReviewApprovalFor({
+      headSha: 'sha-1',
+      config: cfg,
+      reviews: [review('alice', 'APPROVED'), review('alice', 'CHANGES_REQUESTED')],
+    }),
+    null
+  );
+  assert.equal(
+    nativeReviewApprovalFor({
+      headSha: 'sha-1',
+      config: cfg,
+      reviews: [review('alice', 'APPROVED'), review('alice', 'DISMISSED')],
+    }),
+    null
+  );
+  assert.equal(
+    nativeReviewApprovalFor({
+      headSha: 'sha-1',
+      config: cfg,
+      reviews: [
+        review('alice', 'APPROVED'),
+        review('bob', 'CHANGES_REQUESTED'),
+        review('bob', 'DISMISSED'),
+      ],
+    }),
+    'sha-1',
+    'dismissing a CHANGES_REQUESTED review restores another maintainer approval on the same commit'
+  );
+  for (const inert of ['COMMENTED', 'PENDING']) {
+    assert.equal(nativeReviewApprovalFor({ headSha: 'sha-1', config: cfg, reviews: [review('alice', inert)] }), null);
+    assert.equal(
+      nativeReviewApprovalFor({
+        headSha: 'sha-1',
+        config: cfg,
+        reviews: [review('alice', 'APPROVED'), review('alice', inert)],
+      }),
+      'sha-1',
+      `${inert} neither grants nor revokes approval`
+    );
+  }
+
+  // Derive the state-changing review states directly from nativeReviewApprovalFor.
+  const activeStates = ALL_STATES.filter(state => {
+    const grants = nativeReviewApprovalFor({ headSha: 'sha-1', config: cfg, reviews: [review('alice', state)] }) === 'sha-1';
+    const revokes =
+      nativeReviewApprovalFor({
+        headSha: 'sha-1',
+        config: cfg,
+        reviews: [review('alice', 'APPROVED'), review('alice', state)],
+      }) === null;
+    return grants || revokes;
+  }).map(state => state.toLowerCase());
+  assert.deepEqual(activeStates, ['approved', 'changes_requested', 'dismissed']);
+
+  // 2. End-to-end triagePullRequest transitions: opened -> APPROVED -> CHANGES_REQUESTED -> APPROVED -> DISMISSED.
+  let currentReviews = [];
+  let stickyComment = null;
+  const statuses = [];
+  const client = {
+    pull: async () => ({
+      number: 70,
+      state: 'open',
+      draft: false,
+      title: 'feat: update auth flow',
+      body: 'Updates authentication handling.',
+      labels: [],
+      user: { login: 'contrib' },
+      author_association: 'CONTRIBUTOR',
+      changed_files: 1,
+      commits: 1,
+      head: { sha: 'sha-1', repo: { full_name: 'fork/repo' } },
+      base: { sha: 'base-1', ref: 'main', repo: { full_name: 'owner/repo' } },
+    }),
+    collaboratorPermission: async () => 'none',
+    comments: async () => (stickyComment ? [stickyComment] : []),
+    reviews: async () => currentReviews,
+    commitTree: async () => 'tree-1',
+    pullFiles: async () => [{ filename: 'src/auth/login.mjs', status: 'modified', additions: 4, deletions: 1, patch: '+export const ok = true;' }],
+    pullCommits: async () => [{ sha: 'sha-1', author: { login: 'contrib' }, committer: { login: 'contrib' }, commit: { message: 'feat: update auth', verification: { verified: true } } }],
+    fileAt: async () => null,
+    tree: async () => ['package.json', 'src/auth/login.mjs'],
+    reviewThreads: async () => [],
+    ensureLabel: async () => {},
+    addLabels: async () => {},
+    removeLabel: async () => {},
+    upsertComment: async (_n, _existing, body) => {
+      stickyComment = { id: 1, user: { type: 'Bot', login: 'centinela[bot]' }, body };
+    },
+    setStatus: async (sha, state, description) => {
+      statuses.push({ sha, state, description });
+    },
+  };
+  const runTriage = (eventName, action) =>
+    triagePullRequest({
+      client,
+      config: cfg,
+      number: 70,
+      dryRun: false,
+      force: false,
+      action,
+      repo: 'owner/repo',
+      version: 'v1',
+      botLogin: 'centinela[bot]',
+      env: { GITHUB_EVENT_NAME: eventName },
+      log: () => {},
+    });
+
+  await runTriage('pull_request_target', 'opened');
+  currentReviews = [review('alice', 'APPROVED')];
+  await runTriage('pull_request_review', 'submitted');
+  currentReviews = [review('alice', 'APPROVED'), review('alice', 'CHANGES_REQUESTED')];
+  await runTriage('pull_request_review', 'submitted');
+  currentReviews = [review('alice', 'APPROVED'), review('alice', 'CHANGES_REQUESTED'), review('alice', 'APPROVED')];
+  await runTriage('pull_request_review', 'submitted');
+  currentReviews = [review('alice', 'APPROVED'), review('alice', 'CHANGES_REQUESTED'), review('alice', 'DISMISSED')];
+  await runTriage('pull_request_review', 'dismissed');
+
+  assert.deepEqual(
+    statuses.map(({ state, description }) => [state, description]),
+    [
+      ['failure', '1 item(s) to resolve before review'],
+      ['success', 'Approved by a maintainer'],
+      ['failure', '1 item(s) to resolve before review'],
+      ['success', 'Approved by a maintainer'],
+      ['failure', '1 item(s) to resolve before review'],
+    ]
+  );
+
+  // 3. Every shipped caller workflow subscribes to submitted + dismissed, and every review.state filter matches activeStates.
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const reusable = await readFile(path.join(root, '.github/workflows/reusable-centinela.yml'), 'utf8');
+  const selfCaller = await readFile(path.join(root, '.github/workflows/centinela.yml'), 'utf8');
+  const example = await readFile(path.join(root, 'examples/centinela.yml'), 'utf8');
+  const scaffoldReusable = scaffoldForRepo({ dir: root, mode: 'external', provider: 'anthropic' }).workflow;
+  const scaffoldGhModels = scaffoldForRepo({ dir: root, mode: 'external', provider: 'github-models' }).workflow;
+
+  for (const [label, wf] of [
+    ['.github/workflows/centinela.yml', selfCaller],
+    ['examples/centinela.yml', example],
+    ['scaffoldForRepo(anthropic)', scaffoldReusable],
+    ['scaffoldForRepo(github-models)', scaffoldGhModels],
+  ]) {
+    const types = workflowEventTypes(wf, 'pull_request_review');
+    assert.ok(Array.isArray(types), `${label} defines pull_request_review types`);
+    assert.ok(types.includes('submitted'), `${label} includes submitted`);
+    assert.ok(types.includes('dismissed'), `${label} includes dismissed`);
+  }
+
+  for (const [label, wf] of [
+    ['.github/workflows/reusable-centinela.yml', reusable],
+    ['examples/centinela.yml', example],
+    ['scaffoldForRepo(github-models)', scaffoldGhModels],
+  ]) {
+    const match = wf.match(
+      /github\.event_name == 'pull_request_review'\s*&&\s*contains\(fromJSON\('(\[[^\]]+\])'\),\s*github\.event\.review\.state\)\s*&&\s*github\.event\.review\.user\.type != 'Bot'/
+    );
+    assert.ok(match, `${label} filters pull_request_review via contains(fromJSON(...), github.event.review.state)`);
+    const allowed = JSON.parse(match[1]);
+    assert.deepEqual(allowed, activeStates, `${label} review.state allowlist matches nativeReviewApprovalFor`);
+    assert.ok(!allowed.includes('commented'), `${label} excludes commented reviews`);
+  }
 });
