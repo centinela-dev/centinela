@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { checkWorkflows } from '../src/lib/workflows.mjs';
@@ -547,9 +547,9 @@ test('Check Swift toolchain validates Package.swift against swift --version acro
       assert.equal(res.status, 0, `${id} failed: ${res.stdout}\n${res.stderr}`);
     }
 
-    // 4. License header above declaration, leading blank line, and mixed-case header.
+    // 4. Leading comments above declaration, leading blank line, and mixed-case header.
     for (const [id, manifest] of [
-      ['license-header', '// Copyright (c) Example\n// Licensed under Apache 2.0\n// swift-tools-version: 6.2\n'],
+      ['leading-comments', '// File header\n// Second line\n// swift-tools-version: 6.2\n'],
       ['leading-blank', '\n\n// swift-tools-version: 6.2\n'],
       ['mixed-case', '// Swift-Tools-Version: 6.2\n'],
     ]) {
@@ -589,7 +589,7 @@ test('Check Swift toolchain validates Package.swift against swift --version acro
       assert.match(res.stdout, /runs-on: macos-26/);
     }
 
-    // 7. Lower minor with a version-specific manifest emits ::warning:: and exits 0.
+    // 7. Version-specific manifest handling: applicable fallback warns, while injected, newer, or symlinked manifests fail.
     {
       const res = await runCase('version-specific-manifest', {
         manifest: '// swift-tools-version: 6.2\n',
@@ -598,6 +598,50 @@ test('Check Swift toolchain validates Package.swift against swift --version acro
       });
       assert.equal(res.status, 0, `version-specific manifest should warn not fail: ${res.stdout}`);
       assert.match(res.stdout, /::warning::.*Package@swift-6\.1\.swift/);
+
+      const majorOnly = await runCase('version-specific-manifest-major-only', {
+        manifest: '// swift-tools-version: 6.2\n',
+        extraFiles: { 'Package@swift-6.swift': '// swift-tools-version: 6.0\n' },
+        swiftScript: `printf 'Apple Swift version 6.1.2 (swiftlang-6.1.2)\\n'`,
+      });
+      assert.equal(majorOnly.status, 0, `major-only fallback manifest should warn not fail: ${majorOnly.stdout}`);
+      assert.match(majorOnly.stdout, /::warning::.*Package@swift-6\.swift/);
+
+      const injected = await runCase('version-specific-manifest-injected', {
+        manifest: '// swift-tools-version: 6.2\n',
+        extraFiles: { 'Package@swift-6.1\n::error::injected\n.swift': '// swift-tools-version: 6.1\n' },
+        swiftScript: `printf 'Apple Swift version 6.1.2 (swiftlang-6.1.2)\\n'`,
+      });
+      assert.equal(injected.status, 1, `malformed manifest filename must fail: ${injected.stdout}`);
+      assert.doesNotMatch(injected.stdout, /::error::injected/);
+      assert.match(injected.stdout, /::error::Package\.swift requires Swift 6\.2/);
+
+      const newer = await runCase('version-specific-manifest-newer', {
+        manifest: '// swift-tools-version: 6.2\n',
+        extraFiles: { 'Package@swift-6.3.swift': '// swift-tools-version: 6.3\n' },
+        swiftScript: `printf 'Apple Swift version 6.1.2 (swiftlang-6.1.2)\\n'`,
+      });
+      assert.equal(newer.status, 1, `newer version-specific manifest must fail: ${newer.stdout}`);
+      assert.match(newer.stdout, /::error::Package\.swift requires Swift 6\.2/);
+
+      const newerPatch = await runCase('version-specific-manifest-newer-patch', {
+        manifest: '// swift-tools-version: 6.2\n',
+        extraFiles: { 'Package@swift-6.1.3.swift': '// swift-tools-version: 6.1.3\n' },
+        swiftScript: `printf 'Apple Swift version 6.1.2 (swiftlang-6.1.2)\\n'`,
+      });
+      assert.equal(newerPatch.status, 1, `newer patch manifest must fail: ${newerPatch.stdout}`);
+
+      const symlinkDir = path.join(tmp, 'version-specific-manifest-symlink');
+      const symlinkBin = path.join(symlinkDir, '_bin');
+      const symlinkTarget = path.join(tmp, 'external-fallback.swift');
+      await mkdir(symlinkBin, { recursive: true });
+      await writeFile(symlinkTarget, '// swift-tools-version: 6.1\n', 'utf8');
+      await writeFile(path.join(symlinkDir, 'Package.swift'), '// swift-tools-version: 6.2\n', 'utf8');
+      await symlink(symlinkTarget, path.join(symlinkDir, 'Package@swift-6.1.swift'));
+      await createFakeSwift(symlinkBin, `printf 'Apple Swift version 6.1.2 (swiftlang-6.1.2)\\n'`);
+      const symlinkRes = runBash(swiftStep.run, { cwd: symlinkDir, env: { PATH: symlinkBin } });
+      assert.equal(symlinkRes.status, 1, `symlinked version-specific manifest must fail: ${symlinkRes.stdout}`);
+      assert.match(symlinkRes.stdout, /::error::Package\.swift requires Swift 6\.2/);
     }
 
     // 8. Lower patch (6.2 < 6.2.1) and lower major (5.10 < 6.0) both fail.
@@ -627,7 +671,7 @@ test('Check Swift toolchain validates Package.swift against swift --version acro
       assert.match(res.stdout, /runs-on: macos-26/);
     }
 
-    // 10. Non-zero exit or unparseable multi-line output collapses newlines so ::error:: stays one line.
+    // 10. Non-zero exit or unparsable multi-line output collapses newlines so ::error:: stays one line.
     {
       const errRes = await runCase('swift-nonzero', {
         manifest: '// swift-tools-version: 6.2\n',
@@ -638,13 +682,13 @@ test('Check Swift toolchain validates Package.swift against swift --version acro
       assert.equal(errLines.length, 1, `expected single-line ::error::, got: ${errRes.stdout}`);
       assert.match(errLines[0], /^::error::Failed to run 'swift --version'.*line one.*line two.*line three/);
 
-      const unparseable = await runCase('swift-unparseable', {
+      const unparsable = await runCase('swift-unparsable', {
         manifest: '// swift-tools-version: 6.2\n',
         swiftScript: `printf 'unexpected output line 1\\nunexpected output line 2\\n'`,
       });
-      assert.equal(unparseable.status, 1);
-      const unpLines = unparseable.stdout.trim().split('\n');
-      assert.equal(unpLines.length, 1, `expected single-line ::error::, got: ${unparseable.stdout}`);
+      assert.equal(unparsable.status, 1);
+      const unpLines = unparsable.stdout.trim().split('\n');
+      assert.equal(unpLines.length, 1, `expected single-line ::error::, got: ${unparsable.stdout}`);
       assert.match(unpLines[0], /^::error::Could not determine Swift version.*line 1.*line 2/);
     }
 
@@ -656,6 +700,37 @@ test('Check Swift toolchain validates Package.swift against swift --version acro
       });
       assert.equal(res.status, 0);
       assert.match(res.stdout, /::warning::/);
+    }
+
+    // 12. Pre-release swift-tools-version suffix (e.g. 6.2-dev) passes on Swift 6.2 and fails on Swift 6.1.
+    {
+      const ok = await runCase('prerelease-suffix-ok', {
+        manifest: '// swift-tools-version: 6.2-dev\n',
+        swiftScript: `printf 'Swift version 6.2 (swift-6.2-RELEASE)\\n'`,
+      });
+      assert.equal(ok.status, 0, `prerelease suffix should pass on Swift 6.2: ${ok.stdout}`);
+      assert.doesNotMatch(ok.stdout, /::warning::/);
+
+      const fail = await runCase('prerelease-suffix-fail', {
+        manifest: '// swift-tools-version: 6.2-dev\n',
+        swiftScript: `printf 'Swift version 6.1 (swift-6.1-RELEASE)\\n'`,
+      });
+      assert.equal(fail.status, 1, `prerelease suffix should fail on Swift 6.1: ${fail.stdout}`);
+      assert.match(fail.stdout, /::error::Package\.swift requires Swift 6\.2/);
+    }
+
+    // 13. Symlinked Package.swift is skipped without reading the external target.
+    {
+      const externalFile = path.join(tmp, 'external-package.swift');
+      await writeFile(externalFile, '// swift-tools-version: 99.0\n', 'utf8');
+      const dir = path.join(tmp, 'symlink-package');
+      const binDir = path.join(dir, '_bin');
+      await mkdir(binDir, { recursive: true });
+      await symlink(externalFile, path.join(dir, 'Package.swift'));
+      await createFakeSwift(binDir, `printf 'Apple Swift version 6.1.2 (swiftlang-6.1.2)\\n'`);
+      const res = runBash(swiftStep.run, { cwd: dir, env: { PATH: binDir } });
+      assert.equal(res.status, 0, `symlinked Package.swift must be skipped: ${res.stdout}`);
+      assert.equal(res.stdout.trim(), '', `symlinked Package.swift must not emit warnings/errors: ${res.stdout}`);
     }
   } finally {
     await rm(tmp, { recursive: true, force: true });
