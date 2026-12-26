@@ -67,14 +67,26 @@ Un mantenedor aplica la etiqueta `centinela: ai-review` a una pull request, o co
 
 Soporta tanto llaves BYOK sin SDK (`anthropic-api-key`, `gemini-api-key`, `openai-api-key` + `openai-base-url` opcional, o `github-models-token` con `models: read`) como [federación de identidad](https://platform.claude.com/docs/en/manage-claude/wif-providers/github-actions) sin guardar ninguna API key; la configuración está en el [README en inglés](./README.md#ai-review-smart-issue-triage-and-self-learning).
 
-La regla de federación es lo que protege su cuenta: los cuatro IDs no son secretos y aparecen en logs públicos, y cualquier workflow que pueda pedir un token de identidad puede intentar usarlos. No basta con exigir el repositorio, la rama y el evento, porque otro workflow del mismo repositorio también cumple. Dé a la regla el scope `workspace:inference` y una condición que nombre el archivo del workflow:
+La regla de federación es lo que protege su cuenta: los cuatro IDs no son secretos y aparecen en logs públicos, y cualquier workflow que pueda pedir un token de identidad puede intentar usarlos. No basta con exigir el repositorio, la rama y el evento, porque otro workflow del mismo repositorio también cumple. Dé a la regla el scope `workspace:inference` y una condición que nombre el archivo del workflow. Para eventos de la rama principal, fije `workflow_ref` a `@refs/heads/main`:
 
 ```text
-claims.event_name in ["pull_request_target", "issue_comment", "issues", "pull_request_review_comment", "workflow_dispatch", "schedule"]
+claims.event_name in ["pull_request_target", "issue_comment", "issues", "workflow_dispatch", "schedule"]
   && claims.workflow_ref == "<owner>/<repo>/.github/workflows/centinela.yml@refs/heads/main"
 ```
 
-Incluya solo los eventos que use su workflow. Si también usa la plantilla de Nivel 2, acepte además `centinela-execute.yml`. Si cambia el nombre del archivo o de la rama principal, Claude responde 401 hasta que actualice la regla.
+Los eventos que corren sobre refs de pull request (`pull_request` en `mode: "team"`, `pull_request_review` y `pull_request_review_comment`) emiten tokens OIDC con `workflow_ref` terminado en `@refs/pull/<n>/merge`, así que una regla exacta a `@refs/heads/main` responde 401 en ellos. Solo si necesita WIF en esos eventos, agregue una segunda cláusula dentro de la **misma** regla de federación (Centinela intercambia contra un único `ANTHROPIC_FEDERATION_RULE_ID`, así que una segunda regla nunca se evalúa) y elimine de esa regla cualquier filtro estático de `ref` como `refs/heads/main`:
+
+```text
+(
+  claims.event_name in ["pull_request_target", "issue_comment", "issues", "workflow_dispatch", "schedule"]
+    && claims.workflow_ref == "<owner>/<repo>/.github/workflows/centinela.yml@refs/heads/main"
+) || (
+  claims.event_name in ["pull_request", "pull_request_review", "pull_request_review_comment"]
+    && claims.workflow_ref.startsWith("<owner>/<repo>/.github/workflows/centinela.yml@refs/pull/")
+)
+```
+
+En `refs/pull/<n>/merge`, el archivo del workflow viene de la propia pull request, así que `startsWith(".../centinela.yml@refs/pull/")` confía en cualquiera con acceso de push para editar `centinela.yml`; deje fuera la segunda cláusula salvo que necesite WIF en esos eventos, y nunca debilite `@refs/heads/main` para `pull_request_target`. Incluya solo los eventos que active su workflow. Si también usa la plantilla de Nivel 2, acepte además `centinela-execute.yml`. Si cambia el nombre del archivo o de la rama principal, Claude responde 401 hasta que actualice la regla.
 
 Una vez al día también da una primera revisión a las contribuciones abiertas que nunca vio, como las abiertas antes de instalar Centinela, hasta diez por ejecución. Revisa lo que espera al autor (`status: waiting-on-author` o `needs-info`). Tras `lifecycle.remindAfterDays` sin actividad del autor (14 por defecto) publica un único recordatorio en su idioma. El cierre está apagado por defecto; con `lifecycle.closeAfterDays` cierra la contribución esos días después del recordatorio, con un mensaje que invita a retomarla. Nunca toca contribuciones aprobadas, que esperan a un mantenedor, borradores ni las de mantenedores.
 

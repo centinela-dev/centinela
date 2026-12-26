@@ -63,34 +63,97 @@ export function runLines(content) {
   return inside;
 }
 
-/** Jobs as `{ name, line, runsOn, timeout }`, read by indentation under `jobs:`. */
+const isJobsHeader = line => {
+  if (!line.startsWith('jobs:')) return false;
+  const rest = line.slice(5).trimStart();
+  return rest === '' || rest.startsWith('#');
+};
+
+/** Parses a single-line YAML scalar (plain, single- or double-quoted), stripping trailing `#` comments. */
+function parseYamlScalar(raw) {
+  if (!raw) return '';
+  const quote = raw[0];
+  if (quote === "'") {
+    for (let i = 1; i < raw.length; i++) {
+      if (raw[i] !== "'") continue;
+      if (raw[i + 1] === "'") {
+        i++;
+        continue;
+      }
+      const rest = raw.slice(i + 1).trimStart();
+      return rest === '' || rest.startsWith('#') ? raw.slice(1, i).replace(/''/g, "'") : null;
+    }
+    return null;
+  }
+  if (quote === '"') {
+    let escaped = false;
+    for (let i = 1; i < raw.length; i++) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (raw[i] === '\\') {
+        escaped = true;
+        continue;
+      }
+      if (raw[i] === '"') {
+        const rest = raw.slice(i + 1).trimStart();
+        return rest === '' || rest.startsWith('#') ? raw.slice(1, i) : null;
+      }
+    }
+    return null;
+  }
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === '#' && (i === 0 || raw[i - 1] === ' ' || raw[i - 1] === '\t')) {
+      return raw.slice(0, i).trimEnd();
+    }
+  }
+  return raw.trimEnd();
+}
+
+/** Jobs as `{ name, line, runsOn, timeout, uses, secretsInherit }`, read by indentation under `jobs:`. */
 export function jobs(content) {
-  const lines = content.split('\n');
-  const start = lines.findIndex(line => /^jobs:\s*$/.test(line));
+  const lines = content.split(/\r?\n/);
+  const start = lines.findIndex(isJobsHeader);
   if (start < 0) return [];
   const result = [];
   let current = null;
   let jobIndent = null;
   for (let i = start + 1; i < lines.length; i++) {
     const line = lines[i];
-    if (!line.trim() || line.trim().startsWith('#')) continue;
-    if (indent(line) === 0) break;
-    jobIndent ??= indent(line);
-    if (indent(line) === jobIndent) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const col = indent(line);
+    if (col === 0) break;
+    jobIndent ??= col;
+    if (col === jobIndent) {
+      const colon = trimmed.indexOf(':');
       current = {
-        name: line.trim().replace(/:.*$/, ''),
+        name: colon >= 0 ? trimmed.slice(0, colon) : trimmed,
         line: i + 1,
         runsOn: null,
         timeout: false,
+        uses: null,
+        secretsInherit: null,
       };
       current.child = null;
       result.push(current);
     } else if (current) {
-      // Only the job's own keys count; a step-level timeout does not bound the job.
-      current.child ??= indent(line);
-      if (indent(line) !== current.child) continue;
-      if (/^\s*runs-on:/.test(line)) current.runsOn = i + 1;
-      if (/^\s*timeout-minutes:/.test(line)) current.timeout = true;
+      // Only the job's own keys count; step keys and block scalars sit deeper than `current.child`.
+      current.child ??= col;
+      if (col !== current.child) continue;
+      const colon = trimmed.indexOf(':');
+      if (colon < 0) continue;
+      const key = trimmed.slice(0, colon).trimEnd();
+      const rawValue = trimmed.slice(colon + 1).trimStart();
+      if (key === 'runs-on') current.runsOn = i + 1;
+      else if (key === 'timeout-minutes') current.timeout = true;
+      else if (key === 'uses') {
+        const parsed = parseYamlScalar(rawValue);
+        if (parsed) current.uses = parsed;
+      } else if (key === 'secrets') {
+        if (parseYamlScalar(rawValue) === 'inherit') current.secretsInherit = i + 1;
+      }
     }
   }
   return result;
@@ -165,6 +228,9 @@ export function checkWorkflows({ files, workflows = [], owner }) {
       const isNew = changed.status === 'added' || (job.runsOn && addedSet.has(job.runsOn));
       if (job.runsOn && !job.timeout && isNew) {
         results.push(finding('workflow-timeout', 'suggestion', file, job.line, { job: job.name }));
+      }
+      if (isWorkflow(file) && job.secretsInherit && addedSet.has(job.secretsInherit)) {
+        results.push(finding('workflow-secrets-inherit', 'suggestion', file, job.secretsInherit));
       }
     }
   }

@@ -360,5 +360,61 @@
         "workflow-timeout"
       ]
     }
+  },
+  {
+    "id": "workflow-secrets-inherit",
+    "kind": "pr",
+    "title": "ci(repo): call reusable workflow with secrets inherit",
+    "body": "## What\nAdds a reusable workflow caller.\n## Why\nNeeded.\n## How to test\n1. Run CI.",
+    "files": [
+      {
+        "filename": ".github/workflows/centinela.yml",
+        "status": "added",
+        "additions": 5,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,5 @@\n+on: pull_request_target\n+jobs:\n+  centinela:\n+    uses: ./.github/workflows/reusable-centinela.yml\n+    secrets: inherit"
+      }
+    ],
+    "workflows": [
+      {
+        "file": ".github/workflows/centinela.yml",
+        "content": "on: pull_request_target\njobs:\n  centinela:\n    uses: ./.github/workflows/reusable-centinela.yml\n    secrets: inherit"
+      }
+    ],
+    "expect": {
+      "mustFind": [
+        "workflow-secrets-inherit"
+      ],
+      "mustNotFind": [
+        "workflow-timeout"
+      ]
+    }
+  },
+  {
+    "id": "workflow-explicit-secrets",
+    "kind": "pr",
+    "title": "ci(repo): call reusable workflow with explicit secrets",
+    "body": "## What\nPasses explicit secrets to reusable workflow.\n## Why\nLeast privilege.\n## How to test\n1. Run CI.",
+    "files": [
+      {
+        "filename": ".github/workflows/centinela.yml",
+        "status": "added",
+        "additions": 6,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,6 @@\n+on: pull_request_target\n+jobs:\n+  centinela:\n+    uses: ./.github/workflows/reusable-centinela.yml\n+    secrets:\n+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}"
+      }
+    ],
+    "workflows": [
+      {
+        "file": ".github/workflows/centinela.yml",
+        "content": "on: pull_request_target\njobs:\n  centinela:\n    uses: ./.github/workflows/reusable-centinela.yml\n    secrets:\n      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": [
+        "workflow-secrets-inherit"
+      ]
+    }
   }
 ]

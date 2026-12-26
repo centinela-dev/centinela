@@ -2790,6 +2790,141 @@ test('comment workflows and composite actions get the privileged checkout and in
   assert.match(render('en', {}), /`issue_comment`/);
 });
 
+test('workflow checks flag added secrets: inherit on reusable calls without false positives', async () => {
+  const { checkWorkflows, jobs } = await import('../src/lib/workflows.mjs');
+  const check = (filename, content, patch) => {
+    const lines = content.split(/\r?\n/);
+    const effectivePatch =
+      patch ?? `@@ -0,0 +1,${lines.length} @@\n${lines.map(l => `+${l}`).join('\n')}`;
+    return checkWorkflows({
+      files: [file(filename, lines, { status: patch ? 'modified' : 'added', patch: effectivePatch })],
+      owner: 'o',
+      workflows: [{ file: filename, content }],
+    }).map(f => `${f.id}:${f.severity}:${f.line}`);
+  };
+  const wfPath = '.github/workflows/call.yml';
+
+  for (const [label, header, secretLine] of [
+    ['plain', 'jobs:', '    secrets: inherit'],
+    ['single-quoted', 'jobs:', "    secrets: 'inherit'"],
+    ['double-quoted', 'jobs:', '    secrets: "inherit"'],
+    ['trailing comment', 'jobs:', '    secrets: inherit # forwards all'],
+    ['jobs header comment', 'jobs: # comment', '    secrets: inherit'],
+    ['CRLF', 'jobs:', '    secrets: inherit\r'],
+  ]) {
+    const content = [
+      'on: pull_request_target',
+      header,
+      '  call:',
+      '    uses: ./.github/workflows/reusable.yml',
+      secretLine,
+    ].join('\n');
+    assert.deepEqual(check(wfPath, content), ['workflow-secrets-inherit:suggestion:5'], label);
+  }
+
+  // Negative cases: comments, mismatched quotes, explicit map, block scalars, pre-existing lines, composite action.
+  const negatives = [
+    [
+      'commented',
+      wfPath,
+      ['on: push', 'jobs:', '  call:', '    uses: ./.github/workflows/reusable.yml', '    # secrets: inherit'].join('\n'),
+    ],
+    [
+      'mismatched quotes',
+      wfPath,
+      ['on: push', 'jobs:', '  call:', '    uses: ./.github/workflows/reusable.yml', `    secrets: 'inherit"`].join('\n'),
+    ],
+    [
+      'explicit map',
+      wfPath,
+      [
+        'on: push',
+        'jobs:',
+        '  call:',
+        '    uses: ./.github/workflows/reusable.yml',
+        '    secrets:',
+        '      TOKEN: ${{ secrets.TOKEN }}',
+      ].join('\n'),
+    ],
+    [
+      'inside run, prompt, and script block scalars',
+      wfPath,
+      [
+        'on: push',
+        'jobs:',
+        '  docs:',
+        '    runs-on: ubuntu-latest',
+        '    timeout-minutes: 5',
+        '    steps:',
+        '      - run: |',
+        '          secrets: inherit',
+        '      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd',
+        '        with:',
+        '          prompt: |',
+        '            secrets: inherit',
+        '          script: |',
+        '            secrets: inherit',
+      ].join('\n'),
+    ],
+    [
+      'composite action',
+      '.github/actions/a/action.yml',
+      ['jobs:', '  call:', '    uses: ./.github/workflows/reusable.yml', '    secrets: inherit'].join('\n'),
+    ],
+  ];
+  for (const [label, filename, content] of negatives) {
+    assert.deepEqual(check(filename, content), [], label);
+  }
+
+  // Unmodified pre-existing secrets: inherit is not flagged when another line changes.
+  const existing = [
+    'on: pull_request_target',
+    'jobs:',
+    '  call:',
+    '    uses: ./.github/workflows/reusable.yml',
+    '    secrets: inherit',
+  ].join('\n');
+  assert.deepEqual(
+    check(wfPath, existing, '@@ -1,1 +1,1 @@\n-on: push\n+on: pull_request_target'),
+    [],
+    'unchanged secrets: inherit line is not flagged'
+  );
+
+  // Pathological long lines and deep indentation stay strictly linear (O(N)).
+  const longSpaces = ' '.repeat(200_000);
+  const pathological = [
+    `jobs:${longSpaces}# comment`,
+    '  a:',
+    `    uses: ${longSpaces}./.github/workflows/reusable.yml`,
+    `    secrets: '${'a'.repeat(200_000)}"`,
+    ...Array.from({ length: 2000 }, (_, i) => `      line_${i}: value`),
+  ].join('\n');
+  const start = performance.now();
+  assert.equal(jobs(pathological).length, 1);
+  assert.deepEqual(check(wfPath, pathological), []);
+  assert.ok(performance.now() - start < 2_000, 'jobs/checkWorkflows stayed linear');
+
+  // Render coverage in en, es (usted), and esTu (tú).
+  const finding = [{ id: 'workflow-secrets-inherit', severity: 'suggestion', params: {}, file: wfPath, line: 5 }];
+  const en = renderComment({ kind: 'pr', repo: 'o/r', config, author: 'ana', language: 'en', rulesVersion: 'abc', key: 'k', findings: finding });
+  const esUsted = renderComment({ kind: 'pr', repo: 'o/r', config, author: 'ana', language: 'es', rulesVersion: 'abc', key: 'k', findings: finding });
+  const esTu = renderComment({
+    kind: 'pr',
+    repo: 'o/r',
+    config: resolveConfig({ language: { formality: 'tu' } }),
+    author: 'ana',
+    language: 'es',
+    rulesVersion: 'abc',
+    key: 'k',
+    findings: finding,
+  });
+  assert.match(en, /secrets: inherit/);
+  assert.match(esUsted, /secrets: inherit/);
+  assert.match(esUsted, /pase solo/);
+  assert.match(esTu, /secrets: inherit/);
+  assert.match(esTu, /pasa solo/);
+});
+
 test('a pull request review reads changed composite actions', async () => {
   process.env.TYPOS_BIN = '/nonexistent/typos';
   const pr = {

@@ -65,7 +65,7 @@ A maintainer applies the `centinela: ai-review` label to a pull request, or comm
 - Full files are added up to `ai.maxFileTokens` (60,000 by default); a diff above `ai.maxInputTokens` (180,000) is not sent. A review of a mid-sized pull request costs a few tens of cents.
 - A later review never repeats an inline comment it already posted.
 
-It supports both zero-SDK BYOK API keys (`anthropic-api-key`, `gemini-api-key`, `openai-api-key` + optional `openai-base-url`, or `github-models-token` with `models: read`) and secretless [Anthropic workload identity federation](https://platform.claude.com/docs/en/manage-claude/wif-providers/github-actions). For WIF, connect a GitHub Actions workload in the Claude Console whose rule matches `ref` `refs/heads/main`, the `Centinela` workflow and the `pull_request_target` and `issue_comment` events, then set the four IDs as repository variables and add `id-token: write` to the job, as in [examples/centinela.yml](./examples/centinela.yml):
+It supports both zero-SDK BYOK API keys (`anthropic-api-key`, `gemini-api-key`, `openai-api-key` + optional `openai-base-url`, or `github-models-token` with `models: read`) and secretless [Anthropic workload identity federation](https://platform.claude.com/docs/en/manage-claude/wif-providers/github-actions). For WIF, connect a GitHub Actions workload in the Claude Console scoped to the workflow and events below, then set the four IDs as repository variables and add `id-token: write` to the job, as in [examples/centinela.yml](./examples/centinela.yml):
 
 ```bash
 gh variable set ANTHROPIC_FEDERATION_RULE_ID --body fdrl_...
@@ -74,14 +74,26 @@ gh variable set ANTHROPIC_SERVICE_ACCOUNT_ID --body svac_...
 gh variable set ANTHROPIC_WORKSPACE_ID --body wrkspc_...
 ```
 
-The rule is what protects your account: the four IDs are not secret and show up in public logs, and any workflow that can request an identity token can try them. Matching the repository, branch and event is not enough, because another workflow in the same repository also passes. Give the rule the `workspace:inference` scope and a condition that names the workflow file:
+The rule is what protects your account: the four IDs are not secret and show up in public logs, and any workflow that can request an identity token can try them. Matching the repository, branch and event is not enough, because another workflow in the same repository also passes. Give the rule the `workspace:inference` scope and a condition that names the workflow file. For default-branch events, lock `workflow_ref` to `@refs/heads/main`:
 
 ```text
-claims.event_name in ["pull_request_target", "issue_comment", "issues", "pull_request_review_comment", "workflow_dispatch", "schedule"]
+claims.event_name in ["pull_request_target", "issue_comment", "issues", "workflow_dispatch", "schedule"]
   && claims.workflow_ref == "<owner>/<repo>/.github/workflows/centinela.yml@refs/heads/main"
 ```
 
-List only the events your workflow uses. If you also run the Tier 2 template, accept `centinela-execute.yml` too. Renaming the file or the default branch makes Claude answer 401 until you update the rule.
+Events that run on pull request merge refs (`pull_request` in `mode: "team"`, `pull_request_review`, and `pull_request_review_comment`) emit OIDC tokens with `workflow_ref` ending in `@refs/pull/<n>/merge`, so an exact `@refs/heads/main` rule answers 401 on them. Only if you need WIF on those events, join a second clause inside the **same** federation rule (Centinela exchanges against a single `ANTHROPIC_FEDERATION_RULE_ID`, so a second rule is never evaluated) and remove any static `ref` matcher such as `refs/heads/main` from that rule:
+
+```text
+(
+  claims.event_name in ["pull_request_target", "issue_comment", "issues", "workflow_dispatch", "schedule"]
+    && claims.workflow_ref == "<owner>/<repo>/.github/workflows/centinela.yml@refs/heads/main"
+) || (
+  claims.event_name in ["pull_request", "pull_request_review", "pull_request_review_comment"]
+    && claims.workflow_ref.startsWith("<owner>/<repo>/.github/workflows/centinela.yml@refs/pull/")
+)
+```
+
+On `refs/pull/<n>/merge`, the workflow file comes from the pull request itself, so `startsWith(".../centinela.yml@refs/pull/")` trusts everyone with push access to edit `centinela.yml`; leave the second clause out unless WIF is needed on those events, and never weaken `@refs/heads/main` for `pull_request_target`. List only the events your workflow enables. If you also run the Tier 2 template, accept `centinela-execute.yml` too. Renaming the file or the default branch makes Claude answer 401 until you update the rule.
 
 A dedicated workspace with a monthly spend limit caps what reviews can cost.
 
@@ -204,7 +216,7 @@ Each pack adds rules for added lines and paths that need screenshots, tests or a
 | Swift       | `Package.swift`, an Xcode project or `project.yml`  | Uncommented `@unchecked Sendable`, `nonisolated(unsafe)`, `DispatchQueue.main.sync`, thread sleeps, hand edits to an XcodeGen project |
 | Rust        | `Cargo.toml`                                        | `unsafe` code, changes to `build.rs`                                                                                                  |
 
-Changed workflows and actions (`action.yml`) are always checked: untrusted text in `run:` scripts, `pull_request_target`, `workflow_run` and `issue_comment` jobs that reference the PR head, `permissions: write-all`, third-party actions without a SHA pin, and jobs without `timeout-minutes`.
+Changed workflows and actions (`action.yml`) are always checked: untrusted text in `run:` scripts, `pull_request_target`, `workflow_run` and `issue_comment` jobs that reference the PR head, `permissions: write-all`, `secrets: inherit` on reusable workflow calls, third-party actions without a SHA pin, and jobs without `timeout-minutes`.
 
 ## Project rules
 

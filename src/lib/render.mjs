@@ -142,6 +142,8 @@ const MESSAGES = {
       'The workflow or action could not be read, so it was not checked. A maintainer needs to review it by hand.',
     'workflow-write-all': () =>
       'It grants `permissions: write-all`. Please grant only the permissions the job needs.',
+    'workflow-secrets-inherit': () =>
+      'It passes `secrets: inherit`, forwarding every repository secret to the called workflow. Please pass only the required secrets explicitly by name, or omit `secrets` if the called workflow uses none.',
     'workflow-unpinned-action': () =>
       'It uses a third-party action by tag or branch. Please pin it to a full commit SHA so a moved tag cannot change what runs.',
     'workflow-timeout': p =>
@@ -282,6 +284,8 @@ const MESSAGES = {
       'No se pudo leer el workflow o la action, así que no se revisó. Un mantenedor debe revisarlo a mano.',
     'workflow-write-all': () =>
       'Otorga `permissions: write-all`. Por favor otorgue solo los permisos que el job necesita.',
+    'workflow-secrets-inherit': () =>
+      'Usa `secrets: inherit`, lo que reenvía todos los secretos del repositorio al workflow llamado. Por favor pase solo los secretos necesarios por nombre, u omita `secrets` si el workflow llamado no usa ninguno.',
     'workflow-unpinned-action': () =>
       'Usa una action de terceros por tag o rama. Por favor fíjela a un SHA completo para que un tag movido no cambie lo que se ejecuta.',
     'workflow-timeout': p =>
@@ -403,6 +407,8 @@ const MESSAGES = {
       'Expande texto que controla un colaborador (un título, cuerpo, nombre de rama o mensaje) dentro de un script `run:`, lo que permite inyectar comandos. Por favor pásalo por `env:` y usa la variable entre comillas.',
     'workflow-write-all': () =>
       'Otorga `permissions: write-all`. Por favor otorga solo los permisos que el job necesita.',
+    'workflow-secrets-inherit': () =>
+      'Usa `secrets: inherit`, lo que reenvía todos los secretos del repositorio al workflow llamado. Por favor pasa solo los secretos necesarios por nombre, u omite `secrets` si el workflow llamado no usa ninguno.',
     'workflow-unpinned-action': () =>
       'Usa una action de terceros por tag o rama. Por favor fíjala a un SHA completo para que un tag movido no cambie lo que se ejecuta.',
     'workflow-timeout': p =>
