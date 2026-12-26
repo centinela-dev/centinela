@@ -202,7 +202,22 @@ Desde código, pase `onRunComplete(event)` a `triagePullRequest`, `triageIssue` 
 
 ## Versiones
 
-Fije `centinela-dev/centinela@v1` para la última versión compatible, o un SHA completo para revisar usted mismo cada actualización.
+Fije `centinela-dev/centinela@v1` para la última versión compatible, o fije un SHA de commit completo de 40 caracteres con comentario de versión para revisar usted mismo cada actualización:
+
+- **Workflow reusable** (`uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@<commit-sha> # v1.16.2`): fija la definición del workflow reusable, mientras sus pasos internos siguen apuntando a `centinela-dev/centinela@v1`.
+- **Acción directa** (`uses: centinela-dev/centinela@<commit-sha> # v1.16.2`, como en [examples/centinela.yml](./examples/centinela.yml)): fija de extremo a extremo tanto el workflow como el código exacto de la acción, sin ninguna referencia móvil `@v1`.
+
+Para mantener actualizados los SHA automáticamente, active Dependabot para `github-actions` en `.github/dependabot.yml`:
+
+```yaml
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+```
+
 Una regla o un mensaje nuevo cambia la versión de las reglas, así que cada contribución abierta se revisa una vez más después de actualizar.
 
 ## Licencia

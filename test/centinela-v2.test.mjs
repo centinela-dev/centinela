@@ -23,6 +23,7 @@ import {
   isCodeBugReport,
 } from '../src/lib/checks.mjs';
 import { matcher } from '../src/lib/core.mjs';
+import { parseActionBinaries } from '../scripts/update-binaries.mjs';
 import { parseRemoteRef, resolveConfig } from '../src/lib/config.mjs';
 import { withThreadComments } from '../src/lib/github.mjs';
 import {
@@ -3591,10 +3592,13 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
   // 2. action.yml and reusable-centinela.yml expose opt-in SHA256-verified ast-grep installer.
   const actionYml = await readFile(new URL('../action.yml', import.meta.url), 'utf8');
   assert.match(actionYml, /\n  ast-grep:\n/);
-  assert.match(actionYml, /AST_GREP_VERSION: 0\.51\.3/);
   assert.match(actionYml, /CENTINELA_REQUIRE_AST_GREP:/);
-  assert.match(actionYml, /eb8eb81d91cc7a90284068bc69ed0c2427174ba6d3ac60139cf4018d7641e6c6/);
-  assert.match(actionYml, /7954eab1e2803d1485f263377be7f359db6d3915312b5d773cd575eb009330b1/);
+  const parsedBins = parseActionBinaries(actionYml);
+  assert.match(parsedBins['ast-grep'].version, /^\d+\.\d+\.\d+$/);
+  const astDigests = Object.values(parsedBins['ast-grep'].checksums);
+  assert.equal(astDigests.length, 4);
+  assert.equal(new Set(astDigests).size, 4);
+  for (const digest of astDigests) assert.match(digest, /^[0-9a-f]{64}$/);
   const reusableYml = await readFile(new URL('../.github/workflows/reusable-centinela.yml', import.meta.url), 'utf8');
   assert.match(reusableYml, /ast-grep: \$\{\{ inputs\.ast-grep \}\}/);
 
