@@ -669,37 +669,61 @@ export const PROMPT_BOUNDARY_TAGS = Object.freeze([
   'review_findings',
 ]);
 
+const CODE_ATTR_SAME_LINE =
+  `(?:[ \\t]+|\\/)[a-zA-Z_][\\w:-]*[ \\t]*=[ \\t]*(?:(?:"[^"<>]*"|'[^'<>]*')[^<>;(){}]*>|[^\\s"'=<>\`]+(?:>|\\s[^<>;(){}]*>))`;
+const CODE_ATTR_MULTILINE =
+  `\\s+[a-zA-Z_][\\w:-]*\\s*=\\s*(?:"[^"<>]*"|'[^'<>]*'|[^\\s"'=<>\`]+)\\s*(?:\\/\\s*)?>`;
+
+function escapeTagName(tag) {
+  return String(tag).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 /**
  * Builds a ReDoS-safe, non-eating RegExp matching opening and closing XML boundary tags
  * (including spaced closers, multiline tags, and truncated EOF openers) without consuming
  * surrounding code or lines.
  */
-export function buildXmlTagRegex(tags, { caseSensitive = false, guardOpenerIdent = false } = {}) {
+export function buildXmlTagRegex(
+  tags,
+  { caseSensitive = false, guardOpenerIdent = false, code = false } = {}
+) {
   if (!tags?.length) return /(?!)/g;
-  const names = tags.map(t => String(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  const names = tags.map(escapeTagName).join('|');
   const openerGuard = guardOpenerIdent ? '(?<![A-Za-z0-9_$])' : '';
-  const pattern =
-    `(?:<\\s*\\/\\s*(?:${names})(?![\\w-])(?:[ \\t]*>)?` +
-    `|${openerGuard}<(?:${names})(?![\\w-])(?:[ \\t]*(?:\\/[ \\t]*)?>)?` +
-    `|<\\s+(?:${names})(?![\\w-])(?:[ \\t]*(?:\\/[ \\t]*)?>|(?=[ \\t]*$|(?:[ \\t]+|\\/)[a-zA-Z_][\\w:-]*(?:\\s*=\\s*[^\\s<>]|\\s*(?:\\/[ \\t]*)?>)|\\s+(?:(?:\\/[ \\t]*)?>|[a-zA-Z_][\\w:-]*(?:\\s*=\\s*["']|=[^\\s"'=<>\`]|\\/?>)))))`;
+  const pattern = code
+    ? `(?:<\\s*\\/\\s*(?:${names})(?![\\w-])(?:[ \\t]*>)?` +
+      `|${openerGuard}<\\s*(?:${names})(?![\\w-])(?:[ \\t]*(?:\\/[ \\t]*)?>|(?=\\s*(?:\\/\\s*)?>|[ \\t]*$))` +
+      `|<\\s*(?:${names})(?![\\w-])(?=${CODE_ATTR_SAME_LINE}|${CODE_ATTR_MULTILINE}))`
+    : `(?:<\\s*\\/\\s*(?:${names})(?![\\w-])(?:[ \\t]*>)?` +
+      `|${openerGuard}<(?:${names})(?![\\w-])(?:[ \\t]*(?:\\/[ \\t]*)?>)?` +
+      `|<\\s+(?:${names})(?![\\w-])(?:[ \\t]*(?:\\/[ \\t]*)?>|(?=[ \\t]*$|[^<>]*>|\\s+(?:[a-zA-Z_][\\w:-]*\\s*=|["'=,\\/])|\\/)))`;
   return new RegExp(pattern, caseSensitive ? 'g' : 'gi');
 }
 
 const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 const PROMPT_XML_RE = buildXmlTagRegex(PROMPT_BOUNDARY_TAGS);
 const PROMPT_SINGLE_TAGS = PROMPT_BOUNDARY_TAGS.filter(t => !t.includes('_'));
-const PROMPT_CODE_COMPOUND_RE = buildXmlTagRegex(PROMPT_BOUNDARY_TAGS.filter(t => t.includes('_')));
-const PROMPT_CODE_SINGLE_LOWER_RE = buildXmlTagRegex(PROMPT_SINGLE_TAGS, {
-  caseSensitive: true,
-  guardOpenerIdent: false,
-});
-const PROMPT_CODE_SINGLE_UPPER_RE = buildXmlTagRegex(
-  PROMPT_SINGLE_TAGS.map(t => t.toUpperCase()),
-  { caseSensitive: true, guardOpenerIdent: true }
+const PROMPT_CODE_COMPOUND_RE = buildXmlTagRegex(
+  PROMPT_BOUNDARY_TAGS.filter(t => t.includes('_')),
+  { code: true }
 );
-const PROMPT_CODE_CI_CLOSER_RE =
-  /<\s*\/\s*(?:diff|files|patch|pr|thread|regression|replies|glossary|candidates)(?![\w-])(?:[ \t]*>)?/gi;
-const PROMPT_CODE_MIXED_CLOSER_RE = /<\s*\/\s*(file|item|issue)(?![\w-])(?:[ \t]*>)?/gi;
+const SINGLE_TAG_NAMES = PROMPT_SINGLE_TAGS.map(escapeTagName).join('|');
+const PROMPT_CODE_SINGLE_OPENER_RE = new RegExp(
+  `(?:(?<![A-Za-z0-9_$])<\\s*(${SINGLE_TAG_NAMES})(?![\\w-])(?:[ \\t]*(?:\\/[ \\t]*)?>|(?=\\s*(?:\\/\\s*)?>|[ \\t]*$))` +
+    `|<\\s*(${SINGLE_TAG_NAMES})(?![\\w-])(?=${CODE_ATTR_SAME_LINE}|${CODE_ATTR_MULTILINE}))`,
+  'gi'
+);
+const PASCAL_PRESERVED_CLOSERS = new Set(['file', 'item', 'issue']);
+const PROMPT_CODE_CI_CLOSER_RE = new RegExp(
+  `<\\s*\\/\\s*(?:${PROMPT_SINGLE_TAGS.filter(t => !PASCAL_PRESERVED_CLOSERS.has(t))
+    .map(escapeTagName)
+    .join('|')})(?![\\w-])(?:[ \\t]*>)?`,
+  'gi'
+);
+const PROMPT_CODE_MIXED_CLOSER_RE = new RegExp(
+  `<\\s*\\/\\s*(${[...PASCAL_PRESERVED_CLOSERS].map(escapeTagName).join('|')})(?![\\w-])(?:[ \\t]*>)?`,
+  'gi'
+);
 const PASCAL_CASE_TAG_RE = /^[A-Z][a-z]+$/;
 
 /**
@@ -714,8 +738,9 @@ export function sanitizePromptText(value = '', max = null, { code = false } = {}
   if (code) {
     return text
       .replace(PROMPT_CODE_COMPOUND_RE, '[redacted-tag]')
-      .replace(PROMPT_CODE_SINGLE_LOWER_RE, '[redacted-tag]')
-      .replace(PROMPT_CODE_SINGLE_UPPER_RE, '[redacted-tag]')
+      .replace(PROMPT_CODE_SINGLE_OPENER_RE, (match, bareName, attrName) =>
+        PASCAL_CASE_TAG_RE.test(bareName ?? attrName) ? match : '[redacted-tag]'
+      )
       .replace(PROMPT_CODE_CI_CLOSER_RE, '[redacted-tag]')
       .replace(PROMPT_CODE_MIXED_CLOSER_RE, (match, name) =>
         PASCAL_CASE_TAG_RE.test(name) ? match : '[redacted-tag]'

@@ -267,14 +267,14 @@ export async function executeReadOnlyTool({ name, input = {}, client, pr, tracke
     const q = prefix ? `${query} path:${prefix}` : query;
     const hits = client.searchCode ? await client.searchCode(q, 10).catch(() => []) : [];
     if (hits.length) {
-      return sanitizePromptText(hits.map(h => oneLine(h.path)).join('\n'), null, { code: true });
+      return sanitizePromptText(hits.map(h => oneLine(h.path)).join('\n'));
     }
     const lower = query.toLowerCase();
     const fallback = tracked
       .filter(p => (!prefix || p.startsWith(prefix)) && p.toLowerCase().includes(lower))
       .slice(0, 15);
     return fallback.length
-      ? sanitizePromptText(fallback.map(oneLine).join('\n'), null, { code: true })
+      ? sanitizePromptText(fallback.map(oneLine).join('\n'))
       : 'No matching paths found.';
   }
   if (name === 'read_file') {
@@ -304,9 +304,7 @@ export async function executeReadOnlyTool({ name, input = {}, client, pr, tracke
           entries
             .slice(0, 50)
             .map(e => `${e.type === 'dir' ? 'dir ' : 'file'} ${oneLine(e.path)}`)
-            .join('\n'),
-          null,
-          { code: true }
+            .join('\n')
         );
       }
     }
@@ -318,7 +316,7 @@ export async function executeReadOnlyTool({ name, input = {}, client, pr, tracke
       children.add(rest.includes('/') ? `dir  ${prefix}${rest.split('/')[0]}` : `file ${p}`);
     }
     const listed = [...children].slice(0, 50).map(oneLine).join('\n');
-    return listed ? sanitizePromptText(listed, null, { code: true }) : 'Directory empty or not found.';
+    return listed ? sanitizePromptText(listed) : 'Directory empty or not found.';
   }
   if (name === 'list_open_prs') {
     const pulls = client.openPulls ? await client.openPulls(20).catch(() => []) : [];
@@ -1172,17 +1170,31 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
 
 const BOUNDARY_TAG_SET = new Set(PROMPT_BOUNDARY_TAGS);
 
+/** Drops an unclosed `<...` fragment left at the cut point (same-line or multiline). */
+function trimTrailingPartialTag(cut) {
+  const lastNewline = cut.lastIndexOf('\n');
+  const tailLine = lastNewline >= 0 ? cut.slice(lastNewline + 1) : cut;
+  const lastLt = tailLine.lastIndexOf('<');
+  if (lastLt >= 0 && lastLt > tailLine.lastIndexOf('>')) {
+    const trimAt = (lastNewline >= 0 ? lastNewline + 1 : 0) + lastLt;
+    cut = lastLt === 0 && lastNewline >= 0 ? cut.slice(0, lastNewline) : cut.slice(0, trimAt);
+  }
+  let i = cut.length;
+  while (i > 0 && /[\w-]/.test(cut[i - 1])) i--;
+  while (i > 0 && /\s/.test(cut[i - 1])) i--;
+  if (i > 0 && cut[i - 1] === '/') {
+    i--;
+    while (i > 0 && /\s/.test(cut[i - 1])) i--;
+  }
+  return i > 0 && cut[i - 1] === '<' ? cut.slice(0, i - 1) : cut;
+}
+
 /** Truncates an XML-delimited prompt while dropping partial tags and closing open boundaries. */
 function truncateXmlPrompt(text = '', maxChars = 0) {
   const value = String(text ?? '');
   if (!maxChars || value.length <= maxChars) return value;
   const reserve = Math.min(200, Math.floor(maxChars * 0.1));
-  let cut = value.slice(0, Math.max(0, maxChars - reserve));
-  const lastNewline = cut.lastIndexOf('\n');
-  const tailLine = lastNewline >= 0 ? cut.slice(lastNewline + 1) : cut;
-  if (tailLine.startsWith('<') && !tailLine.endsWith('>')) {
-    cut = lastNewline >= 0 ? cut.slice(0, lastNewline) : '';
-  }
+  const cut = trimTrailingPartialTag(value.slice(0, Math.max(0, maxChars - reserve)));
   const openStack = [];
   for (const line of cut.split('\n')) {
     const closeMatch = line.match(/^<\/([a-z][a-z0-9_]*)>$/);
