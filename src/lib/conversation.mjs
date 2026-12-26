@@ -1,3 +1,4 @@
+import { normalizeLogin } from './core.mjs';
 import { resolveReviewLanguage } from './ai.mjs';
 import { resolveModelForProvider } from './providers.mjs';
 
@@ -118,12 +119,6 @@ export function renderThreadReply({ result, parentFp }) {
     ...(parentFp ? [`fp=${parentFp}`] : []),
   ].join(' ');
   return `${clean}\n\n${FEEDBACK_MARKER} ${meta} -->`;
-}
-
-function normalizeLogin(login) {
-  return String(login ?? '')
-    .replace(/\[bot\]$/i, '')
-    .toLowerCase();
 }
 
 /** True when a GraphQL review thread was started by Centinela. */

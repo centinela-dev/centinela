@@ -551,13 +551,27 @@ export function detectLanguage(...texts) {
   return es > en ? 'es' : 'en';
 }
 
+export function normalizeLogin(login) {
+  return String(login ?? '')
+    .replace(/\[bot\]$/i, '')
+    .toLowerCase();
+}
+
 export function sha256(value) {
   return createHash('sha256').update(value).digest('hex');
 }
 
-export function reviewKey({ rulesVersion, kind, headSha = '', title, body, labels = [] }) {
+export function reviewKey({ rulesVersion, kind, headSha = '', baseRef = '', title, body, labels = [] }) {
   return sha256(
-    JSON.stringify([rulesVersion, kind, headSha, title ?? '', body ?? '', [...labels].sort()])
+    JSON.stringify([
+      rulesVersion,
+      kind,
+      headSha,
+      baseRef ?? '',
+      title ?? '',
+      body ?? '',
+      [...labels].sort(),
+    ])
   ).slice(0, 32);
 }
 

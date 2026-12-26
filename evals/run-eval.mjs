@@ -9,7 +9,13 @@ import { fileURLToPath } from 'node:url';
 import { askClaude, buildPrompt, createModel, validFindings } from '../src/lib/ai.mjs';
 import { checkIssue, checkPullRequest } from '../src/lib/checks.mjs';
 import { parseConfig, resolveConfig } from '../src/lib/config.mjs';
-import { checkBranchState, checkCiFailures, checkMigrationCollisions, checkPrOverlap } from '../src/lib/hygiene.mjs';
+import {
+  checkBranchState,
+  checkCiFailures,
+  checkMigrationCollisions,
+  checkPrOverlap,
+  detectStackedParent,
+} from '../src/lib/hygiene.mjs';
 import { applySuppressions, detectRegressionPulls, planLearningUpdates } from '../src/lib/learnings.mjs';
 import { applyStack } from '../src/lib/packs.mjs';
 
@@ -23,6 +29,7 @@ export function evaluateCase(entry) {
   });
 
   let actual = [];
+  let stackedOn = null;
   if (entry.kind === 'regression-learn') {
     const detected =
       config.learnings?.harvestRegressions === false
@@ -88,6 +95,12 @@ export function evaluateCase(entry) {
       config,
     });
   } else {
+    stackedOn = detectStackedParent({
+      pr: { number: entry.number ?? 1, ...(entry.pr ?? {}) },
+      commits: entry.commits ?? [],
+      openPulls: entry.openPulls ?? [],
+      repo: entry.repo ?? 'owner/repo',
+    });
     const raw = [
       ...checkPullRequest({
         totals: entry.totals ?? { files: (entry.files ?? []).length, commits: (entry.commits ?? []).length },
@@ -111,6 +124,7 @@ export function evaluateCase(entry) {
         commits: entry.commits ?? [],
         openPulls: entry.openPulls ?? [],
         config,
+        excludeNumbers: stackedOn ? stackedOn.ancestors.map(a => a.number) : [],
       }),
       ...checkCiFailures({ checkRuns: entry.checkRuns ?? [], config }),
     ];
@@ -118,6 +132,7 @@ export function evaluateCase(entry) {
   }
 
   const foundIds = new Set(actual.map(f => f.id));
+  if (stackedOn) foundIds.add(`stacked-on:#${stackedOn.number}`);
   const mustFind = entry.expect?.mustFind ?? [];
   const mustNotFind = entry.expect?.mustNotFind ?? [];
 
@@ -140,6 +155,7 @@ const DEFAULT_FIXTURES = [
   path.join(here, 'fixtures/regression-learning-cases.json'),
   path.join(here, 'fixtures/glob-cases.json'),
   path.join(here, 'fixtures/regex-safety-cases.json'),
+  path.join(here, 'fixtures/stacked-pr-cases.json'),
 ];
 
 export function runSuite(fixturePath = DEFAULT_FIXTURES) {

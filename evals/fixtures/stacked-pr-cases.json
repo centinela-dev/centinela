@@ -1,0 +1,388 @@
+[
+  {
+    "id": "stacked-base-branch-same-repo",
+    "kind": "pr",
+    "number": 11,
+    "repo": "acme/widget",
+    "title": "feat(auth): add login endpoint",
+    "body": "Adds login endpoint.",
+    "pr": {
+      "base": {
+        "ref": "feat/auth-token",
+        "sha": "aaaa111",
+        "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" }
+      },
+      "head": {
+        "ref": "feat/login",
+        "sha": "bbbb222",
+        "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" }
+      }
+    },
+    "commits": [
+      { "sha": "aaaa111", "message": "feat(auth): add token helper for api clients" },
+      { "sha": "bbbb222", "message": "feat(auth): add login endpoint" }
+    ],
+    "openPulls": [
+      {
+        "number": 10,
+        "state": "open",
+        "title": "feat(auth): add token helper for api clients",
+        "base": { "ref": "main", "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" } },
+        "head": { "ref": "feat/auth-token", "sha": "aaaa111", "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" } }
+      }
+    ],
+    "files": [
+      {
+        "filename": "src/login.js",
+        "status": "added",
+        "additions": 20,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,2 @@\n+export const login = () => true;\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["stacked-on:#10", "tests"],
+      "mustNotFind": ["pr-overlap"]
+    }
+  },
+  {
+    "id": "stacked-commit-ancestor-targeting-main",
+    "kind": "pr",
+    "number": 11,
+    "repo": "acme/widget",
+    "title": "feat(auth): add login endpoint",
+    "body": "Adds login endpoint.",
+    "pr": {
+      "base": {
+        "ref": "main",
+        "sha": "0000000",
+        "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" }
+      },
+      "head": {
+        "ref": "feat/login",
+        "sha": "bbbb222",
+        "repo": { "id": 200, "full_name": "contrib/widget", "default_branch": "main" }
+      }
+    },
+    "commits": [
+      { "sha": "aaaa111", "message": "feat(auth): add token helper for api clients" },
+      { "sha": "bbbb222", "message": "feat(auth): add login endpoint" }
+    ],
+    "openPulls": [
+      {
+        "number": 10,
+        "state": "open",
+        "title": "feat(auth): add token helper for api clients",
+        "base": { "ref": "main", "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" } },
+        "head": { "ref": "feat/auth-token", "sha": "aaaa111", "repo": { "id": 200, "full_name": "contrib/widget", "default_branch": "main" } }
+      }
+    ],
+    "files": [
+      {
+        "filename": "src/auth.js",
+        "status": "added",
+        "additions": 10,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,2 @@\n+const key = \"AKIAIOSFODNN7EXAMPLE\";\n"
+      },
+      {
+        "filename": "src/login.js",
+        "status": "added",
+        "additions": 10,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,2 @@\n+export const login = () => true;\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["stacked-on:#10", "secret"],
+      "mustNotFind": ["pr-overlap"]
+    }
+  },
+  {
+    "id": "stacked-three-level-chain",
+    "kind": "pr",
+    "number": 12,
+    "repo": "acme/widget",
+    "title": "feat(auth): wire middleware into router",
+    "body": "Wires middleware.",
+    "pr": {
+      "base": {
+        "ref": "main",
+        "sha": "0000000",
+        "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" }
+      },
+      "head": {
+        "ref": "feat/auth-3",
+        "sha": "cccc333",
+        "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" }
+      }
+    },
+    "commits": [
+      { "sha": "aaaa111", "message": "feat(auth): add token helper for api clients" },
+      { "sha": "bbbb222", "message": "feat(auth): add middleware for token verification" },
+      { "sha": "cccc333", "message": "feat(auth): wire middleware into router" }
+    ],
+    "openPulls": [
+      {
+        "number": 10,
+        "state": "open",
+        "title": "feat(auth): add token helper for api clients",
+        "base": { "ref": "main", "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" } },
+        "head": { "ref": "feat/auth-1", "sha": "aaaa111", "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" } }
+      },
+      {
+        "number": 11,
+        "state": "open",
+        "title": "feat(auth): add middleware for token verification",
+        "base": { "ref": "main", "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" } },
+        "head": { "ref": "feat/auth-2", "sha": "bbbb222", "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" } }
+      }
+    ],
+    "files": [
+      {
+        "filename": "src/router.js",
+        "status": "added",
+        "additions": 10,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,2 @@\n+export const router = () => {};\n"
+      },
+      {
+        "filename": "test/router.test.js",
+        "status": "added",
+        "additions": 10,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,2 @@\n+test('ok', () => {});\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["stacked-on:#11"],
+      "mustNotFind": ["stacked-on:#10", "pr-overlap"]
+    }
+  },
+  {
+    "id": "stacked-reject-fork-same-branch-name",
+    "kind": "pr",
+    "number": 11,
+    "repo": "acme/widget",
+    "title": "feat(auth): add login endpoint",
+    "body": "Adds login endpoint.",
+    "pr": {
+      "base": {
+        "ref": "feat/auth",
+        "sha": "aaaa111",
+        "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" }
+      },
+      "head": {
+        "ref": "feat/login",
+        "sha": "bbbb222",
+        "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" }
+      }
+    },
+    "commits": [
+      { "sha": "bbbb222", "message": "feat(auth): add login endpoint" }
+    ],
+    "openPulls": [
+      {
+        "number": 10,
+        "state": "open",
+        "title": "feat(auth): fork with same branch name",
+        "base": { "ref": "main", "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" } },
+        "head": { "ref": "feat/auth", "sha": "dddd444", "repo": { "id": 200, "full_name": "contrib/widget", "default_branch": "main" } }
+      }
+    ],
+    "files": [
+      {
+        "filename": "test/login.test.js",
+        "status": "added",
+        "additions": 10,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,2 @@\n+test('ok', () => {});\n"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["stacked-on:#10"]
+    }
+  },
+  {
+    "id": "stacked-reject-duplicate-head-sha",
+    "kind": "pr",
+    "number": 11,
+    "repo": "acme/widget",
+    "title": "feat(auth): duplicate pull request",
+    "body": "Duplicate PR.",
+    "pr": {
+      "base": {
+        "ref": "main",
+        "sha": "0000000",
+        "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" }
+      },
+      "head": {
+        "ref": "feat/dup",
+        "sha": "aaaa111",
+        "repo": { "id": 200, "full_name": "contrib/widget", "default_branch": "main" }
+      }
+    },
+    "commits": [
+      { "sha": "aaaa111", "message": "feat(auth): add token helper for api clients" }
+    ],
+    "openPulls": [
+      {
+        "number": 10,
+        "state": "open",
+        "title": "feat(auth): add token helper for api clients",
+        "base": { "ref": "main", "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" } },
+        "head": { "ref": "feat/orig", "sha": "aaaa111", "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" } }
+      }
+    ],
+    "files": [
+      {
+        "filename": "test/dup.test.js",
+        "status": "added",
+        "additions": 10,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,2 @@\n+test('ok', () => {});\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["pr-overlap"],
+      "mustNotFind": ["stacked-on:#10"]
+    }
+  },
+  {
+    "id": "stacked-reject-long-lived-integration-develop",
+    "kind": "pr",
+    "number": 20,
+    "repo": "acme/widget",
+    "title": "feat(ui): update button spacing",
+    "body": "Updates button spacing.",
+    "pr": {
+      "base": {
+        "ref": "develop",
+        "sha": "0000000",
+        "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" }
+      },
+      "head": {
+        "ref": "feat/button-spacing",
+        "sha": "bbbb222",
+        "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" }
+      }
+    },
+    "commits": [
+      { "sha": "bbbb222", "message": "feat(ui): update button spacing" }
+    ],
+    "openPulls": [
+      {
+        "number": 19,
+        "state": "open",
+        "title": "chore(release): promote develop to main",
+        "base": { "ref": "main", "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" } },
+        "head": { "ref": "develop", "sha": "aaaa111", "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" } }
+      }
+    ],
+    "files": [
+      {
+        "filename": "test/button.test.js",
+        "status": "added",
+        "additions": 10,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,2 @@\n+test('ok', () => {});\n"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["stacked-on:#19"]
+    }
+  },
+  {
+    "id": "stacked-reject-long-lived-integration-main-backmerge",
+    "kind": "pr",
+    "number": 21,
+    "repo": "acme/widget",
+    "title": "feat(api): add health endpoint",
+    "body": "Adds health endpoint.",
+    "pr": {
+      "base": {
+        "ref": "main",
+        "sha": "0000000",
+        "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" }
+      },
+      "head": {
+        "ref": "feat/health",
+        "sha": "cccc333",
+        "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" }
+      }
+    },
+    "commits": [
+      { "sha": "cccc333", "message": "feat(api): add health endpoint" }
+    ],
+    "openPulls": [
+      {
+        "number": 18,
+        "state": "open",
+        "title": "chore: back-merge main into develop",
+        "base": { "ref": "develop", "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" } },
+        "head": { "ref": "main", "sha": "aaaa111", "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" } }
+      }
+    ],
+    "files": [
+      {
+        "filename": "test/health.test.js",
+        "status": "added",
+        "additions": 10,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,2 @@\n+test('ok', () => {});\n"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["stacked-on:#18"]
+    }
+  },
+  {
+    "id": "stacked-reject-commit-ancestor-long-lived-backmerge",
+    "kind": "pr",
+    "number": 21,
+    "repo": "acme/widget",
+    "title": "feat(api): add metrics endpoint",
+    "body": "Adds metrics endpoint.",
+    "pr": {
+      "base": {
+        "ref": "develop",
+        "sha": "0000000",
+        "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" }
+      },
+      "head": {
+        "ref": "feat/x",
+        "sha": "cccc333",
+        "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" }
+      }
+    },
+    "commits": [
+      { "sha": "aaaa111", "message": "chore: sync main" },
+      { "sha": "cccc333", "message": "feat(api): add metrics endpoint" }
+    ],
+    "openPulls": [
+      {
+        "number": 18,
+        "state": "open",
+        "title": "chore: back-merge main into develop",
+        "base": { "ref": "develop", "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" } },
+        "head": { "ref": "main", "sha": "aaaa111", "repo": { "id": 100, "full_name": "acme/widget", "default_branch": "main" } }
+      }
+    ],
+    "files": [
+      {
+        "filename": "test/metrics.test.js",
+        "status": "added",
+        "additions": 10,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,2 @@\n+test('ok', () => {});\n"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["stacked-on:#18"]
+    }
+  }
+]
