@@ -652,7 +652,7 @@ test('smart AI issue triage detects already-fixed PRs and applies safe auto-labe
   assert.equal(res.ai.fixedByPr, 503);
   assert.equal(res.closed, true);
   assert.deepEqual(res.ai.labels, ['bug', 'area:products']);
-  const posted = writes.find(w => w[0] === 'comment')[1];
+  const posted = writes.findLast(w => w[0] === 'comment')[1];
   assert.match(posted, /Resolved and closed.*#503/);
   assert.deepEqual(writes.find(w => w[0] === 'close'), ['close', 501, false, 'completed']);
   assert.deepEqual(writes.find(w => w[0] === 'addLabels')[1], ['bug', 'area:products']);
