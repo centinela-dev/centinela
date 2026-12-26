@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Security
+- **Unified XML boundary sanitization across all LLM prompts (`src/lib/core.mjs`, `src/lib/ai.mjs`, `src/lib/issues.mjs`, `src/lib/conversation.mjs`, `src/lib/learnings.mjs`, `src/lib/walkthrough.mjs`):** added shared, ReDoS-safe, code-preserving `sanitizePromptText`, `sanitizePromptAttr`, `buildXmlTagRegex`, and `PROMPT_BOUNDARY_TAGS` helpers and applied them across PR review, verifier, issue triage, thread reply, thread verification, learning distillation, regression analysis, and agent prompt builders. Also added an explicit untrusted-data instruction to `VERIFIER_SYSTEM`, guarded `suggestionBlock` against emitting `[redacted-tag]`, and expanded untrusted-tag lists in review and issue triage system prompts.
+
 ## [1.16.2] - 2026-12-25
 
 ### Security

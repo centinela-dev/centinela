@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { askClaude, buildPrompt, createModel, validFindings } from '../src/lib/ai.mjs';
 import { checkIssue, checkPullRequest } from '../src/lib/checks.mjs';
 import { parseConfig, resolveConfig } from '../src/lib/config.mjs';
+import { sanitizePromptText } from '../src/lib/core.mjs';
 import { checkBranchState, checkCiFailures, checkMigrationCollisions, checkPrOverlap } from '../src/lib/hygiene.mjs';
 import { applySuppressions, detectRegressionPulls, planLearningUpdates } from '../src/lib/learnings.mjs';
 import { applyStack } from '../src/lib/packs.mjs';
@@ -23,6 +24,27 @@ export function evaluateCase(entry) {
   });
 
   let actual = [];
+  if (entry.kind === 'prompt-boundary') {
+    const sanitized = sanitizePromptText(entry.input, entry.max ?? null, {
+      code: entry.mode === 'code',
+    });
+    const foundIds = new Set();
+    if (sanitized.includes('[redacted-tag]')) foundIds.add('redacted');
+    if (sanitized !== entry.input) foundIds.add('changed');
+    const mustFind = entry.expect?.mustFind ?? [];
+    const mustNotFind = entry.expect?.mustNotFind ?? [];
+    const truePositives = mustFind.filter(id => foundIds.has(id));
+    const falseNegatives = mustFind.filter(id => !foundIds.has(id));
+    const falsePositives = mustNotFind.filter(id => foundIds.has(id));
+    return {
+      id: entry.id,
+      passed: falseNegatives.length === 0 && falsePositives.length === 0,
+      truePositives,
+      falseNegatives,
+      falsePositives,
+      found: [...foundIds],
+    };
+  }
   if (entry.kind === 'regression-learn') {
     const detected =
       config.learnings?.harvestRegressions === false
@@ -140,6 +162,7 @@ const DEFAULT_FIXTURES = [
   path.join(here, 'fixtures/regression-learning-cases.json'),
   path.join(here, 'fixtures/glob-cases.json'),
   path.join(here, 'fixtures/regex-safety-cases.json'),
+  path.join(here, 'fixtures/prompt-boundary-cases.json'),
 ];
 
 export function runSuite(fixturePath = DEFAULT_FIXTURES) {

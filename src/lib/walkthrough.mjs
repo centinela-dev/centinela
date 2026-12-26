@@ -1,4 +1,4 @@
-import { addedLines, matcher } from './core.mjs';
+import { addedLines, buildXmlTagRegex, matcher } from './core.mjs';
 
 export const MAX_COMMENT_CHARS = 55_000;
 
@@ -283,13 +283,15 @@ export function buildWalkthrough({ files = [], config = {}, language = 'en' } = 
   };
 }
 
+const AGENT_PROMPT_TAG_RE = buildXmlTagRegex(['review_findings', 'details']);
+
 function sanitizePromptField(value = '', max = 400) {
   return String(value ?? '')
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
-    .replace(/<\/?\s*(?:review_findings|details)\b[^>]*>/gi, '[redacted-tag]')
-    .replace(/```/g, "'''")
     .trim()
-    .slice(0, max);
+    .slice(0, max)
+    .replace(AGENT_PROMPT_TAG_RE, '[redacted-tag]')
+    .replace(/```/g, "'''");
 }
 
 /**

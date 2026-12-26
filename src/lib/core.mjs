@@ -622,3 +622,107 @@ export function compareFindings(findings, previousSeen) {
     resolved: previousSeen.filter(id => !now.has(id)).length,
   };
 }
+
+/** Non-HTML XML boundary tags used across Centinela's LLM prompt builders. */
+export const PROMPT_BOUNDARY_TAGS = Object.freeze([
+  'untrusted_issue_data',
+  'pull_request',
+  'diff',
+  'files',
+  'file',
+  'related_files',
+  'project_rules',
+  'path_instructions',
+  'project_learnings',
+  'glossary',
+  'explored_context',
+  'existing_reviews',
+  'ci_failures',
+  'unchanged_pr_files',
+  'file_evidence',
+  'patch',
+  'code_context',
+  'candidates',
+  'issue',
+  'cited_code_on_main',
+  'similar_items',
+  'recent_merged_prs',
+  'file_tree',
+  'item',
+  'centinela_comment',
+  'user_reply',
+  'pr',
+  'thread',
+  'centinela_finding',
+  'replies',
+  'current_patch',
+  'current_file',
+  'existing_learnings',
+  'existing_ast_grep',
+  'existing_path_instructions',
+  'maintainer_comments',
+  'regression',
+  'regressed_pr',
+  'revert_or_hotfix_pr',
+  'pr_body',
+  'review_findings',
+]);
+
+/**
+ * Builds a ReDoS-safe, non-eating RegExp matching opening and closing XML boundary tags
+ * (including spaced closers, multiline tags, and truncated EOF openers) without consuming
+ * surrounding code or lines.
+ */
+export function buildXmlTagRegex(tags, { caseSensitive = false, guardOpenerIdent = false } = {}) {
+  if (!tags?.length) return /(?!)/g;
+  const names = tags.map(t => String(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  const openerGuard = guardOpenerIdent ? '(?<![A-Za-z0-9_$])' : '';
+  const pattern =
+    `(?:<\\s*\\/\\s*(?:${names})(?![\\w-])(?:[ \\t]*>)?` +
+    `|${openerGuard}<(?:${names})(?![\\w-])(?:[ \\t]*(?:\\/[ \\t]*)?>|(?=\\s|\\/|$))` +
+    `|<\\s+(?:${names})(?![\\w-])(?:[ \\t]*(?:\\/[ \\t]*)?>|(?=\\s+(?:>|\\/[ \\t]*>|[a-zA-Z_][\\w:-]*[ \\t]*=[ \\t]*["'])|[ \\t]*$)))`;
+  return new RegExp(pattern, caseSensitive ? 'g' : 'gi');
+}
+
+const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+const PROMPT_XML_RE = buildXmlTagRegex(PROMPT_BOUNDARY_TAGS);
+const PROMPT_CODE_COMPOUND_RE = buildXmlTagRegex(PROMPT_BOUNDARY_TAGS.filter(t => t.includes('_')));
+const PROMPT_CODE_SINGLE_RE = buildXmlTagRegex(
+  PROMPT_BOUNDARY_TAGS.filter(t => !t.includes('_')).flatMap(t => [t, t.toUpperCase()]),
+  { caseSensitive: true, guardOpenerIdent: true }
+);
+const PROMPT_CODE_CI_CLOSER_RE = /<\s*\/\s*(?:diff|files|patch)(?![\w-])(?:[ \t]*>)?/gi;
+
+/**
+ * Sanitizes untrusted text before wrapping it in an XML prompt boundary: strips ASCII control
+ * chars (preserving `\t` and `\n`), applies `max` before redaction, and replaces boundary tags
+ * with `[redacted-tag]`. Pass `{ code: true }` for source code and diffs so PascalCase generics,
+ * JSX components, and `<` comparisons stay intact.
+ */
+export function sanitizePromptText(value = '', max = null, { code = false } = {}) {
+  let text = String(value ?? '').replace(CONTROL_CHARS_RE, '');
+  if (typeof max === 'number' && max >= 0) text = text.slice(0, max);
+  if (code) {
+    return text
+      .replace(PROMPT_CODE_COMPOUND_RE, '[redacted-tag]')
+      .replace(PROMPT_CODE_SINGLE_RE, '[redacted-tag]')
+      .replace(PROMPT_CODE_CI_CLOSER_RE, '[redacted-tag]');
+  }
+  return text.replace(PROMPT_XML_RE, '[redacted-tag]');
+}
+
+/**
+ * Sanitizes untrusted text for a double-quoted XML attribute value in an LLM prompt:
+ * strips control chars, applies `max` before redaction/escaping, redacts boundary tags,
+ * collapses newlines to spaces, and escapes `"`, `<`, and `>` (preserving `'`).
+ */
+export function sanitizePromptAttr(value = '', max = 4096) {
+  let text = String(value ?? '').replace(CONTROL_CHARS_RE, '');
+  if (typeof max === 'number' && max >= 0) text = text.slice(0, max);
+  return text
+    .replace(PROMPT_XML_RE, '[redacted-tag]')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}

@@ -1,4 +1,5 @@
 import { resolveReviewLanguage } from './ai.mjs';
+import { sanitizePromptAttr, sanitizePromptText } from './core.mjs';
 import { resolveModelForProvider } from './providers.mjs';
 
 export const FEEDBACK_MARKER = '<!-- centinela-feedback';
@@ -72,14 +73,17 @@ export async function answerThread({
     parentComment?.body?.match(/<!-- centinela-ai-finding fp=([a-f0-9]+)\b/)?.[1] ?? null;
 
   const user = [
-    `<item number="${item.number}">\nTitle: ${item.title}\n</item>`,
+    `<item number="${Number(item.number) || 0}">\nTitle: ${sanitizePromptText(item.title)}\n</item>`,
     parentComment
-      ? `<centinela_comment path="${parentComment.path ?? ''}" line="${parentComment.line ?? 0}">\n${parentComment.body}\n</centinela_comment>`
+      ? `<centinela_comment path="${sanitizePromptAttr(parentComment.path ?? '')}" line="${Number(parentComment.line) || 0}">\n${sanitizePromptText(parentComment.body)}\n</centinela_comment>`
       : '',
-    `<user_reply author="${comment.user?.login ?? 'user'}">\n${(comment.body ?? '').slice(0, 4000)}\n</user_reply>`,
-    ...rules.map(r => `<project_rules file="${r.file}">\n${r.text.slice(0, 12_000)}\n</project_rules>`),
+    `<user_reply author="${sanitizePromptAttr(comment.user?.login ?? 'user')}">\n${sanitizePromptText(comment.body, 4000)}\n</user_reply>`,
+    ...rules.map(
+      r =>
+        `<project_rules file="${sanitizePromptAttr(r.file)}">\n${sanitizePromptText(r.text, 12_000)}\n</project_rules>`
+    ),
     learnings.length
-      ? `<project_learnings>\n${learnings.slice(0, 15).map(l => `- (${l.id}): ${l.rule}`).join('\n')}\n</project_learnings>`
+      ? `<project_learnings>\n${learnings.slice(0, 15).map(l => sanitizePromptText(`- (${l.id}): ${l.rule}`)).join('\n')}\n</project_learnings>`
       : '',
     `Write reply in ${resolveReviewLanguage({ language, config })}, under 120 words.`,
   ]
@@ -319,16 +323,16 @@ async function verifyThreadBatch({
       entry?.status === 'removed'
         ? '[file was removed in this PR]'
         : current
-          ? snippetAround(current, t.line)
+          ? sanitizePromptText(snippetAround(current, t.line), null, { code: true })
           : '[file content unavailable]';
-    const patch = entry?.patch ? entry.patch.slice(0, 4000) : '';
-    const replies = t.replies
+    const patch = entry?.patch ? sanitizePromptText(entry.patch, 4000, { code: true }) : '';
+    const replies = (t.replies ?? [])
       .slice(-3)
-      .map(r => `- ${r.author}: ${r.body.slice(0, 400)}`)
+      .map(r => `- ${sanitizePromptText(r.author)}: ${sanitizePromptText(r.body, 400)}`)
       .join('\n');
     return [
-      `<thread id="${t.id}" path="${t.path}" line="${t.line ?? 0}" outdated="${t.isOutdated}">`,
-      `<centinela_finding>\n${t.body.slice(0, 1500)}\n</centinela_finding>`,
+      `<thread id="${sanitizePromptAttr(t.id)}" path="${sanitizePromptAttr(t.path)}" line="${Number(t.line) || 0}" outdated="${Boolean(t.isOutdated)}">`,
+      `<centinela_finding>\n${sanitizePromptText(t.body, 1500)}\n</centinela_finding>`,
       replies ? `<replies>\n${replies}\n</replies>` : '',
       patch ? `<current_patch>\n${patch}\n</current_patch>` : '',
       `<current_file>\n${fileState}\n</current_file>`,
@@ -339,7 +343,7 @@ async function verifyThreadBatch({
   });
 
   const user = [
-    `<pr number="${pr.number}" head="${String(pr.head?.sha ?? '').slice(0, 7)}">\nTitle: ${pr.title}\n\n${String(pr.body ?? '').slice(0, 6000)}\n</pr>`,
+    `<pr number="${Number(pr.number) || 0}" head="${sanitizePromptAttr(String(pr.head?.sha ?? '').slice(0, 7))}">\n${sanitizePromptText(`Title: ${pr.title ?? ''}\n\n${String(pr.body ?? '').slice(0, 6000)}`)}\n</pr>`,
     ...blocks,
     `Write each reason in ${resolveReviewLanguage({ language, config })}.`,
   ].join('\n\n');
