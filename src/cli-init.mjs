@@ -128,7 +128,7 @@ on:
   pull_request_review_comment:
     types: [created]
   pull_request_review:
-    types: [submitted]
+    types: [submitted, dismissed]
 ${scheduleBlock}  workflow_dispatch:
 
 permissions: {}`;
@@ -152,7 +152,7 @@ jobs:
       (github.event_name == 'pull_request_review_comment' &&
       github.event.comment.user.type != 'Bot') ||
       (github.event_name == 'pull_request_review' &&
-      github.event.review.state == 'approved' &&
+      contains(fromJSON('["approved", "changes_requested", "dismissed"]'), github.event.review.state) &&
       github.event.review.user.type != 'Bot') ||
       ((${prCondition} ||
       github.event_name == 'issues') &&

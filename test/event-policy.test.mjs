@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   checkEventPolicy,
   diagnoseRepo,
@@ -10,6 +11,7 @@ import {
   policyCoversWorkflow,
   runDoctorCli,
   workflowEvents,
+  workflowEventTypes,
 } from '../src/cli-doctor.mjs';
 import { EVENT_POLICY_WARNING, runInitCli, scaffoldForRepo } from '../src/cli-init.mjs';
 
@@ -63,6 +65,180 @@ test('workflowEvents reads block, flow and scalar triggers and ignores comments'
   assert.deepEqual(workflowEvents('"on": pull_request\n'), ['pull_request']);
   assert.deepEqual(workflowEvents('on:\n  # pull_request_target:\n  pull_request:\n'), ['pull_request']);
   assert.deepEqual(workflowEvents("on:\n  schedule:\n  - cron: '0 9 * * *'\n  issues:\n"), ['schedule', 'issues'], 'a list under an event is not an event');
+});
+
+test('workflowEventTypes reads flow, block, scalar and inline-map types without sibling bleed', () => {
+  assert.equal(workflowEventTypes('name: Empty\njobs: {}\n', 'pull_request_review'), null);
+  assert.equal(workflowEventTypes(WORKFLOW, 'pull_request_review'), null);
+  assert.equal(workflowEventTypes('on: pull_request_review\n', 'pull_request_review'), null);
+  assert.equal(workflowEventTypes('on: [pull_request_target, pull_request_review]\n', 'pull_request_review'), null);
+  assert.equal(workflowEventTypes('on:\n  - pull_request_review\n', 'pull_request_review'), null);
+  assert.equal(workflowEventTypes('on:\n  pull_request_review:\n  issues:\n    types: [opened]\n', 'pull_request_review'), null);
+  assert.equal(workflowEventTypes('on:\n  pull_request_review: {}\n', 'pull_request_review'), null);
+  assert.equal(workflowEventTypes('on: { pull_request_review: {} }\n', 'pull_request_review'), null);
+
+  assert.deepEqual(
+    workflowEventTypes('on:\n  pull_request_review:\n    types: [submitted]\n', 'pull_request_review'),
+    ['submitted']
+  );
+  assert.deepEqual(
+    workflowEventTypes('on:\n  pull_request_review:\n    types: [\'submitted\', "dismissed"]\n', 'pull_request_review'),
+    ['submitted', 'dismissed']
+  );
+  assert.deepEqual(
+    workflowEventTypes('on:\n  pull_request_review:\n    types: [\n      submitted,\n      dismissed\n    ]\n', 'pull_request_review'),
+    ['submitted', 'dismissed']
+  );
+  assert.deepEqual(
+    workflowEventTypes('on:\n  pull_request_review:\n    types:\n      - submitted\n      - dismissed\n', 'pull_request_review'),
+    ['submitted', 'dismissed']
+  );
+  assert.deepEqual(
+    workflowEventTypes('on:\n  pull_request_review:\n    types:\n    - submitted\n    - dismissed\n', 'pull_request_review'),
+    ['submitted', 'dismissed']
+  );
+  assert.deepEqual(
+    workflowEventTypes('on:\n  pull_request_review:\n    types: submitted\n', 'pull_request_review'),
+    ['submitted']
+  );
+  assert.deepEqual(
+    workflowEventTypes('on:\n  pull_request_review: { types: [submitted] }\n', 'pull_request_review'),
+    ['submitted']
+  );
+  assert.deepEqual(
+    workflowEventTypes('on: { pull_request_review: { types: [submitted] }, issues: { types: [opened] } }\n', 'pull_request_review'),
+    ['submitted']
+  );
+  assert.deepEqual(
+    workflowEventTypes(
+      'on:\n  pull_request_review:\n    types:\n      - submitted\n      # - dismissed\n',
+      'pull_request_review'
+    ),
+    ['submitted']
+  );
+  assert.deepEqual(
+    workflowEventTypes(
+      'on:\n  pull_request_review:\n    types: [submitted] # dismissed\n',
+      'pull_request_review'
+    ),
+    ['submitted']
+  );
+  // Sibling events never bleed into pull_request_review.
+  assert.equal(
+    workflowEventTypes(
+      'on:\n  pull_request_target:\n    types: [opened]\n  pull_request_review:\n  issues:\n    types: [dismissed]\n',
+      'pull_request_review'
+    ),
+    null
+  );
+  assert.deepEqual(
+    workflowEventTypes(
+      'on:\n  pull_request_review:\n    types:\n      - submitted\n  issues:\n    types: [dismissed]\n',
+      'pull_request_review'
+    ),
+    ['submitted']
+  );
+});
+
+test('doctor warns when pull_request_review omits dismissed or standalone workflow filters review.state narrowly', async () => {
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'centinela-doctor-review-triggers-')));
+  try {
+    await mkdir(path.join(dir, '.github/workflows'), { recursive: true });
+    const execImpl = (bin, args) => {
+      if (bin === 'git' && args[0] === 'rev-parse') return `${dir}\n`;
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    };
+    const inspect = async yml => {
+      await writeFile(path.join(dir, REL), yml);
+      const report = diagnoseRepo({ dir, env: {}, nodeVersion: '26.14.0', execImpl, offline: true });
+      return report.checks.find(c => c.name === 'workflow');
+    };
+
+    const reusableMissingDismissed = await inspect(`on:
+  pull_request_review:
+    types: [submitted]
+jobs:
+  centinela:
+    permissions:
+      id-token: write
+    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1
+`);
+    assert.equal(reusableMissingDismissed.status, 'warn');
+    assert.match(reusableMissingDismissed.detail, /dismissed/);
+
+    const reusableWithDismissed = await inspect(`on:
+  pull_request_review:
+    types: [submitted, dismissed]
+jobs:
+  centinela:
+    permissions:
+      id-token: write
+    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1
+`);
+    assert.equal(reusableWithDismissed.status, 'ok', reusableWithDismissed.detail);
+
+    const reusableNoTypes = await inspect(`on:
+  pull_request_review:
+jobs:
+  centinela:
+    permissions:
+      id-token: write
+    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1
+`);
+    assert.equal(reusableNoTypes.status, 'ok', reusableNoTypes.detail);
+
+    const standaloneApprovedOnly = await inspect(`on:
+  pull_request_review:
+    types: [submitted, dismissed]
+jobs:
+  review:
+    if: github.event_name == 'pull_request_review' && github.event.review.state == 'approved'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: centinela-dev/centinela@v1
+`);
+    assert.equal(standaloneApprovedOnly.status, 'warn');
+    assert.match(standaloneApprovedOnly.detail, /changes_requested/);
+    assert.match(standaloneApprovedOnly.detail, /dismissed/);
+
+    const standaloneMissingDismissedState = await inspect(`on:
+  pull_request_review:
+    types: [submitted, dismissed]
+jobs:
+  review:
+    if: github.event_name == 'pull_request_review' && (github.event.review.state == 'approved' || github.event.review.state == 'changes_requested')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: centinela-dev/centinela@v1
+`);
+    assert.equal(standaloneMissingDismissedState.status, 'warn');
+    assert.doesNotMatch(standaloneMissingDismissedState.detail, /changes_requested/);
+    assert.match(standaloneMissingDismissedState.detail, /dismissed/);
+
+    for (const expr of [
+      `contains(fromJSON('["approved", "changes_requested", "dismissed"]'), github.event.review.state)`,
+      `(github.event.review.state == 'approved' || github.event.review.state == 'changes_requested' || github.event.review.state == 'dismissed')`,
+      `github.event.review.state != 'commented'`,
+    ]) {
+      const okStandalone = await inspect(`on:
+  pull_request_review:
+    types: [submitted, dismissed]
+jobs:
+  review:
+    if: github.event_name == 'pull_request_review' && ${expr}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: centinela-dev/centinela@v1
+`);
+      assert.equal(okStandalone.status, 'ok', `${expr}: ${okStandalone.detail}`);
+    }
+
+    const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+    const selfReport = diagnoseRepo({ dir: repoRoot, env: {}, nodeVersion: '26.14.0', offline: true });
+    assert.equal(selfReport.checks.find(c => c.name === 'workflow').status, 'ok');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('policyCoversWorkflow follows include, exclude, globs and ~ALL', () => {

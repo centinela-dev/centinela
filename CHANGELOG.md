@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Review revocation re-runs the status check (`.github/workflows/reusable-centinela.yml`, `.github/workflows/centinela.yml`, `examples/centinela.yml`, `src/cli-init.mjs`, `src/cli-doctor.mjs`):** requesting changes (`changes_requested`) or dismissing a maintainer approval (`dismissed`) now triggers Centinela so the `centinela` commit status no longer stays green after an approval is revoked. Callers of `reusable-centinela.yml@v1` pick up `changes_requested` automatically once `v1` moves; existing caller workflows need `pull_request_review: types: [submitted, dismissed]` (and standalone workflows copied from `examples/centinela.yml` also need `changes_requested` and `dismissed` in their `github.event.review.state` filter). `centinela doctor` now warns on workflows missing `dismissed` in `pull_request_review.types` or standalone workflows filtering `github.event.review.state` without `changes_requested` and `dismissed`.
+
 ## [1.16.2] - 2026-12-25
 
 ### Security
