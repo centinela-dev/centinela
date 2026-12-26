@@ -27,6 +27,26 @@ test('catalog invariants: every provider default is listed, priced, active, and 
   for (const [id, entry] of Object.entries(catalog.models)) {
     assert.ok(entry.pricing, `${id} must define pricing`);
     assert.equal(typeof entry.pricing.cacheRead, 'number', `${id} must define numeric pricing.cacheRead`);
+    if (entry.replacement) {
+      assert.ok(
+        Object.hasOwn(catalog.models, entry.replacement),
+        `${id} replacement ${entry.replacement} must exist in MODEL_CATALOG.models`
+      );
+      const replCost = providers.estimateCostUsd({
+        model: entry.replacement,
+        provider: entry.provider,
+        usage: { input: 1000, output: 100 },
+      });
+      assert.ok(
+        replCost && typeof replCost.usd === 'number' && replCost.usd > 0,
+        `${id} replacement ${entry.replacement} must have positive estimated cost`
+      );
+      assert.equal(
+        providers.modelRetirementWarning(entry.replacement, { now: updatedAtMs }),
+        null,
+        `${id} replacement ${entry.replacement} must not be retired/retiring as of updatedAt`
+      );
+    }
   }
 
   const providerNames = Object.keys(providers.PROVIDER_CAPABILITIES);
@@ -388,7 +408,7 @@ test('retirement warnings: 30-day boundary, all 5 slots, dedupe, and stderr isol
 
   const nano = providers.modelRetirementWarning('gpt-4.1-nano', { now: Date.parse('2026-12-26T00:00:00Z') });
   assert.equal(nano.status, 'retired');
-  assert.equal(nano.replacement, 'gpt-5.6-luna');
+  assert.equal(nano.replacement, 'gpt-6-luna');
 
   // All 5 slots: issues.aiModel: "claude-opus-5-5" on OpenAI resolves to deep gpt-6.2-sol (no forced fast tier)
   const fiveSlotCfg = resolveConfig({
@@ -780,6 +800,59 @@ test('centinela doctor remote model probe, one-way snapshot matching, offline/in
     });
     assert.equal(fetchCount, 0);
     assert.equal(JSON.parse(offlineOut[0]).checks.find(c => c.name === 'ai-models'), undefined);
+
+    // extra.offline: true also skips remote model probe even without --offline flag
+    fetchCount = 0;
+    const extraOfflineOut = [];
+    await doctor.runDoctorCli(['--dir', tmpDir, '--json'], l => extraOfflineOut.push(l), {
+      offline: true,
+      env: { OPENAI_API_KEY: 'sk-1' },
+      nodeVersion: '26.14.0',
+      execImpl,
+      fetchImpl: async () => {
+        fetchCount++;
+        throw new Error('must not fetch when extra.offline is true');
+      },
+    });
+    assert.equal(fetchCount, 0);
+    assert.equal(JSON.parse(extraOfflineOut[0]).checks.find(c => c.name === 'ai-models'), undefined);
+
+    // Offline retirement warnings still fire without local BYOK API keys (both pinned provider and auto)
+    await writeFile(
+      path.join(tmpDir, '.github/centinela.json'),
+      JSON.stringify({ ai: { provider: 'openai', model: 'gpt-5', fastModel: 'gpt-4.1-mini' } })
+    );
+    const noKeyPinned = doctor.diagnoseRepo({
+      dir: tmpDir,
+      env: {},
+      offline: true,
+      nodeVersion: '26.14.0',
+      execImpl,
+      now: Date.parse('2026-12-26T00:00:00Z'),
+    });
+    const pinnedLifecycle = noKeyPinned.checks.find(c => c.name === 'ai-models-lifecycle');
+    assert.ok(pinnedLifecycle, 'expected ai-models-lifecycle check without local API keys');
+    assert.equal(pinnedLifecycle.status, 'warn');
+    assert.match(pinnedLifecycle.detail, /gpt-5/);
+    assert.match(pinnedLifecycle.detail, /gpt-4\.1-mini/);
+
+    await writeFile(
+      path.join(tmpDir, '.github/centinela.json'),
+      JSON.stringify({ ai: { provider: 'auto', model: 'gpt-5', fastModel: 'gpt-4.1-mini' } })
+    );
+    const noKeyAuto = doctor.diagnoseRepo({
+      dir: tmpDir,
+      env: {},
+      offline: true,
+      nodeVersion: '26.14.0',
+      execImpl,
+      now: Date.parse('2026-12-26T00:00:00Z'),
+    });
+    const autoLifecycle = noKeyAuto.checks.find(c => c.name === 'ai-models-lifecycle');
+    assert.ok(autoLifecycle, 'expected ai-models-lifecycle check with provider=auto and no local API keys');
+    assert.equal(autoLifecycle.status, 'warn');
+    assert.match(autoLifecycle.detail, /gpt-5/);
+    assert.match(autoLifecycle.detail, /gpt-4\.1-mini/);
 
     // Invalid config skips remote probe
     await writeFile(path.join(tmpDir, '.github/centinela.json'), JSON.stringify({ ai: { provider: 'github-models' } }));

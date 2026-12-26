@@ -481,8 +481,19 @@ function diagnoseRepoInternal({
     });
   }
 
-  if (configValid && resolvedProvider) {
-    const retiredModels = retiredModelsForConfig(config, { provider: resolvedProvider, now });
+  if (configValid) {
+    const envProviderName =
+      !badEnv && env.CENTINELA_AI_PROVIDER
+        ? String(env.CENTINELA_AI_PROVIDER).trim().toLowerCase()
+        : null;
+    const lifecycleProvider =
+      resolvedProvider ??
+      (config.ai?.provider && config.ai.provider !== 'auto'
+        ? config.ai.provider
+        : envProviderName && envProviderName !== 'auto'
+          ? envProviderName
+          : null);
+    const retiredModels = retiredModelsForConfig(config, { provider: lifecycleProvider, now });
     if (retiredModels.length) {
       checks.push({
         name: 'ai-models-lifecycle',
@@ -657,14 +668,15 @@ export async function runDoctorCli(argv = process.argv.slice(2), log = console.l
   if (values.repo !== undefined && !REPO_PATTERN.test(values.repo)) {
     throw new Error(`centinela doctor: invalid --repo "${values.repo}" (expected owner/name)`);
   }
+  const offline = Boolean(extra.offline ?? values.offline);
   const { report, config, resolvedProvider, configValid } = diagnoseRepoInternal({
     dir: values.dir || '.',
     configFile: values.config ?? null,
     repo: values.repo ?? null,
-    offline: Boolean(values.offline),
     ...extra,
+    offline,
   });
-  if (!values.offline && configValid && resolvedProvider) {
+  if (!offline && configValid && resolvedProvider) {
     const modelCheck = await checkProviderModels({
       provider: resolvedProvider,
       config,

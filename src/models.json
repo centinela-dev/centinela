@@ -105,7 +105,7 @@
       "provider": "openai",
       "pricing": { "in": 2.5, "out": 10, "cacheRead": 0.5 },
       "retiredOn": "2026-10-23",
-      "replacement": "gpt-5.6-luna"
+      "replacement": "gpt-6-luna"
     },
     "gpt-4.1": {
       "provider": "openai",
