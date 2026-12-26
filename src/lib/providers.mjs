@@ -4,6 +4,8 @@
  * Cloudflare Workers (no runner globals or uninjected I/O).
  */
 
+import { fetchWithRetry } from './http.mjs';
+
 const ANTHROPIC_API = 'https://api.anthropic.com/v1';
 const OPENAI_API = 'https://api.openai.com/v1';
 const GITHUB_MODELS_API = 'https://models.github.ai/inference';
@@ -336,7 +338,13 @@ export async function parseAnthropicSse(response) {
 }
 
 /** Zero-SDK Anthropic HTTP adapter using `x-api-key` header and real SSE streaming. */
-export function createAnthropicFetchModel({ apiKey, baseUrl = ANTHROPIC_API, fetchImpl = fetch }) {
+export function createAnthropicFetchModel({
+  apiKey,
+  baseUrl = ANTHROPIC_API,
+  fetchImpl = fetch,
+  onRetry = null,
+  retry = {},
+}) {
   const headers = (betas = []) => ({
     'x-api-key': apiKey,
     'anthropic-version': '2023-06-01',
@@ -345,12 +353,22 @@ export function createAnthropicFetchModel({ apiKey, baseUrl = ANTHROPIC_API, fet
   });
 
   async function post(endpoint, body, { betas = [], stream = false } = {}) {
-    const response = await fetchImpl(`${baseUrl.replace(/\/+$/, '')}${endpoint}`, {
-      method: 'POST',
-      headers: headers(betas),
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
+    const response = await fetchWithRetry(
+      fetchImpl,
+      `${baseUrl.replace(/\/+$/, '')}${endpoint}`,
+      {
+        method: 'POST',
+        headers: headers(betas),
+        body: JSON.stringify(body),
+      },
+      {
+        idempotent: true,
+        timeoutMs: REQUEST_TIMEOUT_MS,
+        retryOnTimeout: false,
+        onRetry,
+        ...retry,
+      }
+    );
     if (!response.ok) {
       throw new Error(`centinela: Anthropic API ${endpoint} failed with ${response.status}: ${await response.text()}`);
     }
@@ -391,6 +409,8 @@ export function createOpenAiFetchModel({
   baseUrl = OPENAI_API,
   provider = 'openai',
   fetchImpl = fetch,
+  onRetry = null,
+  retry = {},
 }) {
   const endpoint = `${baseUrl.replace(/\/+$/, '')}/chat/completions`;
   const caps = providerCapabilities(provider);
@@ -462,15 +482,25 @@ export function createOpenAiFetchModel({
       };
     }
 
-    const response = await fetchImpl(endpoint, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${apiKey}`,
-        'content-type': 'application/json',
+    const response = await fetchWithRetry(
+      fetchImpl,
+      endpoint,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${apiKey}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(body),
       },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
+      {
+        idempotent: true,
+        timeoutMs: REQUEST_TIMEOUT_MS,
+        retryOnTimeout: false,
+        onRetry,
+        ...retry,
+      }
+    );
     if (!response.ok) {
       throw new Error(`centinela: ${provider} API failed with ${response.status}: ${await response.text()}`);
     }
@@ -537,7 +567,13 @@ const GEMINI_REFUSAL_REASONS = new Set([
 ]);
 
 /** Zero-SDK Gemini REST adapter using `x-goog-api-key` header only (never URL query strings). */
-export function createGeminiFetchModel({ apiKey, baseUrl = GEMINI_API, fetchImpl = fetch }) {
+export function createGeminiFetchModel({
+  apiKey,
+  baseUrl = GEMINI_API,
+  fetchImpl = fetch,
+  onRetry = null,
+  retry = {},
+}) {
   const caps = providerCapabilities('gemini');
 
   function toGeminiContents(messages = []) {
@@ -604,15 +640,25 @@ export function createGeminiFetchModel({ apiKey, baseUrl = GEMINI_API, fetchImpl
       ];
     }
 
-    const response = await fetchImpl(endpoint, {
-      method: 'POST',
-      headers: {
-        'x-goog-api-key': apiKey,
-        'content-type': 'application/json',
+    const response = await fetchWithRetry(
+      fetchImpl,
+      endpoint,
+      {
+        method: 'POST',
+        headers: {
+          'x-goog-api-key': apiKey,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(body),
       },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
+      {
+        idempotent: true,
+        timeoutMs: REQUEST_TIMEOUT_MS,
+        retryOnTimeout: false,
+        onRetry,
+        ...retry,
+      }
+    );
     if (!response.ok) {
       throw new Error(`centinela: Gemini API failed with ${response.status}: ${await response.text()}`);
     }
@@ -674,12 +720,20 @@ export function createGeminiFetchModel({ apiKey, baseUrl = GEMINI_API, fetchImpl
 }
 
 /** Instantiates a zero-SDK HTTP provider model (`anthropic`, `openai`, `gemini`, or `github-models`). */
-export function createFetchProvider({ provider, env = {}, fetchImpl = fetch }) {
+export function createFetchProvider({
+  provider,
+  env = {},
+  fetchImpl = fetch,
+  onRetry = null,
+  retry = {},
+}) {
   if (provider === 'anthropic') {
     return createAnthropicFetchModel({
       apiKey: env.ANTHROPIC_API_KEY,
       baseUrl: env.ANTHROPIC_BASE_URL || ANTHROPIC_API,
       fetchImpl,
+      onRetry,
+      retry,
     });
   }
   if (provider === 'openai') {
@@ -688,6 +742,8 @@ export function createFetchProvider({ provider, env = {}, fetchImpl = fetch }) {
       baseUrl: env.OPENAI_BASE_URL || OPENAI_API,
       provider: 'openai',
       fetchImpl,
+      onRetry,
+      retry,
     });
   }
   if (provider === 'github-models') {
@@ -696,6 +752,8 @@ export function createFetchProvider({ provider, env = {}, fetchImpl = fetch }) {
       baseUrl: env.GITHUB_MODELS_BASE_URL || GITHUB_MODELS_API,
       provider: 'github-models',
       fetchImpl,
+      onRetry,
+      retry,
     });
   }
   if (provider === 'gemini') {
@@ -703,6 +761,8 @@ export function createFetchProvider({ provider, env = {}, fetchImpl = fetch }) {
       apiKey: env.GEMINI_API_KEY,
       baseUrl: env.GEMINI_BASE_URL || GEMINI_API,
       fetchImpl,
+      onRetry,
+      retry,
     });
   }
   throw new Error(`centinela: unsupported AI provider "${provider}"`);

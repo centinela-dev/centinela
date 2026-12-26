@@ -11,6 +11,7 @@ export * from './config.mjs';
 export * from './conversation.mjs';
 export * from './core.mjs';
 export * from './github.mjs';
+export * from './http.mjs';
 export * from './hygiene.mjs';
 export * from './issues.mjs';
 export * from './learnings.mjs';

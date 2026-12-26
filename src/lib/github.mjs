@@ -1,3 +1,5 @@
+import { fetchWithRetry } from './http.mjs';
+
 const API = 'https://api.github.com';
 
 /**
@@ -10,25 +12,43 @@ export function withThreadComments({ root, recent, ...thread }) {
   return { ...thread, comments: { nodes: first ? [first, ...latest] : latest } };
 }
 
-export function createClient({ token, repo, statusContext = 'centinela', fetchImpl = fetch }) {
+export function createClient({
+  token,
+  repo,
+  statusContext = 'centinela',
+  fetchImpl = fetch,
+  onRetry = null,
+  retry = {},
+}) {
   if (!token) throw new Error('centinela: a GitHub token is required');
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? ''))
     throw new Error(`centinela: invalid repository ${repo}`);
 
-  async function request(method, path, { body, accept, allow = [] } = {}) {
+  async function request(method, path, { body, accept, allow = [], idempotent, retries } = {}) {
     const url = path.startsWith('http') ? path : `${API}${path.replace('{repo}', `repos/${repo}`)}`;
-    const response = await fetchImpl(url, {
-      method,
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: accept ?? 'application/vnd.github+json',
-        'x-github-api-version': '2022-11-28',
-        'user-agent': 'centinela',
-        ...(body ? { 'content-type': 'application/json' } : {}),
+    const isIdempotent = idempotent ?? ['GET', 'HEAD', 'PUT', 'DELETE'].includes(method.toUpperCase());
+    const response = await fetchWithRetry(
+      fetchImpl,
+      url,
+      {
+        method,
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: accept ?? 'application/vnd.github+json',
+          'x-github-api-version': '2022-11-28',
+          'user-agent': 'centinela',
+          ...(body ? { 'content-type': 'application/json' } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
       },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(20_000),
-    });
+      {
+        idempotent: isIdempotent,
+        timeoutMs: 20_000,
+        onRetry,
+        ...retry,
+        ...(retries !== undefined ? { retries } : {}),
+      }
+    );
     if (allow.includes(response.status)) return { status: response.status, data: null };
     if (!response.ok) {
       throw new Error(
@@ -106,6 +126,7 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
       const { data } = await request('POST', `${API}/graphql`, {
         body: { query, variables: { owner, name, number } },
         allow: [403],
+        idempotent: true,
       });
       return (data?.data?.repository?.pullRequest?.reviewThreads?.nodes ?? []).map(withThreadComments);
     },
@@ -219,7 +240,7 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
       const { data } = await request(
         'GET',
         `${API}/search/code?q=${encodeURIComponent(q)}&per_page=${Math.min(limit, 20)}`,
-        { allow: [403, 422] }
+        { allow: [403, 422], retries: 0 }
       );
       return (data?.items ?? []).map(item => ({ path: item.path, sha: item.sha }));
     },
@@ -228,7 +249,7 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
       const { data } = await request(
         'GET',
         `${API}/search/issues?q=${encodeURIComponent(q)}&per_page=${Math.min(limit, 20)}`,
-        { allow: [403, 422] }
+        { allow: [403, 422], retries: 0 }
       );
       return (data?.items ?? []).map(item => ({
         number: item.number,
@@ -302,6 +323,7 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
         const patched = await request('PATCH', `/{repo}/issues/comments/${existing.id}`, {
           body: { body },
           allow: [403, 404],
+          idempotent: true,
         });
         if (patched.data !== null) return patched;
       }

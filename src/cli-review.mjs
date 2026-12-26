@@ -29,6 +29,7 @@ import {
 } from './lib/checks.mjs';
 import { parseConfig, resolveConfig } from './lib/config.mjs';
 import { dependencyChanges, findAstGrepFindings, findTypos, localeGaps } from './lib/enrich.mjs';
+import { formatRetryNotice } from './lib/http.mjs';
 import { applyStack, detectStack } from './lib/packs.mjs';
 import { resolveUiLanguage } from './lib/render.mjs';
 import { buildAgentPrompt, buildWalkthrough, estimateEffort } from './lib/walkthrough.mjs';
@@ -409,9 +410,10 @@ export async function reviewLocalRepo({
     workflows.push({ file: file.filename, content });
   }
 
+  const onRetry = info => warn(formatRetryNotice(info));
   const [gaps, dependencies, typos, astGrepFindings] = await Promise.all([
     localeGaps({ files, fileAt, headSha: 'head', parity: effective.language.localeParity }),
-    dependencyChanges({ files, fileAt, baseSha: 'base', headSha: 'head' }),
+    dependencyChanges({ files, fileAt, baseSha: 'base', headSha: 'head', onRetry }),
     effective.language.typos
       ? findTypos({
           files,
@@ -463,7 +465,8 @@ export async function reviewLocalRepo({
   let aiFindings = [];
   if (ai) {
     const activeModel =
-      model ?? (aiConfigured(env, effective) ? await createModel(env, fetch, effective) : null);
+      model ??
+      (aiConfigured(env, effective) ? await createModel(env, fetch, effective, { onRetry }) : null);
     if (!activeModel) {
       throw new Error(
         'centinela review --ai: no AI provider credentials configured (set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, or GITHUB_MODELS_TOKEN)'

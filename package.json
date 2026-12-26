@@ -27,6 +27,7 @@
     "./core": "./src/lib/core.mjs",
     "./enrich": "./src/lib/enrich.mjs",
     "./github": "./src/lib/github.mjs",
+    "./http": "./src/lib/http.mjs",
     "./hygiene": "./src/lib/hygiene.mjs",
     "./issues": "./src/lib/issues.mjs",
     "./learnings": "./src/lib/learnings.mjs",

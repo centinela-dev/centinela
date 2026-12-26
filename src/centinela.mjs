@@ -16,6 +16,7 @@ import {
 } from './lib/core.mjs';
 import { dependencyChanges, findAstGrepFindings, findTypos, localeGaps } from './lib/enrich.mjs';
 import { createClient } from './lib/github.mjs';
+import { formatRetryNotice } from './lib/http.mjs';
 import { collectHygiene } from './lib/hygiene.mjs';
 import { applyStack, detectStack } from './lib/packs.mjs';
 import { findContributing, loadTemplateSections } from './lib/template.mjs';
@@ -578,6 +579,12 @@ async function checkMonthlyAiBudget({ client, config, tier, provider, botLogin, 
   }
 }
 
+/** Formats retry notifications for Actions (`::notice::`) or plain logs without leaking into step summaries. */
+export function makeOnRetry(log = console.log, env = process.env) {
+  const actions = env?.GITHUB_ACTIONS === 'true';
+  return info => log(formatRetryNotice(info, { actions }));
+}
+
 export async function triagePullRequest({
   client,
   config,
@@ -594,6 +601,7 @@ export async function triagePullRequest({
   env = process.env,
   model = null,
   log,
+  onRetry = null,
   onRunComplete = null,
   repositoryIds = null,
   defaultBranch = null,
@@ -735,7 +743,7 @@ export async function triagePullRequest({
   }
   const [gaps, dependencies, typos, astGrepFindings, hygiene, learned] = await Promise.all([
     localeGaps({ files, fileAt, headSha: pr.head.sha, parity: config.language.localeParity }),
-    dependencyChanges({ files, fileAt, baseSha: pr.base.sha, headSha: pr.head.sha }),
+    dependencyChanges({ files, fileAt, baseSha: pr.base.sha, headSha: pr.head.sha, onRetry }),
     config.language.typos
       ? findTypos({
           files,
@@ -843,7 +851,7 @@ export async function triagePullRequest({
       bodyChanged: action === 'edited',
     });
     if (candidateThreads.length && (sharedAiModel || aiConfigured(env, effective))) {
-      sharedAiModel ??= await createModel(env, fetch, effective);
+      sharedAiModel ??= await createModel(env, fetch, effective, { onRetry });
       const check = await verifyOpenThreads({
         model: sharedAiModel,
         pr,
@@ -1083,6 +1091,7 @@ export async function triagePullRequest({
           version,
           botLogin,
           log,
+          onRetry,
           onRunComplete,
           repositoryIds,
           defaultBranch,
@@ -1115,6 +1124,7 @@ export async function triageIssue({
   env = process.env,
   model = null,
   log,
+  onRetry = null,
   onRunComplete = null,
   reportClean = true,
   labelEvent = null,
@@ -1259,7 +1269,7 @@ export async function triageIssue({
       config,
     });
     const language = resolveUiLanguage({ title: issue.title, body: issue.body ?? '', config });
-    const aiModel = model ?? (await createModel(env, fetch, config));
+    const aiModel = model ?? (await createModel(env, fetch, config, { onRetry }));
     const outcome = await triageIssueWithAi({
       model: aiModel,
       client,
@@ -1528,7 +1538,7 @@ export async function runAiReview({
   model = null,
   automatic = false,
 }) {
-  const { client, config, number, dryRun, botLogin, log, clock = Date.now } = options;
+  const { client, config, number, dryRun, botLogin, log, onRetry = null, clock = Date.now } = options;
   const startedAt = clock();
   const pr = await client.pull(number);
   if (pr.state !== 'open' && !options.force) return log(`#${number} is ${pr.state}; no AI review`);
@@ -1595,7 +1605,9 @@ export async function runAiReview({
     )
     .map(r => ({ name: r.name, conclusion: r.conclusion, summary: r.output?.title ?? null }));
 
-  const activeModel = model ?? (!dryRun && aiConfigured(env, config) ? await createModel(env, fetch, config) : null);
+  const activeModel =
+    model ??
+    (!dryRun && aiConfigured(env, config) ? await createModel(env, fetch, config, { onRetry }) : null);
   const providerMaxTokens = activeModel?.capabilities?.maxInputTokens ?? null;
   const effectiveMaxTokens = Math.min(config.ai.maxInputTokens, providerMaxTokens ?? config.ai.maxInputTokens);
 
@@ -1959,7 +1971,7 @@ export async function runConversation({
   env = process.env,
   model = null,
 }) {
-  const { client, config, number, dryRun, botLogin, log } = options;
+  const { client, config, number, dryRun, botLogin, log, onRetry = null } = options;
   if (config.conversation?.enabled === false) return log('conversation replies are off');
   const comment = conversation?.comment;
   if (!comment || comment.user?.type === 'Bot') return log('ignoring bot comment');
@@ -2038,7 +2050,7 @@ export async function runConversation({
     paths: stack.paths,
     config,
   });
-  const activeModel = model ?? (await createModel(env, fetch, config));
+  const activeModel = model ?? (await createModel(env, fetch, config, { onRetry }));
   const response = await answerThread({
     model: activeModel,
     item,
@@ -2109,7 +2121,7 @@ export async function runLearn({
   env = process.env,
   model = null,
 }) {
-  const { client, config, dryRun, botLogin, repo, log } = options;
+  const { client, config, dryRun, botLogin, repo, log, onRetry = null } = options;
   const uiLanguage =
     config.language?.output === 'en' || config.language?.output === 'es'
       ? config.language.output
@@ -2159,7 +2171,7 @@ export async function runLearn({
       ...currentLocal.learnings,
       ...[...currentShared.values()].flatMap(doc => doc.learnings),
     ];
-    const activeModel = model ?? (await createModel(env, fetch, config));
+    const activeModel = model ?? (await createModel(env, fetch, config, { onRetry }));
     if (signals.maintainerComments.length) {
       const res = await distillSignalsWithAi({
         model: activeModel,
@@ -2445,8 +2457,9 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
   const target = parseTarget(argv, env);
   const repo = env.GITHUB_REPOSITORY;
   const token = env.GITHUB_TOKEN ?? env.GH_TOKEN;
+  const onRetry = makeOnRetry(log, env);
   const config = await loadConfig({
-    client: createClient({ token, repo }),
+    client: createClient({ token, repo, onRetry }),
     file: target.configFile,
     ref: target.ref,
     warn: log,
@@ -2455,7 +2468,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
   if (badProvider && (config.ai?.provider ?? 'auto') === 'auto') {
     log(`centinela: CENTINELA_AI_PROVIDER="${badProvider}" is not one of ${AI_PROVIDERS.join(', ')}; AI stays off until it is fixed`);
   }
-  const client = createClient({ token, repo, statusContext: config.statusContext });
+  const client = createClient({ token, repo, statusContext: config.statusContext, onRetry });
   const botLogin =
     env.CENTINELA_BOT_LOGIN || (env.GITHUB_ACTIONS === 'true' ? 'github-actions[bot]' : null);
   if (
@@ -2489,6 +2502,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     ref: target.ref,
     repo,
     log: writeSummary,
+    onRetry,
     onRunComplete: combineReporters([runEventSink(env), cloudReporter(env)]),
     repositoryIds: { id: env.GITHUB_REPOSITORY_ID, ownerId: env.GITHUB_REPOSITORY_OWNER_ID },
     defaultBranch: configOnDefaultBranch(target, env),
