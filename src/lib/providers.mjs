@@ -13,6 +13,11 @@ const GEMINI_API = 'https://generativelanguage.googleapis.com/v1beta';
 const REQUEST_TIMEOUT_MS = 8 * 60_000;
 const REASONING_OUTPUT_TOKEN_RESERVE = 25_000;
 const OPENAI_RESPONSES_REASONING_MAX_OUTPUT_TOKENS = 65_536;
+const SSE_MAX_TOTAL_BYTES = 8 * 1024 * 1024;
+const SSE_MAX_BUFFER_CHARS = 2 * 1024 * 1024;
+const SSE_MAX_EVENTS = 20_000;
+const SSE_READ_TIMEOUT_MS = 60_000;
+const SSE_ERROR_EXCERPT_CHARS = 300;
 
 export const OPENAI_APIS = ['auto', 'responses', 'chat-completions'];
 
@@ -800,7 +805,8 @@ export function parseOpenAiResponsesPayload(data, { fallbackModel = '' } = {}) {
       }
       let input = {};
       try {
-        input = JSON.parse(item.arguments ?? '{}');
+        const parsed = JSON.parse(item.arguments ?? '{}');
+        input = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
       } catch {
         input = {};
       }
@@ -816,7 +822,7 @@ export function parseOpenAiResponsesPayload(data, { fallbackModel = '' } = {}) {
     }
     if (item.type === 'message') {
       const outputParts = [];
-      for (const part of item.content ?? []) {
+      for (const part of Array.isArray(item.content) ? item.content : []) {
         if (!part || typeof part !== 'object') continue;
         if (part.type === 'refusal') hasRefusal = true;
         else if (part.type === 'output_text' && typeof part.text === 'string') {
@@ -866,61 +872,196 @@ export function parseOpenAiResponsesPayload(data, { fallbackModel = '' } = {}) {
   };
 }
 
+function truncateSseExcerpt(value, maxChars = SSE_ERROR_EXCERPT_CHARS) {
+  const str = String(value ?? '');
+  return str.length > maxChars ? `${str.slice(0, maxChars - 1)}…` : str;
+}
+
+async function readWithTimeout(reader, timeoutMs) {
+  if (!(timeoutMs > 0) || !Number.isFinite(timeoutMs)) {
+    return reader.read();
+  }
+  const readPromise = reader.read();
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`centinela: openai stream idle timeout after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer?.unref?.();
+  });
+  try {
+    return await Promise.race([readPromise, timeoutPromise]);
+  } catch (error) {
+    // Suppress late rejections when an abandoned read settles after timeout or cancel.
+    readPromise.catch(() => {});
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Parses an OpenAI Responses API SSE stream into a normalized message via its terminal event. */
-export async function parseOpenAiResponsesSse(response, { fallbackModel = '' } = {}) {
+export async function parseOpenAiResponsesSse(
+  response,
+  {
+    fallbackModel = '',
+    maxTotalBytes = SSE_MAX_TOTAL_BYTES,
+    maxBufferChars = SSE_MAX_BUFFER_CHARS,
+    maxEvents = SSE_MAX_EVENTS,
+    readTimeoutMs = SSE_READ_TIMEOUT_MS,
+  } = {}
+) {
   const contentType = response.headers?.get?.('content-type') ?? '';
   if (!response.body?.getReader || contentType.toLowerCase().includes('application/json')) {
     return parseOpenAiResponsesPayload(await response.json(), { fallbackModel });
   }
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
-  let buffer = '';
+  let totalBytes = 0;
+  let eventCount = 0;
+  let pendingChunks = [];
+  let pendingChars = 0;
+  let pendingCr = false;
   let terminalResponse = null;
+  let streamTerminated = false;
+  let streamDone = false;
 
   const handleEvent = raw => {
+    eventCount++;
+    if (eventCount > maxEvents) {
+      throw new Error(`centinela: openai stream exceeded max event limit (${maxEvents})`);
+    }
     const dataLines = raw
       .split(/\r?\n/)
       .filter(line => line.startsWith('data:'))
       .map(line => line.slice(5).trimStart());
     if (!dataLines.length) return;
     const payload = dataLines.join('\n');
-    if (payload === '[DONE]') return;
+    if (payload === '[DONE]') {
+      streamTerminated = true;
+      return;
+    }
     let evt;
     try {
       evt = JSON.parse(payload);
     } catch {
       return;
     }
+    if (!evt || typeof evt !== 'object') return;
     if (evt.type === 'error') {
-      const msg = evt.error?.message ?? evt.message ?? payload;
+      const msg = truncateSseExcerpt(evt.error?.message ?? evt.message ?? payload);
       throw new Error(`centinela: openai stream error: ${msg}`);
     }
     if (evt.type === 'response.failed' || evt.type === 'response.cancelled') {
       const status = evt.response?.status ?? evt.type.replace(/^response\./, '');
-      const msg = evt.response?.error?.message ?? evt.error?.message ?? 'no details';
+      const msg = truncateSseExcerpt(
+        evt.response?.error?.message ?? evt.error?.message ?? 'no details'
+      );
       throw new Error(`centinela: openai API returned status ${status}: ${msg}`);
     }
     if ((evt.type === 'response.completed' || evt.type === 'response.incomplete') && evt.response) {
       terminalResponse = evt.response;
+      streamTerminated = true;
+    }
+  };
+
+  const flushEvent = tail => {
+    if (pendingChars + tail.length > maxBufferChars) {
+      throw new Error(`centinela: openai stream event exceeded max buffer (${maxBufferChars} chars)`);
+    }
+    const raw = pendingChunks.length ? `${pendingChunks.join('')}${tail}` : tail;
+    pendingChunks = [];
+    pendingChars = 0;
+    handleEvent(raw);
+  };
+
+  const feedText = text => {
+    if (!text) return;
+    let pos = 0;
+    if (
+      pendingChars > 0 &&
+      pendingChunks[pendingChunks.length - 1].endsWith('\n') &&
+      text.startsWith('\n')
+    ) {
+      const lastIdx = pendingChunks.length - 1;
+      pendingChunks[lastIdx] = pendingChunks[lastIdx].slice(0, -1);
+      pendingChars -= 1;
+      pos = 1;
+      flushEvent('');
+      if (streamTerminated) return;
+    }
+    while (pos < text.length) {
+      const delimIdx = text.indexOf('\n\n', pos);
+      if (delimIdx === -1) {
+        const rem = pos === 0 ? text : text.slice(pos);
+        if (pendingChars + rem.length > maxBufferChars) {
+          throw new Error(
+            `centinela: openai stream event exceeded max buffer (${maxBufferChars} chars)`
+          );
+        }
+        pendingChunks.push(rem);
+        pendingChars += rem.length;
+        return;
+      }
+      flushEvent(text.slice(pos, delimIdx));
+      if (streamTerminated) return;
+      pos = delimIdx + 2;
     }
   };
 
   try {
     while (true) {
-      const { value, done } = await reader.read();
-      if (value) buffer += decoder.decode(value, { stream: true });
-      if (done) buffer += decoder.decode();
-      const parts = buffer.split(/\r?\n\r?\n/);
-      buffer = done ? '' : (parts.pop() ?? '');
-      for (const part of parts) handleEvent(part);
+      const { value, done } = await readWithTimeout(reader, readTimeoutMs);
+      if (done) streamDone = true;
+      if (value) {
+        const chunkBytes = value.byteLength ?? (typeof value === 'string' ? value.length : 0);
+        totalBytes += chunkBytes;
+        if (totalBytes > maxTotalBytes) {
+          throw new Error(`centinela: openai stream exceeded max byte limit (${maxTotalBytes})`);
+        }
+        let text = typeof value === 'string' ? value : decoder.decode(value, { stream: true });
+        if (pendingCr) {
+          text = `\r${text}`;
+          pendingCr = false;
+        }
+        if (text.endsWith('\r')) {
+          text = text.slice(0, -1);
+          pendingCr = true;
+        }
+        if (text.includes('\r')) {
+          text = text.replace(/\r\n/g, '\n');
+        }
+        feedText(text);
+        if (streamTerminated) break;
+      }
       if (done) {
-        if (buffer.trim()) handleEvent(buffer);
+        let tail = decoder.decode();
+        if (pendingCr) {
+          tail = `\r${tail}`;
+          pendingCr = false;
+        }
+        if (tail.includes('\r')) {
+          tail = tail.replace(/\r\n/g, '\n');
+        }
+        if (tail) feedText(tail);
+        if (!streamTerminated && pendingChars > 0) {
+          const remaining = pendingChunks.join('');
+          pendingChunks = [];
+          pendingChars = 0;
+          if (remaining.trim()) handleEvent(remaining);
+        }
         break;
       }
     }
-  } catch (error) {
-    await reader.cancel?.().catch(() => {});
-    throw error;
+  } finally {
+    if (!streamDone) {
+      await reader.cancel?.().catch(() => {});
+    }
+    try {
+      reader.releaseLock?.();
+    } catch {
+      // Ignore if runtime still treats a cancelled read as pending.
+    }
   }
 
   if (!terminalResponse) {
@@ -935,13 +1076,20 @@ export function createOpenAiResponsesModel({
   baseUrl = OPENAI_API,
   fetchImpl = fetch,
 }) {
-  const endpoint = `${baseUrl.replace(/\/+$/, '')}/responses`;
+  const cleanBaseUrl = String(baseUrl ?? '').trim() || OPENAI_API;
+  const endpoint = `${cleanBaseUrl.replace(/\/+$/, '')}/responses`;
   const caps = {
     ...providerCapabilities('openai'),
     supportsCaching: true,
     supportsEffort: true,
     supportsPromptCacheKey: true,
   };
+
+  function replayRawItem(rawItem, stripId) {
+    if (!stripId || !rawItem || typeof rawItem !== 'object' || !('id' in rawItem)) return rawItem;
+    const { id: _omitted, ...rest } = rawItem;
+    return rest;
+  }
 
   function toResponsesInput(messages = [], { includeReasoning = false } = {}) {
     const out = [];
@@ -972,12 +1120,12 @@ export function createOpenAiResponsesModel({
             continue;
           }
           if (b.type === 'responses_item') {
-            if (b.rawItem) out.push(b.rawItem);
+            if (b.rawItem) out.push(replayRawItem(b.rawItem, droppedReasoning));
             continue;
           }
           if (b.type === 'text') {
             if (b.rawItem) {
-              out.push(b.rawItem);
+              out.push(replayRawItem(b.rawItem, droppedReasoning));
             } else if (typeof b.text === 'string' && b.text) {
               out.push({
                 type: 'message',
@@ -1108,7 +1256,7 @@ export function createFetchProvider({ provider, env = {}, fetchImpl = fetch, con
     });
   }
   if (provider === 'openai') {
-    const baseUrl = env.OPENAI_BASE_URL || OPENAI_API;
+    const baseUrl = String(env.OPENAI_BASE_URL ?? '').trim() || OPENAI_API;
     const apiMode = config?.ai?.openaiApi ?? 'auto';
     const useResponses =
       apiMode === 'responses' || (apiMode === 'auto' && isOfficialOpenAiBaseUrl(baseUrl));

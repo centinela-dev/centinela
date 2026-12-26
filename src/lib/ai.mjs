@@ -719,7 +719,12 @@ export function estimateMaxReviewCostUsd({
         stepUsage =
           i === 0
             ? { cacheWrite: baseInput, output: exploreOutput }
-            : { cacheRead: baseInput, cacheWrite: stepDelta, output: exploreOutput };
+            : canCacheExplorer
+              ? { cacheRead: baseInput, cacheWrite: stepDelta, output: exploreOutput }
+              : {
+                  cacheWrite: Math.min(effectiveMaxInput, baseInput + deltaAccumulated),
+                  output: exploreOutput,
+                };
       } else if (isOpenAiResponses) {
         stepUsage =
           i === 0
