@@ -69,12 +69,18 @@ export const MODEL_LIFECYCLE = Object.freeze([
   // Anthropic
   entry('claude-3-5-sonnet-20240620', 'anthropic', '2025-10-28', 'claude-sonnet-5-5', ANTHROPIC_SOURCE),
   entry('claude-3-5-sonnet-20241022', 'anthropic', '2025-10-28', 'claude-sonnet-5-5', ANTHROPIC_SOURCE),
+  entry('claude-3-5-sonnet-latest', 'anthropic', '2025-10-28', 'claude-sonnet-5-5', ANTHROPIC_SOURCE),
   entry('claude-3-opus-20240229', 'anthropic', '2026-01-05', 'claude-opus-4-8', ANTHROPIC_SOURCE),
   entry('claude-3-5-haiku-20241022', 'anthropic', '2026-02-19', 'claude-haiku-4-5-20251001', ANTHROPIC_SOURCE),
+  entry('claude-3-5-haiku-latest', 'anthropic', '2026-02-19', 'claude-haiku-4-5-20251001', ANTHROPIC_SOURCE),
   entry('claude-3-7-sonnet-20250219', 'anthropic', '2026-02-19', 'claude-sonnet-5-5', ANTHROPIC_SOURCE),
+  entry('claude-3-7-sonnet-latest', 'anthropic', '2026-02-19', 'claude-sonnet-5-5', ANTHROPIC_SOURCE),
   entry('claude-3-haiku-20240307', 'anthropic', '2026-04-20', 'claude-haiku-4-5-20251001', ANTHROPIC_SOURCE),
+  entry('claude-sonnet-4-0', 'anthropic', '2026-06-15', 'claude-sonnet-5-5', ANTHROPIC_SOURCE),
   entry('claude-sonnet-4-20250514', 'anthropic', '2026-06-15', 'claude-sonnet-5-5', ANTHROPIC_SOURCE),
+  entry('claude-opus-4-0', 'anthropic', '2026-06-15', 'claude-opus-4-8', ANTHROPIC_SOURCE),
   entry('claude-opus-4-20250514', 'anthropic', '2026-06-15', 'claude-opus-4-8', ANTHROPIC_SOURCE),
+  entry('claude-opus-4-1', 'anthropic', '2026-08-05', 'claude-opus-4-8', ANTHROPIC_SOURCE),
   entry('claude-opus-4-1-20250805', 'anthropic', '2026-08-05', 'claude-opus-4-8', ANTHROPIC_SOURCE),
   entry('claude-sonnet-4-5', 'anthropic', '2026-11-30', 'claude-sonnet-5-6', ANTHROPIC_SOURCE),
   entry('claude-sonnet-4-5-20250929', 'anthropic', '2026-11-30', 'claude-sonnet-5-6', ANTHROPIC_SOURCE),
@@ -93,13 +99,25 @@ export const MODEL_LIFECYCLE = Object.freeze([
 ]);
 
 export const MODEL_LIFECYCLE_BY_ID = new Map(MODEL_LIFECYCLE.map(item => [item.id, item]));
-export const PROVIDER_PREFIXES = new Set(['openai', 'anthropic', 'google', 'gemini', 'models']);
+export const PROVIDER_PREFIXES = Object.freeze({
+  openai: Object.freeze(['openai/', 'openai:']),
+  anthropic: Object.freeze(['anthropic/', 'anthropic:']),
+  google: Object.freeze(['google/', 'google:', 'gemini/', 'gemini:', 'models/']),
+});
 export const CONTEXT_REQUIRED_IDS = new Set(['o1', 'o3']);
 
 const MS_PER_DAY = 86_400_000;
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
-const COMMENT_LINE = /^\s*(?:\/\/|\/\*|\*|<!--|#(?!\s*define\b))/;
-const MODEL_CONTEXT_RE = /\b(?:models?|openai|llm)\b/i;
+const COMMENT_LINE = /^\s*(?:\/\/|\*(?:\s|$|\/)|#(?!\s*define\b|!?\[))/;
+const MODEL_CONTEXT_RE =
+  /(?:^|[^A-Za-z])(?:(?:models?|openai|openAI|openAi|llm|Models?|OpenAI|OpenAi|Llm)(?=$|[^a-z])|(?:MODELS?|OPENAI|LLM)(?=$|[^A-Za-z]|[A-Z][a-z]))|[a-z](?:Models?|OpenAI|OpenAi|LLM|Llm)(?=$|[^a-z])/;
+const PY_STRING_PREFIXES = new Set(['r', 'f', 'b', 'u', 'rf', 'fr', 'rb', 'br']);
+const REGEX_PREFIX_CHARS = new Set([
+  '=', '(', ',', ':', '[', '{', ';', '!', '?', '&', '|', '^', '~', '+', '-', '*', '%',
+]);
+const REGEX_PREFIX_KEYWORDS = new Set([
+  'return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete', 'await', 'yield', 'new', 'else', 'do',
+]);
 
 const CONFIG_EXTENSIONS = [
   '.yml',
@@ -203,30 +221,163 @@ function unescapeQuoted(text) {
   return out;
 }
 
-/** Linear-time scanner for quoted literals, skipping inline comments and recovering from lone quotes. */
-function extractQuotedLiterals(text) {
+function isIdentChar(ch) {
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 95 ||
+    code === 36
+  );
+}
+
+function isSingleQuotePrefixBlocked(text, i) {
+  if (i === 0) return false;
+  const prev = text[i - 1];
+  if (!/[A-Za-z0-9_&<]/.test(prev)) return false;
+  if (prev === '&' || prev === '<' || /[0-9_]/.test(prev)) return true;
+  // Allow standalone Python string prefixes (r'...', f'...', fr'...', etc.).
+  let start = i;
+  while (start > 0 && i - start < 3 && /[A-Za-z]/.test(text[start - 1])) start--;
+  const len = i - start;
+  if (len === 0 || len > 2) return true;
+  if (start > 0 && /[A-Za-z0-9_&<]/.test(text[start - 1])) return true;
+  return !PY_STRING_PREFIXES.has(text.slice(start, i).toLowerCase());
+}
+
+/** Linear-time scanner for quoted literals, skipping comments/regexes and recovering from lone quotes. */
+function extractQuotedLiterals(text, { isConfig = false, isYaml = false } = {}) {
   const literals = [];
   const unclosed = new Set();
+  const unclosedRaw = new Set();
+  let unclosedRegex = false;
   let seenNonSpace = false;
+  let prevNonSpace = '';
+  let inWord = false;
+  let lastWordStart = -1;
+  let lastWordEnd = -1;
+
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
+
     if (ch === '/' && text[i + 1] === '*') {
       const close = text.indexOf('*/', i + 2);
       if (close < 0) break;
+      inWord = false;
       i = close + 1;
       continue;
     }
-    if (ch === '/' && text[i + 1] === '/' && (i === 0 || text[i - 1] !== ':')) break;
-    if (ch === '#' && seenNonSpace && /\s/.test(text[i - 1])) break;
+
+    if (ch === '<' && text[i + 1] === '!' && text[i + 2] === '-' && text[i + 3] === '-') {
+      const close = text.indexOf('-->', i + 4);
+      if (close < 0) break;
+      inWord = false;
+      i = close + 2;
+      continue;
+    }
+
+    if (ch === '/' && text[i + 1] === '/') {
+      if (i === 0 || text[i - 1] !== ':') break;
+      inWord = false;
+      lastWordStart = -1;
+      prevNonSpace = '/';
+      seenNonSpace = true;
+      i++;
+      continue;
+    }
+
+    if (ch === '/' && !isConfig && !isYaml && !unclosedRegex) {
+      const canStartRegex =
+        prevNonSpace === '' ||
+        REGEX_PREFIX_CHARS.has(prevNonSpace) ||
+        (lastWordStart >= 0 && REGEX_PREFIX_KEYWORDS.has(text.slice(lastWordStart, lastWordEnd)));
+      if (canStartRegex) {
+        let j = i + 1;
+        let inClass = false;
+        let closed = false;
+        while (j < text.length) {
+          const c = text[j];
+          if (c === '\\') {
+            j += 2;
+            continue;
+          }
+          if (c === '[') inClass = true;
+          else if (c === ']' && inClass) inClass = false;
+          else if (c === '/' && !inClass) {
+            closed = true;
+            break;
+          }
+          j++;
+        }
+        if (closed) {
+          inWord = false;
+          lastWordStart = -1;
+          prevNonSpace = '/';
+          seenNonSpace = true;
+          i = j;
+          continue;
+        }
+        unclosedRegex = true;
+      }
+    }
+
+    if (ch === '#') {
+      let k = i;
+      while (k < text.length && text[k] === '#') k++;
+      const hashes = k - i;
+      if (text[k] === '"') {
+        seenNonSpace = true;
+        inWord = false;
+        lastWordStart = -1;
+        if (hashes <= 2 && !unclosedRaw.has(hashes)) {
+          const delim = hashes === 1 ? '"#' : '"##';
+          const close = text.indexOf(delim, k + 1);
+          if (close >= 0) {
+            literals.push(text.slice(k + 1, close));
+            prevNonSpace = '#';
+            i = close + hashes;
+            continue;
+          }
+          unclosedRaw.add(hashes);
+          prevNonSpace = '"';
+          i = k;
+          continue;
+        }
+        prevNonSpace = '#';
+        i = unclosedRaw.has(hashes) ? k : k - 1;
+        continue;
+      }
+      if (seenNonSpace && /\s/.test(text[i - 1])) break;
+      seenNonSpace = true;
+      inWord = false;
+      lastWordStart = -1;
+      prevNonSpace = '#';
+      i = k - 1;
+      continue;
+    }
+
     if (ch === "'" || ch === '"' || ch === '`') {
       seenNonSpace = true;
-      if (unclosed.has(ch)) continue;
+      if (ch === "'" && isSingleQuotePrefixBlocked(text, i)) {
+        inWord = false;
+        lastWordStart = -1;
+        prevNonSpace = ch;
+        continue;
+      }
+      if (unclosed.has(ch)) {
+        inWord = false;
+        lastWordStart = -1;
+        prevNonSpace = ch;
+        continue;
+      }
+      const allowBackslashEscape = ch === '"' || (ch === "'" && !isConfig && !isYaml);
       let j = i + 1;
       let closed = false;
       let hasEscape = false;
       while (j < text.length) {
         const c = text[j];
-        if (c === '\\') {
+        if (allowBackslashEscape && c === '\\') {
           hasEscape = true;
           j += 2;
           continue;
@@ -237,6 +388,9 @@ function extractQuotedLiterals(text) {
         }
         j++;
       }
+      inWord = false;
+      lastWordStart = -1;
+      prevNonSpace = ch;
       if (closed) {
         const raw = text.slice(i + 1, j);
         literals.push(hasEscape ? unescapeQuoted(raw) : raw);
@@ -246,7 +400,23 @@ function extractQuotedLiterals(text) {
       }
       continue;
     }
-    if (ch !== ' ' && ch !== '\t' && ch !== '\r') seenNonSpace = true;
+
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      inWord = false;
+    } else {
+      seenNonSpace = true;
+      prevNonSpace = ch;
+      if (isIdentChar(ch)) {
+        if (!inWord) {
+          inWord = true;
+          lastWordStart = i;
+        }
+        lastWordEnd = i + 1;
+      } else {
+        inWord = false;
+        lastWordStart = -1;
+      }
+    }
   }
   return literals;
 }
@@ -278,23 +448,27 @@ function extractConfigTokens(text, isYaml) {
   return tokens;
 }
 
-function resolveModelEntry(token, byId, lineText) {
+function resolveModelEntry(token, byId, getModelContext) {
   let item = byId.get(token);
   let hasProviderPrefix = false;
   if (!item) {
     const slash = token.indexOf('/');
-    const sep = slash >= 0 ? slash : token.indexOf(':');
+    const colon = token.indexOf(':');
+    const sep = slash >= 0 && colon >= 0 ? Math.min(slash, colon) : slash >= 0 ? slash : colon;
     if (sep > 0) {
-      const prefix = token.slice(0, sep);
+      const prefixWithSep = token.slice(0, sep + 1);
       const rest = token.slice(sep + 1);
-      if (PROVIDER_PREFIXES.has(prefix) && !rest.includes('/') && !rest.includes(':')) {
-        item = byId.get(rest);
-        if (item) hasProviderPrefix = true;
+      if (!rest.includes('/') && !rest.includes(':')) {
+        const candidate = byId.get(rest);
+        if (candidate && PROVIDER_PREFIXES[candidate.provider]?.includes(prefixWithSep)) {
+          item = candidate;
+          hasProviderPrefix = true;
+        }
       }
     }
   }
   if (!item) return null;
-  if (CONTEXT_REQUIRED_IDS.has(item.id) && !hasProviderPrefix && !MODEL_CONTEXT_RE.test(lineText)) {
+  if (CONTEXT_REQUIRED_IDS.has(item.id) && !hasProviderPrefix && !getModelContext()) {
     return null;
   }
   return item;
@@ -306,14 +480,19 @@ export function findRetiredModelsOnLine(
   { isConfig = false, isYaml = false, byId = MODEL_LIFECYCLE_BY_ID } = {}
 ) {
   if (!text || COMMENT_LINE.test(text)) return [];
-  const candidates = extractQuotedLiterals(text);
+  const candidates = extractQuotedLiterals(text, { isConfig, isYaml });
   if (isConfig || isYaml) {
     candidates.push(...extractConfigTokens(text, isYaml));
   }
+  let modelContext;
+  const getModelContext = () => {
+    if (modelContext === undefined) modelContext = MODEL_CONTEXT_RE.test(text);
+    return modelContext;
+  };
   const found = [];
   const seen = new Set();
   for (const token of candidates) {
-    const matched = resolveModelEntry(token, byId, text);
+    const matched = resolveModelEntry(token, byId, getModelContext);
     if (!matched || seen.has(matched.id)) continue;
     seen.add(matched.id);
     found.push(matched);

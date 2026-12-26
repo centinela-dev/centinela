@@ -159,5 +159,64 @@
       "mustFind": [],
       "mustNotFind": ["model-retired"]
     }
+  },
+  {
+    "id": "model-lifecycle-cross-provider-and-models-route-ignored",
+    "now": "2026-12-26T00:00:00Z",
+    "title": "feat(routes): add resource routes",
+    "body": "Adds routes.\n\n## Why\nRouting.\n\n## How to test\nHit routes.",
+    "author": "contributor",
+    "files": [
+      {
+        "filename": "src/routes.mjs",
+        "status": "added",
+        "patch": "@@ -0,0 +1,5 @@\n+export const R1 = 'models/o1';\n+export const R2 = 'models/o3';\n+export const M1 = 'anthropic/gpt-5';\n+export const M2 = 'openai/gemini-2.5-pro';\n+export const M3 = 'models:gpt-5';\n"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["model-retired"]
+    }
+  },
+  {
+    "id": "model-lifecycle-anthropic-alias-and-camel-context",
+    "now": "2026-12-26T00:00:00Z",
+    "title": "feat(ai): configure fallback models",
+    "body": "Adds fallbacks.\n\n## Why\nFallbacks.\n\n## How to test\nRun tests.",
+    "author": "contributor",
+    "files": [
+      {
+        "filename": "src/fallbacks.mjs",
+        "status": "added",
+        "patch": "@@ -0,0 +1,4 @@\n+const re = /\"/; const defaultModel = 'o3';\n+export const CLAUDE = 'claude-sonnet-4-0';\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["model-retired"],
+      "mustNotFind": []
+    }
+  },
+  {
+    "id": "model-lifecycle-rust-swift-and-leading-comment",
+    "now": "2026-12-26T00:00:00Z",
+    "title": "feat(native): set model defaults",
+    "body": "Adds native defaults.\n\n## Why\nClient defaults.\n\n## How to test\nBuild targets.",
+    "author": "contributor",
+    "files": [
+      {
+        "filename": "src/client.rs",
+        "status": "added",
+        "patch": "@@ -0,0 +1,2 @@\n+#[cfg(test)] const MODEL: &'static str = \"gpt-5\"; // don't change\n"
+      },
+      {
+        "filename": "src/client.swift",
+        "status": "added",
+        "patch": "@@ -0,0 +1,2 @@\n+let model = #\"gpt-5\"#\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["model-retired"],
+      "mustNotFind": []
+    }
   }
 ]

@@ -114,20 +114,68 @@ test('findRetiredModelsOnLine precision, recall, and edge cases', () => {
   assert.deepEqual(ids('#define MODEL "gpt-5"'), ['gpt-5']);
   assert.deepEqual(ids('  #define MODEL "gpt-5"'), ['gpt-5']);
 
-  // Short-ID context guard (o1 / o3).
+  // Short-ID context guard (o1 / o3) across plain, snake_case, and camelCase boundaries.
   assert.deepEqual(ids("model: 'o3'"), ['o3']);
   assert.deepEqual(ids("const m = 'openai/o3';"), ['o3']);
+  assert.deepEqual(ids("const m = 'openai:o3';"), ['o3']);
   assert.deepEqual(ids('models: [o3]', { isConfig: true, isYaml: true }), ['o3']);
+  assert.deepEqual(ids('OPENAI_MODEL=o3', { isConfig: true }), ['o3']);
+  assert.deepEqual(ids('default_model = "o3"'), ['o3']);
+  assert.deepEqual(ids("const defaultModel = 'o3';"), ['o3']);
+  assert.deepEqual(ids('model_id: o3', { isConfig: true, isYaml: true }), ['o3']);
+  assert.deepEqual(ids("const llmClient = 'o1';"), ['o1']);
   assert.deepEqual(ids("{ id: 'o1', label: 'Option 1' }"), []);
+  assert.deepEqual(ids("const remodel = 'o1';"), []);
+  assert.deepEqual(ids("const modeling = 'o3';"), []);
   assert.deepEqual(ids("const code = 'o3';"), []);
   assert.deepEqual(ids('result = o3'), []);
   assert.deepEqual(ids('x: o3'), []);
 
-  // First-party provider prefixes.
+  // First-party provider prefixes validated against each model's provider.
   assert.deepEqual(ids("defaultModel: 'openai/gpt-4.1-mini'"), ['gpt-4.1-mini']);
   assert.deepEqual(ids("defaultModel: 'models/gemini-2.5-pro'"), ['gemini-2.5-pro']);
+  assert.deepEqual(ids("defaultModel: 'google/gemini-2.5-pro'"), ['gemini-2.5-pro']);
+  assert.deepEqual(ids("defaultModel: 'google:gemini-2.5-pro'"), ['gemini-2.5-pro']);
+  assert.deepEqual(ids("defaultModel: 'gemini/gemini-2.5-pro'"), ['gemini-2.5-pro']);
+  assert.deepEqual(ids("defaultModel: 'gemini:gemini-2.5-pro'"), ['gemini-2.5-pro']);
   assert.deepEqual(ids("defaultModel: 'anthropic/claude-3-opus-20240229'"), ['claude-3-opus-20240229']);
+  assert.deepEqual(ids("defaultModel: 'anthropic:claude-3-opus-20240229'"), ['claude-3-opus-20240229']);
   assert.deepEqual(ids("defaultModel: 'openai:gpt-5'"), ['gpt-5']);
+
+  // Leading inline comments, Rust attributes, Swift raw strings, and quote-desync recovery.
+  assert.deepEqual(ids('/* */ const m = "gpt-4o";'), ['gpt-4o']);
+  assert.deepEqual(ids('<!-- x --> <Chat model="gpt-4o" />'), ['gpt-4o']);
+  assert.deepEqual(ids('#[cfg(test)] const M: &str = "gpt-5";'), ['gpt-5']);
+  assert.deepEqual(ids('#[default("gpt-4o")]'), ['gpt-4o']);
+  assert.deepEqual(ids('#![allow(dead_code)] const M: &str = "gpt-5";'), ['gpt-5']);
+  assert.deepEqual(ids('let model = #"gpt-5"#'), ['gpt-5']);
+  assert.deepEqual(ids('let model = ##"gpt-5"##'), ['gpt-5']);
+  assert.deepEqual(ids('const MODEL: &\'static str = "gpt-5"; // don\'t change'), ['gpt-5']);
+  assert.deepEqual(ids('fn f<\'a>(s: &\'a str) { const m = "gpt-5"; } // it\'s fine'), ['gpt-5']);
+  assert.deepEqual(ids('<p>Don\'t use "gpt-5", it\'s retired</p>'), ['gpt-5']);
+  assert.deepEqual(ids("m = r'gpt-5'"), ['gpt-5']);
+  assert.deepEqual(ids("a='\\' b='gpt-4o'", { isConfig: true }), ['gpt-4o']);
+  assert.deepEqual(ids("models: ['\\', 'gpt-4o']", { isConfig: true, isYaml: true }), ['gpt-4o']);
+  assert.deepEqual(ids('sep := `\\`; m := `gpt-4o`'), ['gpt-4o']);
+  assert.deepEqual(ids('const re = /"/; const m = "gpt-4o";'), ['gpt-4o']);
+  assert.deepEqual(ids('const re = /["/]/; const m = "gpt-4o";'), ['gpt-4o']);
+  assert.deepEqual(ids('const re = /\\/"/; const m = "gpt-4o";'), ['gpt-4o']);
+  assert.deepEqual(ids('return /"/g.test(s) ? "gpt-4o" : "gpt-6-luna";'), ['gpt-4o']);
+  assert.deepEqual(ids('const ratio = a / b; const m = "gpt-4o";'), ['gpt-4o']);
+  assert.deepEqual(ids('<p>Don\'t</p><Chat model="gpt-4o" />'), ['gpt-4o']);
+  assert.deepEqual(ids('A=/foo MODEL="gpt-4o" B=/bar', { isConfig: true }), ['gpt-4o']);
+
+  // Retired official Anthropic API aliases.
+  for (const alias of [
+    'claude-3-5-sonnet-latest',
+    'claude-3-7-sonnet-latest',
+    'claude-3-5-haiku-latest',
+    'claude-sonnet-4-0',
+    'claude-opus-4-0',
+    'claude-opus-4-1',
+  ]) {
+    assert.deepEqual(ids(`const m = '${alias}';`), [alias]);
+  }
 
   // Config files (Pass 3).
   assert.deepEqual(ids('model: gpt-5', { isConfig: true, isYaml: true }), ['gpt-5']);
@@ -149,6 +197,13 @@ test('findRetiredModelsOnLine precision, recall, and edge cases', () => {
     ["const m = 'azure/gpt-5';"],
     ["const m = 'vertex/gemini-2.5-pro';"],
     ["const m = 'vertex_ai/claude-3-opus-20240229';"],
+    ["const m = 'anthropic/gpt-5';"],
+    ["const m = 'google/gpt-5';"],
+    ["const m = 'models:gpt-5';"],
+    ["const m = 'models:gemini-2.5-pro';"],
+    ["const m = 'openai/gemini-2.5-pro';"],
+    ["const route = 'models/o1';"],
+    ["const route = 'models/o3';"],
     ["const url = 'https://developers.openai.com/models/gpt-5';"],
     ["const url = 'https://example.com/gpt-5';"],
     ["const p = 'docs/gpt-5';"],
@@ -156,9 +211,15 @@ test('findRetiredModelsOnLine precision, recall, and edge cases', () => {
     ["const label = 'GPT-5';"],
     ["// was 'gpt-5'"],
     ['# old: gpt-5'],
+    ['/* gpt-5 */'],
+    ['/* unclosed "gpt-5"'],
+    ['<!-- gpt-5 -->'],
+    ['<!-- unclosed "gpt-5"'],
+    [' * docblock "gpt-5"'],
     ["const m = 'gpt-6.2-sol'; // was 'gpt-5'"],
     ["const m = 'gpt-6.2-sol'; /* was 'gpt-5' */"],
     ["const m = 'gpt-6.2-sol' # was 'gpt-5'"],
+    ['<Chat model="gpt-6.2-sol" /><!-- was "gpt-5" -->'],
     ['- gpt-5', { isConfig: false, isYaml: false }],
   ];
   for (const [line, opts] of nonMatches) {
@@ -182,6 +243,42 @@ test('findRetiredModelsOnLine runs in linear time on pathological lines', () => 
     ['gpt-5']
   );
   assert.ok(performance.now() - t1 < 20, 'pathological apostrophe line should complete in <20ms');
+
+  const stressCases = [
+    ['repeated o1 tokens', '"o1"'.repeat(50 * 256)],
+    ['repeated block comment openers', '/*'.repeat(20_000)],
+    ['unclosed regex slash', `/${'a'.repeat(50_000)}`],
+    ['repeated single quotes', "'".repeat(50_000)],
+    ['repeated html comment openers', '<!--'.repeat(20_000)],
+    ['repeated unclosed regex char class', '= /a[b '.repeat(10_000)],
+  ];
+  for (const [label, line] of stressCases) {
+    const start = performance.now();
+    assert.deepEqual(findRetiredModelsOnLine(line), [], label);
+    const elapsed = performance.now() - start;
+    assert.ok(elapsed < 20, `${label} took ${elapsed.toFixed(2)}ms (expected <20ms)`);
+  }
+});
+
+test('checkRetiredModels flags retired Anthropic alias claude-sonnet-4-0 as blocking', () => {
+  const now = Date.parse('2026-12-26T00:00:00Z');
+  const config = resolveConfig({});
+  const findings = checkRetiredModels({
+    files: [
+      {
+        filename: 'src/claude.mjs',
+        status: 'added',
+        patch: patchFor(["const m = 'claude-sonnet-4-0';"]),
+      },
+    ],
+    config,
+    now,
+  });
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].id, 'model-retired');
+  assert.equal(findings[0].severity, 'blocking');
+  assert.equal(findings[0].params.model, 'claude-sonnet-4-0');
+  assert.equal(findings[0].params.provider, 'anthropic');
 });
 
 test('checkRetiredModels path exclusions, config validation, and suppressions', async () => {
