@@ -237,5 +237,29 @@
       "mustFind": ["dep-license"],
       "mustNotFind": ["dep-age"]
     }
+  },
+  {
+    "id": "deps-swift-raw-quote-prefix-and-ssh-trailing-slashes",
+    "title": "feat: add Swift dep after raw quote string and SSH pin with trailing slashes",
+    "body": "Adds a Package.swift entry after #\"\"\"# and a Package.resolved SSH pin with trailing slashes.",
+    "packs": ["swift"],
+    "depFiles": {
+      "Package.resolved": {
+        "base": "{\"version\":2,\"pins\":[]}",
+        "head": "{\"version\":2,\"pins\":[{\"identity\":\"swift-log\",\"location\":\"git@github.com:evil/swift-log.git//\",\"state\":{\"version\":\"1.0.0\",\"revision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}]}"
+      },
+      "Package.swift": {
+        "base": "let package = Package(name: \"App\", dependencies: [])",
+        "head": "let q = #\"\"\"#\nlet package = Package(name: \"App\", dependencies: [.package(url: \"git@github.com:evil/swift-log.git\", exact: \"1.0.0\"), .package(url: \"https://github.com/org/after-quote.git\", exact: \"2.0.0\")])"
+      }
+    },
+    "depMetadata": {
+      "swift-log@1.0.0": { "license": "MIT", "ageDays": 1 },
+      "after-quote@2.0.0": { "license": "GPL-3.0", "ageDays": 90 }
+    },
+    "expect": {
+      "mustFind": ["dep-age", "dep-license"],
+      "mustNotFind": []
+    }
   }
 ]

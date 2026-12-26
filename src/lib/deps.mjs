@@ -1138,9 +1138,10 @@ export function parseGitHubRepo(location) {
   const trimmed = location.trim();
   const validSeg = s => /^[A-Za-z0-9._-]+$/.test(s) && s !== '.' && s !== '..';
 
-  const scp = trimmed.match(/^git@github\.com:([^/?#]+)\/([^/?#]+?)(?:\.git)?\/?$/i);
+  const scp = trimmed.match(/^git@github\.com:([^/?#]+)\/([^/?#]+)\/*$/i);
   if (scp) {
-    const [, owner, repo] = scp;
+    const owner = scp[1];
+    const repo = scp[2].replace(/\.git$/i, '');
     return validSeg(owner) && validSeg(repo) ? { owner, repo } : null;
   }
 
@@ -1208,6 +1209,7 @@ export function parsePackageResolved(text) {
       revision,
       branch,
       displayVersion: version ?? (revision ? revision.slice(0, 7) : null) ?? branch ?? 'unknown',
+      lookupable: parseGitHubRepo(location) !== null,
     });
   }
   return pins;
@@ -1236,7 +1238,11 @@ function scanSwiftStringAt(text, start) {
     return hashCount > 0 ? { matched: false, end: openQuote } : null;
   }
 
-  const multiline = text.startsWith('"""', openQuote);
+  const afterTriple = openQuote + 3;
+  const multiline =
+    text.startsWith('"""', openQuote) &&
+    (text[afterTriple] === '\n' ||
+      (text[afterTriple] === '\r' && text[afterTriple + 1] === '\n'));
   const minQuotes = multiline ? 3 : 1;
   let i = openQuote + minQuotes;
   let chunkStart = i;
@@ -1268,10 +1274,10 @@ function scanSwiftStringAt(text, start) {
     }
 
     if (ch === '"') {
-      let q = 0;
-      while (i + q < text.length && text[i + q] === '"') q += 1;
       if (hashCount === 0) {
-        if (q >= minQuotes) {
+        let q = 0;
+        while (q < minQuotes && i + q < text.length && text[i + q] === '"') q += 1;
+        if (q === minQuotes) {
           parts.push(text.slice(chunkStart, i));
           const raw = parts.join('');
           return {
@@ -1284,9 +1290,15 @@ function scanSwiftStringAt(text, start) {
         continue;
       }
 
+      let q = 0;
+      while (i + q < text.length && text[i + q] === '"') q += 1;
+      if (q < minQuotes) {
+        i += q;
+        continue;
+      }
       let h = 0;
-      while (i + q + h < text.length && text[i + q + h] === '#') h += 1;
-      if (q >= minQuotes && h >= hashCount) {
+      while (h < hashCount && i + q + h < text.length && text[i + q + h] === '#') h += 1;
+      if (h === hashCount) {
         const closeStart = i + q - minQuotes;
         parts.push(text.slice(chunkStart, closeStart));
         const raw = parts.join('');
@@ -1596,7 +1608,7 @@ export function changedSwiftResolvedDependencies(baseText, headText, { directEnt
       location: pin.location,
       displayVersion: pin.displayVersion,
       direct: directEntries.some(entry => swiftPinMatchesRepo(pin, entry)),
-      lookupable: parseGitHubRepo(pin.location) !== null,
+      lookupable: pin.lookupable,
     });
   }
   return out;
@@ -1645,12 +1657,28 @@ function isCoveringSwiftResolved(resolvedPath, manifestPath) {
   );
 }
 
-function swiftPinSatisfiesManifestEntry(pins, entry) {
+export function swiftPinSatisfiesManifestEntry(pins, entry) {
   const req = entry.requirement;
   if (!req || req.kind === 'unknown') return false;
 
+  const entryGitHubRepo = parseGitHubRepo(entry.location);
+
   for (const pin of pins) {
     if (!swiftPinMatchesRepo(pin, entry)) continue;
+    const pinLookupable =
+      typeof pin.lookupable === 'boolean' ? pin.lookupable : parseGitHubRepo(pin.location) !== null;
+    if (entry.lookupable && !pinLookupable) continue;
+    if (entryGitHubRepo) {
+      const pinGitHubRepo = parseGitHubRepo(pin.location);
+      if (
+        !pinLookupable ||
+        !pinGitHubRepo ||
+        pinGitHubRepo.owner.toLowerCase() !== entryGitHubRepo.owner.toLowerCase() ||
+        pinGitHubRepo.repo.toLowerCase() !== entryGitHubRepo.repo.toLowerCase()
+      ) {
+        continue;
+      }
+    }
 
     if (req.kind === 'revision') {
       if (pin.revision && pin.revision.toLowerCase() === req.revision.toLowerCase()) return true;
@@ -1938,6 +1966,8 @@ function dedupeAndOrder(changes) {
     const existing = byKey.get(key);
     if (!existing) {
       byKey.set(key, change);
+    } else if (change.lookupable && !existing.lookupable) {
+      byKey.set(key, { ...change, direct: Boolean(existing.direct || change.direct) });
     } else if (change.direct && !existing.direct) {
       byKey.set(key, { ...existing, direct: true });
     }

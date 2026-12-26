@@ -30,6 +30,7 @@ import {
   pinnedVersion,
   registryInfo,
   swiftGitHubInfo,
+  swiftPinSatisfiesManifestEntry,
 } from '../src/lib/deps.mjs';
 import { createClient } from '../src/lib/github.mjs';
 import { renderComment, tuCoverageGaps } from '../src/lib/render.mjs';
@@ -1766,9 +1767,15 @@ test('swift: parsePackageSwift supports raw string URLs/requirements and ignores
   );
 });
 
-test('swift: raw-string scanner runs in linear time on adversarial # runs and unclosed raw strings', () => {
+test('swift: raw-string scanner runs in linear time on adversarial #, quote, and unclosed raw strings', () => {
   const cases = [
     ['100k # run', '#'.repeat(100_000)],
+    ['100k " run', '"'.repeat(100_000)],
+    ['100k " run after #"', `#\"${'"'.repeat(100_000)}`],
+    ['50k #" pairs', '#"'.repeat(50_000)],
+    ['multiline header + 100k " run', `"""\n${'"'.repeat(100_000)}`],
+    ['raw close + 100k # tail', `#""${'#'.repeat(100_000)}`],
+    ['repeated raw close + 1k # tails', (`#""${'#'.repeat(1000)}`).repeat(100)],
     ['20k unclosed ##"a ', '##"a '.repeat(20_000)],
     ['100k # run inside .package()', `.package(url: "https://github.com/org/a.git", ${'#'.repeat(100_000)})`],
     ['repeated near-match closing hashes', `${'#'.repeat(500)}"${`"${'#'.repeat(499)}`.repeat(100)}`],
@@ -1782,6 +1789,36 @@ test('swift: raw-string scanner runs in linear time on adversarial # runs and un
     assert.ok(Array.isArray(parsed), `${label} should return an array`);
     assert.ok(elapsedMs < 100, `${label} took ${Math.round(elapsedMs)}ms (expected < 100ms)`);
   }
+});
+
+test('swift: single-line raw strings starting with quotes do not swallow subsequent .package() entries', () => {
+  const manifest = [
+    'let q1 = #"""#',
+    'let q2 = #""""#',
+    'let q3 = #"""a"#',
+    'let q4 = ##"""## // trailing comment',
+    'let crlf = """\r\n  .package(url: "https://github.com/org/inside-crlf.git", exact: "9.9.9")\r\n  """',
+    'let package = Package(',
+    '  name: "App",',
+    '  dependencies: [',
+    '    .package(name: #"""#, url: "https://github.com/org/after-q1.git", exact: "1.0.0"),',
+    '    .package(name: #""""#, url: "https://github.com/org/after-q2.git", exact: "2.0.0"),',
+    '    .package(name: #"""a"#, url: "https://github.com/org/after-q3.git", exact: "3.0.0"),',
+    '    .package(url: """\r\n      https://github.com/org/crlf-pkg.git\r\n      """, from: """\r\n      4.0.0\r\n      """),',
+    '  ]',
+    ')',
+  ].join('\n');
+
+  const parsed = parsePackageSwift(manifest);
+  assert.deepEqual(
+    parsed.map(p => `${p.name}@${p.version}:${p.location}`),
+    [
+      'after-q1@1.0.0:https://github.com/org/after-q1.git',
+      'after-q2@2.0.0:https://github.com/org/after-q2.git',
+      'after-q3@3.0.0:https://github.com/org/after-q3.git',
+      'crlf-pkg@4.0.0:https://github.com/org/crlf-pkg.git',
+    ]
+  );
 });
 
 test('swift: parsePackageSwift handles multiline raw strings, raw escapes, literal trailing backslashes, and #if directives', () => {
@@ -1951,6 +1988,158 @@ test('swift: parsePackageSwift supports type-qualified requirement constructors 
   assert.equal(changes.find(c => c.name === 'rev-pkg').lookupable, true);
   assert.equal(changes.find(c => c.name === 'branch-pkg').lookupable, false);
   assert.equal(changes.find(c => c.name === 'str-ignored').lookupable, false);
+});
+
+test('swift: SSH trailing slashes remain lookupable and cannot bypass dep-age via Package.resolved suppression', async () => {
+  assert.deepEqual(parseGitHubRepo('git@github.com:evil/swift-log.git//'), {
+    owner: 'evil',
+    repo: 'swift-log',
+  });
+  assert.deepEqual(parseGitHubRepo('git@github.com:evil/swift-log///'), {
+    owner: 'evil',
+    repo: 'swift-log',
+  });
+  assert.equal(parseGitHubRepo('git@github.com:evil/.git'), null);
+  assert.equal(parseGitHubRepo('git@github.com:evil/..//'), null);
+  assert.equal(parseGitHubRepo('git@github.com:evil/swift-log.git/extra'), null);
+
+  const sha = 'a'.repeat(40);
+  const files = [
+    { filename: 'Package.swift', status: 'modified' },
+    { filename: 'Package.resolved', status: 'modified' },
+  ];
+  const readFile = (f, ref) => {
+    if (f === 'Package.swift' && ref === 'base') return 'let p = Package(dependencies: [])';
+    if (f === 'Package.swift' && ref === 'head') {
+      return 'let p = Package(dependencies: [.package(url: "git@github.com:evil/swift-log.git", exact: "1.0.0")])';
+    }
+    if (f === 'Package.resolved' && ref === 'base') return JSON.stringify({ version: 2, pins: [] });
+    if (f === 'Package.resolved' && ref === 'head') {
+      return JSON.stringify({
+        version: 2,
+        pins: [
+          {
+            identity: 'swift-log',
+            location: 'git@github.com:evil/swift-log.git//',
+            state: { version: '1.0.0', revision: sha },
+          },
+        ],
+      });
+    }
+    return null;
+  };
+
+  const { selected } = extractDependencyChanges({
+    files,
+    readFile,
+    baseSha: 'base',
+    headSha: 'head',
+    packs: ['swift'],
+    limit: 10,
+  });
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0].lookupable, true);
+  assert.equal(selected[0].direct, true);
+
+  const deps = await dependencyChanges({
+    files,
+    fileAt: async (f, ref) => readFile(f, ref),
+    baseSha: 'base',
+    headSha: 'head',
+    packs: ['swift'],
+    limit: 10,
+    now: NOW,
+    fetchImpl: async url => {
+      if (url.endsWith('/repos/evil/swift-log')) {
+        return jsonResponse({ private: false, license: { spdx_id: 'MIT' } });
+      }
+      if (url.endsWith('/git/ref/tags/1.0.0')) {
+        return jsonResponse({ ref: 'refs/tags/1.0.0', object: { type: 'commit', sha } });
+      }
+      if (url.endsWith('/releases/tags/1.0.0')) {
+        return jsonResponse({ published_at: isoDaysAgo(1) });
+      }
+      return jsonResponse({}, 404);
+    },
+  });
+  assert.deepEqual(deps, [{ name: 'swift-log', version: '1.0.0', license: 'MIT', ageDays: 1 }]);
+  assert.equal(checkDependencies({ config, dependencies: deps })[0].id, 'dep-age');
+});
+
+test('swift: swiftPinSatisfiesManifestEntry never lets a non-lookupable pin suppress a lookupable manifest entry', () => {
+  const lookupableEntry = {
+    name: 'swift-log',
+    location: 'https://github.com/evil/swift-log.git',
+    requirement: { kind: 'exact', version: '1.0.0' },
+    lookupable: true,
+  };
+
+  assert.equal(
+    swiftPinSatisfiesManifestEntry(
+      [
+        {
+          identity: 'swift-log',
+          location: 'https://github.com/evil/swift-log.git',
+          version: '1.0.0',
+          lookupable: false,
+        },
+      ],
+      lookupableEntry
+    ),
+    false
+  );
+
+  // Even when a pin omits lookupable, a non-GitHub-resolvable location cannot suppress a GitHub entry.
+  assert.equal(
+    swiftPinSatisfiesManifestEntry(
+      [
+        {
+          identity: 'swift-log',
+          location: 'https://github.com/evil/swift-log.git?ref=main',
+          version: '1.0.0',
+        },
+      ],
+      lookupableEntry
+    ),
+    false
+  );
+
+  // Lookupable pin matching the same GitHub repo and requirement still satisfies the manifest entry.
+  assert.equal(
+    swiftPinSatisfiesManifestEntry(
+      [
+        {
+          identity: 'swift-log',
+          location: 'https://github.com/evil/swift-log.git/',
+          version: '1.0.0',
+          lookupable: true,
+        },
+      ],
+      lookupableEntry
+    ),
+    true
+  );
+
+  // Non-GitHub manifest entry can still be covered by its matching non-GitHub pin to avoid duplicates.
+  assert.equal(
+    swiftPinSatisfiesManifestEntry(
+      [
+        {
+          identity: 'private-kit',
+          location: 'https://gitlab.com/org/private-kit.git',
+          version: '1.0.0',
+          lookupable: false,
+        },
+      ],
+      {
+        name: 'private-kit',
+        location: 'https://gitlab.com/org/private-kit.git',
+        requirement: { kind: 'exact', version: '1.0.0' },
+        lookupable: false,
+      }
+    ),
+    true
+  );
 });
 
 test('npm: pinnedVersion bounds overly long version spec strings cleanly', () => {
