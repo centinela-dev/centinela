@@ -3676,7 +3676,17 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
 
   // 4. Open-Core barrel (`src/lib/index.mjs`) and package.json `exports` + CHANGELOG release metadata.
   const core = await import('../src/lib/index.mjs');
-  for (const fn of ['resolveConfig', 'checkPullRequest', 'buildPrompt', 'resolveProvider', 'buildWalkthrough', 'buildAgentPrompt', 'renderComment']) {
+  for (const fn of [
+    'resolveConfig',
+    'checkPullRequest',
+    'buildPrompt',
+    'resolveProvider',
+    'buildWalkthrough',
+    'buildAgentPrompt',
+    'renderComment',
+    'formatSarif',
+    'normalizeSarifUri',
+  ]) {
     assert.equal(typeof core[fn], 'function', `core barrel missing ${fn}`);
   }
   const indexSrc = await readFile(new URL('../src/lib/index.mjs', import.meta.url), 'utf8');

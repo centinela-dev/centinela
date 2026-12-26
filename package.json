@@ -36,6 +36,7 @@
     "./cloud": "./src/lib/cloud.mjs",
     "./render": "./src/lib/render.mjs",
     "./run-event": "./src/lib/run-event.mjs",
+    "./sarif": "./src/lib/sarif.mjs",
     "./template": "./src/lib/template.mjs",
     "./walkthrough": "./src/lib/walkthrough.mjs",
     "./workflows": "./src/lib/workflows.mjs",

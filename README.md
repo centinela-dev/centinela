@@ -103,11 +103,12 @@ npx github:centinela-dev/centinela init --dir ../<repo> --mode all --provider an
 npx github:centinela-dev/centinela check-config ../<repo>/.github/centinela.json
 npx github:centinela-dev/centinela doctor --dir ../<repo>
 npx github:centinela-dev/centinela review --staged --format prompt
+npx github:centinela-dev/centinela review --base main --format sarif --fail-on none > centinela.sarif
 ```
 
 Or install globally (`npm i -g github:centinela-dev/centinela`) to run `centinela init`, `centinela doctor`, and `centinela review` directly.
 
-Run `centinela doctor` to verify Node version, config schema, local BYOK credentials, `typos`/`ast-grep` binaries, workflow alignment, and, in public repositories, the [event policy](#public-repositories-allow-pull_request_target) (read-only through `gh`; `--offline` skips it). Run `centinela review` locally before opening a PR (`--staged` reads directly from the git index, `--base main` diffs against a branch, `--ai` enables BYOK AI review, and `--format prompt` outputs a structured prompt for coding agents such as Claude Code, Cursor or Antigravity).
+Run `centinela doctor` to verify Node version, config schema, local BYOK credentials, `typos`/`ast-grep` binaries, workflow alignment, and, in public repositories, the [event policy](#public-repositories-allow-pull_request_target) (read-only through `gh`; `--offline` skips it). Run `centinela review` locally before opening a PR (`--staged` reads directly from the git index, `--base main` diffs against a branch, `--ai` enables BYOK AI review, `--format prompt` outputs a structured prompt for coding agents such as Claude Code, Cursor or Antigravity, `--format sarif` emits SARIF 2.1.0 for GitHub Code Scanning via `github/codeql-action/upload-sarif` or IDE SARIF viewers, and `--fail-on blocking|maintainer|none` sets the non-zero exit threshold).
 
 Use `--mode team` for private/internal repositories (generates a safer `pull_request` workflow), `--mode external` for outside-contributor triage, or `--mode all` for both. Add `--schedule` if you also want daily stale reminders and backfill. With `pull_request`, the workflow file comes from the pull request branch, so `team` trusts every same-repo author not to edit it.
 
