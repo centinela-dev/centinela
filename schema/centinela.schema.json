@@ -214,6 +214,11 @@
         "maxToolSteps": { "type": "integer", "minimum": 0 },
         "verify": { "type": "boolean" },
         "promptCaching": { "type": "boolean" },
+        "serverFallback": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable Anthropic server-side fallback beta on Anthropic providers. Set false for custom ANTHROPIC_BASE_URL proxies that reject the beta header or fallbacks parameter."
+        },
         "incremental": { "type": "boolean" },
         "maxAutoReviewsPerHour": { "type": ["integer", "null"], "minimum": 0 },
         "maxAutoReviewsPerPr": { "type": ["integer", "null"], "minimum": 0 },

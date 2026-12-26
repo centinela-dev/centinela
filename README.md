@@ -175,6 +175,7 @@ The exception is `paths.sensitive`, which always keeps the built-in floor (workf
 | `deps`                                                   | Minimum release age in days and blocked license prefixes                                    |
 | `issues.productName`, `bugLabel`                         | Names used in bug report checks                                                             |
 | `ai.provider`, `model`, `effort`, `rules`, `inline`      | Provider (`auto`/`anthropic`/`openai`/`gemini`/`github-models`), model, rules and inline    |
+| `ai.serverFallback`                                      | Anthropic server-side fallback (`true`); set `false` for custom `ANTHROPIC_BASE_URL` proxies that reject it |
 | `ai.profile`, `ai.agentPrompt`                           | Noise profile (`"chill"` collapses suggestions; `"assertive"` posts all inline) and collapsible Prompt for AI Agents (`"auto"`/`"always"`/`"off"`) |
 | `ai.pathInstructions`                                    | Glob-scoped review instructions `{ paths, instructions }` injected when matching files edit |
 | `ai.incremental`, `maxAutoReviewsPerHour`, `maxAutoReviewsPerPr` | Per-file `blobSha` incremental reviews and hourly/per-PR auto-review caps           |

@@ -148,6 +148,9 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
   if (typeof config.ai.showCost !== 'boolean') {
     throw new Error('centinela: ai.showCost must be a boolean');
   }
+  if (typeof config.ai.serverFallback !== 'boolean') {
+    throw new Error('centinela: ai.serverFallback must be a boolean');
+  }
   if (!(Number.isInteger(config.ai.maxInputTokens) && config.ai.maxInputTokens > 0))
     throw new Error('centinela: ai.maxInputTokens must be a positive number');
   for (const key of ['maxFileTokens', 'maxRelatedTokens']) {

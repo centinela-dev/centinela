@@ -16,6 +16,7 @@ export const PROVIDER_CAPABILITIES = {
     supportsCaching: true,
     supportsEffort: true,
     supportsTools: true,
+    supportsServerFallback: true,
     cacheReadMultiplier: 0.1,
     defaultModel: 'claude-opus-5-5',
     defaultFastModel: 'claude-sonnet-5-5',
@@ -25,6 +26,7 @@ export const PROVIDER_CAPABILITIES = {
     supportsCaching: true,
     supportsEffort: true,
     supportsTools: true,
+    supportsServerFallback: true,
     cacheReadMultiplier: 0.1,
     defaultModel: 'claude-opus-5-5',
     defaultFastModel: 'claude-sonnet-5-5',
@@ -35,6 +37,7 @@ export const PROVIDER_CAPABILITIES = {
     supportsCaching: false,
     supportsEffort: false,
     supportsTools: true,
+    supportsServerFallback: false,
     cacheReadMultiplier: 0.5,
     defaultModel: 'gpt-5',
     defaultFastModel: 'gpt-4.1-mini',
@@ -45,6 +48,7 @@ export const PROVIDER_CAPABILITIES = {
     supportsCaching: false,
     supportsEffort: false,
     supportsTools: true,
+    supportsServerFallback: false,
     cacheReadMultiplier: 0.25,
     defaultModel: 'gemini-2.5-pro',
     defaultFastModel: 'gemini-2.5-flash',
@@ -55,6 +59,7 @@ export const PROVIDER_CAPABILITIES = {
     supportsCaching: false,
     supportsEffort: false,
     supportsTools: false,
+    supportsServerFallback: false,
     cacheReadMultiplier: 0.5,
     defaultModel: 'openai/gpt-4.1-mini',
     defaultFastModel: 'openai/gpt-4.1-mini',
@@ -288,6 +293,9 @@ export async function parseAnthropicSse(response) {
         u.cache_creation_input_tokens ?? usage.cache_creation_input_tokens;
     } else if (evt.type === 'content_block_start' && evt.content_block) {
       const b = { ...evt.content_block };
+      if (b.type === 'fallback' && typeof b.to?.model === 'string' && b.to.model) {
+        model = b.to.model;
+      }
       if (b.type === 'tool_use') b._json = '';
       blocks.set(evt.index, b);
     } else if (evt.type === 'content_block_delta' && evt.delta) {
@@ -299,6 +307,7 @@ export async function parseAnthropicSse(response) {
         b._json = `${b._json ?? ''}${evt.delta.partial_json}`;
       }
     } else if (evt.type === 'message_delta') {
+      if (typeof evt.delta?.model === 'string' && evt.delta.model) model = evt.delta.model;
       if (evt.delta?.stop_reason) stop_reason = evt.delta.stop_reason;
       if (evt.usage?.output_tokens !== undefined) usage.output_tokens = evt.usage.output_tokens;
     }
@@ -335,6 +344,27 @@ export async function parseAnthropicSse(response) {
   return { model, stop_reason, content, usage };
 }
 
+const SERVER_FALLBACK_BETA_PREFIX = 'server-side-fallback-';
+
+function hasServerFallbackBeta(betas) {
+  return betas.some(
+    b => b.startsWith(SERVER_FALLBACK_BETA_PREFIX) && b.length > SERVER_FALLBACK_BETA_PREFIX.length
+  );
+}
+
+// Anthropic rejects `fallbacks` with HTTP 400 unless paired with a server-side-fallback beta header.
+function prepareAnthropicRequest(params, { stream = false } = {}) {
+  const { betas, fallbacks, ...payload } = params ?? {};
+  const normalizedBetas = Array.isArray(betas)
+    ? betas.filter(b => typeof b === 'string' && b.trim()).map(b => b.trim())
+    : [];
+  if (fallbacks !== undefined && fallbacks !== null && hasServerFallbackBeta(normalizedBetas)) {
+    payload.fallbacks = fallbacks;
+  }
+  if (stream) payload.stream = true;
+  return { betas: normalizedBetas, body: payload };
+}
+
 /** Zero-SDK Anthropic HTTP adapter using `x-api-key` header and real SSE streaming. */
 export function createAnthropicFetchModel({ apiKey, baseUrl = ANTHROPIC_API, fetchImpl = fetch }) {
   const headers = (betas = []) => ({
@@ -358,8 +388,8 @@ export function createAnthropicFetchModel({ apiKey, baseUrl = ANTHROPIC_API, fet
   }
 
   const create = async params => {
-    const { betas = [], fallbacks: _fallbacks, ...payload } = params;
-    return post('/messages', payload, { betas, stream: false });
+    const { betas, body } = prepareAnthropicRequest(params, { stream: false });
+    return post('/messages', body, { betas, stream: false });
   };
 
   return {
@@ -374,10 +404,11 @@ export function createAnthropicFetchModel({ apiKey, baseUrl = ANTHROPIC_API, fet
     },
     beta: {
       messages: {
+        create,
         stream: params => ({
           finalMessage: () => {
-            const { betas = [], fallbacks: _fallbacks, ...payload } = params;
-            return post('/messages', { ...payload, stream: true }, { betas, stream: true });
+            const { betas, body } = prepareAnthropicRequest(params, { stream: true });
+            return post('/messages', body, { betas, stream: true });
           },
         }),
       },
@@ -522,6 +553,7 @@ export function createOpenAiFetchModel({
     messages: { create },
     beta: {
       messages: {
+        create,
         stream: params => ({ finalMessage: () => create(params) }),
       },
     },
@@ -667,6 +699,7 @@ export function createGeminiFetchModel({ apiKey, baseUrl = GEMINI_API, fetchImpl
     messages: { create },
     beta: {
       messages: {
+        create,
         stream: params => ({ finalMessage: () => create(params) }),
       },
     },

@@ -1046,6 +1046,39 @@ export async function createModel(env = process.env, fetchImpl = fetch, config =
   return client;
 }
 
+const SERVER_FALLBACK_BETA = 'server-side-fallback-2026-07-01';
+
+function fallbackParams(config, model) {
+  if (
+    config?.ai?.serverFallback === false ||
+    model?.capabilities?.supportsServerFallback === false
+  ) {
+    return {};
+  }
+  return { betas: [SERVER_FALLBACK_BETA], fallbacks: 'default' };
+}
+
+// Non-beta SDK `messages.create` does not extract `betas` into headers, so route beta params through `beta.messages.create`.
+function createBetaOrStandardMessage(model, params, config) {
+  const extra = fallbackParams(config, model);
+  if (extra.fallbacks && typeof model?.beta?.messages?.create === 'function') {
+    return model.beta.messages.create({ ...params, ...extra });
+  }
+  return model.messages.create(params);
+}
+
+function postFallbackContent(content) {
+  if (!Array.isArray(content)) return [];
+  const lastFallback = content.findLastIndex(b => b?.type === 'fallback');
+  return lastFallback >= 0 ? content.slice(lastFallback + 1) : content;
+}
+
+function assistantTurnContent(content) {
+  if (!Array.isArray(content)) return [];
+  const lastFallback = content.findLastIndex(b => b?.type === 'fallback');
+  return lastFallback >= 0 ? content.slice(lastFallback) : content;
+}
+
 /**
  * Phase 1 of an agentic review: lets a fast model call read-only GitHub API tools to inspect
  * callers, sibling modules, IPC policies or sync contracts not in the diff.
@@ -1089,25 +1122,30 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
   let summary = '';
 
   for (let i = 0; i < maxSteps; i++) {
-    const response = await model.messages.create({
-      model: exploreModel,
-      max_tokens: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
-      system: EXPLORER_SYSTEM,
-      tools: AGENTIC_TOOLS,
-      messages,
-    });
+    const response = await createBetaOrStandardMessage(
+      model,
+      {
+        model: exploreModel,
+        max_tokens: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
+        system: EXPLORER_SYSTEM,
+        tools: AGENTIC_TOOLS,
+        messages,
+      },
+      config
+    );
     usages.push({
       input: response.usage?.input_tokens ?? 0,
       output: response.usage?.output_tokens ?? 0,
       cacheRead: response.usage?.cache_read_input_tokens ?? 0,
       cacheWrite: response.usage?.cache_creation_input_tokens ?? 0,
     });
-    const toolUses = (response.content ?? []).filter(b => b.type === 'tool_use');
-    const textBlock = (response.content ?? []).find(b => b.type === 'text');
+    const activeContent = postFallbackContent(response.content);
+    const toolUses = activeContent.filter(b => b.type === 'tool_use');
+    const textBlock = activeContent.find(b => b.type === 'text');
     if (textBlock?.text) summary = textBlock.text;
     if (!toolUses.length || response.stop_reason !== 'tool_use') break;
 
-    messages.push({ role: 'assistant', content: response.content });
+    messages.push({ role: 'assistant', content: assistantTurnContent(response.content) });
     const results = [];
     for (const use of toolUses.slice(0, EXPLORE_MAX_TOOL_CALLS_PER_STEP)) {
       steps++;
@@ -1288,28 +1326,32 @@ export async function verifyFindings({
         })
       : '';
   const evidenceBlock = slimEvidence || prompt.user.slice(0, maxEvidenceChars);
-  const response = await model.messages.create({
-    model: verifierModel,
-    max_tokens: VERIFIER_MAX_OUTPUT_TOKENS,
-    system: VERIFIER_SYSTEM,
-    output_config: {
-      effort: 'low',
-      format: { type: 'json_schema', schema: VERIFIER_SCHEMA },
-    },
-    messages: [
-      {
-        role: 'user',
-        content: `Audit these candidate findings against the diff and existing reviews.\n\n<candidates>\n${candidatesJson}\n</candidates>\n\n${evidenceBlock}`,
+  const response = await createBetaOrStandardMessage(
+    model,
+    {
+      model: verifierModel,
+      max_tokens: VERIFIER_MAX_OUTPUT_TOKENS,
+      system: VERIFIER_SYSTEM,
+      output_config: {
+        effort: 'low',
+        format: { type: 'json_schema', schema: VERIFIER_SCHEMA },
       },
-    ],
-  });
+      messages: [
+        {
+          role: 'user',
+          content: `Audit these candidate findings against the diff and existing reviews.\n\n<candidates>\n${candidatesJson}\n</candidates>\n\n${evidenceBlock}`,
+        },
+      ],
+    },
+    config
+  );
   const usage = {
     input: response.usage?.input_tokens ?? 0,
     output: response.usage?.output_tokens ?? 0,
     cacheRead: response.usage?.cache_read_input_tokens ?? 0,
     cacheWrite: response.usage?.cache_creation_input_tokens ?? 0,
   };
-  const text = response.content?.find(b => b.type === 'text')?.text ?? '';
+  const text = postFallbackContent(response.content).find(b => b.type === 'text')?.text ?? '';
   try {
     const parsed = JSON.parse(text);
     const byIndex = new Map((parsed.decisions ?? []).map(d => [d.index, d]));
@@ -1368,8 +1410,7 @@ export async function askClaude({ model, prompt, config, tier = 'deep' }) {
     .stream({
       model: chosenModel,
       max_tokens: tier === 'fast' ? FAST_MAX_OUTPUT_TOKENS : DEEP_MAX_OUTPUT_TOKENS,
-      betas: ['server-side-fallback-2026-07-01'],
-      fallbacks: 'default',
+      ...fallbackParams(config, model),
       output_config: {
         effort: chosenEffort,
         format: { type: 'json_schema', schema: FINDINGS_SCHEMA },
@@ -1387,7 +1428,7 @@ export async function askClaude({ model, prompt, config, tier = 'deep' }) {
   const usedModel = response.model ?? chosenModel;
   if (response.stop_reason === 'refusal') return { error: 'refusal', usage, model: usedModel };
   if (response.stop_reason === 'max_tokens') return { error: 'truncated', usage, model: usedModel };
-  const text = response.content.find(block => block.type === 'text')?.text ?? '';
+  const text = postFallbackContent(response.content).find(block => block.type === 'text')?.text ?? '';
   try {
     return { result: JSON.parse(text), usage, model: usedModel, tier };
   } catch {
