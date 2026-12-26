@@ -293,14 +293,26 @@ export async function parseAnthropicSse(response) {
     } else if (evt.type === 'content_block_delta' && evt.delta) {
       const b = blocks.get(evt.index);
       if (!b) return;
-      if (evt.delta.type === 'text_delta' && typeof evt.delta.text === 'string') {
-        b.text = `${b.text ?? ''}${evt.delta.text}`;
-      } else if (evt.delta.type === 'input_json_delta' && typeof evt.delta.partial_json === 'string') {
-        b._json = `${b._json ?? ''}${evt.delta.partial_json}`;
-      } else if (evt.delta.type === 'thinking_delta' && typeof evt.delta.thinking === 'string') {
-        b.thinking = `${b.thinking ?? ''}${evt.delta.thinking}`;
-      } else if (evt.delta.type === 'signature_delta' && typeof evt.delta.signature === 'string') {
-        b.signature = `${b.signature ?? ''}${evt.delta.signature}`;
+      if (b.type === 'text' && evt.delta.type === 'text_delta' && typeof evt.delta.text === 'string') {
+        b.text = `${typeof b.text === 'string' ? b.text : ''}${evt.delta.text}`;
+      } else if (
+        b.type === 'tool_use' &&
+        evt.delta.type === 'input_json_delta' &&
+        typeof evt.delta.partial_json === 'string'
+      ) {
+        b._json = `${typeof b._json === 'string' ? b._json : ''}${evt.delta.partial_json}`;
+      } else if (
+        b.type === 'thinking' &&
+        evt.delta.type === 'thinking_delta' &&
+        typeof evt.delta.thinking === 'string'
+      ) {
+        b.thinking = `${typeof b.thinking === 'string' ? b.thinking : ''}${evt.delta.thinking}`;
+      } else if (
+        b.type === 'thinking' &&
+        evt.delta.type === 'signature_delta' &&
+        typeof evt.delta.signature === 'string'
+      ) {
+        b.signature = `${typeof b.signature === 'string' ? b.signature : ''}${evt.delta.signature}`;
       }
     } else if (evt.type === 'message_delta') {
       if (evt.delta?.stop_reason) stop_reason = evt.delta.stop_reason;

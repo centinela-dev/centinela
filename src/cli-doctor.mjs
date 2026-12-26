@@ -91,6 +91,15 @@ function stripYamlComments(text = '') {
     .join('\n');
 }
 
+const OPUS_56_MODEL_RE = /^(?:anthropic\/)?claude-opus-5[-.]6(?:$|[-@:])/i;
+
+function formatModelLabel(model) {
+  return JSON.stringify(model).replace(
+    /[\u007f-\u009f]/g,
+    ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`
+  );
+}
+
 /** Warns when Claude Opus 5.6 is configured without explicitly pinning a non-Anthropic provider. */
 export function checkClaudeRetention({ config = {}, env = {} } = {}) {
   const pinned =
@@ -104,12 +113,19 @@ export function checkClaudeRetention({ config = {}, env = {} } = {}) {
     config.conversation?.model,
     config.issues?.aiModel,
   ];
-  const opus56Models = [...new Set(configured.filter(m => typeof m === 'string' && /opus-5[-.]6/i.test(m)))];
+  const opus56Models = [
+    ...new Set(
+      configured
+        .filter(m => typeof m === 'string')
+        .map(m => m.trim())
+        .filter(m => OPUS_56_MODEL_RE.test(m))
+    ),
+  ];
   if (!opus56Models.length) return null;
   return {
     name: 'claude-retention',
     status: 'warn',
-    detail: `${opus56Models.join(', ')} requires 30-day data retention enabled on your Anthropic org/workspace (returns HTTP 400 on Claude API for ZDR workspaces without an exemption) when CI uses Anthropic; use claude-opus-5-5 if you require Zero Data Retention.`,
+    detail: `${opus56Models.map(formatModelLabel).join(', ')} requires 30-day data retention enabled on your Anthropic org/workspace (returns HTTP 400 on Claude API for ZDR workspaces without an exemption) when CI uses Anthropic; use claude-opus-5-5 if you require Zero Data Retention.`,
   };
 }
 

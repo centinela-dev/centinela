@@ -118,7 +118,7 @@ import {
   suggestCustomRulesFromMarkdown,
 } from '../src/cli-init.mjs';
 import { checkConfigFile, runCli } from '../src/cli.mjs';
-import { diagnoseRepo, formatDoctorReport, runDoctorCli } from '../src/cli-doctor.mjs';
+import { checkClaudeRetention, diagnoseRepo, formatDoctorReport, runDoctorCli } from '../src/cli-doctor.mjs';
 import { createGitLocalSource, parseUnifiedDiff, reviewLocalRepo, runReviewCli, unquoteGitPath } from '../src/cli-review.mjs';
 import {
   applyTeamRelaxation,
@@ -4682,6 +4682,34 @@ test('parseAnthropicSse accumulates thinking_delta and signature_delta, preserve
   ]);
 });
 
+test('parseAnthropicSse ignores mismatched thinking/signature deltas targeting redacted_thinking blocks', async () => {
+  const sseStream = events => {
+    const text = events
+      .map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`)
+      .join('');
+    return new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(text));
+        controller.close();
+      },
+    });
+  };
+
+  const res = await parseAnthropicSse({
+    body: sseStream([
+      ['message_start', { type: 'message_start', message: { model: 'claude-opus-5-6', usage: { input_tokens: 10, output_tokens: 1 } } }],
+      ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'redacted_thinking', data: 'opaque' } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'corrupted' } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'corrupted_sig' } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'corrupted_text' } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{}' } }],
+      ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } }],
+    ]),
+  });
+
+  assert.deepEqual(res.content, [{ type: 'redacted_thinking', data: 'opaque' }]);
+});
+
 test('all 7 structured-output callers handle schema_enforcement_failed, refusal, and max_tokens before JSON.parse', async () => {
   const cfg = resolveConfig({});
   const stopCases = [
@@ -5218,5 +5246,49 @@ test('diagnoseRepo warns on claude-opus-5-6 30-day retention requirement only wh
     }
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('checkClaudeRetention matches strictly and sanitizes terminal control characters in model labels', () => {
+  // Valid Claude Opus 5.6 identifiers warn cleanly.
+  for (const model of [
+    'claude-opus-5-6',
+    'claude-opus-5-6-20260601',
+    'claude-opus-5.6',
+    'anthropic/claude-opus-5-6',
+    '  claude-opus-5-6  ',
+  ]) {
+    const check = checkClaudeRetention({ config: { ai: { model } } });
+    assert.ok(check, `expected claude-retention warning for ${JSON.stringify(model)}`);
+    assert.equal(check.status, 'warn');
+    assert.match(check.detail, /30-day data retention/i);
+  }
+
+  // Non-Anthropic and non-5.6 identifiers do not false-positive.
+  for (const model of ['openai/opus-5-6', 'claude-opus-5-60']) {
+    const check = checkClaudeRetention({ config: { ai: { model } } });
+    assert.equal(check, null, `expected no warning for ${JSON.stringify(model)}`);
+  }
+
+  // Escape/newline payload without delimiter does not match or emit raw control chars.
+  const directInject = 'claude-opus-5-6\x1b]52;c;cHduZWQ=\x07\n[OK  ] spoofed';
+  const directCheck = checkClaudeRetention({ config: { ai: { model: directInject } } });
+  if (directCheck) {
+    assert.doesNotMatch(directCheck.detail, /[\u0000-\u001f\u007f-\u009f]/);
+  } else {
+    assert.equal(directCheck, null);
+  }
+
+  // Suffix-injected payload that matches still sanitizes C0/C1 control chars and newlines.
+  for (const malicious of [
+    'claude-opus-5-6-\x1b]52;c;cHduZWQ=\x07\n[OK  ] spoofed',
+    'claude-opus-5-6-\u009b31mred',
+  ]) {
+    const check = checkClaudeRetention({ config: { ai: { model: malicious } } });
+    assert.ok(check, `expected warning for ${JSON.stringify(malicious)}`);
+    assert.doesNotMatch(check.detail, /[\u0000-\u001f\u007f-\u009f]/);
+    const rendered = formatDoctorReport({ version: '1.0.0', ok: true, checks: [check] });
+    assert.doesNotMatch(rendered, /[\x1b\x07\x9b]/);
+    assert.equal(rendered.split('\n').some(line => line.startsWith('[OK  ] spoofed')), false);
   }
 });
