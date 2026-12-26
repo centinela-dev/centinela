@@ -265,12 +265,17 @@ export async function verifyOpenThreads(args) {
     }
     beforeCall?.();
     // A failed batch stays open without discarding verdicts already paid for in earlier batches.
-    const result = await verifyThreadBatch({ ...args, threads: batch, onCall }).catch(err => ({
-      resolved: [],
-      stillOpen: batch,
-      usage: null,
-      error: err.message,
-    }));
+    const result = await verifyThreadBatch({ ...args, threads: batch, onCall, beforeCall }).catch(
+      err => {
+        if (err?.code === 'CENTINELA_ABORTED') throw err;
+        return {
+          resolved: [],
+          stillOpen: batch,
+          usage: null,
+          error: err.message,
+        };
+      }
+    );
     resolved.push(...result.resolved);
     stillOpen.push(...result.stillOpen);
     if (result.usage) {
@@ -298,6 +303,7 @@ async function verifyThreadBatch({
   language = 'en',
   config,
   onCall = null,
+  beforeCall = null,
 }) {
   if (!threads.length || !model) return { resolved: [], stillOpen: threads, usage: null };
   const bounded = threads.slice(0, THREAD_BATCH);
@@ -347,6 +353,7 @@ async function verifyThreadBatch({
   ].join('\n\n');
 
   const chosenModel = config.conversation?.model || config.ai?.fastModel || config.ai?.model;
+  beforeCall?.();
   const response = await model.messages.create({
     model: chosenModel,
     max_tokens: 4096,

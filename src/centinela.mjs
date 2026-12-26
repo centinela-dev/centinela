@@ -188,8 +188,13 @@ export function installSignalHandlers(
   const handle = (signal, code) => {
     if (exiting) return;
     exiting = true;
-    log(`centinela: received ${signal}; flushing completed run events before exit`);
-    flusher.flush(timeoutMs).finally(() => proc.exit(code));
+    try {
+      log(`centinela: received ${signal}; flushing completed run events before exit`);
+    } catch {
+      // Ignore logger errors (e.g. broken stdout pipe) so flush and exit still run.
+    }
+    const exit = () => proc.exit(code);
+    new Promise(resolve => resolve(flusher.flush(timeoutMs))).then(exit, exit);
   };
   const onSigint = () => handle('SIGINT', 130);
   const onSigterm = () => handle('SIGTERM', 143);
@@ -1450,6 +1455,7 @@ export async function triageIssue({
         ref: baseRef,
         language,
         config,
+        beforeCall: () => flusher?.assertNotStopping(),
       });
       if (outcome.usage) {
         aiPhase.calls.push({ model: outcome.model, usage: outcome.usage, provider: aiModel?.provider });

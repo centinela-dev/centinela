@@ -2362,3 +2362,232 @@ test('cancellation gates stop exploreContext step 2, auto AI review, runBackfill
     }
   }
 });
+
+test('signal race during verifyOpenThreads batch 2 fileAt stops before second model call', async () => {
+  process.env.TYPOS_BIN = '/nonexistent/typos';
+  const flusher = createRunFlusher();
+  const events = [];
+  let markReportStarted;
+  let releaseReport;
+  const reportStarted = new Promise(resolve => {
+    markReportStarted = resolve;
+  });
+  const reportGate = new Promise(resolve => {
+    releaseReport = resolve;
+  });
+  const threads = Array.from({ length: 16 }, (_, i) => ({
+    id: `T${i + 1}`,
+    isResolved: false,
+    isOutdated: false,
+    path: 'docs/a.md',
+    line: 1,
+    comments: {
+      nodes: [
+        {
+          id: 200 + i,
+          author: { login: 'centinela', __typename: 'Bot' },
+          body: `<!-- centinela-ai-finding fp=${String(i + 1).padStart(12, '0')} sev=suggestion -->\nFix #${i + 1}`,
+        },
+      ],
+    },
+  }));
+  let createCalls = 0;
+  let flushPromise = null;
+  const client = fakeClient({ pr: pullRequest() });
+  client.reviewThreads = async () => threads;
+  client.fileAt = async () => {
+    if (createCalls === 1 && !flushPromise) {
+      flushPromise = flusher.flush();
+    }
+    return 'hello\n';
+  };
+  const model = {
+    provider: 'anthropic',
+    messages: {
+      create: async () => {
+        createCalls++;
+        return {
+          model: 'claude-sonnet-5-5',
+          usage: { input_tokens: 300, output_tokens: 40 },
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                decisions: threads.slice(0, 15).map(t => ({
+                  threadId: t.id,
+                  status: 'still_open',
+                  reason: 'Still present.',
+                })),
+              }),
+            },
+          ],
+        };
+      },
+    },
+  };
+  const runPromise = triagePullRequest({
+    client,
+    config,
+    number: 9,
+    dryRun: false,
+    force: false,
+    repo: 'o/r',
+    version: 'v1',
+    env: { GITHUB_RUN_ID: '920' },
+    model,
+    flusher,
+    log: () => {},
+    onRunComplete: async event => {
+      events.push(event);
+      markReportStarted();
+      await reportGate;
+    },
+  });
+  await reportStarted;
+  releaseReport();
+  await assert.rejects(runPromise, err => err.code === 'CENTINELA_ABORTED');
+  await flushPromise;
+  assert.equal(createCalls, 1, 'batch 2 must not invoke model.messages.create after flusher stops');
+  assert.equal(events.length, 1);
+  assert.deepEqual(violations(schema, events[0]), []);
+  assert.equal(events[0].phase, 'triage');
+  assert.equal(events[0].outcome, 'aborted');
+  assert.equal(events[0].runId, '920:1:triage');
+  assert.equal(events[0].usage.input, 300);
+});
+
+test('signal race during triageIssue context loading stops triageIssueWithAi before model call', async () => {
+  const flusher = createRunFlusher();
+  const events = [];
+  const issue = {
+    number: 34,
+    state: 'open',
+    title: 'Crash on export',
+    body: '## Problem\n\nExporting crashes immediately.\n',
+    user: { login: 'mkato', type: 'User' },
+    author_association: 'NONE',
+    labels: [],
+  };
+  const client = fakeClient({ issue });
+  client.searchIssues = async () => {
+    await flusher.flush();
+    return [];
+  };
+  client.recentMergedPrs = async () => [];
+  let modelCalls = 0;
+  const model = {
+    provider: 'anthropic',
+    messages: {
+      create: async () => {
+        modelCalls++;
+        return {
+          model: 'claude-haiku-5-5',
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 180, output_tokens: 30 },
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                category: 'bug',
+                labels: ['bug'],
+                summary: 'Export crash.',
+                nextStep: 'Share logs.',
+              }),
+            },
+          ],
+        };
+      },
+    },
+  };
+  await assert.rejects(
+    triageIssue({
+      client,
+      config: { ...config, issues: { ...config.issues, aiTriage: true } },
+      number: 34,
+      dryRun: false,
+      force: false,
+      repo: 'o/r',
+      version: 'v1',
+      env: { GITHUB_RUN_ID: '921' },
+      model,
+      flusher,
+      log: () => {},
+      onRunComplete: event => events.push(event),
+    }),
+    err => err.code === 'CENTINELA_ABORTED'
+  );
+  assert.equal(modelCalls, 0, 'triageIssueWithAi must not invoke model after flusher stops');
+  assert.equal(events.filter(e => e.phase === 'ai-triage').length, 0);
+});
+
+test('installSignalHandlers survives sync log throws and rejected or throwing flush without unhandled rejections', async () => {
+  const unhandled = [];
+  const onUnhandled = reason => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    // 1. Sync log throw (e.g. EPIPE) still runs flush and proc.exit(130)
+    const flusher = createRunFlusher();
+    const proc = new EventEmitter();
+    const exits = [];
+    proc.exit = code => exits.push(code);
+    let flushed = 0;
+    flusher.register(async () => {
+      flushed++;
+    });
+    const cleanup = installSignalHandlers(flusher, {
+      proc,
+      timeoutMs: 200,
+      log: () => {
+        throw new Error('EPIPE');
+      },
+    });
+    proc.emit('SIGINT');
+    assert.equal(flusher.stopping, true);
+    await flusher.flush(200);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(flushed, 1);
+    assert.deepEqual(exits, [130]);
+    cleanup();
+
+    // 2. Rejected flush promise still calls proc.exit(143) with no unhandled rejection
+    const proc2 = new EventEmitter();
+    const exits2 = [];
+    proc2.exit = code => exits2.push(code);
+    let flushCalls2 = 0;
+    const cleanup2 = installSignalHandlers(
+      {
+        flush: () => {
+          flushCalls2++;
+          return Promise.reject(new Error('flush failed'));
+        },
+      },
+      { proc: proc2, timeoutMs: 200, log: () => {} }
+    );
+    proc2.emit('SIGTERM');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(flushCalls2, 1);
+    assert.deepEqual(exits2, [143]);
+    cleanup2();
+
+    // 3. Synchronous flush throw still calls proc.exit(130) with no unhandled rejection
+    const proc3 = new EventEmitter();
+    const exits3 = [];
+    proc3.exit = code => exits3.push(code);
+    const cleanup3 = installSignalHandlers(
+      {
+        flush: () => {
+          throw new Error('sync flush failed');
+        },
+      },
+      { proc: proc3, timeoutMs: 200, log: () => {} }
+    );
+    proc3.emit('SIGINT');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual(exits3, [130]);
+    cleanup3();
+
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
