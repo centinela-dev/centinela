@@ -1,0 +1,36 @@
+name: Centinela
+
+# Minimal BYOK setup calling the reusable workflow with explicit named secrets.
+# Public repositories also need an Actions policy that allows pull_request_target:
+# https://github.com/centinela-dev/centinela#public-repositories-allow-pull_request_target
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited, ready_for_review, labeled, unlabeled]
+  issues:
+    types: [opened, reopened, edited, labeled, unlabeled]
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  centinela:
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      statuses: write
+      checks: read
+      id-token: write
+    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1
+    secrets:
+      # Pass only the provider key(s) you configure in repository secrets.
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      CENTINELA_APP_PRIVATE_KEY: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}

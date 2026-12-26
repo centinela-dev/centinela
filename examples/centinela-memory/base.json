@@ -1,5 +1,5 @@
 {
-  "maintainers": ["johnny4young"],
+  "maintainers": ["your-login"],
   "rules": {
     "ui": true,
     "comments": true
@@ -9,7 +9,7 @@
   },
   "learnings": {
     "enabled": true,
-    "shared": "johnny4young/centinela-memory@main",
+    "shared": "your-org/centinela-memory@main",
     "shareScope": "public-only",
     "weeklyPr": true
   }
