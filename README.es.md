@@ -94,11 +94,12 @@ npx github:centinela-dev/centinela init --dir ../<repo> --mode all --provider an
 npx github:centinela-dev/centinela check-config ../<repo>/.github/centinela.json
 npx github:centinela-dev/centinela doctor --dir ../<repo>
 npx github:centinela-dev/centinela review --staged --format prompt
+npx github:centinela-dev/centinela review --base main --format sarif --fail-on none > centinela.sarif
 ```
 
 También puede instalarlo globalmente (`npm i -g github:centinela-dev/centinela`) para ejecutar `centinela init`, `centinela doctor` y `centinela review` directamente.
 
-Ejecute `centinela doctor` para diagnosticar versión de Node, configuración, credenciales BYOK locales, binarios `typos`/`ast-grep`, alineación del workflow y, en repositorios públicos, la [política de eventos](#repositorios-públicos-permitir-pull_request_target) (solo lectura con `gh`; `--offline` la omite). Ejecute `centinela review` localmente antes de abrir un PR (`--staged` lee solo el índice de git, `--base main` compara contra una rama, `--ai` activa revisión con IA BYOK y `--format prompt` genera un prompt estructurado para agentes como Claude Code, Cursor o Antigravity).
+Ejecute `centinela doctor` para diagnosticar versión de Node, configuración, credenciales BYOK locales, binarios `typos`/`ast-grep`, alineación del workflow y, en repositorios públicos, la [política de eventos](#repositorios-públicos-permitir-pull_request_target) (solo lectura con `gh`; `--offline` la omite). Ejecute `centinela review` localmente antes de abrir un PR (`--staged` lee solo el índice de git, `--base main` compara contra una rama, `--ai` activa revisión con IA BYOK, `--format prompt` genera un prompt estructurado para agentes como Claude Code, Cursor o Antigravity, `--format sarif` emite SARIF 2.1.0 para GitHub Code Scanning mediante `github/codeql-action/upload-sarif` o visores SARIF de IDE, y `--fail-on blocking|maintainer|none` define el umbral de salida distinto de cero).
 
 Use `--mode team` para repositorios privados o internos (genera un workflow más seguro con `pull_request`), `--mode external` para contribuciones externas o `--mode all` para ambos. Agregue `--schedule` si desea recordatorios diarios. Con `pull_request`, el workflow se lee de la rama de la pull request, así que `team` confía en que ningún autor del mismo repositorio lo edite.
 

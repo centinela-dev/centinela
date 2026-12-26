@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Local pre-PR review CLI and AI-agent bridge:
- *   centinela review [--dir .] [--staged | --base <ref>] [--format text|json|prompt]
- *                    [--ai] [--config <path>] [--no-fail]
+ *   centinela review [--dir .] [--staged | --base <ref>] [--format text|json|prompt|sarif]
+ *                    [--ai] [--config <path>] [--fail-on blocking|maintainer|none | --no-fail]
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
@@ -31,12 +31,15 @@ import { parseConfig, resolveConfig } from './lib/config.mjs';
 import { dependencyChanges, findAstGrepFindings, findTypos, localeGaps } from './lib/enrich.mjs';
 import { applyStack, detectStack } from './lib/packs.mjs';
 import { resolveUiLanguage } from './lib/render.mjs';
+import { formatSarif } from './lib/sarif.mjs';
 import { buildAgentPrompt, buildWalkthrough, estimateEffort } from './lib/walkthrough.mjs';
 import { checkWorkflows, isWorkflowOrAction } from './lib/workflows.mjs';
 
+const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+
 export const REVIEW_USAGE = `Usage:
-  centinela review [--dir .] [--staged | --base <ref>] [--format text|json|prompt]
-                   [--ai] [--config <path>] [--no-fail]`;
+  centinela review [--dir .] [--staged | --base <ref>] [--format text|json|prompt|sarif]
+                   [--ai] [--config <path>] [--fail-on blocking|maintainer|none | --no-fail]`;
 
 const REVIEW_CLI_OPTIONS = {
   dir: { type: 'string' },
@@ -45,11 +48,13 @@ const REVIEW_CLI_OPTIONS = {
   format: { type: 'string' },
   config: { type: 'string' },
   ai: { type: 'boolean', default: false },
+  'fail-on': { type: 'string' },
   'no-fail': { type: 'boolean', default: false },
   help: { type: 'boolean', short: 'h', default: false },
 };
 
-const VALID_FORMATS = new Set(['text', 'json', 'prompt']);
+const VALID_FORMATS = new Set(['text', 'json', 'prompt', 'sarif']);
+const VALID_FAIL_ON = new Set(['blocking', 'maintainer', 'none']);
 const MAX_LOCAL_FILE_BYTES = 1024 * 1024;
 
 function isDirectExecution(metaUrl) {
@@ -432,7 +437,7 @@ export async function reviewLocalRepo({
   ]);
 
   const ctx = {
-    totals: { files: files.length, commits: 1 },
+    totals: { files: files.length, commits: 0 },
     title: '',
     body: '',
     author: 'local',
@@ -551,9 +556,25 @@ export async function reviewLocalRepo({
   };
 }
 
-export function formatReviewOutput(result, format = 'text') {
+export function shouldFailReview(findings = [], failOn = 'blocking') {
+  if (!VALID_FAIL_ON.has(failOn)) {
+    throw new Error(
+      `centinela review: invalid --fail-on "${failOn}" (expected blocking, maintainer, or none)`
+    );
+  }
+  if (failOn === 'none' || !Array.isArray(findings) || !findings.length) return false;
+  if (failOn === 'maintainer') {
+    return findings.some(f => f?.severity === 'blocking' || f?.severity === 'maintainer');
+  }
+  return findings.some(f => f?.severity === 'blocking');
+}
+
+export function formatReviewOutput(result, format = 'text', { toolVersion = pkg.version } = {}) {
   if (format === 'json') {
     return JSON.stringify(result, null, 2);
+  }
+  if (format === 'sarif') {
+    return JSON.stringify(formatSarif(result, { toolVersion }), null, 2);
   }
   if (format === 'prompt') {
     if (!result.findings.length) return 'No findings.';
@@ -600,9 +621,20 @@ export async function runReviewCli(argv = process.argv.slice(2), log = console.l
   if (values.staged && values.base) {
     throw new Error('centinela review: pass either --staged or --base, not both');
   }
-  const format = values.format || 'text';
+  if (values['fail-on'] !== undefined && values['no-fail']) {
+    throw new Error('centinela review: pass either --fail-on or --no-fail, not both');
+  }
+  const format = values.format ?? 'text';
   if (!VALID_FORMATS.has(format)) {
-    throw new Error(`centinela review: invalid --format "${format}" (expected text, json, or prompt)`);
+    throw new Error(
+      `centinela review: invalid --format "${format}" (expected text, json, prompt, or sarif)`
+    );
+  }
+  const failOn = values['no-fail'] ? 'none' : (values['fail-on'] ?? 'blocking');
+  if (!VALID_FAIL_ON.has(failOn)) {
+    throw new Error(
+      `centinela review: invalid --fail-on "${failOn}" (expected blocking, maintainer, or none)`
+    );
   }
   const result = await reviewLocalRepo({
     dir: path.resolve(values.dir || '.'),
@@ -612,9 +644,8 @@ export async function runReviewCli(argv = process.argv.slice(2), log = console.l
     ai: Boolean(values.ai),
     ...extra,
   });
-  log(formatReviewOutput(result, format));
-  const hasBlocking = result.findings.some(f => f.severity === 'blocking');
-  return hasBlocking && !values['no-fail'] ? 1 : 0;
+  log(formatReviewOutput(result, format, { toolVersion: pkg.version }));
+  return shouldFailReview(result.findings, failOn) ? 1 : 0;
 }
 
 if (isDirectExecution(import.meta.url)) {

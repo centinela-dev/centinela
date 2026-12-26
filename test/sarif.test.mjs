@@ -1,0 +1,562 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { runCli } from '../src/cli.mjs';
+import { formatReviewOutput, runReviewCli, shouldFailReview } from '../src/cli-review.mjs';
+import {
+  formatSarif,
+  normalizeSarifUri,
+  SARIF_SCHEMA_URI,
+  SARIF_VERSION,
+  SEVERITY_TO_SARIF_LEVEL,
+} from '../src/lib/sarif.mjs';
+
+const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+
+function cleanGitEnv() {
+  return {
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    TMPDIR: process.env.TMPDIR,
+    GIT_AUTHOR_NAME: 'Test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+  };
+}
+
+function makeMockSource(dir, files) {
+  return {
+    root: dir,
+    mode: 'working-tree',
+    async pullFiles() {
+      return files;
+    },
+    async tree() {
+      return files.map(f => f.filename);
+    },
+    async fileAt() {
+      return null;
+    },
+    async repository() {
+      return { default_branch: 'main' };
+    },
+  };
+}
+
+test('formatSarif produces a valid SARIF 2.1.0 envelope and handles empty inputs', () => {
+  assert.equal(SARIF_SCHEMA_URI, 'https://json.schemastore.org/sarif-2.1.0.json');
+  assert.equal(SARIF_VERSION, '2.1.0');
+  assert.deepEqual(SEVERITY_TO_SARIF_LEVEL, {
+    blocking: 'error',
+    maintainer: 'warning',
+    suggestion: 'note',
+  });
+
+  for (const input of [{ findings: [] }, {}, null, undefined, []]) {
+    const sarif = formatSarif(input);
+    assert.equal(sarif.$schema, SARIF_SCHEMA_URI);
+    assert.equal(sarif.version, '2.1.0');
+    assert.equal(sarif.runs.length, 1);
+    const [run] = sarif.runs;
+    assert.equal(run.tool.driver.name, 'Centinela');
+    assert.equal(run.tool.driver.informationUri, 'https://github.com/centinela-dev/centinela');
+    assert.equal('version' in run.tool.driver, false, 'version omitted when not supplied');
+    assert.deepEqual(run.tool.driver.rules, []);
+    assert.deepEqual(run.results, []);
+  }
+
+  const withVersion = formatSarif({ findings: [] }, { toolVersion: '1.16.2' });
+  assert.equal(withVersion.runs[0].tool.driver.version, '1.16.2');
+
+  const withBlankVersion = formatSarif({ findings: [] }, { toolVersion: '   ' });
+  assert.equal('version' in withBlankVersion.runs[0].tool.driver, false);
+});
+
+test('normalizeSarifUri normalizes valid repo-relative paths and rejects unsafe inputs', () => {
+  assert.equal(normalizeSarifUri('src/lib/foo.ts'), 'src/lib/foo.ts');
+  assert.equal(normalizeSarifUri('./src/foo.ts'), 'src/foo.ts');
+  assert.equal(normalizeSarifUri('././src//a/./b.ts'), 'src/a/b.ts');
+  assert.equal(
+    normalizeSarifUri('app/[id]/my file#1?v=2%ok.tsx'),
+    'app/%5Bid%5D/my%20file%231%3Fv%3D2%25ok.tsx'
+  );
+  assert.equal(normalizeSarifUri('general/notes.md'), 'general/notes.md');
+
+  const rejected = [
+    null,
+    undefined,
+    123,
+    '',
+    '   ',
+    '.',
+    './',
+    './.',
+    'general',
+    '../secret.txt',
+    'a/../b.ts',
+    'a/b/..',
+    '..',
+    '/etc/passwd',
+    '/src/foo.ts',
+    '//server/share/a.ts',
+    'src\\lib\\foo.ts',
+    '..\\secret.txt',
+    '\\\\server\\share\\a.ts',
+    'C:\\repo\\a.ts',
+    'C:/repo/a.ts',
+    'C:a.ts',
+    'file:///etc/passwd',
+    'https://example.com/a.ts',
+    'a\0b.ts',
+    'a\nb.ts',
+    'a\rb.ts',
+    'a\tb.ts',
+    'a\x1bb.ts',
+    'a\x7fb.ts',
+  ];
+  for (const bad of rejected) {
+    assert.equal(normalizeSarifUri(bad), null, `expected rejected URI for ${JSON.stringify(bad)}`);
+  }
+});
+
+test('formatSarif maps severities, deduplicates rules, escalates rule level, and preserves ruleIndex parity', () => {
+  const sarif = formatSarif({
+    findings: [
+      {
+        id: 'custom-rule',
+        category: 'custom-rule',
+        severity: 'suggestion',
+        file: 'src/a.ts',
+        line: 4,
+        title: 'custom-rule',
+        detail: 'Low-priority match.',
+        source: 'deterministic',
+      },
+      {
+        id: 'custom-rule',
+        category: 'custom-rule',
+        severity: 'blocking',
+        file: 'src/b.ts',
+        line: 8,
+        title: 'custom-rule',
+        detail: 'High-priority match.',
+        source: 'deterministic',
+      },
+      {
+        id: 'custom-rule',
+        category: 'custom-rule',
+        severity: 'maintainer',
+        file: 'src/c.ts',
+        line: 12,
+        title: 'custom-rule',
+        detail: 'Medium-priority match.',
+        source: 'deterministic',
+      },
+      {
+        id: 'unknown-sev-rule',
+        category: 'unknown-sev-rule',
+        severity: 'unexpected',
+        file: 'src/d.ts',
+        line: 1,
+        title: 'Custom rule title',
+        detail: 'Fallback note severity.',
+        source: 'deterministic',
+      },
+    ],
+  });
+
+  const { rules } = sarif.runs[0].tool.driver;
+  const { results } = sarif.runs[0];
+
+  assert.equal(rules.length, 2);
+  assert.equal(rules[0].id, 'custom-rule');
+  assert.equal(rules[0].shortDescription.text, 'Centinela rule: custom-rule');
+  assert.equal(rules[0].defaultConfiguration.level, 'error', 'rule level escalates and never downgrades');
+  assert.equal(rules[1].id, 'unknown-sev-rule');
+  assert.equal(rules[1].shortDescription.text, 'Custom rule title');
+  assert.equal(rules[1].defaultConfiguration.level, 'note');
+
+  assert.equal(results.length, 4);
+  assert.deepEqual(
+    results.map(r => [r.ruleId, r.ruleIndex, r.level]),
+    [
+      ['custom-rule', 0, 'note'],
+      ['custom-rule', 0, 'error'],
+      ['custom-rule', 0, 'warning'],
+      ['unknown-sev-rule', 1, 'note'],
+    ]
+  );
+  for (const r of results) {
+    assert.equal(rules[r.ruleIndex].id, r.ruleId);
+  }
+});
+
+test('formatSarif builds valid SARIF 2.1.0 locations and positive line regions', () => {
+  const sarif = formatSarif({
+    findings: [
+      { id: 'size', severity: 'maintainer', file: null, line: null, title: 'size', detail: 'PR is large.' },
+      { id: 'bad-path', severity: 'blocking', file: '../etc/passwd', line: 3, title: 'bad-path', detail: 'Unsafe.' },
+      { id: 'file-only', severity: 'suggestion', file: 'src/no-line.ts', line: null, title: 'file-only', detail: 'No line.' },
+      { id: 'single-det', severity: 'blocking', file: 'src/single.ts', line: 12, title: 'single-det', detail: 'Line 12.' },
+      {
+        source: 'ai',
+        category: 'correctness',
+        severity: 'maintainer',
+        file: 'src/ai-single.ts',
+        startLine: 0,
+        line: 14,
+        title: 'Null dereference',
+        detail: 'Guard user before access.',
+      },
+      {
+        source: 'ai',
+        category: 'correctness',
+        severity: 'maintainer',
+        file: 'src/ai-same.ts',
+        startLine: 14,
+        line: 14,
+        title: 'Same start and end',
+        detail: 'Single line range.',
+      },
+      {
+        source: 'ai',
+        category: 'memory',
+        severity: 'maintainer',
+        file: 'src/ai-range.ts',
+        startLine: 10,
+        line: 15,
+        title: 'Leaked listener',
+        detail: 'Remove listener on unmount.',
+      },
+      {
+        source: 'ai',
+        category: 'hack',
+        severity: 'suggestion',
+        file: 'src/inverted.ts',
+        startLine: 20,
+        line: 10,
+        title: 'Inverted range',
+        detail: 'Falls back to line.',
+      },
+      {
+        id: 'neg-lines',
+        severity: 'suggestion',
+        file: 'src/neg.ts',
+        startLine: -3,
+        line: 0,
+        title: 'neg-lines',
+        detail: 'Invalid line numbers omitted.',
+      },
+      {
+        id: 'start-only',
+        severity: 'suggestion',
+        file: 'src/start-only.ts',
+        startLine: 7,
+        line: 0,
+        title: 'start-only',
+        detail: 'Uses positive startLine.',
+      },
+    ],
+  });
+
+  const byMsg = Object.fromEntries(sarif.runs[0].results.map(r => [r.message.text, r]));
+
+  assert.equal('locations' in byMsg['PR is large.'], false);
+  assert.equal('locations' in byMsg['Unsafe.'], false);
+
+  assert.deepEqual(byMsg['No line.'].locations, [
+    { physicalLocation: { artifactLocation: { uri: 'src/no-line.ts' } } },
+  ]);
+  assert.deepEqual(byMsg['Line 12.'].locations, [
+    { physicalLocation: { artifactLocation: { uri: 'src/single.ts' }, region: { startLine: 12 } } },
+  ]);
+  assert.deepEqual(byMsg['Null dereference: Guard user before access.'].locations, [
+    { physicalLocation: { artifactLocation: { uri: 'src/ai-single.ts' }, region: { startLine: 14 } } },
+  ]);
+  assert.deepEqual(byMsg['Same start and end: Single line range.'].locations, [
+    { physicalLocation: { artifactLocation: { uri: 'src/ai-same.ts' }, region: { startLine: 14 } } },
+  ]);
+  assert.deepEqual(byMsg['Leaked listener: Remove listener on unmount.'].locations, [
+    {
+      physicalLocation: {
+        artifactLocation: { uri: 'src/ai-range.ts' },
+        region: { startLine: 10, endLine: 15 },
+      },
+    },
+  ]);
+  assert.deepEqual(byMsg['Inverted range: Falls back to line.'].locations, [
+    { physicalLocation: { artifactLocation: { uri: 'src/inverted.ts' }, region: { startLine: 10 } } },
+  ]);
+  assert.deepEqual(byMsg['Invalid line numbers omitted.'].locations, [
+    { physicalLocation: { artifactLocation: { uri: 'src/neg.ts' } } },
+  ]);
+  assert.deepEqual(byMsg['Uses positive startLine.'].locations, [
+    { physicalLocation: { artifactLocation: { uri: 'src/start-only.ts' }, region: { startLine: 7 } } },
+  ]);
+});
+
+test('formatSarif namespaces AI findings without colliding with deterministic rule IDs', () => {
+  const sarif = formatSarif({
+    findings: [
+      {
+        id: 'security',
+        category: 'security',
+        severity: 'blocking',
+        file: 'src/a.ts',
+        line: 2,
+        title: 'security',
+        detail: 'Deterministic security rule.',
+        source: 'deterministic',
+      },
+      {
+        category: 'security',
+        severity: 'maintainer',
+        file: 'src/a.ts',
+        startLine: 5,
+        line: 8,
+        title: 'SQL injection',
+        detail: 'Use parameterized queries.',
+        suggestion: '',
+        source: 'ai',
+      },
+    ],
+  });
+
+  const { rules } = sarif.runs[0].tool.driver;
+  const { results } = sarif.runs[0];
+  assert.deepEqual(
+    rules.map(r => [r.id, r.shortDescription.text, r.defaultConfiguration.level]),
+    [
+      ['security', 'Centinela rule: security', 'error'],
+      ['ai/security', 'Centinela AI review (security)', 'warning'],
+    ]
+  );
+  assert.equal(results[0].properties.source, 'deterministic');
+  assert.equal(results[1].ruleId, 'ai/security');
+  assert.equal(results[1].ruleIndex, 1);
+  assert.equal(results[1].message.text, 'SQL injection: Use parameterized queries.');
+  assert.equal(results[1].properties.source, 'ai');
+});
+
+test('src/lib/sarif.mjs stays runtime-agnostic for WinterCG / Cloudflare Workers', async () => {
+  const src = await readFile(new URL('../src/lib/sarif.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /from\s+['"]node:/);
+  assert.doesNotMatch(src, /\bprocess\./);
+  assert.doesNotMatch(src, /\bGITHUB_/);
+});
+
+test('shouldFailReview enforces blocking, maintainer, and none thresholds', () => {
+  const blocking = [{ severity: 'blocking' }];
+  const maintainer = [{ severity: 'maintainer' }];
+  const suggestion = [{ severity: 'suggestion' }];
+
+  assert.equal(shouldFailReview(blocking, 'blocking'), true);
+  assert.equal(shouldFailReview(maintainer, 'blocking'), false);
+  assert.equal(shouldFailReview(suggestion, 'blocking'), false);
+  assert.equal(shouldFailReview([], 'blocking'), false);
+
+  assert.equal(shouldFailReview(blocking, 'maintainer'), true);
+  assert.equal(shouldFailReview(maintainer, 'maintainer'), true);
+  assert.equal(shouldFailReview(suggestion, 'maintainer'), false);
+  assert.equal(shouldFailReview([], 'maintainer'), false);
+
+  assert.equal(shouldFailReview(blocking, 'none'), false);
+  assert.equal(shouldFailReview(maintainer, 'none'), false);
+  assert.equal(shouldFailReview(suggestion, 'none'), false);
+
+  assert.throws(() => shouldFailReview(blocking, 'warning'), /invalid --fail-on/);
+});
+
+test('centinela review CLI supports --format sarif, --fail-on, and pure stdout', async () => {
+  const repoDir = await mkdtemp(path.join(tmpdir(), 'centinela-sarif-cli-'));
+  try {
+    const git = args =>
+      execFileSync('git', args, {
+        cwd: repoDir,
+        encoding: 'utf8',
+        env: cleanGitEnv(),
+      });
+    git(['init', '-b', 'main']);
+    await writeFile(path.join(repoDir, 'app.ts'), 'export const ok = 1;\n');
+    git(['add', '.']);
+    git(['commit', '-m', 'chore: init']);
+
+    const configPath = path.join(repoDir, 'centinela-test.json');
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        language: { typos: false },
+        rules: {
+          custom: [
+            { id: 'no-blocker', severity: 'blocking', pattern: 'BLOCK_MARKER', message: 'Remove BLOCK_MARKER.' },
+            { id: 'no-warn', severity: 'maintainer', pattern: 'WARN_MARKER', message: 'Check WARN_MARKER.' },
+            { id: 'no-hint', severity: 'suggestion', pattern: 'HINT_MARKER', message: 'Consider HINT_MARKER.' },
+          ],
+        },
+      })
+    );
+
+    // 1. Clean repo (0 changed files) -> valid empty SARIF 2.1.0, exit 0.
+    const emptyOut = [];
+    const emptyCode = await runReviewCli(
+      ['--dir', repoDir, '--staged', '--format', 'sarif', '--config', configPath],
+      line => emptyOut.push(line),
+      { env: {} }
+    );
+    assert.equal(emptyCode, 0);
+    const emptySarif = JSON.parse(emptyOut.join('\n'));
+    assert.equal(emptySarif.$schema, SARIF_SCHEMA_URI);
+    assert.equal(emptySarif.version, '2.1.0');
+    assert.equal(emptySarif.runs[0].tool.driver.version, pkg.version);
+    assert.deepEqual(emptySarif.runs[0].tool.driver.rules, []);
+    assert.deepEqual(emptySarif.runs[0].results, []);
+
+    // 2. Blocking + maintainer findings on a real staged diff.
+    await writeFile(path.join(repoDir, 'app.ts'), 'export const a = "BLOCK_MARKER";\nexport const b = "WARN_MARKER";\n');
+    git(['add', 'app.ts']);
+
+    const sarifOut = [];
+    const blockingCode = await runReviewCli(
+      ['--dir', repoDir, '--staged', '--format', 'sarif', '--config', configPath],
+      line => sarifOut.push(line),
+      { env: {} }
+    );
+    assert.equal(blockingCode, 1);
+    const parsed = JSON.parse(sarifOut.join('\n'));
+    assert.equal(parsed.runs[0].tool.driver.version, pkg.version);
+    assert.equal(parsed.runs[0].results.length, 2);
+    assert.deepEqual(
+      parsed.runs[0].results.map(r => [r.ruleId, r.level, r.locations[0].physicalLocation.artifactLocation.uri, r.locations[0].physicalLocation.region.startLine]),
+      [
+        ['no-blocker', 'error', 'app.ts', 1],
+        ['no-warn', 'warning', 'app.ts', 2],
+      ]
+    );
+
+    // 3. --fail-on none and --no-fail both exit 0 on blocking findings.
+    assert.equal(
+      await runReviewCli(
+        ['--dir', repoDir, '--staged', '--format', 'sarif', '--fail-on', 'none', '--config', configPath],
+        () => {},
+        { env: {} }
+      ),
+      0
+    );
+    assert.equal(
+      await runReviewCli(
+        ['--dir', repoDir, '--staged', '--format', 'sarif', '--no-fail', '--config', configPath],
+        () => {},
+        { env: {} }
+      ),
+      0
+    );
+
+    // 4. Maintainer-only finding: blocking passes (0), maintainer fails (1), none passes (0).
+    const maintSource = makeMockSource(repoDir, [
+      { filename: 'app.ts', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1,0 +1,1 @@\n+const w = "WARN_MARKER";' },
+    ]);
+    assert.equal(
+      await runReviewCli(
+        ['--dir', repoDir, '--format', 'sarif', '--fail-on', 'blocking', '--config', configPath],
+        () => {},
+        { env: {}, source: maintSource }
+      ),
+      0
+    );
+    assert.equal(
+      await runReviewCli(
+        ['--dir', repoDir, '--format', 'sarif', '--fail-on', 'maintainer', '--config', configPath],
+        () => {},
+        { env: {}, source: maintSource }
+      ),
+      1
+    );
+    assert.equal(
+      await runReviewCli(
+        ['--dir', repoDir, '--format', 'sarif', '--fail-on', 'none', '--config', configPath],
+        () => {},
+        { env: {}, source: maintSource }
+      ),
+      0
+    );
+
+    // 5. Suggestion-only finding: even --fail-on maintainer exits 0.
+    const hintSource = makeMockSource(repoDir, [
+      { filename: 'app.ts', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1,0 +1,1 @@\n+const h = "HINT_MARKER";' },
+    ]);
+    assert.equal(
+      await runReviewCli(
+        ['--dir', repoDir, '--format', 'sarif', '--fail-on', 'maintainer', '--config', configPath],
+        () => {},
+        { env: {}, source: hintSource }
+      ),
+      0
+    );
+
+    // 6. Warnings go to warn (stderr), keeping SARIF stdout strictly valid JSON.
+    const warnConfigPath = path.join(repoDir, 'centinela-warn.json');
+    await writeFile(
+      warnConfigPath,
+      JSON.stringify({
+        language: { typos: false },
+        rules: {
+          custom: [
+            { id: 'bad-regex', severity: 'blocking', pattern: '(a+)+$', message: 'Unsafe regex.' },
+            { id: 'no-warn', severity: 'maintainer', pattern: 'WARN_MARKER', message: 'Check WARN_MARKER.' },
+          ],
+        },
+      })
+    );
+    const pureOut = [];
+    const warnings = [];
+    await runReviewCli(
+      ['--dir', repoDir, '--format', 'sarif', '--fail-on', 'none', '--config', warnConfigPath],
+      line => pureOut.push(line),
+      { env: {}, source: maintSource, warn: msg => warnings.push(msg) }
+    );
+    assert.ok(warnings.length > 0, 'warning emitted to warn callback');
+    const pureSarif = JSON.parse(pureOut.join('\n'));
+    assert.equal(pureSarif.version, '2.1.0');
+    assert.equal(pureSarif.runs[0].results.length, 1);
+
+    // 7. Flag validation errors and help text.
+    await assert.rejects(
+      () => runReviewCli(['--fail-on', 'blocking', '--no-fail'], () => {}, { env: {} }),
+      /not both/
+    );
+    await assert.rejects(
+      () => runReviewCli(['--fail-on', 'invalid'], () => {}, { env: {} }),
+      /invalid --fail-on/
+    );
+    await assert.rejects(
+      () => runReviewCli(['--fail-on', ''], () => {}, { env: {} }),
+      /invalid --fail-on/
+    );
+    await assert.rejects(
+      () => runReviewCli(['--format', ''], () => {}, { env: {} }),
+      /invalid --format/
+    );
+
+    const reviewHelp = [];
+    assert.equal(await runReviewCli(['--help'], msg => reviewHelp.push(msg)), 0);
+    assert.match(reviewHelp[0], /sarif/);
+    assert.match(reviewHelp[0], /--fail-on/);
+
+    const rootHelp = [];
+    assert.equal(runCli(['--help'], msg => rootHelp.push(msg)), 0);
+    assert.match(rootHelp[0], /sarif/);
+    assert.match(rootHelp[0], /--fail-on/);
+
+    // 8. formatReviewOutput supports direct 'sarif' formatting with default package version.
+    const direct = JSON.parse(formatReviewOutput({ findings: [] }, 'sarif'));
+    assert.equal(direct.runs[0].tool.driver.version, pkg.version);
+  } finally {
+    await rm(repoDir, { recursive: true, force: true });
+  }
+});

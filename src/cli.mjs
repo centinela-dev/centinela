@@ -2,7 +2,7 @@
 /**
  * Unified Centinela CLI (`npx github:centinela-dev/centinela <command>`):
  *   centinela init [flags]          Scaffold .github/centinela.json and workflow
- *   centinela review [flags]        Review local git changes (text, json, or agent prompt)
+ *   centinela review [flags]        Review local git changes (text, json, prompt, or sarif)
  *   centinela doctor [flags]        Diagnose config, provider credentials, binaries, and workflow
  *   centinela check-config [path]   Validate a Centinela config file locally
  */
@@ -23,7 +23,7 @@ Usage:
   centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|github-models|wif|none]
                  [--formality usted|tu] [--output auto|en|es] [--maintainer <login>]
                  [--shared <owner/repo@ref>] [--extends <owner/repo/path.json@ref>] [--schedule] [--write]
-  centinela review [--dir .] [--staged | --base <ref>] [--format text|json|prompt] [--ai] [--config <path>] [--no-fail]
+  centinela review [--dir .] [--staged | --base <ref>] [--format text|json|prompt|sarif] [--ai] [--config <path>] [--fail-on blocking|maintainer|none | --no-fail]
   centinela doctor [--dir .] [--config <path>] [--repo owner/name] [--offline] [--json]
   centinela check-config [path]   Validate .github/centinela.json (or a given file)
   centinela --version
