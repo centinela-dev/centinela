@@ -519,20 +519,37 @@ const TEXT = {
   },
 };
 
+/** Formats a single deterministic finding using the same localized copy as PR comments. */
+export function describeFinding(item, ctx = {}) {
+  const { language = 'en', formality = 'usted', config = {}, repo = '' } = ctx;
+  const custom = item.params?.message;
+  if (custom) {
+    return typeof custom === 'string'
+      ? custom
+      : (custom[language] ?? custom.en ?? Object.values(custom)[0] ?? '');
+  }
+  const table = MESSAGES[language] ?? MESSAGES.en;
+  const msgFn =
+    language === 'es' && formality === 'tu' && MESSAGES.esTu[item.id]
+      ? MESSAGES.esTu[item.id]
+      : table[item.id] ?? MESSAGES.en[item.id];
+  if (typeof msgFn !== 'function') return `Deterministic rule "${item.id}" matched.`;
+  return msgFn(item.params ?? {}, {
+    repo,
+    config,
+    language,
+    license: config.license ?? null,
+    security: () => 'the security policy',
+    rules: () => null,
+    ...ctx,
+  });
+}
+
 /** Group repeated location-only findings so one rule never floods the comment. */
 function lines(items, language, ctx, formality = 'usted') {
   const seen = new Map();
   for (const item of items) {
-    const custom = item.params?.message;
-    const msgFn =
-      language === 'es' && formality === 'tu' && MESSAGES.esTu[item.id]
-        ? MESSAGES.esTu[item.id]
-        : MESSAGES[language][item.id];
-    const text = custom
-      ? typeof custom === 'string'
-        ? custom
-        : (custom[language] ?? custom.en ?? Object.values(custom)[0])
-      : msgFn(item.params, ctx);
+    const text = describeFinding(item, { ...ctx, language, formality });
     const group = seen.get(text) ?? { item, locations: [], isNew: false };
     group.isNew ||= item.isNew === true;
     if (item.file) group.locations.push(item.line ? `${item.file}:${item.line}` : item.file);

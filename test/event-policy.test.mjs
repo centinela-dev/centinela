@@ -159,7 +159,7 @@ test('doctor asks gh for the repository of the checkout or --repo, honors --offl
       }
       throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
     };
-    const base = { dir, env: {}, nodeVersion: '26.14.0', execImpl };
+    const base = { dir, env: {}, nodeVersion: '26.15.1', execImpl };
 
     assert.equal(diagnoseRepo(base).checks.find(c => c.name === 'event-policy').status, 'ok');
     assert.deepEqual(ghCalls, [{ args: ['api', REPO], cwd: dir, repo: undefined, timeout: 10000 }]);

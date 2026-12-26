@@ -5,7 +5,7 @@
  *                    [--ai] [--config <path>] [--no-fail]
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -30,7 +30,8 @@ import {
 import { parseConfig, resolveConfig } from './lib/config.mjs';
 import { dependencyChanges, findAstGrepFindings, findTypos, localeGaps } from './lib/enrich.mjs';
 import { applyStack, detectStack } from './lib/packs.mjs';
-import { resolveUiLanguage } from './lib/render.mjs';
+import { invalidProviderSetting } from './lib/providers.mjs';
+import { describeFinding, resolveUiLanguage } from './lib/render.mjs';
 import { buildAgentPrompt, buildWalkthrough, estimateEffort } from './lib/walkthrough.mjs';
 import { checkWorkflows, isWorkflowOrAction } from './lib/workflows.mjs';
 
@@ -187,6 +188,7 @@ function runGit(dir, args) {
   return execFileSync('git', args, {
     cwd: dir,
     encoding: 'utf8',
+    timeout: 30_000,
     maxBuffer: 32 * 1024 * 1024,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -201,7 +203,9 @@ function safeGitShow(dir, spec) {
 }
 
 function isSafeRef(ref) {
-  return typeof ref === 'string' && ref.trim().length > 0 && !ref.trim().startsWith('-') && !/[\0\r\n]/.test(ref);
+  if (typeof ref !== 'string') return false;
+  const trimmed = ref.trim();
+  return trimmed.length > 0 && !trimmed.startsWith('-') && !trimmed.includes('..') && !/[\0\r\n]/.test(trimmed);
 }
 
 /**
@@ -210,7 +214,15 @@ function isSafeRef(ref) {
  * never mixing unstaged working-tree edits.
  */
 export function createGitLocalSource({ dir = '.', staged = false, base = null } = {}) {
-  const startDir = realpathSync(path.resolve(dir));
+  let startDir;
+  try {
+    startDir = realpathSync(path.resolve(dir));
+  } catch {
+    throw new Error(`centinela review: directory not found: ${dir}`);
+  }
+  if (!statSync(startDir).isDirectory()) {
+    throw new Error(`centinela review: not a directory: ${dir}`);
+  }
   if (base !== null && !isSafeRef(base)) {
     throw new Error(`centinela review: invalid --base ref "${base}"`);
   }
@@ -225,6 +237,9 @@ export function createGitLocalSource({ dir = '.', staged = false, base = null } 
     runGit(root, ['rev-parse', '--verify', 'HEAD']);
   } catch {
     hasHead = false;
+  }
+  if (base && !hasHead) {
+    throw new Error(`centinela review: cannot diff --base "${base}" in a repository with no commits yet`);
   }
   let baseCommit = base;
   if (base && hasHead) {
@@ -264,8 +279,13 @@ export function createGitLocalSource({ dir = '.', staged = false, base = null } 
   return {
     root,
     mode,
-    async tree() {
+    async tree(ref = 'head') {
       try {
+        if (ref === 'base' && (baseCommit || hasHead)) {
+          const target = baseCommit || 'HEAD';
+          const raw = runGit(root, ['-c', 'core.quotepath=false', 'ls-tree', '-r', '--name-only', '-z', target]);
+          return raw.split('\0').filter(Boolean);
+        }
         const raw = runGit(root, ['-c', 'core.quotepath=false', 'ls-files', '-z']);
         return raw.split('\0').filter(Boolean);
       } catch {
@@ -336,23 +356,14 @@ function loadLocalConfig({ dir, configFile = null, warn = console.warn }) {
     throw new Error(`centinela review: config file not found: ${configFile}`);
   }
   if (!existsSync(target)) return resolveConfig({}, { warn });
+  if (!statSync(target).isFile()) {
+    throw new Error(`centinela review: not a config file: ${configFile ?? '.github/centinela.json'}`);
+  }
   return parseConfig(readFileSync(target, 'utf8'), { warn });
 }
 
-function normalizeDeterministicFinding(f) {
-  const custom = f.params?.message;
-  const detail =
-    typeof custom === 'string'
-      ? custom
-      : custom && typeof custom === 'object'
-        ? (custom.en ?? Object.values(custom)[0] ?? '')
-        : f.id === 'ast-grep-unchecked'
-          ? 'Structural rules (ast-grep) could not check this: it is too large, past the 40-file limit, missing from the diff, or ast-grep failed. A maintainer should review it by hand.'
-          : f.id === 'pattern-line-too-long'
-            ? `Project rules (${f.params.rules.map(rule => rule.id).join(', ')}) did not run on ${f.params.count} line(s) longer than ${f.params.maxLength} characters. Check by hand.`
-            : f.id === 'typo'
-          ? `Possible typo "${f.params?.typo}"${f.params?.corrections?.length ? ` (suggestions: ${f.params.corrections.join(', ')})` : ''}.`
-          : `Deterministic rule "${f.id}" matched.`;
+function normalizeDeterministicFinding(f, config) {
+  const detail = describeFinding(f, { language: 'en', config });
   return {
     id: f.id,
     category: f.id,
@@ -376,6 +387,7 @@ export async function reviewLocalRepo({
   base = null,
   configFile = null,
   ai = false,
+  includeWalkthrough = true,
   env = process.env,
   model = null,
   source = null,
@@ -432,7 +444,7 @@ export async function reviewLocalRepo({
   ]);
 
   const ctx = {
-    totals: { files: files.length, commits: 1 },
+    totals: { files: files.length, commits: 0 },
     title: '',
     body: '',
     author: 'local',
@@ -458,10 +470,16 @@ export async function reviewLocalRepo({
     ...checkDependencies(ctx),
     ...(astGrepFindings ?? []),
   ];
-  const deterministic = deterministicRaw.map(normalizeDeterministicFinding);
+  const deterministic = deterministicRaw.map(f => normalizeDeterministicFinding(f, effective));
 
   let aiFindings = [];
   if (ai) {
+    const badProvider = invalidProviderSetting(env);
+    if (badProvider && (effective.ai?.provider ?? 'auto') === 'auto') {
+      throw new Error(
+        `centinela review --ai: invalid CENTINELA_AI_PROVIDER "${badProvider}" (expected auto, anthropic, openai, gemini, or github-models)`
+      );
+    }
     const activeModel =
       model ?? (aiConfigured(env, effective) ? await createModel(env, fetch, effective) : null);
     if (!activeModel) {
@@ -527,6 +545,11 @@ export async function reviewLocalRepo({
           contents,
           rules: projectRules,
           config: effective,
+        }).catch(error => {
+          if (typeof warn === 'function') {
+            warn(`centinela review --ai: verifier failed, keeping every finding: ${error.message}`);
+          }
+          return { findings: verified };
         });
         verified = audit.findings;
       }
@@ -536,11 +559,13 @@ export async function reviewLocalRepo({
 
   const allFindings = [...deterministic, ...aiFindings];
   const effort = estimateEffort({ files, config: effective });
-  const walkthrough = buildWalkthrough({
-    files,
-    config: effective,
-    language: resolveUiLanguage({ title: '', body: '', config: effective }),
-  });
+  const walkthrough = includeWalkthrough
+    ? buildWalkthrough({
+        files,
+        config: effective,
+        language: resolveUiLanguage({ title: '', body: '', config: effective }),
+      })
+    : null;
   return {
     mode: localSource.mode,
     files: files.map(f => f.filename),
@@ -610,6 +635,7 @@ export async function runReviewCli(argv = process.argv.slice(2), log = console.l
     base: values.base ?? null,
     configFile: values.config ?? null,
     ai: Boolean(values.ai),
+    includeWalkthrough: format === 'json',
     ...extra,
   });
   log(formatReviewOutput(result, format));

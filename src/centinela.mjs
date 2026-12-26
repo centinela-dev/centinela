@@ -109,6 +109,7 @@ import { lastActivity, lifecycleAction, lifecycleComment, reminderAt } from './l
 import {
   AI_PROVIDERS,
   invalidProviderSetting,
+  providerCapabilities,
   resolveModelForProvider,
   resolveProvider,
 } from './lib/providers.mjs';
@@ -252,13 +253,26 @@ export function combineReporters(reporters) {
 }
 
 export function parseTarget(argv, env) {
+  const positiveInt = (raw, label) => {
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n <= 0) {
+      throw new Error(`centinela: ${label} must be a positive integer (got "${raw ?? ''}")`);
+    }
+    return n;
+  };
   const flag = name => {
     const index = argv.indexOf(name);
-    return index >= 0 ? Number(argv[index + 1]) : null;
+    if (index < 0) return null;
+    return positiveInt(argv[index + 1], name);
   };
   const strFlag = name => {
     const index = argv.indexOf(name);
-    return index >= 0 ? argv[index + 1] : null;
+    if (index < 0) return null;
+    const val = argv[index + 1];
+    if (!val || val.startsWith('--')) {
+      throw new Error(`centinela: ${name} requires a value`);
+    }
+    return val;
   };
   const dryRun = argv.includes('--dry-run');
   const configFile = strFlag('--config');
@@ -268,7 +282,7 @@ export function parseTarget(argv, env) {
   if (argv.includes('--lifecycle')) return { kind: 'lifecycle', ...manual };
   if (argv.includes('--learn')) return { kind: 'learn', ...manual };
   // A manual AI review; with --dry-run it only reports the prompt size and calls nothing.
-  if (flag('--pr') && argv.includes('--review')) {
+  if (argv.includes('--pr') && argv.includes('--review')) {
     return {
       kind: 'pr',
       number: flag('--pr'),
@@ -283,7 +297,7 @@ export function parseTarget(argv, env) {
       },
     };
   }
-  if (flag('--issue') && argv.includes('--triage')) {
+  if (argv.includes('--issue') && argv.includes('--triage')) {
     return {
       kind: 'issue',
       number: flag('--issue'),
@@ -291,20 +305,21 @@ export function parseTarget(argv, env) {
       command: { name: 'triage', manual: true, language: 'en' },
     };
   }
-  if (flag('--pr')) return { kind: 'pr', number: flag('--pr'), ...manual };
-  if (flag('--issue')) return { kind: 'issue', number: flag('--issue'), ...manual };
+  if (argv.includes('--pr')) return { kind: 'pr', number: flag('--pr'), ...manual };
+  if (argv.includes('--issue')) return { kind: 'issue', number: flag('--issue'), ...manual };
   if (!env.GITHUB_EVENT_PATH)
     throw new Error('centinela: pass --pr <n> or --issue <n>, or run inside GitHub Actions');
   const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
   if (['schedule', 'workflow_dispatch'].includes(env.GITHUB_EVENT_NAME)) {
     const inputs = event.inputs ?? {};
     const mode = String(inputs.mode ?? '').toLowerCase();
-    const num = Number(inputs.number) || null;
+    const rawNum = inputs.number;
     const dispatchDry = dryRun || inputs.dry_run === 'true' || inputs.dry_run === true;
     if (mode === 'learn') {
       return { kind: 'learn', dryRun: dispatchDry, force: dispatchDry, configFile, action: null, ref: null };
     }
-    if (mode === 'review' && num) {
+    if (mode === 'review') {
+      const num = positiveInt(rawNum, 'workflow_dispatch inputs.number');
       return {
         kind: 'pr',
         number: num,
@@ -316,7 +331,8 @@ export function parseTarget(argv, env) {
         command: { name: 'review', manual: true, again: true, tier: 'deep', language: 'en' },
       };
     }
-    if (mode === 'triage' && num) {
+    if (mode === 'triage') {
+      const num = positiveInt(rawNum, 'workflow_dispatch inputs.number');
       return {
         kind: 'issue',
         number: num,
@@ -409,7 +425,21 @@ export function parseTarget(argv, env) {
     // The head the maintainer saw when they applied a label, immune to a later push.
     eventHeadSha: event.pull_request?.head?.sha ?? null,
     eventLabel: event.label?.name ?? null,
+    eventSender: event.sender?.login ?? null,
   };
+}
+
+/**
+ * Detects fork pull requests, including deleted forks (`head.repo === null`).
+ * With `failClosed: true` (default), missing repo metadata is treated as a fork.
+ */
+export function isForkPullRequest(pr, { failClosed = true } = {}) {
+  if (pr?.head?.repo === null) return true;
+  const baseRepo = pr?.base?.repo?.full_name;
+  const headRepo = pr?.head?.repo?.full_name;
+  if (!baseRepo) return failClosed;
+  if (!headRepo) return true;
+  return headRepo.toLowerCase() !== baseRepo.toLowerCase();
 }
 
 /** Whether the run reads its config from the default branch, or null when nothing says so. */
@@ -507,15 +537,18 @@ export function approvalFor({
  * Returns `headSha` when a non-bot maintainer has approved the current head commit via GitHub's
  * native Pull Request Approve review (and not subsequently requested changes on it).
  */
-export function nativeReviewApprovalFor({ reviews = [], headSha, config }) {
+export function nativeReviewApprovalFor({ reviews = [], headSha, config, verifiedLogins = null }) {
   if (!headSha || !reviews.length) return null;
   const maintainers = new Set((config.maintainers ?? []).map(m => m.toLowerCase()));
   const latestByReviewer = new Map();
   for (const r of reviews) {
     if (r?.user?.type === 'Bot' || r?.commit_id !== headSha) continue;
     const login = r.user?.login?.toLowerCase();
+    if (!login) continue;
     const isMaint =
-      MAINTAINER_ASSOCIATIONS.has(r.author_association) || (login && maintainers.has(login));
+      verifiedLogins !== null
+        ? verifiedLogins.has(login)
+        : MAINTAINER_ASSOCIATIONS.has(r.author_association) || maintainers.has(login);
     if (!isMaint) continue;
     if (r.state === 'APPROVED' || r.state === 'CHANGES_REQUESTED' || r.state === 'DISMISSED') {
       latestByReviewer.set(login, r.state);
@@ -588,6 +621,7 @@ export async function triagePullRequest({
   action = null,
   eventHeadSha = null,
   eventLabel = null,
+  eventSender = null,
   repo,
   version,
   botLogin = null,
@@ -604,11 +638,7 @@ export async function triagePullRequest({
   const pr = await client.pull(number);
   const labels = pr.labels.map(label => label.name);
   if (pr.state !== 'open' && !force) return log(`#${number} is ${pr.state}; nothing to do`);
-  const isForkPr = Boolean(
-    pr.base?.repo?.full_name &&
-      (!pr.head?.repo?.full_name ||
-        pr.head.repo.full_name.toLowerCase() !== pr.base.repo.full_name.toLowerCase())
-  );
+  const isForkPr = isForkPullRequest(pr, { failClosed: false });
   if (env.GITHUB_EVENT_NAME === 'pull_request' && isForkPr && !dryRun && !force) {
     return log(`#${number} skipped: fork pull request on read-only pull_request trigger`);
   }
@@ -670,16 +700,43 @@ export async function triagePullRequest({
     ) ?? null;
   const previous = parseMarker(existing?.body);
   const prReviews = client.reviews ? await client.reviews(number).catch(() => []) : [];
+  // Verify reviewer write+ permission so read/triage COLLABORATORs cannot approve PRs.
+  const verifiedReviewers = new Set();
+  const seenReviewers = new Set();
+  for (const r of prReviews) {
+    if (r?.user?.type === 'Bot' || r?.commit_id !== pr.head.sha) continue;
+    const login = r.user?.login;
+    const lower = login?.toLowerCase();
+    if (!lower || seenReviewers.has(lower)) continue;
+    seenReviewers.add(lower);
+    const ok = await isVerifiedMaintainer({
+      client,
+      login,
+      association: r.author_association,
+      config,
+    });
+    if (ok) verifiedReviewers.add(lower);
+  }
+  const senderCanOverride =
+    action === 'labeled' && eventLabel === config.overrideLabel && eventSender
+      ? await isVerifiedMaintainer({ client, login: eventSender, association: null, config })
+      : true;
   let approvedSha =
     approvalFor({
       labels,
       config,
       headSha: pr.head.sha,
       previous: previous?.approved ?? null,
-      action,
+      action: senderCanOverride ? action : null,
       eventHeadSha,
       eventLabel,
-    }) ?? nativeReviewApprovalFor({ reviews: prReviews, headSha: pr.head.sha, config });
+    }) ??
+    nativeReviewApprovalFor({
+      reviews: prReviews,
+      headSha: pr.head.sha,
+      config,
+      verifiedLogins: verifiedReviewers,
+    });
   const labeled = labels.includes(config.overrideLabel);
   // The approved tree is recorded, and compared when the head moved under an approval.
   const carry = labeled && !approvedSha && Boolean(previous?.approved && previous.tree);
@@ -900,6 +957,8 @@ export async function triagePullRequest({
               });
             if (ok) resolvedNow.push(t);
             else remainingOwn = [...remainingOwn, t];
+          } else {
+            remainingOwn = [...remainingOwn, t];
           }
         }
       } else {
@@ -1174,8 +1233,14 @@ export async function triageIssue({
     const welcome = await welcomeFor({
       association: issue.author_association,
       config,
-      paths: async () =>
-        client.tree(ref ?? (await client.repository()).default_branch).catch(() => []),
+      paths: async () => {
+        try {
+          const targetRef = ref ?? (await client.repository()).default_branch;
+          return await client.tree(targetRef);
+        } catch {
+          return [];
+        }
+      },
     });
     const language = resolveUiLanguage({ title: issue.title, body: issue.body ?? '', config });
     const body = renderComment({
@@ -1596,7 +1661,11 @@ export async function runAiReview({
     .map(r => ({ name: r.name, conclusion: r.conclusion, summary: r.output?.title ?? null }));
 
   const activeModel = model ?? (!dryRun && aiConfigured(env, config) ? await createModel(env, fetch, config) : null);
-  const providerMaxTokens = activeModel?.capabilities?.maxInputTokens ?? null;
+  const dryProvider =
+    activeModel?.provider ?? (resolveProvider(env, config) ?? (config.ai.provider !== 'auto' ? config.ai.provider : null));
+  const providerMaxTokens =
+    activeModel?.capabilities?.maxInputTokens ??
+    (dryProvider ? providerCapabilities(dryProvider)?.maxInputTokens ?? null : null);
   const effectiveMaxTokens = Math.min(config.ai.maxInputTokens, providerMaxTokens ?? config.ai.maxInputTokens);
 
   const contents = await loadFileContents({
@@ -1717,6 +1786,9 @@ export async function runAiReview({
       tracked,
       config,
       tier: effectiveTier,
+    }).catch(error => {
+      log(`agentic exploration failed, continuing without extra context: ${error.message}`);
+      return { context: '', steps: 0, usages: [] };
     });
     const exploreModel = resolveModelForProvider(config.ai.fastModel || config.ai.model, {
       provider: activeModel?.provider,
@@ -1787,6 +1859,15 @@ export async function runAiReview({
       verified.usage
     );
     outcome.result = { ...outcome.result, findings: verified.findings };
+  }
+
+  // Check whether a new commit landed while the AI review ran so we never overwrite a newer run.
+  if (!dryRun) {
+    const latestPr = await client.pull(number).catch(() => null);
+    if (latestPr?.head?.sha && latestPr.head.sha !== pr.head.sha) {
+      log(`#${number} head moved during AI review (${pr.head.sha.slice(0, 7)} -> ${latestPr.head.sha.slice(0, 7)}); skipping stale publish`);
+      return false;
+    }
   }
 
   const profile = config.ai?.profile ?? 'chill';
@@ -1869,11 +1950,7 @@ export async function runAiReview({
       : [];
   const posted = dryRun ? new Set() : postedFingerprints(rawReviewComments, botLogin);
   const shown = outcome.result ? [...validFindings(outcome.result, prompt.files), ...carried] : [];
-  // Fail closed: missing head/base repo metadata (e.g. deleted fork) is treated as an untrusted fork.
-  const isForkPr =
-    !pr.head?.repo?.full_name ||
-    !pr.base?.repo?.full_name ||
-    pr.head.repo.full_name.toLowerCase() !== pr.base.repo.full_name.toLowerCase();
+  const isForkPr = isForkPullRequest(pr);
   const agentPromptMode = config.ai?.agentPrompt ?? 'auto';
   const showAgentPrompt =
     agentPromptMode === 'always' ||
@@ -1966,9 +2043,15 @@ export async function runConversation({
 
   let parentComment = null;
   let existingReviewComments = [];
+  let reviewCommentsFailed = false;
   if (conversation.isReviewComment) {
     if (!conversation.inReplyToId) return log('top-level review comment is not a Centinela reply');
-    existingReviewComments = await client.reviewComments(number).catch(() => []);
+    try {
+      existingReviewComments = await client.reviewComments(number);
+    } catch {
+      reviewCommentsFailed = true;
+      existingReviewComments = [];
+    }
     parentComment = existingReviewComments.find(c => c.id === conversation.inReplyToId) ?? null;
     const isOwnParent =
       parentComment?.user?.type === 'Bot' &&
@@ -1992,6 +2075,14 @@ export async function runConversation({
     association: comment.author_association,
     config,
   });
+  const itemLabels = (item.labels ?? []).map(l => (typeof l === 'string' ? l : l.name));
+  const pausedLabel = config.labels?.paused?.name;
+  if (!maintainer && item.state && item.state !== 'open') {
+    return log(`#${number} is ${item.state}; ignoring non-maintainer conversation`);
+  }
+  if (!maintainer && pausedLabel && itemLabels.includes(pausedLabel)) {
+    return log(`#${number} is paused; ignoring non-maintainer conversation`);
+  }
   const isAuthor = Boolean(
     login && item.user?.login && login.toLowerCase() === item.user.login.toLowerCase()
   );
@@ -2001,6 +2092,9 @@ export async function runConversation({
   const maxReplies =
     config.conversation?.maxAuthorReplies === undefined ? 5 : config.conversation.maxAuthorReplies;
   if (!maintainer && maxReplies !== null) {
+    if (reviewCommentsFailed) {
+      return log(`could not verify prior review replies on #${number}; failing closed`);
+    }
     let totalReplies = countBotReplies(existingReviewComments, botLogin);
     if (client.comments) {
       try {
@@ -2038,6 +2132,10 @@ export async function runConversation({
     paths: stack.paths,
     config,
   });
+  const replyLanguage =
+    config.language?.output && config.language.output !== 'auto'
+      ? config.language.output
+      : conversation.language;
   const activeModel = model ?? (await createModel(env, fetch, config));
   const response = await answerThread({
     model: activeModel,
@@ -2046,7 +2144,7 @@ export async function runConversation({
     parentComment: rootComment ?? parentComment,
     rules,
     learnings: learned.learnings,
-    language: conversation.language,
+    language: replyLanguage,
     config,
   });
   if (!response.result) return log('could not generate thread reply');
@@ -2068,8 +2166,8 @@ export async function runConversation({
             ...response.result,
             outcome: 'acknowledged',
             reply:
-              conversation.language === 'es'
-                ? 'Gracias por el contexto. Como este punto requiere revisión de un mantenedor, dejo el hilo abierto para su confirmación.'
+              replyLanguage === 'es'
+                ? 'Gracias por el contexto. Como este punto requiere revisión de un mantenedor, dejo el hilo abierto para que lo confirme.'
                 : 'Thanks for the context. Because this finding requires maintainer review, I am leaving the thread open for a maintainer to confirm and resolve.',
           },
         }
@@ -2305,14 +2403,16 @@ export async function runLearn({
  * Open items from outside contributors that Centinela never reviewed, such as those opened
  * before it was installed. A few per day keep the run short.
  */
-export async function runBackfill(options, { limit = 10, scan = 50 } = {}) {
+export async function runBackfill(options, { limit = 10, scan = 50, env = options.env ?? process.env } = {}) {
   const { client, config, botLogin, log } = options;
+  const pausedLabel = config.labels?.paused?.name;
   let reviewed = 0;
   for (const item of (await client.openItems()).slice(0, scan)) {
     if (reviewed >= limit) break;
     const author = item.user?.login;
     const itemLabels = (item.labels ?? []).map(l => (typeof l === 'string' ? l : l.name));
     if (item.draft === true) continue;
+    if (pausedLabel && itemLabels.includes(pausedLabel)) continue;
     const lowerAuthor = String(author ?? '').toLowerCase();
     if ((config.skipAuthors ?? []).some(a => String(a).toLowerCase() === lowerAuthor)) continue;
     const authorIsMaintainer = await isVerifiedMaintainer({
@@ -2335,8 +2435,8 @@ export async function runBackfill(options, { limit = 10, scan = 50 } = {}) {
     if (ownComment(await client.comments(item.number), botLogin)) continue;
     const triage = item.pull_request ? triagePullRequest : triageIssue;
     // A clean issue keeps no marker, so every pass sees it as new: reporting it would repeat daily.
-    await triage({ ...options, number: item.number, action: null, reportClean: false }).catch(error =>
-      log(`#${item.number} backfill failed: ${error.message}`)
+    await triage({ ...options, env, number: item.number, action: null, reportClean: false }).catch(
+      error => log(`#${item.number} backfill failed: ${error.message}`)
     );
     reviewed++;
   }
@@ -2361,41 +2461,54 @@ export async function runLifecycle({ client, config, dryRun, botLogin, log, now 
   for (const label of [config.labels.waitingOnAuthor.name, config.labels.needsInfo.name]) {
     for (const item of await client.waitingOn(label)) waiting.set(item.number, item);
   }
+  const pausedLabel = config.labels?.paused?.name;
   const actions = [];
   for (const item of waiting.values()) {
     const labels = item.labels.map(label => (typeof label === 'string' ? label : label.name));
-    const held = [config.overrideLabel, config.labels.needsMaintainer.name].some(name =>
-      labels.includes(name)
-    );
-    const skip = shouldSkip({
-      author: item.user.login,
+    const held = [config.overrideLabel, config.labels.needsMaintainer.name, pausedLabel]
+      .filter(Boolean)
+      .some(name => labels.includes(name));
+    const maintainer = await isVerifiedMaintainer({
+      client,
+      login: item.user?.login,
       association: item.author_association,
-      labels,
-      draft: item.draft === true,
-      // Reminders target contributors only, so maintainers are skipped in every mode.
-      config: { ...config, mode: 'external' },
+      config,
     });
+    const skip =
+      maintainer ||
+      shouldSkip({
+        author: item.user.login,
+        association: item.author_association,
+        labels,
+        draft: item.draft === true,
+        // Reminders target contributors only, so maintainers are skipped in every mode.
+        config: { ...config, mode: 'external' },
+      });
     if (held || skip) continue;
-    const timeline = await client.timeline(item.number);
-    const activity = lastActivity({ created: item.created_at, author: item.user.login, timeline });
-    const reminded = reminderAt(timeline, botLogin);
-    const action = lifecycleAction({ now, activity, reminderAt: reminded, settings });
-    if (!action) continue;
-    const days = Math.floor((now - (action === 'close' ? reminded : activity)) / 86_400_000);
-    const body = lifecycleComment(
-      action,
-      resolveUiLanguage({ title: item.title, body: item.body ?? '', config }),
-      { author: item.user.login, days, closeAfterDays: settings.closeAfterDays },
-      config.language?.formality
-    );
-    actions.push({ number: item.number, action });
-    if (dryRun) {
-      log(`#${item.number} ${action}\n${body}`);
-      continue;
+    try {
+      const timeline = await client.timeline(item.number);
+      const activity = lastActivity({ created: item.created_at, author: item.user.login, timeline });
+      const reminded = reminderAt(timeline, botLogin);
+      const action = lifecycleAction({ now, activity, reminderAt: reminded, settings });
+      if (!action) continue;
+      const days = Math.floor((now - (action === 'close' ? reminded : activity)) / 86_400_000);
+      const body = lifecycleComment(
+        action,
+        resolveUiLanguage({ title: item.title, body: item.body ?? '', config }),
+        { author: item.user.login, days, closeAfterDays: settings.closeAfterDays },
+        config.language?.formality
+      );
+      actions.push({ number: item.number, action });
+      if (dryRun) {
+        log(`#${item.number} ${action}\n${body}`);
+        continue;
+      }
+      await client.comment(item.number, body);
+      if (action === 'close') await client.close(item.number, Boolean(item.pull_request));
+      log(`#${item.number} ${action}`);
+    } catch (error) {
+      log(`#${item.number} lifecycle failed: ${error.message}`);
     }
-    await client.comment(item.number, body);
-    if (action === 'close') await client.close(item.number, Boolean(item.pull_request));
-    log(`#${item.number} ${action}`);
   }
   log(`lifecycle: ${waiting.size} waiting on the author, ${actions.length} action(s)`);
   return actions;
@@ -2424,8 +2537,20 @@ export function reportsCleanIssue({ action, eventLabel }, config, needsOptIn = f
 
 /** Runs a maintainer label-triggered action and removes the label afterwards. */
 export async function runLabeledAction(options, labelName, fn) {
-  const { client, number, dryRun, log } = options;
+  const { client, config, number, dryRun, log, eventSender = null } = options;
   try {
+    if (eventSender) {
+      const allowed = await isVerifiedMaintainer({
+        client,
+        login: eventSender,
+        association: null,
+        config,
+      });
+      if (!allowed) {
+        log(`labeled action (${labelName}) ignored: ${eventSender} lacks write access`);
+        return false;
+      }
+    }
     return await fn();
   } catch (error) {
     log(`labeled action (${labelName}) failed: ${error.message}`);
@@ -2485,6 +2610,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     action: target.action,
     eventHeadSha: target.eventHeadSha,
     eventLabel: target.eventLabel,
+    eventSender: target.eventSender ?? null,
+    env,
     force: target.force,
     ref: target.ref,
     repo,
