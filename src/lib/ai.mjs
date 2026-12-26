@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { normalizeRulePath } from './config.mjs';
 import { matcher, sha256 } from './core.mjs';
 import {
   createFetchProvider,
@@ -356,21 +357,17 @@ export function selectReviewTier({ files = [], sizeLabel = 'S', config }) {
 const isGlobPattern = pattern => /[*?{]/.test(pattern);
 const isSkillFile = file => /(?:^|\/)SKILL\.md$/i.test(String(file ?? ''));
 const hasTopLevelScopeKey = chunk => /(?:^|\r?\n)(?:paths|globs)[ \t]*:/.test(chunk);
-
-function normalizeRulePath(raw) {
-  if (typeof raw !== 'string') return null;
-  if (raw.includes('\0') || raw.includes('\\')) return null;
-  const normalized = raw.trim().replace(/^(?:\.\/+|\/+)+/, '');
-  if (!normalized || normalized.split('/').some(segment => segment === '..')) return null;
-  return normalized;
-}
+const isYamlNull = value => value === '~' || /^null$/i.test(value);
 
 function isSafeRelativeGlob(raw) {
   if (typeof raw !== 'string') return null;
+  if (/[\x00-\x1f\x7f\\]/.test(raw)) return null;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.startsWith('/') || /[\0\\\r\n]/.test(trimmed)) return null;
-  const normalized = trimmed.replace(/^(?:\.\/+)+/, '');
-  if (!normalized || normalized.split('/').some(segment => segment === '..')) return null;
+  if (!trimmed || trimmed.startsWith('/')) return null;
+  const normalized = trimmed.replace(/^\.\//, '');
+  if (!normalized) return null;
+  const segments = normalized.split('/');
+  if (segments.some(segment => segment === '..' || segment === '.' || segment === '')) return null;
   return normalized;
 }
 
@@ -397,7 +394,7 @@ function stripInlineComment(line) {
 
 function unquoteYamlScalar(raw) {
   const value = String(raw ?? '').trim();
-  if (!value) return { ok: true, value: '' };
+  if (!value) return { ok: true, value: '', quoted: false };
   if (value[0] === "'") {
     let out = '';
     for (let i = 1; i < value.length; i++) {
@@ -406,7 +403,9 @@ function unquoteYamlScalar(raw) {
           out += "'";
           i++;
         } else {
-          return value.slice(i + 1).trim() === '' ? { ok: true, value: out } : { ok: false };
+          return value.slice(i + 1).trim() === ''
+            ? { ok: true, value: out, quoted: true }
+            : { ok: false };
         }
       } else {
         out += value[i];
@@ -426,14 +425,39 @@ function unquoteYamlScalar(raw) {
         else if (next === '"' || next === '\\') out += next;
         else out += `\\${next}`;
       } else if (value[i] === '"') {
-        return value.slice(i + 1).trim() === '' ? { ok: true, value: out } : { ok: false };
+        return value.slice(i + 1).trim() === ''
+          ? { ok: true, value: out, quoted: true }
+          : { ok: false };
       } else {
         out += value[i];
       }
     }
     return { ok: false };
   }
-  return { ok: true, value };
+  return { ok: true, value, quoted: false };
+}
+
+function splitCommaGlobs(raw) {
+  const parts = [];
+  let current = '';
+  let braceDepth = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '{') {
+      braceDepth++;
+      current += ch;
+    } else if (ch === '}') {
+      if (braceDepth > 0) braceDepth--;
+      current += ch;
+    } else if (ch === ',' && braceDepth === 0) {
+      parts.push(current);
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  parts.push(current);
+  return parts.map(part => part.trim()).filter(Boolean);
 }
 
 function splitGlobList(raw) {
@@ -460,7 +484,7 @@ function splitGlobList(raw) {
       } else if (ch === '"') {
         quote = null;
       }
-    } else if (ch === "'" || ch === '"') {
+    } else if ((ch === "'" || ch === '"') && current.trim() === '') {
       quote = ch;
       current += ch;
     } else if (ch === '{') {
@@ -484,6 +508,7 @@ function splitGlobList(raw) {
     if (!trimmed) continue;
     const unquoted = unquoteYamlScalar(trimmed);
     if (!unquoted.ok) return null;
+    if (!unquoted.quoted && isYamlNull(unquoted.value)) return null;
     if (unquoted.value) items.push(unquoted.value);
   }
   return items;
@@ -493,6 +518,7 @@ function parseFlowArray(buffer) {
   let quote = null;
   let depth = 0;
   let closeIdx = -1;
+  let atItemStart = false;
   for (let i = 0; i < buffer.length; i++) {
     const ch = buffer[i];
     if (quote === "'") {
@@ -503,17 +529,24 @@ function parseFlowArray(buffer) {
     } else if (quote === '"') {
       if (ch === '\\') i++;
       else if (ch === '"') quote = null;
-    } else if (ch === "'" || ch === '"') {
+    } else if ((ch === "'" || ch === '"') && atItemStart) {
       quote = ch;
+      atItemStart = false;
     } else if (ch === '[') {
       depth++;
+      atItemStart = true;
     } else if (ch === ']') {
       depth--;
+      atItemStart = false;
       if (depth === 0) {
         closeIdx = i;
         break;
       }
       if (depth < 0) return { ok: false, complete: true };
+    } else if (ch === ',') {
+      atItemStart = true;
+    } else if (!/\s/.test(ch)) {
+      atItemStart = false;
     }
   }
   if (closeIdx < 0) return { ok: true, complete: false };
@@ -606,15 +639,23 @@ export function parseSkillMarkdown(raw, file) {
   let flowArray = null;
 
   const commitBlockScalar = () => {
-    if (!blockScalar) return;
-    const value = finalizeBlockScalar(blockScalar);
-    if (blockScalar.key === 'name') name = value;
-    else if (blockScalar.key === 'description') description = value;
-    else if (blockScalar.key === 'paths' || blockScalar.key === 'globs') {
-      const items = splitGlobList(value);
-      if (items) rawScopes.push(...items);
-    }
+    if (!blockScalar) return true;
+    const scalar = blockScalar;
     blockScalar = null;
+    if (scalar.key === 'paths' || scalar.key === 'globs') {
+      for (const rawLine of scalar.lines) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) continue;
+        const items = splitGlobList(trimmed);
+        if (items === null) return false;
+        rawScopes.push(...items);
+      }
+      return true;
+    }
+    const value = finalizeBlockScalar(scalar);
+    if (scalar.key === 'name') name = value;
+    else if (scalar.key === 'description') description = value;
+    return true;
   };
 
   for (const line of fmLines) {
@@ -625,7 +666,7 @@ export function parseSkillMarkdown(raw, file) {
       }
       const indent = line.match(/^[ ]*/)[0].length;
       if (indent === 0) {
-        commitBlockScalar();
+        if (!commitBlockScalar()) return fallback();
       } else {
         if (blockScalar.indent === null) blockScalar.indent = indent;
         if (indent < blockScalar.indent) return fallback();
@@ -661,6 +702,7 @@ export function parseSkillMarkdown(raw, file) {
         if (itemRaw) {
           const unquoted = unquoteYamlScalar(itemRaw);
           if (!unquoted.ok) return fallback();
+          if (!unquoted.quoted && isYamlNull(unquoted.value)) return fallback();
           if (unquoted.value) rawScopes.push(unquoted.value);
         }
       }
@@ -675,6 +717,7 @@ export function parseSkillMarkdown(raw, file) {
         if (itemRaw) {
           const unquoted = unquoteYamlScalar(itemRaw);
           if (!unquoted.ok) return fallback();
+          if (!unquoted.quoted && isYamlNull(unquoted.value)) return fallback();
           if (unquoted.value) rawScopes.push(unquoted.value);
         }
       }
@@ -719,8 +762,9 @@ export function parseSkillMarkdown(raw, file) {
     if (key === 'name' || key === 'description') {
       const unquoted = unquoteYamlScalar(val);
       if (!unquoted.ok) return fallback();
-      if (key === 'name') name = unquoted.value;
-      else description = unquoted.value;
+      const resolved = !unquoted.quoted && isYamlNull(unquoted.value) ? '' : unquoted.value;
+      if (key === 'name') name = resolved;
+      else description = resolved;
       continue;
     }
 
@@ -728,7 +772,7 @@ export function parseSkillMarkdown(raw, file) {
       let items;
       if (val[0] === "'" || val[0] === '"') {
         const single = unquoteYamlScalar(val);
-        items = single.ok ? splitGlobList(single.value) : splitGlobList(val);
+        items = single.ok ? splitCommaGlobs(single.value) : splitGlobList(val);
       } else {
         items = splitGlobList(val);
       }
@@ -737,7 +781,7 @@ export function parseSkillMarkdown(raw, file) {
     }
   }
 
-  commitBlockScalar();
+  if (!commitBlockScalar()) return fallback();
   if (flowArray) return fallback();
 
   const scopedPaths = [...new Set(rawScopes.map(isSafeRelativeGlob).filter(Boolean))];
@@ -765,12 +809,39 @@ export function parseSkillMarkdown(raw, file) {
   };
 }
 
-/** Formats a `<project_rules>` prompt block while sanitizing the `file` attribute. */
+const PROMPT_XML_TAG_RE =
+  /<(\s*\/?\s*(?:project_rules|file_evidence|patch|code_context|explored_context|existing_reviews|pull_request|untrusted_issue_data|diff|files|related_files|path_instructions|project_learnings|glossary|ci_failures|unchanged_pr_files|item|centinela_comment|user_reply|issue|cited_code_on_main|similar_items|recent_merged_prs|file_tree)\b)/gi;
+
+function sanitizeRuleFile(file) {
+  return String(file ?? '').replace(/[\x00-\x1f\x7f"<>]/g, '');
+}
+
+function sanitizePromptRuleText(text) {
+  return String(text ?? '')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+    .replace(PROMPT_XML_TAG_RE, '&lt;$1');
+}
+
+/** Formats a `<project_rules>` prompt block while neutralizing delimiter breakouts. */
 export function formatProjectRuleBlock(rule, maxChars = null) {
-  const safeFile = String(rule?.file ?? '').replace(/["\r\n<>]/g, '');
-  const rawText = String(rule?.text ?? '');
-  const body = maxChars === null ? rawText : rawText.slice(0, maxChars);
+  const safeFile = sanitizeRuleFile(rule?.file);
+  const safeText = sanitizePromptRuleText(rule?.text);
+  const body = maxChars === null ? safeText : safeText.slice(0, maxChars);
   return `<project_rules file="${safeFile}">\n${body}\n</project_rules>`;
+}
+
+function formatVerifierRulesBlock(activeRules, budget) {
+  if (!activeRules.length || budget <= 0) return '';
+  const headers = activeRules.map(r => `[${sanitizeRuleFile(r.file)}]\n`);
+  const separatorChars = Math.max(0, activeRules.length - 1);
+  const headerChars = headers.reduce((sum, h) => sum + h.length, 0) + separatorChars;
+  const bodyBudget = Math.max(0, budget - headerChars);
+  const perRule = Math.min(1500, Math.floor(bodyBudget / activeRules.length));
+  const compactRules = activeRules
+    .map((r, i) => `${headers[i]}${sanitizePromptRuleText(r.text).slice(0, perRule)}`)
+    .join('\n')
+    .slice(0, budget);
+  return compactRules ? `<project_rules>\n${compactRules}\n</project_rules>` : '';
 }
 
 /** Filters loaded project rules by path scope and enforces the aggregate character budget. */
@@ -1753,18 +1824,10 @@ export function buildVerifierEvidence({
   const activeRules = selectProjectRules({ rules, files });
   if (activeRules.length && used < maxChars) {
     const budget = Math.min(3000, maxChars - used);
-    const headers = activeRules.map(r => `[${r.file}]\n`);
-    const separatorChars = Math.max(0, activeRules.length - 1);
-    const headerChars = headers.reduce((sum, h) => sum + h.length, 0) + separatorChars;
-    const bodyBudget = Math.max(0, budget - headerChars);
-    const perRule = Math.min(1500, Math.floor(bodyBudget / activeRules.length));
-    const compactRules = activeRules
-      .map((r, i) => `${headers[i]}${String(r.text ?? '').slice(0, perRule)}`)
-      .join('\n')
-      .slice(0, budget);
-    if (compactRules) {
-      blocks.push(`<project_rules>\n${compactRules}\n</project_rules>`);
-      used += compactRules.length;
+    const rulesBlock = formatVerifierRulesBlock(activeRules, budget);
+    if (rulesBlock) {
+      blocks.push(rulesBlock);
+      used += rulesBlock.length;
     }
   }
   if (exploredContext && used < maxChars) {

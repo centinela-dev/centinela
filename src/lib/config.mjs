@@ -25,6 +25,27 @@ export const SENSITIVE_FLOOR = [
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
+/** Validates and normalizes a repository-relative POSIX rule path or glob. */
+export function parseRulePath(raw) {
+  if (typeof raw !== 'string') return { ok: false, reason: 'type' };
+  if (/[\x00-\x1f\x7f\\]/.test(raw)) return { ok: false, reason: 'chars' };
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: null };
+  const normalized = trimmed.replace(/^(?:\.\/|\/)/, '');
+  if (!normalized) return { ok: true, value: null };
+  const segments = normalized.split('/');
+  if (segments.some(segment => segment === '..')) return { ok: false, reason: 'traversal' };
+  if (segments.some(segment => segment === '.' || segment === '')) {
+    return { ok: false, reason: 'segments' };
+  }
+  return { ok: true, value: normalized };
+}
+
+export function normalizeRulePath(raw) {
+  const parsed = parseRulePath(raw);
+  return parsed.ok ? parsed.value : null;
+}
+
 /** Objects merge key by key; arrays and scalars from the project replace the defaults. */
 export function merge(base, override) {
   if (!isObject(base) || !isObject(override)) return override === undefined ? base : override;
@@ -162,26 +183,23 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
   }
   const normalizedRules = [];
   for (const entry of config.ai.rules) {
-    if (typeof entry !== 'string') {
-      throw new Error('centinela: ai.rules must be a list of repository paths');
+    const parsed = parseRulePath(entry);
+    if (!parsed.ok) {
+      if (parsed.reason === 'type') {
+        throw new Error('centinela: ai.rules must be a list of repository paths');
+      }
+      if (parsed.reason === 'traversal') {
+        throw new Error(`centinela: ai.rules entry "${entry}" must not traverse parent directories`);
+      }
+      throw new Error(
+        `centinela: ai.rules entry "${entry}" must be a canonical relative POSIX path or glob`
+      );
     }
-    if (entry.includes('\0') || entry.includes('\\')) {
-      throw new Error(`centinela: ai.rules entry "${entry}" must be a relative POSIX path or glob`);
-    }
-    const trimmed = entry.trim();
-    if (!trimmed) {
+    if (!parsed.value) {
       warn?.('centinela: ignored empty entry in ai.rules');
       continue;
     }
-    const normalized = trimmed.replace(/^(?:\.\/+|\/+)+/, '');
-    if (!normalized) {
-      warn?.('centinela: ignored empty entry in ai.rules');
-      continue;
-    }
-    if (normalized.split('/').some(segment => segment === '..')) {
-      throw new Error(`centinela: ai.rules entry "${entry}" must not traverse parent directories`);
-    }
-    normalizedRules.push(normalized);
+    normalizedRules.push(parsed.value);
   }
   config.ai = { ...config.ai, rules: [...new Set(normalizedRules)] };
   // Any file matched by ai.rules steers future AI reviews, so guard it like SENSITIVE_FLOOR.

@@ -237,8 +237,8 @@
         "maxRelatedTokens": { "type": "integer", "minimum": 0 },
         "rules": {
           "type": "array",
-          "description": "Base-branch paths or globs loaded as AI review rules (supports Agent Skills SKILL.md frontmatter and optional paths/globs scoping).",
-          "items": { "type": "string", "minLength": 1 }
+          "description": "Base-branch canonical relative POSIX paths or globs loaded as AI review rules (supports Agent Skills SKILL.md frontmatter and optional paths/globs scoping).",
+          "items": { "type": "string", "minLength": 1, "pattern": "^[^\\\\\\r\\n]*\\S[^\\\\\\r\\n]*$" }
         },
         "pathInstructions": {
           "type": "array",
