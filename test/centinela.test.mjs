@@ -2759,6 +2759,7 @@ test('hidden-unicode allows legitimate emoji ZWJ, variation selectors, RGI flags
     ['Hindi ZWNJ', '\u0915\u094D\u200C\u0937'],
     ['Bengali ZWJ', '\u09B0\u200D\u09CD\u09AF'],
     ['Sinhala ZWJ', '\u0D9A\u0DCA\u200D\u0DBA'],
+    ['Khmer visible letters ZWJ', '\u1780\u200D\u1781'],
   ];
   for (const [label, sample] of allowed) {
     assert.deepEqual(unicodeIn(`const s = "${sample}";`), [], label);
@@ -2793,6 +2794,24 @@ test('hidden-unicode blocks bidi, invisible chars, fillers, tag smuggling, bad j
     ['Halfwidth Hangul filler', 'const \uFFA0 = 1;', 'U+FFA0', 7],
     ['Hangul Choseong filler', 'const \u115F = 1;', 'U+115F', 7],
     ['Hangul Jungseong filler', 'const \u1160 = 1;', 'U+1160', 7],
+    // Assigned & reserved Default_Ignorable_Code_Point chars
+    ['soft hyphen', 'a\u00ADb', 'U+00AD', 2],
+    ['combining grapheme joiner', 'a\u034Fb', 'U+034F', 2],
+    ['Khmer invisible vowel AQ', 'const a\u17B4 = 1;', 'U+17B4', 8],
+    ['Khmer invisible vowel AA', 'const a\u17B5 = 1;', 'U+17B5', 8],
+    ['Mongolian FVS1', 'a\u180Bb', 'U+180B', 2],
+    ['Mongolian FVS2', 'a\u180Cb', 'U+180C', 2],
+    ['Mongolian FVS3', 'a\u180Db', 'U+180D', 2],
+    ['Mongolian vowel separator', 'a\u180Eb', 'U+180E', 2],
+    ['Mongolian FVS4', 'a\u180Fb', 'U+180F', 2],
+    ['deprecated format char 206A', 'a\u206Ab', 'U+206A', 2],
+    ['deprecated format char 206F', 'a\u206Fb', 'U+206F', 2],
+    ['shorthand format control', 'a\u{1BCA0}b', 'U+1BCA0', 2],
+    ['musical format control', 'a\u{1D173}b', 'U+1D173', 2],
+    ['unassigned default ignorable 2065', 'a\u2065b', 'U+2065', 2],
+    // JS comment-breakout invisible line terminators
+    ['line separator comment breakout', '// ok\u2028return 1;', 'U+2028', 6],
+    ['paragraph separator comment breakout', '// ok\u2029return 1;', 'U+2029', 6],
     // Astral-before-hidden column accuracy (1-based code point index, not UTF-16 unit)
     ['astral before hidden', 'const s = "\u{1F600}\u200B";', 'U+200B', 13],
     // Joiners in invalid contexts
@@ -2843,6 +2862,11 @@ test('hidden-unicode blocks bidi, invisible chars, fillers, tag smuggling, bad j
     ['VS16 after pipe', '|\uFE0F', 'U+FE0F', 2],
     ['VS16 after backtick', '`\uFE0F', 'U+FE0F', 2],
     ['VS16 after skin tone', '\u{1F469}\u{1F3FD}\uFE0F', 'U+FE0F', 3],
+    // Unassigned Cn code points in Extended_Pictographic must not anchor VS/ZWJ
+    ['VS16 after unassigned Extended_Pictographic', '\u{1F02C}\uFE0F', 'U+FE0F', 2],
+    ['VS15 after unassigned Extended_Pictographic', '\u{1F02C}\uFE0E', 'U+FE0E', 2],
+    ['ZWJ between unassigned Extended_Pictographic', '\u{1F02C}\u200D\u{1F02C}', 'U+200D', 2],
+    ['ZWJ after unassigned Extended_Pictographic with skin tone', '\u{1F02C}\u{1F3FD}\u200D\u{1F4BB}', 'U+200D', 3],
   ];
   for (const [label, line, codePoint, column] of blocked) {
     const found = unicodeIn(line);
@@ -2851,6 +2875,33 @@ test('hidden-unicode blocks bidi, invisible chars, fillers, tag smuggling, bad j
     assert.equal(found[0].severity, 'blocking', label);
     assert.deepEqual(found[0].params.matches[0], { codePoint, column }, label);
   }
+
+  // Invisible Khmer/Mongolian Default_Ignorable chars must not satisfy JOINER_CHAR either.
+  const khmerSmuggle = unicodeIn('const a\u17B4\u200D\u17B5 = 1;');
+  assert.equal(khmerSmuggle.length, 1);
+  assert.equal(khmerSmuggle[0].params.total, 3);
+  assert.deepEqual(khmerSmuggle[0].params.matches, [
+    { codePoint: 'U+17B4', column: 8 },
+    { codePoint: 'U+200D', column: 9 },
+    { codePoint: 'U+17B5', column: 10 },
+  ]);
+
+  const mongolianSmuggle = unicodeIn('const a\u180B\u200C\u180C = 1;');
+  assert.equal(mongolianSmuggle.length, 1);
+  assert.equal(mongolianSmuggle[0].params.total, 3);
+  assert.deepEqual(mongolianSmuggle[0].params.matches, [
+    { codePoint: 'U+180B', column: 8 },
+    { codePoint: 'U+200C', column: 9 },
+    { codePoint: 'U+180C', column: 10 },
+  ]);
+
+  const halfInvisibleKhmer = unicodeIn('\u1780\u200D\u17B4');
+  assert.equal(halfInvisibleKhmer.length, 1);
+  assert.equal(halfInvisibleKhmer[0].params.total, 2);
+  assert.deepEqual(halfInvisibleKhmer[0].params.matches, [
+    { codePoint: 'U+200D', column: 2 },
+    { codePoint: 'U+17B4', column: 3 },
+  ]);
 });
 
 test('directional-mark flags implicit marks as maintainer, isolates suppressions/fingerprints, and never masks blocking', () => {

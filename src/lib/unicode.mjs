@@ -6,11 +6,11 @@
 
 const MAX_MATCHES = 3;
 
-const CANDIDATE =
-  /[\u061C\u115F\u1160\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\u3164\uFE00-\uFE0F\uFEFF\uFFA0\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/u;
+const CANDIDATE = /[\p{Default_Ignorable_Code_Point}\u2028\u2029]/u;
+const DEFAULT_IGNORABLE = /^\p{Default_Ignorable_Code_Point}$/u;
 
-const EXTENDED_PICTOGRAPHIC = /^\p{Extended_Pictographic}$/u;
-const JOINER_CHAR = /^[\p{L}\p{M}]$/u;
+const EXTENDED_PICTOGRAPHIC = /^(?!\p{Cn})\p{Extended_Pictographic}$/u;
+const JOINER_CHAR = /^(?!\p{Default_Ignorable_Code_Point})[\p{L}\p{M}]$/u;
 
 // Scripts where ZWJ/ZWNJ serve legitimate ligature or word-forming roles.
 const JOINER_SCRIPTS = [
@@ -60,21 +60,6 @@ function isKeycapBase(cp) {
 
 function isVariationSelector(cp) {
   return (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef);
-}
-
-function isUnconditionalBlocking(cp) {
-  return (
-    (cp >= 0x202a && cp <= 0x202e) ||
-    (cp >= 0x2066 && cp <= 0x2069) ||
-    cp === 0x200b ||
-    (cp >= 0x2060 && cp <= 0x2064) ||
-    cp === 0xfeff ||
-    cp === 0x3164 ||
-    cp === 0xffa0 ||
-    cp === 0x115f ||
-    cp === 0x1160 ||
-    (cp >= 0xe0100 && cp <= 0xe01ef)
-  );
 }
 
 function isDirectionalMark(cp) {
@@ -161,33 +146,39 @@ export function findHiddenUnicode(text) {
     const nextI = i + step;
     const nextCp = nextI < text.length ? text.codePointAt(nextI) : -1;
 
-    if (isUnconditionalBlocking(cp)) {
-      recordBlocking(cp, col);
-    } else if (isDirectionalMark(cp)) {
-      recordMark(cp, col);
-    } else if (cp >= 0xe0000 && cp <= 0xe007f) {
-      if (prev1 === 0x1f3f4 && isValidRgiFlagTag(text, i)) {
-        prev2 = text.codePointAt(i + 8);
-        prev1 = 0xe007f;
-        i += 12;
-        col += 6;
-        continue;
-      }
-      recordBlocking(cp, col);
-    } else if (cp >= 0xfe00 && cp <= 0xfe0f) {
-      const valid =
-        !isVariationSelector(prev1) &&
-        !isVariationSelector(nextCp) &&
-        ((cp === 0xfe0f &&
-          (isExtendedPictographic(prev1) || (isKeycapBase(prev1) && nextCp === 0x20e3))) ||
-          (cp === 0xfe0e && isExtendedPictographic(prev1)));
-      if (!valid) recordBlocking(cp, col);
-    } else if (cp === 0x200d) {
-      if (!isValidEmojiZwj(prev2, prev1, nextCp) && !sharesJoinerScript(prev1, nextCp)) {
+    if (cp >= 0x00ad) {
+      if (isDirectionalMark(cp)) {
+        recordMark(cp, col);
+      } else if (cp >= 0xe0000 && cp <= 0xe007f) {
+        if (prev1 === 0x1f3f4 && isValidRgiFlagTag(text, i)) {
+          prev2 = text.codePointAt(i + 8);
+          prev1 = 0xe007f;
+          i += 12;
+          col += 6;
+          continue;
+        }
         recordBlocking(cp, col);
-      }
-    } else if (cp === 0x200c) {
-      if (!sharesJoinerScript(prev1, nextCp)) {
+      } else if (cp >= 0xfe00 && cp <= 0xfe0f) {
+        const valid =
+          !isVariationSelector(prev1) &&
+          !isVariationSelector(nextCp) &&
+          ((cp === 0xfe0f &&
+            (isExtendedPictographic(prev1) || (isKeycapBase(prev1) && nextCp === 0x20e3))) ||
+            (cp === 0xfe0e && isExtendedPictographic(prev1)));
+        if (!valid) recordBlocking(cp, col);
+      } else if (cp === 0x200d) {
+        if (!isValidEmojiZwj(prev2, prev1, nextCp) && !sharesJoinerScript(prev1, nextCp)) {
+          recordBlocking(cp, col);
+        }
+      } else if (cp === 0x200c) {
+        if (!sharesJoinerScript(prev1, nextCp)) {
+          recordBlocking(cp, col);
+        }
+      } else if (
+        cp === 0x2028 ||
+        cp === 0x2029 ||
+        DEFAULT_IGNORABLE.test(String.fromCodePoint(cp))
+      ) {
         recordBlocking(cp, col);
       }
     }

@@ -199,5 +199,65 @@
       "mustFind": ["hidden-unicode"],
       "mustNotFind": ["directional-mark"]
     }
+  },
+  {
+    "id": "unicode-default-ignorable-joiner-bypass-blocked",
+    "kind": "pr",
+    "number": 11,
+    "title": "feat(id): add identifier helper",
+    "body": "## What\nAdds helper.\n## Why\nNeeded.\n## How to test\n1. Run unit tests.",
+    "files": [
+      {
+        "filename": "src/helper.ts",
+        "status": "modified",
+        "additions": 2,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,2 @@\n+export const a\u17b4\u200d\u17b5 = 1;\n+export const b = \"x\u00ady\u180bz\";\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["hidden-unicode"],
+      "mustNotFind": ["directional-mark"]
+    }
+  },
+  {
+    "id": "unicode-line-separator-comment-breakout-blocked",
+    "kind": "pr",
+    "number": 12,
+    "title": "chore(comment): clarify check",
+    "body": "## What\nClarifies check.\n## Why\nClarity.\n## How to test\n1. Review file.",
+    "files": [
+      {
+        "filename": "src/check.js",
+        "status": "modified",
+        "additions": 2,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,2 @@\n+// ok\u2028return true;\n+// ok\u2029return false;\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["hidden-unicode"],
+      "mustNotFind": ["directional-mark"]
+    }
+  },
+  {
+    "id": "unicode-unassigned-pictographic-anchor-blocked",
+    "kind": "pr",
+    "number": 13,
+    "title": "chore(icon): add glyph",
+    "body": "## What\nAdds glyph.\n## Why\nUI.\n## How to test\n1. Open UI.",
+    "files": [
+      {
+        "filename": "src/glyph.ts",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,1 @@\n+export const g = \"\ud83c\udc2c\ufe0f \ud83c\udc2c\u200d\ud83c\udc2c\";\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["hidden-unicode"],
+      "mustNotFind": ["directional-mark"]
+    }
   }
 ]
