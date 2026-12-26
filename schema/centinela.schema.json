@@ -137,6 +137,10 @@
       "properties": {
         "electron": { "type": "boolean" },
         "workflows": { "type": "boolean" },
+        "retiredModels": {
+          "type": "boolean",
+          "description": "Flag added lines that reference retired or soon-to-retire first-party AI model IDs."
+        },
         "ui": { "type": "boolean" },
         "comments": { "type": "boolean" },
         "custom": {

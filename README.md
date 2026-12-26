@@ -171,6 +171,7 @@ The exception is `paths.sensitive`, which always keeps the built-in floor (workf
 | `language.localeParity`                                  | `{ "dir": "src/locales", "languages": ["en", "es"] }` flags keys missing in a language      |
 | `stack`                                                  | `"auto"` detects the stack packs below from the base branch; a list forces them             |
 | `rules.workflows`                                        | Check changed workflows for injection, privileged checkouts, pins and timeouts              |
+| `rules.retiredModels`                                    | Flag added lines referencing retired or soon-to-retire first-party AI model IDs (`true` by default; dates reflect first-party provider APIs; run `/centinela recheck` to refresh severity on unchanged PRs) |
 | `rules.custom`, `rules.astGrep`                          | Regex rules and optional structural `ast-grep` rules from the base branch (pass `ast-grep: 'true'` in your workflow to install SHA256-verified `ast-grep`; files `ast-grep` cannot check are flagged for a maintainer) |
 | `deps`                                                   | Minimum release age in days and blocked license prefixes                                    |
 | `issues.productName`, `bugLabel`                         | Names used in bug report checks                                                             |

@@ -29,6 +29,7 @@ import {
 } from './lib/checks.mjs';
 import { parseConfig, resolveConfig } from './lib/config.mjs';
 import { dependencyChanges, findAstGrepFindings, findTypos, localeGaps } from './lib/enrich.mjs';
+import { checkRetiredModels } from './lib/model-lifecycle.mjs';
 import { applyStack, detectStack } from './lib/packs.mjs';
 import { resolveUiLanguage } from './lib/render.mjs';
 import { buildAgentPrompt, buildWalkthrough, estimateEffort } from './lib/walkthrough.mjs';
@@ -350,7 +351,11 @@ function normalizeDeterministicFinding(f) {
           ? 'Structural rules (ast-grep) could not check this: it is too large, past the 40-file limit, missing from the diff, or ast-grep failed. A maintainer should review it by hand.'
           : f.id === 'pattern-line-too-long'
             ? `Project rules (${f.params.rules.map(rule => rule.id).join(', ')}) did not run on ${f.params.count} line(s) longer than ${f.params.maxLength} characters. Check by hand.`
-            : f.id === 'typo'
+            : f.id === 'model-retired'
+              ? f.params.daysUntil <= 0
+                ? `${f.params.model} reached its official retirement date (${f.params.retiresOn}). Recommended replacement: ${f.params.replacement} (checked ${f.params.checkedAt}).`
+                : `${f.params.model} has an official retirement date of ${f.params.retiresOn}. Recommended replacement: ${f.params.replacement} (checked ${f.params.checkedAt}).`
+              : f.id === 'typo'
           ? `Possible typo "${f.params?.typo}"${f.params?.corrections?.length ? ` (suggestions: ${f.params.corrections.join(', ')})` : ''}.`
           : `Deterministic rule "${f.id}" matched.`;
   return {
@@ -380,6 +385,7 @@ export async function reviewLocalRepo({
   model = null,
   source = null,
   warn = console.warn,
+  now = Date.now(),
 } = {}) {
   const localSource = source ?? createGitLocalSource({ dir, staged, base });
   const config = loadLocalConfig({ dir: localSource.root, configFile, warn });
@@ -455,6 +461,7 @@ export async function reviewLocalRepo({
     ...checkSensitive(ctx),
     ...checkPatterns(ctx),
     ...(effective.rules.workflows === false ? [] : checkWorkflows({ ...ctx, owner: '' })),
+    ...(effective.rules?.retiredModels === false ? [] : checkRetiredModels({ ...ctx, now })),
     ...checkDependencies(ctx),
     ...(astGrepFindings ?? []),
   ];

@@ -89,6 +89,7 @@
   "rules": {
     "electron": false,
     "workflows": true,
+    "retiredModels": true,
     "ui": false,
     "comments": false,
     "custom": [],
