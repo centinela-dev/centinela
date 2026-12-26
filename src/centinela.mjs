@@ -73,6 +73,7 @@ import {
 } from './lib/ai.mjs';
 import {
   ISSUE_AI_MARKER,
+  canAutoCloseFixedIssue,
   issueAiKey,
   loadLinkedIssues,
   readIssueAiKey,
@@ -1244,7 +1245,15 @@ export async function triageIssue({
     if (existingAi && readIssueAiKey(existingAi.body) === issueAiKey(issue) && !runAi && !force) {
       return { findings };
     }
-    const baseRef = ref ?? (await client.repository().catch(() => ({ default_branch: 'main' }))).default_branch;
+    let cachedDefaultBranch;
+    const getDefaultBranch = async () => {
+      if (cachedDefaultBranch !== undefined) return cachedDefaultBranch;
+      const repoInfo = client.repository ? await client.repository().catch(() => null) : null;
+      cachedDefaultBranch =
+        typeof repoInfo?.default_branch === 'string' ? repoInfo.default_branch.trim() : '';
+      return cachedDefaultBranch;
+    };
+    const baseRef = ref ?? ((await getDefaultBranch()) || 'main');
     const [rules, stack] = await Promise.all([
       loadProjectRules({ client, ref: baseRef, paths: config.ai.rules }),
       detectStack({ client, ref: baseRef, setting: config.stack, legacy: config.rules }).catch(
@@ -1295,16 +1304,28 @@ export async function triageIssue({
       if (!dryRun) await reportAiTriage(outcome.error);
     }
     if (outcome.result) {
-      // Never auto-close on model output alone: confirm through the API that the PR is actually merged.
+      // Auto-close is opt-in and only fires for a candidate PR verified on the default branch after the issue opened.
       let shouldClose = false;
       if (
+        config.issues?.autoCloseFixed === true &&
+        outcome.result.closeIfFixed === true &&
         outcome.result.fixedByPr &&
-        outcome.result.closeIfFixed &&
-        config.issues?.autoCloseFixed !== false &&
+        outcome.candidatePrNumbers?.includes(outcome.result.fixedByPr) &&
         client.pull
       ) {
-        const fixingPr = await client.pull(outcome.result.fixedByPr).catch(() => null);
-        shouldClose = Boolean(fixingPr?.merged || fixingPr?.merged_at);
+        const repoDefaultBranch = await getDefaultBranch();
+        if (repoDefaultBranch) {
+          const fixingPr = await client.pull(outcome.result.fixedByPr).catch(() => null);
+          shouldClose = canAutoCloseFixedIssue({
+            issue,
+            fixedByPr: outcome.result.fixedByPr,
+            closeIfFixed: outcome.result.closeIfFixed,
+            candidatePrNumbers: outcome.candidatePrNumbers,
+            pull: fixingPr,
+            defaultBranch: repoDefaultBranch,
+            autoCloseFixed: true,
+          });
+        }
       }
       const commentBody = renderIssueAiComment({
         issue,

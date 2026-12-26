@@ -175,6 +175,31 @@ export async function collectIssueContext({ client, issue, config }) {
   return { similar: others, mergedPrs };
 }
 
+/** Confirms opt-in auto-close only for a candidate PR merged into the default branch after the issue opened. */
+export function canAutoCloseFixedIssue({
+  issue,
+  fixedByPr,
+  closeIfFixed,
+  candidatePrNumbers,
+  pull,
+  defaultBranch,
+  autoCloseFixed = false,
+} = {}) {
+  if (autoCloseFixed !== true || closeIfFixed !== true) return false;
+  if (!Number.isInteger(fixedByPr) || fixedByPr <= 0 || fixedByPr === issue?.number) return false;
+  if (!Array.isArray(candidatePrNumbers) || !candidatePrNumbers.includes(fixedByPr)) return false;
+  if (!pull || typeof pull !== 'object') return false;
+  if (typeof defaultBranch !== 'string' || !defaultBranch.trim()) return false;
+  if (pull.number !== undefined && pull.number !== fixedByPr) return false;
+  if (pull.merged !== undefined && pull.merged !== true) return false;
+  if (typeof pull.merged_at !== 'string' || !pull.merged_at) return false;
+  if (pull.base?.ref !== defaultBranch) return false;
+  const mergedMs = Date.parse(pull.merged_at);
+  const createdMs = Date.parse(typeof issue?.created_at === 'string' ? issue.created_at : '');
+  if (!Number.isFinite(mergedMs) || !Number.isFinite(createdMs)) return false;
+  return mergedMs > createdMs;
+}
+
 /** Runs semantic AI triage on an issue using read-only repository context. */
 export async function triageIssueWithAi({
   model,
@@ -191,6 +216,16 @@ export async function triageIssueWithAi({
     collectIssueContext({ client, issue, config }),
     loadCitedCode({ client, body: issue.body ?? '', ref, tracked }),
   ]);
+  const candidatePrNumbers = [
+    ...new Set(
+      [
+        ...mergedPrs.map(p => p.number),
+        ...similar
+          .filter(s => s.isPr && s.merged !== false && (s.merged || Boolean(s.merged_at)))
+          .map(s => s.number),
+      ].filter(n => Number.isInteger(n) && n > 0 && n !== issue.number)
+    ),
+  ];
   const user = [
     `<issue number="${issue.number}">\nTitle: ${issue.title}\nAuthor: ${issue.user?.login ?? 'unknown'}\n\n${(issue.body ?? '').slice(0, 12_000)}\n</issue>`,
     citedCode.length
@@ -263,6 +298,7 @@ export async function triageIssueWithAi({
         fixedByPr: result.fixedByPr > 0 ? result.fixedByPr : null,
         labels: [...new Set(safeLabels)].slice(0, 4),
       },
+      candidatePrNumbers,
       usage,
       model: usedModel,
     };
@@ -307,8 +343,8 @@ export function renderIssueAiComment({
     out.push(
       closed
         ? es
-          ? `**Resuelto y cerrado:** la PR mergeada #${result.fixedByPr} ya atendió esto en la rama principal. Si el problema sigue ocurriendo en la última versión, ${tu ? 'comenta' : 'comente'} aquí y lo reabriremos.`
-          : `**Resolved and closed:** merged PR #${result.fixedByPr} already addressed this on the default branch. If you can still reproduce it on the latest build, comment here and we will reopen it.`
+          ? `**Resuelto y cerrado:** la PR mergeada #${result.fixedByPr} ya atendió esto en la rama principal. Si el problema sigue ocurriendo en la última versión, ${tu ? 'comenta' : 'comente'} aquí para que un mantenedor decida si reabrirlo.`
+          : `**Resolved and closed:** merged PR #${result.fixedByPr} already addressed this on the default branch. If you can still reproduce it on the latest build, comment here so a maintainer can decide whether to reopen it.`
         : es
           ? `**Posiblemente ya resuelto:** parece que la PR #${result.fixedByPr} ya atendió esto en la rama principal. Si el problema sigue ocurriendo en la última versión, por favor ${tu ? 'comenta' : 'comente'} abajo.`
           : `**Likely already fixed:** PR #${result.fixedByPr} appears to have addressed this on the default branch. If you can still reproduce it on the latest build, please reply below.`,

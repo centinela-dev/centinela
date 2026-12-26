@@ -85,6 +85,7 @@ import {
   validateRegressionCandidates,
 } from '../src/lib/learnings.mjs';
 import {
+  canAutoCloseFixedIssue,
   extractCitedLocations,
   extractLinkedIssueNumbers,
   issueSearchQuery,
@@ -584,14 +585,14 @@ test('smart AI issue triage detects already-fixed PRs and applies safe auto-labe
   const issue = {
     number: 501,
     state: 'open',
+    created_at: '2026-11-17T04:00:00Z',
     title: 'fix(products): duplicate barcodes resolve to an arbitrary catalog entry',
     body: '## Summary\n\n`products.lookupByBarcode` resolves duplicates.\n\n## Where\n\n- `packages/server/src/db/schema/products.ts:257`',
     user: { login: 'Andresdotdev' },
     author_association: 'CONTRIBUTOR',
     labels: [],
   };
-  const writes = [];
-  const client = {
+  const makeClient = writes => ({
     issue: async () => issue,
     comments: async () => [],
     repository: async () => ({ default_branch: 'main' }),
@@ -606,13 +607,16 @@ test('smart AI issue triage detects already-fixed PRs and applies safe auto-labe
         body: 'Resolves duplicate barcode lookup deterministically.',
       },
     ],
-    pull: async n => (n === 503 ? { number: 503, merged: true, merged_at: '2026-11-17T05:00:00Z' } : null),
+    pull: async n =>
+      n === 503
+        ? { number: 503, merged: true, merged_at: '2026-11-17T05:00:00Z', base: { ref: 'main' } }
+        : null,
     close: async (n, pull, reason) => writes.push(['close', n, pull, reason]),
     upsertComment: async (n, ex, body) => writes.push(['comment', body]),
     ensureLabel: async def => writes.push(['ensureLabel', def.name]),
     addLabels: async (n, labels) => writes.push(['addLabels', labels]),
     removeLabel: async () => {},
-  };
+  });
   const model = {
     messages: {
       create: async () => ({
@@ -638,24 +642,325 @@ test('smart AI issue triage detects already-fixed PRs and applies safe auto-labe
       }),
     },
   };
-  const res = await triageIssue({
-    client,
+
+  // Default config flags the already-fixed PR without closing the issue.
+  const defaultWrites = [];
+  const defaultRes = await triageIssue({
+    client: makeClient(defaultWrites),
     config: defaults,
     number: 501,
     dryRun: false,
     force: false,
     repo: 'johnny4young/puntovivo',
     version: 'v1',
+    env: {},
     model,
     log: () => {},
   });
-  assert.equal(res.ai.fixedByPr, 503);
-  assert.equal(res.closed, true);
-  assert.deepEqual(res.ai.labels, ['bug', 'area:products']);
-  const posted = writes.find(w => w[0] === 'comment')[1];
-  assert.match(posted, /Resolved and closed.*#503/);
-  assert.deepEqual(writes.find(w => w[0] === 'close'), ['close', 501, false, 'completed']);
-  assert.deepEqual(writes.find(w => w[0] === 'addLabels')[1], ['bug', 'area:products']);
+  assert.equal(defaultRes.ai.fixedByPr, 503);
+  assert.equal(defaultRes.closed, false);
+  assert.deepEqual(defaultRes.ai.labels, ['bug', 'area:products']);
+  const defaultPosted = defaultWrites.find(w => w[0] === 'comment')[1];
+  assert.match(defaultPosted, /Likely already fixed.*#503/);
+  assert.equal(defaultWrites.find(w => w[0] === 'close'), undefined);
+  assert.deepEqual(defaultWrites.find(w => w[0] === 'addLabels')[1], ['bug', 'area:products']);
+
+  // Opt-in autoCloseFixed closes once PR candidate, default branch, and merge timestamp pass.
+  const optInWrites = [];
+  const optInRes = await triageIssue({
+    client: makeClient(optInWrites),
+    config: resolveConfig({ issues: { autoCloseFixed: true } }),
+    number: 501,
+    dryRun: false,
+    force: false,
+    repo: 'johnny4young/puntovivo',
+    version: 'v1',
+    env: {},
+    model,
+    log: () => {},
+  });
+  assert.equal(optInRes.ai.fixedByPr, 503);
+  assert.equal(optInRes.closed, true);
+  assert.deepEqual(optInRes.ai.labels, ['bug', 'area:products']);
+  const optInPosted = optInWrites.find(w => w[0] === 'comment')[1];
+  assert.match(optInPosted, /Resolved and closed.*#503/);
+  assert.match(optInPosted, /so a maintainer can decide whether to reopen it/);
+  assert.deepEqual(optInWrites.find(w => w[0] === 'close'), ['close', 501, false, 'completed']);
+  assert.deepEqual(optInWrites.find(w => w[0] === 'addLabels')[1], ['bug', 'area:products']);
+});
+
+test('issues.autoCloseFixed defaults to false and rejects non-boolean values', () => {
+  assert.equal(resolveConfig({}).issues.autoCloseFixed, false);
+  assert.equal(resolveConfig({ issues: { autoCloseFixed: true } }).issues.autoCloseFixed, true);
+  assert.throws(() => resolveConfig({ issues: null }), /issues must be an object/);
+  assert.throws(
+    () => resolveConfig({ issues: { autoCloseFixed: 'true' } }),
+    /issues\.autoCloseFixed must be a boolean/
+  );
+  assert.throws(
+    () => resolveConfig({ issues: { autoCloseFixed: 1 } }),
+    /issues\.autoCloseFixed must be a boolean/
+  );
+});
+
+test('canAutoCloseFixedIssue enforces opt-in, candidate membership, default branch and timestamp order', () => {
+  const valid = {
+    issue: { number: 72, created_at: '2026-12-20T10:00:00Z' },
+    fixedByPr: 503,
+    closeIfFixed: true,
+    candidatePrNumbers: [501, 503],
+    pull: {
+      number: 503,
+      merged: true,
+      merged_at: '2026-12-20T12:00:00Z',
+      base: { ref: 'main' },
+    },
+    defaultBranch: 'main',
+    autoCloseFixed: true,
+  };
+  assert.equal(canAutoCloseFixedIssue(valid), true);
+  assert.equal(
+    canAutoCloseFixedIssue({ ...valid, pull: { ...valid.pull, merged: undefined } }),
+    true,
+    'accepts pull payloads that omit boolean merged when merged_at is a valid timestamp'
+  );
+
+  // Opt-in and model closeIfFixed flags
+  assert.equal(canAutoCloseFixedIssue({ ...valid, autoCloseFixed: false }), false);
+  assert.equal(canAutoCloseFixedIssue({ ...valid, autoCloseFixed: undefined }), false);
+  assert.equal(canAutoCloseFixedIssue({ ...valid, autoCloseFixed: 'true' }), false);
+  assert.equal(canAutoCloseFixedIssue({ ...valid, closeIfFixed: false }), false);
+  assert.equal(canAutoCloseFixedIssue({ ...valid, closeIfFixed: undefined }), false);
+
+  // fixedByPr & candidate membership
+  assert.equal(canAutoCloseFixedIssue({ ...valid, fixedByPr: null }), false);
+  assert.equal(canAutoCloseFixedIssue({ ...valid, fixedByPr: 0 }), false);
+  assert.equal(canAutoCloseFixedIssue({ ...valid, fixedByPr: -5 }), false);
+  assert.equal(canAutoCloseFixedIssue({ ...valid, fixedByPr: 503.5 }), false);
+  assert.equal(canAutoCloseFixedIssue({ ...valid, fixedByPr: 999 }), false);
+  assert.equal(canAutoCloseFixedIssue({ ...valid, candidatePrNumbers: [] }), false);
+  assert.equal(canAutoCloseFixedIssue({ ...valid, candidatePrNumbers: null }), false);
+  assert.equal(
+    canAutoCloseFixedIssue({ ...valid, issue: { ...valid.issue, number: 503 } }),
+    false,
+    'never allows an issue to cite itself'
+  );
+
+  // Pull state & identity
+  assert.equal(canAutoCloseFixedIssue({ ...valid, pull: null }), false);
+  assert.equal(canAutoCloseFixedIssue({ ...valid, pull: { ...valid.pull, number: 504 } }), false);
+  assert.equal(canAutoCloseFixedIssue({ ...valid, pull: { ...valid.pull, merged: false } }), false);
+  assert.equal(canAutoCloseFixedIssue({ ...valid, pull: { ...valid.pull, merged: 'true' } }), false);
+  assert.equal(canAutoCloseFixedIssue({ ...valid, pull: { ...valid.pull, merged_at: null } }), false);
+  assert.equal(canAutoCloseFixedIssue({ ...valid, pull: { ...valid.pull, merged_at: 'not-a-date' } }), false);
+
+  // Default branch matching
+  assert.equal(canAutoCloseFixedIssue({ ...valid, pull: { ...valid.pull, base: { ref: 'old-1.x' } } }), false);
+  assert.equal(canAutoCloseFixedIssue({ ...valid, pull: { ...valid.pull, base: null } }), false);
+  assert.equal(canAutoCloseFixedIssue({ ...valid, defaultBranch: '' }), false);
+  assert.equal(canAutoCloseFixedIssue({ ...valid, defaultBranch: '   ' }), false);
+
+  // Timestamp strictly after issue creation
+  assert.equal(
+    canAutoCloseFixedIssue({ ...valid, pull: { ...valid.pull, merged_at: '2026-12-20T10:00:00Z' } }),
+    false,
+    'equal timestamp is not strictly later'
+  );
+  assert.equal(
+    canAutoCloseFixedIssue({ ...valid, pull: { ...valid.pull, merged_at: '2026-12-19T23:59:59Z' } }),
+    false,
+    'PR merged before issue creation cannot close it'
+  );
+  assert.equal(canAutoCloseFixedIssue({ ...valid, issue: { number: 72 } }), false);
+  assert.equal(
+    canAutoCloseFixedIssue({ ...valid, issue: { number: 72, created_at: 'invalid' } }),
+    false
+  );
+});
+
+test('triageIssue gates auto-close on candidates, default branch (even with SHA ref) and merge order', async () => {
+  const issue = {
+    number: 999,
+    state: 'open',
+    created_at: '2026-12-21T12:00:00Z',
+    title: 'fix(parser): crash on empty input',
+    body: 'Parser throws when given an empty string.',
+    user: { login: 'contributor' },
+    author_association: 'NONE',
+    labels: [],
+  };
+  const makeModel = fixedByPr => ({
+    messages: {
+      create: async () => ({
+        model: 'claude-sonnet-5-5',
+        usage: { input_tokens: 100, output_tokens: 50 },
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              kind: 'user-bug',
+              labels: ['bug'],
+              duplicateOf: 0,
+              fixedByPr,
+              closeIfFixed: true,
+              needsClarification: false,
+              questions: [],
+              relevantFiles: [],
+              contributionBrief: '',
+              summary: `Already fixed by #${fixedByPr}.`,
+            }),
+          },
+        ],
+      }),
+    },
+  });
+  const runCase = async ({
+    config = resolveConfig({ issues: { autoCloseFixed: true } }),
+    ref = 'a'.repeat(40),
+    closedPulls = [],
+    searchIssues = [],
+    pullResult = null,
+    repository = async () => ({ default_branch: 'main' }),
+    fixedByPr = 500,
+  }) => {
+    const writes = [];
+    let pullCalls = 0;
+    let repoCalls = 0;
+    const client = {
+      issue: async () => issue,
+      comments: async () => [],
+      repository: async () => {
+        repoCalls++;
+        return repository();
+      },
+      fileAt: async () => null,
+      tree: async () => [],
+      searchIssues: async () => searchIssues,
+      closedPulls: async () => closedPulls,
+      pull: async n => {
+        pullCalls++;
+        return pullResult?.(n) ?? null;
+      },
+      close: async (n, pull, reason) => writes.push(['close', n, pull, reason]),
+      upsertComment: async (n, ex, body) => writes.push(['comment', body]),
+      ensureLabel: async () => {},
+      addLabels: async () => {},
+      removeLabel: async () => {},
+    };
+    const res = await triageIssue({
+      client,
+      config,
+      number: 999,
+      dryRun: false,
+      force: false,
+      ref,
+      repo: 'owner/repo',
+      version: 'v1',
+      env: {},
+      model: makeModel(fixedByPr),
+      log: () => {},
+    });
+    return { res, writes, pullCalls, repoCalls };
+  };
+
+  // 1. Hallucinated PR outside candidate list: never fetches PR or closes.
+  const outside = await runCase({
+    closedPulls: [{ number: 500, title: 'unrelated', merged_at: '2026-12-21T13:00:00Z' }],
+    fixedByPr: 42,
+    pullResult: () => ({ number: 42, merged: true, merged_at: '2026-12-21T13:00:00Z', base: { ref: 'main' } }),
+  });
+  assert.equal(outside.res.closed, false);
+  assert.equal(outside.pullCalls, 0);
+  assert.equal(outside.repoCalls, 0);
+  assert.equal(outside.writes.find(w => w[0] === 'close'), undefined);
+
+  // 2. Candidate PR merged into a non-default branch: does not close.
+  const wrongBranch = await runCase({
+    closedPulls: [{ number: 500, title: 'backport', merged_at: '2026-12-21T13:00:00Z' }],
+    fixedByPr: 500,
+    pullResult: () => ({ number: 500, merged: true, merged_at: '2026-12-21T13:00:00Z', base: { ref: 'old-1.x' } }),
+  });
+  assert.equal(wrongBranch.res.closed, false);
+  assert.equal(wrongBranch.writes.find(w => w[0] === 'close'), undefined);
+
+  // 3. Candidate PR merged before issue creation: does not close.
+  const olderPr = await runCase({
+    closedPulls: [{ number: 500, title: 'older fix', merged_at: '2026-12-20T09:00:00Z' }],
+    fixedByPr: 500,
+    pullResult: () => ({ number: 500, merged: true, merged_at: '2026-12-20T09:00:00Z', base: { ref: 'main' } }),
+  });
+  assert.equal(olderPr.res.closed, false);
+  assert.equal(olderPr.writes.find(w => w[0] === 'close'), undefined);
+
+  // 4. Repository metadata error: fails closed without calling pull or close.
+  const repoError = await runCase({
+    closedPulls: [{ number: 500, title: 'fix', merged_at: '2026-12-21T13:00:00Z' }],
+    fixedByPr: 500,
+    repository: async () => {
+      throw new Error('502');
+    },
+    pullResult: () => ({ number: 500, merged: true, merged_at: '2026-12-21T13:00:00Z', base: { ref: 'main' } }),
+  });
+  assert.equal(repoError.res.closed, false);
+  assert.equal(repoError.writes.find(w => w[0] === 'close'), undefined);
+
+  // 5. Valid candidate from closedPulls with a 40-char commit SHA ref closes the issue.
+  const fromClosedPulls = await runCase({
+    ref: '0123456789abcdef0123456789abcdef01234567',
+    closedPulls: [{ number: 500, title: 'fix parser', merged_at: '2026-12-21T13:00:00Z' }],
+    fixedByPr: 500,
+    pullResult: () => ({ number: 500, merged: true, merged_at: '2026-12-21T13:00:00Z', base: { ref: 'main' } }),
+  });
+  assert.equal(fromClosedPulls.res.closed, true);
+  assert.equal(fromClosedPulls.repoCalls, 1);
+  assert.deepEqual(fromClosedPulls.writes.find(w => w[0] === 'close'), ['close', 999, false, 'completed']);
+  assert.match(
+    fromClosedPulls.writes.find(w => w[0] === 'comment' && w[1].includes('<!-- centinela-issue-ai'))[1],
+    /so a maintainer can decide whether to reopen it/
+  );
+
+  // 6. Valid merged PR candidate from searchIssues closes too, and caches repository() when ref is null.
+  const fromSearch = await runCase({
+    ref: null,
+    searchIssues: [{ number: 612, title: 'fix parser', state: 'closed', isPr: true, merged: true }],
+    fixedByPr: 612,
+    pullResult: () => ({ number: 612, merged: true, merged_at: '2026-12-21T14:00:00Z', base: { ref: 'main' } }),
+  });
+  assert.equal(fromSearch.res.closed, true);
+  assert.equal(fromSearch.repoCalls, 1, 'caches repository() across baseRef and default branch check');
+  assert.deepEqual(fromSearch.writes.find(w => w[0] === 'close'), ['close', 999, false, 'completed']);
+
+  // 7. Default config skips both repository() (when ref is SHA) and pull(), and still flags the PR.
+  const defaultSkip = await runCase({
+    config: resolveConfig({}),
+    closedPulls: [{ number: 500, title: 'fix parser', merged_at: '2026-12-21T13:00:00Z' }],
+    fixedByPr: 500,
+    pullResult: () => ({ number: 500, merged: true, merged_at: '2026-12-21T13:00:00Z', base: { ref: 'main' } }),
+  });
+  assert.equal(defaultSkip.res.closed, false);
+  assert.equal(defaultSkip.pullCalls, 0);
+  assert.equal(defaultSkip.repoCalls, 0);
+  assert.match(
+    defaultSkip.writes.find(w => w[0] === 'comment' && w[1].includes('<!-- centinela-issue-ai'))[1],
+    /Likely already fixed.*#500/
+  );
+});
+
+test('renderIssueAiComment closed copy states a maintainer decides whether to reopen across EN and ES', () => {
+  const issue = { number: 7, title: 'bug', body: 'details' };
+  const result = { summary: 'Fixed.', fixedByPr: 42, questions: [], labels: [] };
+
+  const en = renderIssueAiComment({ issue, result, closed: true, language: 'en' });
+  assert.match(en, /comment here so a maintainer can decide whether to reopen it\./);
+  assert.doesNotMatch(en, /we will reopen it/i);
+
+  const esUsted = renderIssueAiComment({ issue, result, closed: true, language: 'es', formality: 'usted' });
+  assert.match(esUsted, /comente aquí para que un mantenedor decida si reabrirlo\./);
+  assert.doesNotMatch(esUsted, /lo reabriremos/i);
+
+  const esTu = renderIssueAiComment({ issue, result, closed: true, language: 'es', formality: 'tu' });
+  assert.match(esTu, /comenta aquí para que un mantenedor decida si reabrirlo\./);
+  assert.doesNotMatch(esTu, /lo reabriremos/i);
 });
 
 test('conversational thread handler answers Centinela replies and records dismissal feedback markers', async () => {
@@ -2620,7 +2925,7 @@ test('tú formality covers every Spanish message so comments never mix registers
     language: 'es',
     formality: 'tu',
   });
-  assert.match(triaged, /comenta aquí y lo reabriremos/);
+  assert.match(triaged, /comenta aquí para que un mantenedor decida si reabrirlo/);
 });
 
 test('only Centinela can mark a maintainer thread as awaiting a maintainer', () => {
