@@ -64,6 +64,7 @@ import {
   reviewBody,
   reviewComment,
   selectIncrementalFiles,
+  selectProjectRules,
   selectReviewTier,
   serializeBlobMap,
   serializeFindings,
@@ -1100,6 +1101,19 @@ export async function triagePullRequest({
   return { findings, result };
 }
 
+function withMemoizedTree(client, targetRef) {
+  if (typeof client?.tree !== 'function') return client;
+  let pending = null;
+  return {
+    ...client,
+    tree(ref) {
+      if (ref !== targetRef) return client.tree(ref);
+      if (!pending) pending = Promise.resolve().then(() => client.tree(ref));
+      return pending;
+    },
+  };
+}
+
 export async function triageIssue({
   client,
   config,
@@ -1245,9 +1259,10 @@ export async function triageIssue({
       return { findings };
     }
     const baseRef = ref ?? (await client.repository().catch(() => ({ default_branch: 'main' }))).default_branch;
+    const sharedClient = withMemoizedTree(client, baseRef);
     const [rules, stack] = await Promise.all([
-      loadProjectRules({ client, ref: baseRef, paths: config.ai.rules }),
-      detectStack({ client, ref: baseRef, setting: config.stack, legacy: config.rules }).catch(
+      loadProjectRules({ client: sharedClient, ref: baseRef, paths: config.ai.rules, files: [], warn: log }),
+      detectStack({ client: sharedClient, ref: baseRef, setting: config.stack, legacy: config.rules }).catch(
         () => ({ packs: [], paths: [] })
       ),
     ]);
@@ -1549,10 +1564,8 @@ export async function runAiReview({
     log(`#${number} already has an AI review for ${pr.head.sha}`);
     return true;
   }
-  const [files, rules, stack, rawReviewComments, rawCheckRuns, linkedIssues] = await Promise.all([
+  const [files, stack, rawReviewComments, rawCheckRuns, linkedIssues] = await Promise.all([
     client.pullFiles(number),
-    // The base branch tip: trusted, and newer than the commit the pull request started from.
-    loadProjectRules({ client, ref: pr.base.ref, paths: config.ai.rules }),
     detectStack({ client, ref: pr.base.sha, setting: config.stack, legacy: config.rules }),
     client.reviewComments ? client.reviewComments(number).catch(() => []) : [],
     client.checkRuns ? client.checkRuns(pr.head.sha).catch(() => []) : [],
@@ -1568,6 +1581,15 @@ export async function runAiReview({
   }
   const reviewFiles = delta.incremental ? delta.targetFiles : files;
   const unchangedFiles = delta.incremental ? delta.unchangedFiles : [];
+  // The base branch tip: trusted, and newer than the commit the pull request started from.
+  const rules = await loadProjectRules({
+    client,
+    ref: pr.base.ref,
+    paths: config.ai.rules,
+    files: reviewFiles,
+    config,
+    warn: log,
+  });
 
   const learned = await loadMultiProjectLearnings({
     client,
@@ -1632,6 +1654,7 @@ export async function runAiReview({
     maxInputTokens: effectiveMaxTokens,
     config,
   });
+  const activeRules = selectProjectRules({ rules, files: prompt.files });
   let effectiveTier = tier;
   let effectiveAgentic = config.ai?.agentic !== false;
   const modeTag = delta.incremental ? 'incremental' : 'full';
@@ -1654,7 +1677,7 @@ export async function runAiReview({
     }
   };
   log(
-    `#${number} AI review (${effectiveTier}/${modeTag}) prompt: ~${prompt.tokens} tokens, ${prompt.files.length} files, ${prompt.fullFiles} in full, ${prompt.relatedFiles} related, ${selectedLearnings.length} learnings${rules.length ? `, rules from ${rules.map(r => r.file).join(', ')}` : ''}`
+    `#${number} AI review (${effectiveTier}/${modeTag}) prompt: ~${prompt.tokens} tokens, ${prompt.files.length} files, ${prompt.fullFiles} in full, ${prompt.relatedFiles} related, ${selectedLearnings.length} learnings${activeRules.length ? `, rules from ${activeRules.map(r => r.file).join(', ')}` : ''}`
   );
   if (dryRun && !model) return { prompt };
   if (!prompt.tooLarge && !activeModel) {
@@ -1731,7 +1754,7 @@ export async function runAiReview({
           pr,
           files: reviewFiles,
           unchangedFiles,
-          rules,
+          rules: activeRules,
           learnings: selectedLearnings,
           glossary: learned.glossary?.[language] ?? [],
           existingReviews,
@@ -1769,7 +1792,7 @@ export async function runAiReview({
       files: reviewFiles,
       contents,
       existingReviews,
-      rules,
+      rules: activeRules,
       exploredContext: exploredSummary,
       config,
     }).catch(error => {
@@ -2025,9 +2048,16 @@ export async function runConversation({
     ? threadRootComment(existingReviewComments, parentComment)
     : null;
   const baseRef = item.base?.ref ?? (await client.repository().catch(() => ({ default_branch: 'main' }))).default_branch;
+  const sharedClient = withMemoizedTree(client, baseRef);
   const [rules, stack] = await Promise.all([
-    loadProjectRules({ client, ref: baseRef, paths: config.ai.rules }),
-    detectStack({ client, ref: baseRef, setting: config.stack, legacy: config.rules }).catch(
+    loadProjectRules({
+      client: sharedClient,
+      ref: baseRef,
+      paths: config.ai.rules,
+      files: comment.path ? [comment.path] : [],
+      warn: log,
+    }),
+    detectStack({ client: sharedClient, ref: baseRef, setting: config.stack, legacy: config.rules }).catch(
       () => ({ packs: [], paths: [] })
     ),
   ]);

@@ -10,7 +10,7 @@ A maintainer still reviews every contribution.
 
 ## Why Centinela
 
-- **Bring your own key (BYOK):** Centinela has no seat fees. Deterministic checks run for $0, and optional AI reviews bill directly to your configured model provider at token cost, with optional USD spending caps.
+- **$0 per seat, BYOK cost control:** no per-seat fees or SaaS AI credit markups. Deterministic checks run for $0, and optional AI reviews bill directly to your configured model provider at token cost, with optional per-review and monthly USD spending caps.
 - **Zero code custody, zero checkout:** your private diffs go directly from your GitHub runner to your model provider without passing through a third-party review SaaS, and contributed code is never checked out or executed.
 - **Signal over comment spam:** deterministic gates catch missing context, workflow hazards and risky dependencies before spending a token; a critic pass drops low-signal AI findings before posting, and suggestion threads close automatically once a push fixes them, while maintainer findings stay open for a maintainer to confirm.
 
@@ -61,7 +61,7 @@ A maintainer applies the `centinela: ai-review` label to a pull request, or comm
 
 - Only maintainers can ask for it, and it runs once per commit, so its cost stays in your hands.
 - The diff and description are passed as untrusted data, the model has no tools, and its findings never change the Centinela status.
-- It reads the files in `ai.rules` (`AGENTS.md` and `CLAUDE.md` by default) from the base branch as project rules.
+- It reads the files and globs in `ai.rules` (`AGENTS.md` and `CLAUDE.md` by default) from the base branch as project rules. Add Agent Skills globs such as `.agents/skills/*/SKILL.md` or `.claude/skills/*/SKILL.md` to reuse existing skills: Centinela strips harness frontmatter, respects optional `paths`/`globs` scoping so skills load only for matching changed files, and reads only `SKILL.md` (not sibling `references/` or `scripts/`).
 - Full files are added up to `ai.maxFileTokens` (60,000 by default); a diff above `ai.maxInputTokens` (180,000) is not sent. A review of a mid-sized pull request costs a few tens of cents.
 - A later review never repeats an inline comment it already posted.
 
@@ -153,7 +153,7 @@ The policy is an allowlist for that file: it must list every event the workflow 
 ## Configuration
 
 `.github/centinela.json` is merged over [src/defaults.json](./src/defaults.json) and supports editor autocomplete via `"$schema": "https://raw.githubusercontent.com/centinela-dev/centinela/v1/schema/centinela.schema.json"`: objects merge key by key, and lists replace the default list.
-The exception is `paths.sensitive`, which always keeps the built-in floor (workflows, lockfiles, `CODEOWNERS`, licenses, security policy, `.npmrc`).
+The exception is `paths.sensitive`, which always keeps the built-in floor (workflows, lockfiles, `CODEOWNERS`, licenses, security policy, `.npmrc`) plus every path or glob configured in `ai.rules` (so edits to `AGENTS.md`, `CLAUDE.md` or `SKILL.md` rules require a maintainer and escalate `ai.autoReview: "tiered"` to `deep`).
 
 | Key                                                      | Purpose                                                                                     |
 | -------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
@@ -174,7 +174,7 @@ The exception is `paths.sensitive`, which always keeps the built-in floor (workf
 | `rules.custom`, `rules.astGrep`                          | Regex rules and optional structural `ast-grep` rules from the base branch (pass `ast-grep: 'true'` in your workflow to install SHA256-verified `ast-grep`; files `ast-grep` cannot check are flagged for a maintainer) |
 | `deps`                                                   | Minimum release age in days and blocked license prefixes                                    |
 | `issues.productName`, `bugLabel`                         | Names used in bug report checks                                                             |
-| `ai.provider`, `model`, `effort`, `rules`, `inline`      | Provider (`auto`/`anthropic`/`openai`/`gemini`/`github-models`), model, rules and inline    |
+| `ai.provider`, `model`, `effort`, `rules`, `inline`      | Provider (`auto`/`anthropic`/`openai`/`gemini`/`github-models`), model, base-branch rule files/globs (supports `SKILL.md` frontmatter and `paths`/`globs` scoping) and inline |
 | `ai.profile`, `ai.agentPrompt`                           | Noise profile (`"chill"` collapses suggestions; `"assertive"` posts all inline) and collapsible Prompt for AI Agents (`"auto"`/`"always"`/`"off"`) |
 | `ai.pathInstructions`                                    | Glob-scoped review instructions `{ paths, instructions }` injected when matching files edit |
 | `ai.incremental`, `maxAutoReviewsPerHour`, `maxAutoReviewsPerPr` | Per-file `blobSha` incremental reviews and hourly/per-PR auto-review caps           |

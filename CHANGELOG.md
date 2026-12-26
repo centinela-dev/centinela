@@ -4,7 +4,16 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Agent Skills (`SKILL.md`) and globs in `ai.rules` (`src/lib/ai.mjs`, `src/lib/config.mjs`, `src/lib/issues.mjs`, `src/lib/conversation.mjs`, `src/centinela.mjs`, `src/cli-review.mjs`, `schema/centinela.schema.json`):** `ai.rules` now expands base-branch globs (such as `.agents/skills/*/SKILL.md` or `.claude/skills/*/SKILL.md`), parses `SKILL.md` YAML frontmatter (stripping harness keys and honoring `paths`/`globs` scoping with fail-closed validation), sanitizes `<project_rules>` `file` attributes, and shares rule budgets cleanly across `buildPrompt` and `buildVerifierEvidence`.
+
+### Changed
+- **Automatic `paths.sensitive` protection for `ai.rules` (`src/lib/config.mjs`):** configured `ai.rules` paths and globs (including default `AGENTS.md` and `CLAUDE.md`) are merged into `paths.sensitive`, so pull requests editing review rules require a maintainer (`sensitive-paths:maintainer`) and escalate to `deep` under `ai.autoReview: "tiered"`.
+- **BYOK / $0-per-seat positioning (`action.yml`, `README.md`, `README.es.md`):** clarified `$0/seat`, BYOK cost control (optional USD spending caps, no SaaS AI credit markups), zero code custody, and `SKILL.md` reuse in both READMEs and the GitHub Marketplace listing description.
+
 ### Fixed
+- **Consistent `ref` URL-encoding in GitHub API calls (`src/lib/github.mjs`):** `tree`, `listDir`, and `fileAt` now encode `ref` with `encodeURIComponent`, matching `externalTree` and `externalFileAt` for branch names with `/`, `#`, or `&`.
+- **Local base-tree reads in `centinela review` (`src/cli-review.mjs`):** `createGitLocalSource().tree('base')` now lists `git ls-tree` from the base commit instead of the working index, matching `fileAt(..., 'base')`.
 - **Pull request checkouts started by a comment (`src/lib/workflows.mjs`, `src/lib/render.mjs`):** `workflow-pr-target-checkout` now covers `issue_comment` workflows, which run with the base repository's token and secrets. Fetching `refs/pull/N`, `pull/N/head` or `gh pr checkout` blocks, and a `ref` computed in an earlier step needs a maintainer. Before, only `pull_request_target` and `workflow_run` were checked.
 - **Actions in the workflow checks (`src/lib/workflows.mjs`, `src/centinela.mjs`, `src/cli-review.mjs`):** changed `action.yml` files get the script injection, pull request checkout and pinning checks. Before, moving a step from a workflow to a composite action hid it from them.
 

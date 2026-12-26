@@ -63,7 +63,10 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
   if (!isObject(config.language)) {
     throw new Error('centinela: language must be an object');
   }
-  config.paths.sensitive = [...new Set([...SENSITIVE_FLOOR, ...(config.paths.sensitive ?? [])])];
+  config.paths = {
+    ...config.paths,
+    sensitive: [...new Set([...SENSITIVE_FLOOR, ...(config.paths.sensitive ?? [])])],
+  };
   validateStack(config.stack);
   const sections = config.pullRequest.sections;
   if (sections !== 'template' && !Array.isArray(sections))
@@ -154,8 +157,38 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
     if (!(Number.isInteger(config.ai[key]) && config.ai[key] >= 0))
       throw new Error(`centinela: ai.${key} must be zero or a positive number`);
   }
-  if (!Array.isArray(config.ai.rules) || !config.ai.rules.every(p => typeof p === 'string'))
+  if (!Array.isArray(config.ai.rules)) {
     throw new Error('centinela: ai.rules must be a list of repository paths');
+  }
+  const normalizedRules = [];
+  for (const entry of config.ai.rules) {
+    if (typeof entry !== 'string') {
+      throw new Error('centinela: ai.rules must be a list of repository paths');
+    }
+    if (entry.includes('\0') || entry.includes('\\')) {
+      throw new Error(`centinela: ai.rules entry "${entry}" must be a relative POSIX path or glob`);
+    }
+    const trimmed = entry.trim();
+    if (!trimmed) {
+      warn?.('centinela: ignored empty entry in ai.rules');
+      continue;
+    }
+    const normalized = trimmed.replace(/^(?:\.\/+|\/+)+/, '');
+    if (!normalized) {
+      warn?.('centinela: ignored empty entry in ai.rules');
+      continue;
+    }
+    if (normalized.split('/').some(segment => segment === '..')) {
+      throw new Error(`centinela: ai.rules entry "${entry}" must not traverse parent directories`);
+    }
+    normalizedRules.push(normalized);
+  }
+  config.ai = { ...config.ai, rules: [...new Set(normalizedRules)] };
+  // Any file matched by ai.rules steers future AI reviews, so guard it like SENSITIVE_FLOOR.
+  config.paths = {
+    ...config.paths,
+    sensitive: [...new Set([...config.paths.sensitive, ...config.ai.rules])],
+  };
   if (config.ai.pathInstructions !== undefined) {
     if (!Array.isArray(config.ai.pathInstructions)) {
       throw new Error('centinela: ai.pathInstructions must be a list of { paths, instructions } entries');

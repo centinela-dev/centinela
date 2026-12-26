@@ -1,4 +1,4 @@
-import { resolveReviewLanguage } from './ai.mjs';
+import { formatProjectRuleBlock, resolveReviewLanguage } from './ai.mjs';
 import { resolveModelForProvider } from './providers.mjs';
 
 export const FEEDBACK_MARKER = '<!-- centinela-feedback';
@@ -77,7 +77,7 @@ export async function answerThread({
       ? `<centinela_comment path="${parentComment.path ?? ''}" line="${parentComment.line ?? 0}">\n${parentComment.body}\n</centinela_comment>`
       : '',
     `<user_reply author="${comment.user?.login ?? 'user'}">\n${(comment.body ?? '').slice(0, 4000)}\n</user_reply>`,
-    ...rules.map(r => `<project_rules file="${r.file}">\n${r.text.slice(0, 12_000)}\n</project_rules>`),
+    ...rules.map(r => formatProjectRuleBlock(r, 12_000)),
     learnings.length
       ? `<project_learnings>\n${learnings.slice(0, 15).map(l => `- (${l.id}): ${l.rule}`).join('\n')}\n</project_learnings>`
       : '',

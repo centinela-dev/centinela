@@ -235,7 +235,11 @@
         "maxInputTokens": { "type": "integer", "minimum": 1 },
         "maxFileTokens": { "type": "integer", "minimum": 0 },
         "maxRelatedTokens": { "type": "integer", "minimum": 0 },
-        "rules": { "type": "array", "items": { "type": "string" } },
+        "rules": {
+          "type": "array",
+          "description": "Base-branch paths or globs loaded as AI review rules (supports Agent Skills SKILL.md frontmatter and optional paths/globs scoping).",
+          "items": { "type": "string", "minLength": 1 }
+        },
         "pathInstructions": {
           "type": "array",
           "description": "Glob-scoped review instructions injected only when matching files change.",
