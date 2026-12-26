@@ -34,11 +34,54 @@
     "labels": {
       "type": "object",
       "properties": {
+        "waitingOnAuthor": {
+          "type": "object",
+          "properties": { "name": { "type": "string", "minLength": 1 }, "color": { "type": "string" } }
+        },
+        "needsMaintainer": {
+          "type": "object",
+          "properties": { "name": { "type": "string", "minLength": 1 }, "color": { "type": "string" } }
+        },
+        "readyForMaintainer": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "properties": { "name": { "type": "string", "minLength": 1 }, "color": { "type": "string" } }
+            }
+          ]
+        },
+        "needsInfo": {
+          "type": "object",
+          "properties": { "name": { "type": "string", "minLength": 1 }, "color": { "type": "string" } }
+        },
+        "aiReview": {
+          "type": "object",
+          "properties": { "name": { "type": "string", "minLength": 1 }, "color": { "type": "string" } }
+        },
+        "aiTriage": {
+          "type": "object",
+          "properties": { "name": { "type": "string", "minLength": 1 }, "color": { "type": "string" } }
+        },
+        "learn": {
+          "type": "object",
+          "properties": { "name": { "type": "string", "minLength": 1 }, "color": { "type": "string" } }
+        },
         "paused": {
           "type": "object",
           "properties": {
             "name": { "type": "string", "minLength": 1 },
             "color": { "type": "string" }
+          }
+        },
+        "size": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "max": { "type": ["integer", "null"], "minimum": 0 },
+              "color": { "type": "string" }
+            }
           }
         }
       }
@@ -120,7 +163,7 @@
         "reviewLanguage": {
           "oneOf": [
             { "type": "null" },
-            { "type": "string", "minLength": 1, "maxLength": 60, "pattern": "[^\\s<>]" }
+            { "type": "string", "minLength": 1, "maxLength": 60, "pattern": "^[^<>\\r\\n]*[^\\s<>\\r\\n][^<>\\r\\n]*$" }
           ],
           "description": "Optional language override for AI review prose (e.g. Portuguese, French, English)."
         }
@@ -144,6 +187,7 @@
           "items": {
             "type": "object",
             "required": ["id", "severity", "message"],
+            "anyOf": [{ "required": ["pattern"] }, { "required": ["paths"] }],
             "properties": {
               "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" },
               "severity": { "type": "string", "enum": ["blocking", "maintainer", "suggestion"] },

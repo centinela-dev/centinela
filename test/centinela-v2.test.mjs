@@ -3621,7 +3621,7 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
     const healthy = diagnoseRepo({
       dir: tmpDir,
       env: { ANTHROPIC_API_KEY: fakeSecret },
-      nodeVersion: '26.14.0',
+      nodeVersion: '26.15.1',
       execImpl: bin => {
         if (bin === 'git') return `${tmpDir}\n`;
         if (bin === 'typos') return 'typos-cli 1.51.1\n';
@@ -3657,7 +3657,7 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
     const jsonLogs = [];
     const exitCode = runDoctorCli(['--dir', tmpDir, '--json'], msg => jsonLogs.push(msg), {
       env: {},
-      nodeVersion: '26.14.0',
+      nodeVersion: '26.15.1',
       execImpl: bin => {
         if (bin === 'git') return `${tmpDir}\n`;
         throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
@@ -3700,7 +3700,7 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
   assert.match(actionYml, /CENTINELA_AST_GREP_INSTALLED_BIN: \$\{\{ steps\.ast_grep\.outputs\.bin \}\}/);
   assert.match(actionYml, /::error::Unsupported runner platform/);
 
-  const missingDirReport = diagnoseRepo({ dir: path.join(tmpdir(), 'centinela-does-not-exist-99999'), nodeVersion: '26.14.0' });
+  const missingDirReport = diagnoseRepo({ dir: path.join(tmpdir(), 'centinela-does-not-exist-99999'), nodeVersion: '26.15.1' });
   assert.equal(missingDirReport.ok, false);
   assert.equal(missingDirReport.checks.find(c => c.name === 'dir').status, 'fail');
 
@@ -3743,7 +3743,7 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
     const wfReport = diagnoseRepo({
       dir: regDir,
       env: { AST_GREP_BIN: '/usr/bin/sg' },
-      nodeVersion: '26.14.0',
+      nodeVersion: '26.15.1',
       execImpl: bin => {
         if (bin === 'git') return `${regDir}\n`;
         if (bin === '/usr/bin/sg') return 'Usage: sg [-] [group]\n';
@@ -3789,7 +3789,7 @@ test('centinela doctor accepts write-all and flow-style id-token permissions', a
       await writeFile(path.join(dir, '.github/workflows/centinela.yml'), yml);
       const report = diagnoseRepo({
         dir,
-        nodeVersion: '26.14.0',
+        nodeVersion: '26.15.1',
         env: {},
         execImpl: bin => {
           if (bin === 'git') return `${dir}\n`;

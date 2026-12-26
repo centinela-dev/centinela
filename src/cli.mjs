@@ -55,7 +55,14 @@ export function checkConfigFile(filePath = '.github/centinela.json', { warn = nu
 
 export function runCli(argv = process.argv.slice(2), log = console.log) {
   const [cmd, ...rest] = argv;
-  if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') {
+  if (!cmd || cmd === '--help' || cmd === '-h') {
+    log(USAGE);
+    return 0;
+  }
+  if (cmd === 'help') {
+    if (rest.length && ['init', 'review', 'doctor', 'check-config'].includes(rest[0])) {
+      return runCli([rest[0], '--help'], log);
+    }
     log(USAGE);
     return 0;
   }

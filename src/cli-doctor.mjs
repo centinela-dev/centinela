@@ -78,10 +78,19 @@ function stripYamlComments(text = '') {
     .map(line => {
       let inSingle = false;
       let inDouble = false;
+      let escaped = false;
       for (let i = 0; i < line.length; i++) {
         const ch = line[i];
+        if (inDouble && escaped) {
+          escaped = false;
+          continue;
+        }
+        if (ch === '\\' && inDouble) {
+          escaped = true;
+          continue;
+        }
         if (ch === "'" && !inDouble) inSingle = !inSingle;
-        else if (ch === '"' && !inSingle && line[i - 1] !== '\\') inDouble = !inDouble;
+        else if (ch === '"' && !inSingle) inDouble = !inDouble;
         else if (ch === '#' && !inSingle && !inDouble && (i === 0 || /\s/.test(line[i - 1]))) {
           return line.slice(0, i);
         }
@@ -132,10 +141,13 @@ function checkWorkflowFile({ root, config }) {
   if (usesReusable && !grantsIdToken) {
     errors.push('calls reusable-centinela.yml without `id-token: write` permission (Actions will reject startup)');
   }
-  if (config?.mode === 'team' && /\bpull_request_target\b/.test(text)) {
+  if (config?.mode === 'team' && workflowEvents(text).includes('pull_request_target')) {
     warnings.push('uses `pull_request_target` with `mode: "team"`; prefer standard `pull_request` for internal repos');
   }
-  if (config?.ai?.provider === 'github-models' && !/(?:^|\s)models\s*:\s*read(?=\s|$)/.test(text)) {
+  if (
+    config?.ai?.provider === 'github-models' &&
+    !/(?:^|[\s,{])models\s*:\s*read(?=[\s,}]|$)/m.test(text)
+  ) {
     warnings.push('`ai.provider` is `github-models` but workflow is missing `models: read` permission');
   }
   if ((config?.rules?.astGrep?.length ?? 0) > 0) {
@@ -190,7 +202,7 @@ export function workflowEvents(text = '') {
   return events;
 }
 
-const REPO_PATTERN = /^[A-Za-z0-9-]+\/(?!\.\.?$)[A-Za-z0-9._-]+$/;
+const REPO_PATTERN = /^[A-Za-z0-9_-]+\/(?!\.\.?$)[A-Za-z0-9._-]+$/;
 
 /** True when a policy's `workflow_path` condition applies to the workflow file (empty include means every workflow). */
 export function policyCoversWorkflow(policy, rel) {
@@ -263,6 +275,10 @@ export function checkEventPolicy({ workflow, gh }) {
       let policy = summary;
       // The list endpoint leaves out `rules`.
       if (!Array.isArray(policy.rules)) {
+        if (summary.id === undefined || summary.id === null || summary.id === '') {
+          unreadable.push(`${label(summary)} (missing policy id)`);
+          continue;
+        }
         try {
           policy = gh(`repos/{owner}/{repo}/actions/policies/${encodeURIComponent(String(summary.id))}`);
         } catch (error) {
@@ -334,7 +350,7 @@ export function diagnoseRepo({
   const runExec = (bin, args, opts = {}) => execImpl(bin, args, { env, ...opts });
 
   // 1. Node.js version against package.json engines floor.
-  const floor = pkg.engines?.node ?? '>=26.13.1';
+  const floor = pkg.engines?.node ?? '>=26.15.1';
   const nodeOk = semverGte(nodeVersion, floor);
   checks.push({
     name: 'node',
@@ -440,10 +456,21 @@ export function diagnoseRepo({
       detail: 'AI auto-review is off (deterministic checks only).',
     });
   } else {
+    const pinnedVars = {
+      anthropic: 'ANTHROPIC_API_KEY (or Anthropic WIF variables)',
+      openai: 'OPENAI_API_KEY',
+      gemini: 'GEMINI_API_KEY',
+      'github-models': 'GITHUB_MODELS_TOKEN',
+    };
+    const pinned = config.ai?.provider;
+    const hint =
+      pinned && pinnedVars[pinned]
+        ? `pinned ai.provider "${pinned}" requires ${pinnedVars[pinned]} in env (CI uses GitHub secrets).`
+        : 'no local BYOK credentials in env (set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, or GITHUB_MODELS_TOKEN for `centinela review --ai`; CI uses GitHub secrets).';
     checks.push({
       name: 'ai-provider',
       status: 'warn',
-      detail: 'no local BYOK credentials in env (set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, or GITHUB_MODELS_TOKEN for `centinela review --ai`; CI uses GitHub secrets).',
+      detail: hint,
     });
   }
 
@@ -508,6 +535,12 @@ export function diagnoseRepo({
     const gh = apiPath => JSON.parse(runExec('gh', ['api', apiPath], { cwd: repoRoot, env: ghEnv, timeout: GH_TIMEOUT_MS }));
     const policyCheck = checkEventPolicy({ workflow, gh });
     if (policyCheck) checks.push(policyCheck);
+  } else if (workflow && offline && workflowEvents(workflow.text).includes('pull_request_target')) {
+    checks.push({
+      name: 'event-policy',
+      status: 'ok',
+      detail: 'skipped (--offline); run without --offline to verify GitHub Actions event policy.',
+    });
   }
 
   const ok = checks.every(c => c.status !== 'fail');

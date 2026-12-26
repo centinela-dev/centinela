@@ -5,7 +5,7 @@
  *                  [--formality usted|tu] [--output auto|en|es] [--maintainer login] [--shared owner/centinela-memory@main]
  *                  [--extends owner/repo/base.json@main] [--schedule] [--write]
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -20,8 +20,8 @@ export const SCHEMA_URL =
 
 const INIT_USAGE = `Usage:
   centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|github-models|wif|none]
-                 [--formality usted|tu] [--output auto|en|es] [--maintainer <login>]
-                 [--shared <owner/repo@ref>] [--extends <owner/repo/path.json@ref>] [--schedule] [--write]`;
+                 [--formality usted|tu] [--output auto|en|es] [--maintainer <login>]...
+                 [--shared <owner/repo@ref>] [--extends <owner/repo/path.json@ref>] [--schedule] [--write] [--force]`;
 
 const INIT_CLI_OPTIONS = {
   dir: { type: 'string' },
@@ -29,11 +29,12 @@ const INIT_CLI_OPTIONS = {
   provider: { type: 'string' },
   formality: { type: 'string' },
   output: { type: 'string' },
-  maintainer: { type: 'string' },
+  maintainer: { type: 'string', multiple: true },
   shared: { type: 'string' },
   extends: { type: 'string' },
   schedule: { type: 'boolean', default: false },
   write: { type: 'boolean', default: false },
+  force: { type: 'boolean', default: false },
   help: { type: 'boolean', short: 'h', default: false },
 };
 
@@ -161,8 +162,8 @@ jobs:
       (github.event.action == 'labeled' &&
       contains(fromJSON('["centinela: ai-review", "centinela: triage", "centinela: learn"]'), github.event.label.name))))
     concurrency:
-      group: centinela-\${{ github.event.pull_request.number || github.event.issue.number }}
-      cancel-in-progress: "\${{ github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment' && !contains(fromJSON('[\\"centinela: ai-review\\", \\"centinela: triage\\", \\"centinela: learn\\"]'), github.event.label.name) }}"
+      group: centinela-\${{ github.event.pull_request.number || github.event.issue.number || github.event_name }}
+      cancel-in-progress: "\${{ github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment' && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' && !contains(fromJSON('[\\"centinela: ai-review\\", \\"centinela: triage\\", \\"centinela: learn\\"]'), github.event.label.name) }}"
     runs-on: ubuntu-latest
     timeout-minutes: 12
     permissions:
@@ -230,6 +231,15 @@ export function scaffoldForRepo({
     throw new Error(`centinela init: invalid --output "${output}" (expected auto, en, or es)`);
   }
 
+  if (!existsSync(dir) || !statSync(dir).isDirectory()) {
+    throw new Error(`centinela init: target directory does not exist: ${dir}`);
+  }
+  const maintainers = Array.isArray(maintainer)
+    ? maintainer.filter(Boolean)
+    : maintainer
+      ? [maintainer]
+      : [];
+
   const paths = walkShallow(dir, 3);
   const manifests = paths
     .filter(p => p === 'package.json' || p.endsWith('/package.json'))
@@ -277,7 +287,7 @@ export function scaffoldForRepo({
     $schema: SCHEMA_URL,
     ...(extendsRef ? { extends: extendsRef } : {}),
     ...(mode !== 'external' ? { mode } : {}),
-    ...(maintainer ? { maintainers: [maintainer] } : {}),
+    ...(maintainers.length ? { maintainers } : {}),
     stack: 'auto',
     ...(Object.keys(languageConfig).length ? { language: languageConfig } : {}),
     rules: {
@@ -337,11 +347,17 @@ export function runInitCli(argv = process.argv.slice(2), log = console.log) {
     log('Pass --write to write these files.');
   } else {
     mkdirSync(path.join(dir, '.github/workflows'), { recursive: true });
-    writeFileSync(
-      path.join(dir, '.github/centinela.json'),
-      `${JSON.stringify(plan.config, null, 2)}\n`
-    );
-    writeFileSync(path.join(dir, '.github/workflows/centinela.yml'), plan.workflow);
+    const configPath = path.join(dir, '.github/centinela.json');
+    const workflowPath = path.join(dir, '.github/workflows/centinela.yml');
+    if (!values.force) {
+      const existing = [configPath, workflowPath].filter(p => existsSync(p));
+      if (existing.length) {
+        const rel = existing.map(p => path.relative(dir, p)).join(', ');
+        throw new Error(`centinela init: refusing to overwrite existing ${rel} (pass --force to overwrite)`);
+      }
+    }
+    writeFileSync(configPath, `${JSON.stringify(plan.config, null, 2)}\n`);
+    writeFileSync(workflowPath, plan.workflow);
     log(`Wrote .github/centinela.json and .github/workflows/centinela.yml (${plan.packs.join(', ') || 'generic'})`);
     if (policyWarning) log(policyWarning);
   }
