@@ -3,17 +3,23 @@
  * Onboarding CLI for adopting Centinela across repositories:
  *   centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|github-models|wif|none]
  *                  [--formality usted|tu] [--output auto|en|es] [--maintainer login] [--shared owner/centinela-memory@main]
- *                  [--extends owner/repo/base.json@main] [--schedule] [--write]
+ *                  [--extends owner/repo/base.json@main] [--schedule] [--write] [--non-interactive]
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { EVENT_POLICY_DOCS } from './cli-doctor.mjs';
+import {
+  EVENT_POLICY_WARNING,
+  formatNextSteps,
+  runInitWizard as runInitWizardCore,
+  shouldRunInitWizard,
+} from './cli-init-wizard.mjs';
 import { resolveConfig } from './lib/config.mjs';
-import { detectPacks } from './lib/packs.mjs';
+import { PACKS, detectPacks } from './lib/packs.mjs';
 
-export const EVENT_POLICY_WARNING = `Public repositories: GitHub blocks pull_request_target unless an Actions policy allows it (Settings > Actions > Policies). Run \`centinela doctor\` after pushing the workflow. See ${EVENT_POLICY_DOCS}`;
+export { EVENT_POLICY_WARNING, formatNextSteps, shouldRunInitWizard };
 
 export const SCHEMA_URL =
   'https://raw.githubusercontent.com/centinela-dev/centinela/v1/schema/centinela.schema.json';
@@ -21,7 +27,8 @@ export const SCHEMA_URL =
 const INIT_USAGE = `Usage:
   centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|github-models|wif|none]
                  [--formality usted|tu] [--output auto|en|es] [--maintainer <login>]
-                 [--shared <owner/repo@ref>] [--extends <owner/repo/path.json@ref>] [--schedule] [--write]`;
+                 [--shared <owner/repo@ref>] [--extends <owner/repo/path.json@ref>] [--schedule] [--write]
+                 [--non-interactive]`;
 
 const INIT_CLI_OPTIONS = {
   dir: { type: 'string' },
@@ -34,6 +41,7 @@ const INIT_CLI_OPTIONS = {
   extends: { type: 'string' },
   schedule: { type: 'boolean', default: false },
   write: { type: 'boolean', default: false },
+  'non-interactive': { type: 'boolean', default: false },
   help: { type: 'boolean', short: 'h', default: false },
 };
 
@@ -50,6 +58,38 @@ const VALID_MODES = new Set(['external', 'team', 'all']);
 const VALID_PROVIDERS = new Set(['auto', 'anthropic', 'openai', 'gemini', 'github-models', 'wif', 'none']);
 const VALID_FORMALITIES = new Set(['usted', 'tu']);
 const VALID_OUTPUTS = new Set(['auto', 'en', 'es']);
+const KNOWN_PACKS = new Set(Object.keys(PACKS));
+
+function scanRepo(dir) {
+  const paths = walkShallow(dir, 3);
+  const manifests = paths
+    .filter(p => p === 'package.json' || p.endsWith('/package.json'))
+    .slice(0, 10)
+    .map(file => {
+      try {
+        return JSON.parse(readFileSync(path.join(dir, file), 'utf8'));
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+  return { paths, packs: detectPacks({ paths, manifests }) };
+}
+
+/** Detects applicable Centinela stack packs for a local repository directory. */
+export function detectRepoPacks(dir) {
+  return scanRepo(dir).packs;
+}
+
+/** Writes `.github/centinela.json` and `.github/workflows/centinela.yml` for a scaffold plan. */
+export function writeInitFiles(dir, plan) {
+  mkdirSync(path.join(dir, '.github/workflows'), { recursive: true });
+  writeFileSync(
+    path.join(dir, '.github/centinela.json'),
+    `${JSON.stringify(plan.config, null, 2)}\n`
+  );
+  writeFileSync(path.join(dir, '.github/workflows/centinela.yml'), plan.workflow);
+}
 
 function walkShallow(root, maxDepth = 3, prefix = '') {
   const out = [];
@@ -206,6 +246,7 @@ jobs:
 /** Generates a tailored `.github/centinela.json` and risk-appropriate reusable workflow stub for a repo. */
 export function scaffoldForRepo({
   dir,
+  stack = 'auto',
   mode = 'external',
   provider = 'auto',
   formality = null,
@@ -229,20 +270,22 @@ export function scaffoldForRepo({
   if (output && !VALID_OUTPUTS.has(output)) {
     throw new Error(`centinela init: invalid --output "${output}" (expected auto, en, or es)`);
   }
-
-  const paths = walkShallow(dir, 3);
-  const manifests = paths
-    .filter(p => p === 'package.json' || p.endsWith('/package.json'))
-    .slice(0, 10)
-    .map(file => {
-      try {
-        return JSON.parse(readFileSync(path.join(dir, file), 'utf8'));
-      } catch {
-        return null;
+  let normalizedStack = 'auto';
+  if (stack !== 'auto') {
+    if (!Array.isArray(stack)) {
+      throw new Error('centinela init: invalid stack (expected "auto" or an array of pack ids)');
+    }
+    for (const id of stack) {
+      if (typeof id !== 'string' || !KNOWN_PACKS.has(id)) {
+        throw new Error(
+          `centinela init: invalid stack pack "${id}" (expected one of ${[...KNOWN_PACKS].join(', ')})`
+        );
       }
-    })
-    .filter(Boolean);
-  const packs = detectPacks({ paths, manifests });
+    }
+    normalizedStack = [...new Set(stack)];
+  }
+
+  const { paths, packs } = scanRepo(dir);
   const ruleFiles = ['AGENTS.md', 'CLAUDE.md', '.github/triage/REVIEW.md', 'CONTRIBUTING.md'].filter(
     f => paths.includes(f)
   );
@@ -278,7 +321,7 @@ export function scaffoldForRepo({
     ...(extendsRef ? { extends: extendsRef } : {}),
     ...(mode !== 'external' ? { mode } : {}),
     ...(maintainer ? { maintainers: [maintainer] } : {}),
-    stack: 'auto',
+    stack: normalizedStack,
     ...(Object.keys(languageConfig).length ? { language: languageConfig } : {}),
     rules: {
       ui: true,
@@ -299,7 +342,25 @@ export function scaffoldForRepo({
   return { packs, config, workflow };
 }
 
-export function runInitCli(argv = process.argv.slice(2), log = console.log) {
+/** Runs the interactive init wizard wired to the default repo scanner, scaffolder, and writer. */
+export function runInitWizard(options = {}) {
+  return runInitWizardCore({
+    detectRepoPacks,
+    scaffoldForRepo,
+    writeInitFiles,
+    ...options,
+  });
+}
+
+export function runInitCli(argv = process.argv.slice(2), log = console.log, io = {}) {
+  if (shouldRunInitWizard(argv, io)) {
+    return runInitWizard({
+      input: io.input,
+      output: io.output,
+      log,
+      cwd: io.cwd,
+    });
+  }
   let values;
   try {
     ({ values } = parseArgs({
@@ -315,7 +376,7 @@ export function runInitCli(argv = process.argv.slice(2), log = console.log) {
     log(INIT_USAGE);
     return null;
   }
-  const dir = path.resolve(values.dir || '.');
+  const dir = path.resolve(io.cwd ?? process.cwd(), values.dir || '.');
   const write = Boolean(values.write);
   const plan = scaffoldForRepo({
     dir,
@@ -336,12 +397,7 @@ export function runInitCli(argv = process.argv.slice(2), log = console.log) {
     if (policyWarning) log(policyWarning);
     log('Pass --write to write these files.');
   } else {
-    mkdirSync(path.join(dir, '.github/workflows'), { recursive: true });
-    writeFileSync(
-      path.join(dir, '.github/centinela.json'),
-      `${JSON.stringify(plan.config, null, 2)}\n`
-    );
-    writeFileSync(path.join(dir, '.github/workflows/centinela.yml'), plan.workflow);
+    writeInitFiles(dir, plan);
     log(`Wrote .github/centinela.json and .github/workflows/centinela.yml (${plan.packs.join(', ') || 'generic'})`);
     if (policyWarning) log(policyWarning);
   }
@@ -349,10 +405,10 @@ export function runInitCli(argv = process.argv.slice(2), log = console.log) {
 }
 
 if (isDirectExecution(import.meta.url)) {
-  try {
-    runInitCli();
-  } catch (error) {
-    console.error(error.message);
-    process.exit(1);
-  }
+  Promise.resolve()
+    .then(() => runInitCli())
+    .catch(error => {
+      console.error(error.message);
+      process.exit(1);
+    });
 }

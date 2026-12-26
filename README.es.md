@@ -87,7 +87,13 @@ Una vez al día también da una primera revisión a las contribuciones abiertas 
 
 ## Instalación
 
-Para agregar Centinela a otro repositorio en un solo paso con el CLI:
+En una terminal interactiva, ejecute `init` sin flags para abrir el asistente guiado de configuración:
+
+```bash
+npx github:centinela-dev/centinela init
+```
+
+El asistente detecta los paquetes de stack, pregunta el modo de revisión, la configuración de IA, el idioma/tratamiento de los comentarios y la programación diaria, muestra una vista previa de los archivos generados (con el aviso de política de `pull_request_target` cuando corresponde) e imprime los comandos exactos de `gh secret set` / `gh variable set` y `centinela doctor` para continuar. Pasar flags o `--non-interactive` (o ejecutar en CI / sin TTY) omite el asistente para un uso determinista en scripts:
 
 ```bash
 npx github:centinela-dev/centinela init --dir ../<repo> --mode all --provider anthropic --formality tu --write

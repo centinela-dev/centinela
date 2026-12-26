@@ -96,7 +96,13 @@ Once a day it also gives a first review to open contributions it never saw, such
 
 ## Setup
 
-To onboard another repository in one step with the CLI:
+In an interactive terminal, run `init` with no flags to launch the guided setup wizard:
+
+```bash
+npx github:centinela-dev/centinela init
+```
+
+The wizard detects stack packs, asks for the review mode, AI setup, comment language/formality, and daily schedule, previews the generated files (with `pull_request_target` policy warnings when applicable), and prints tailored `gh secret set` / `gh variable set` and `centinela doctor` next steps. Passing flags or `--non-interactive` (or running in CI / non-TTY) skips the wizard for deterministic script usage:
 
 ```bash
 npx github:centinela-dev/centinela init --dir ../<repo> --mode all --provider anthropic --write

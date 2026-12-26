@@ -23,6 +23,7 @@ Usage:
   centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|github-models|wif|none]
                  [--formality usted|tu] [--output auto|en|es] [--maintainer <login>]
                  [--shared <owner/repo@ref>] [--extends <owner/repo/path.json@ref>] [--schedule] [--write]
+                 [--non-interactive]
   centinela review [--dir .] [--staged | --base <ref>] [--format text|json|prompt] [--ai] [--config <path>] [--no-fail]
   centinela doctor [--dir .] [--config <path>] [--repo owner/name] [--offline] [--json]
   centinela check-config [path]   Validate .github/centinela.json (or a given file)
@@ -53,7 +54,7 @@ export function checkConfigFile(filePath = '.github/centinela.json', { warn = nu
   return parseConfig(text, { warn });
 }
 
-export function runCli(argv = process.argv.slice(2), log = console.log) {
+export function runCli(argv = process.argv.slice(2), log = console.log, io = {}) {
   const [cmd, ...rest] = argv;
   if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') {
     log(USAGE);
@@ -64,8 +65,8 @@ export function runCli(argv = process.argv.slice(2), log = console.log) {
     return 0;
   }
   if (cmd === 'init') {
-    runInitCli(rest, log);
-    return 0;
+    const result = runInitCli(rest, log, io);
+    return typeof result?.then === 'function' ? result.then(() => 0) : 0;
   }
   if (cmd === 'review') {
     return runReviewCli(rest, log);
