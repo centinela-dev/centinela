@@ -5,10 +5,10 @@
  *                  [--formality usted|tu] [--output auto|en|es] [--maintainer login] [--shared owner/centinela-memory@main]
  *                  [--extends owner/repo/base.json@main] [--schedule] [--write]
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { isDirectExecution } from './cli-utils.mjs';
 import { EVENT_POLICY_DOCS } from './cli-doctor.mjs';
 import { resolveConfig } from './lib/config.mjs';
 import { detectPacks } from './lib/packs.mjs';
@@ -36,15 +36,6 @@ const INIT_CLI_OPTIONS = {
   write: { type: 'boolean', default: false },
   help: { type: 'boolean', short: 'h', default: false },
 };
-
-function isDirectExecution(metaUrl) {
-  if (!process.argv[1]) return false;
-  try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(metaUrl));
-  } catch {
-    return path.resolve(process.argv[1]) === fileURLToPath(metaUrl);
-  }
-}
 
 const VALID_MODES = new Set(['external', 'team', 'all']);
 const VALID_PROVIDERS = new Set(['auto', 'anthropic', 'openai', 'gemini', 'github-models', 'wif', 'none']);

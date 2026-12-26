@@ -77,7 +77,14 @@ export function templateSections(template = '') {
       // A heading the defaults know keeps its translations, so a Spanish body still passes.
       // Synonyms count, but the message names the heading the template uses.
       const known = KNOWN.find(s => s.names.includes(name));
-      if (known) return { ...known, label: { ...known.label, en: heading.trim() } };
+      if (known) {
+        const trimmed = heading.trim();
+        const isSpanishHeading = known.label.es && normalizeHeading(known.label.es) === name;
+        const label = isSpanishHeading
+          ? { ...known.label, es: trimmed }
+          : { ...known.label, en: trimmed };
+        return { ...known, label };
+      }
       const id = name.replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '') || 'section';
       return {
         id,

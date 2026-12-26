@@ -6,8 +6,8 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { isDirectExecution } from './cli-utils.mjs';
 import { parseConfig, resolveConfig } from './lib/config.mjs';
 import { invalidProviderSetting, resolveProvider } from './lib/providers.mjs';
 
@@ -28,15 +28,6 @@ const DOCTOR_CLI_OPTIONS = {
   json: { type: 'boolean', default: false },
   help: { type: 'boolean', short: 'h', default: false },
 };
-
-function isDirectExecution(metaUrl) {
-  if (!process.argv[1]) return false;
-  try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(metaUrl));
-  } catch {
-    return path.resolve(process.argv[1]) === fileURLToPath(metaUrl);
-  }
-}
 
 function parseSemver(raw = '') {
   const m = String(raw).match(/(\d+)(?:\.(\d+))?(?:\.(\d+))?/);

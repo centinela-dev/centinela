@@ -7,8 +7,8 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { isDirectExecution } from './cli-utils.mjs';
 import {
   aiConfigured,
   askClaude,
@@ -51,15 +51,6 @@ const REVIEW_CLI_OPTIONS = {
 
 const VALID_FORMATS = new Set(['text', 'json', 'prompt']);
 const MAX_LOCAL_FILE_BYTES = 1024 * 1024;
-
-function isDirectExecution(metaUrl) {
-  if (!process.argv[1]) return false;
-  try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(metaUrl));
-  } catch {
-    return path.resolve(process.argv[1]) === fileURLToPath(metaUrl);
-  }
-}
 
 const GIT_ESCAPES = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 };
 

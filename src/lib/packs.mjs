@@ -263,15 +263,19 @@ export async function detectStack({ client, ref, setting = 'auto', legacy = {} }
   if (legacy.electron) forced.push('electron');
   if (setting !== 'auto') return { packs: [...new Set(forced)], paths: [] };
   const paths = await client.tree(ref);
-  const manifests = [];
-  for (const file of manifestPaths(paths)) {
-    try {
-      const text = await client.fileAt(file, ref);
-      if (text) manifests.push(JSON.parse(text));
-    } catch {
-      // An unreadable manifest only means one less signal.
-    }
-  }
+  const manifests = (
+    await Promise.all(
+      manifestPaths(paths).map(async file => {
+        try {
+          const text = await client.fileAt(file, ref);
+          return text ? JSON.parse(text) : null;
+        } catch {
+          // An unreadable manifest only means one less signal.
+          return null;
+        }
+      })
+    )
+  ).filter(Boolean);
   return { packs: [...new Set([...detectPacks({ paths, manifests }), ...forced])], paths };
 }
 

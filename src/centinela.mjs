@@ -3,6 +3,7 @@
 import { appendFileSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDirectExecution } from './cli-utils.mjs';
 import { checkIssue, checkPullRequest, sizeOf } from './lib/checks.mjs';
 import { merge, parseConfig, parseRemoteRef, resolveConfig } from './lib/config.mjs';
 import {
@@ -2532,7 +2533,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     : triageIssue({ ...options, env, labelEvent: target });
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isDirectExecution(import.meta.url)) {
   main().catch(error => {
     console.error(error.message);
     process.exit(1);

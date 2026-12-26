@@ -205,15 +205,6 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
       );
       return data;
     },
-    async externalTree(ownerRepo, ref = 'main') {
-      if (!/^[\w.-]+\/[\w.-]+$/.test(ownerRepo ?? '')) return [];
-      const { data } = await request(
-        'GET',
-        `${API}/repos/${ownerRepo}/git/trees/${encodeURIComponent(ref)}?recursive=1`,
-        { allow: [403, 404] }
-      );
-      return (data?.tree ?? []).filter(entry => entry.type === 'blob').map(entry => entry.path);
-    },
     async searchCode(query, limit = 10) {
       const q = `${query} repo:${repo}`;
       const { data } = await request(

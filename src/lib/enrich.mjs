@@ -47,14 +47,33 @@ export async function localeGaps({ files, fileAt, headSha, parity, limit = 10 })
   const pattern = new RegExp(
     `^${escape(dir)}/(${parity.languages.map(escape).join('|')})(/.+\\.json)$`
   );
-  const gaps = [];
+  const matched = [];
+  const pathsToRead = new Set();
   for (const file of files) {
     const match = file.filename.match(pattern);
     if (!match || file.status === 'removed') continue;
-    const mineKeys = flatKeys(parseJson(await fileAt(file.filename, headSha)));
-    for (const language of parity.languages.filter(l => l !== match[1])) {
-      const other = `${dir}/${language}${match[2]}`;
-      const theirKeys = flatKeys(parseJson(await fileAt(other, headSha)));
+    matched.push({ file, language: match[1], suffix: match[2] });
+    pathsToRead.add(file.filename);
+    for (const language of parity.languages) {
+      if (language !== match[1]) pathsToRead.add(`${dir}/${language}${match[2]}`);
+    }
+  }
+  if (!matched.length) return [];
+  const keyCache = new Map(
+    await Promise.all(
+      [...pathsToRead].map(async filePath => [
+        filePath,
+        flatKeys(parseJson(await fileAt(filePath, headSha))),
+      ])
+    )
+  );
+  const gaps = [];
+  for (const { file, language: mineLang, suffix } of matched) {
+    const mineKeys = keyCache.get(file.filename) ?? new Set();
+    for (const language of parity.languages) {
+      if (language === mineLang) continue;
+      const other = `${dir}/${language}${suffix}`;
+      const theirKeys = keyCache.get(other) ?? new Set();
       for (const key of mineKeys) {
         if (!theirKeys.has(key)) gaps.push({ file: file.filename, missingIn: other, key });
         if (gaps.length >= limit) return gaps;
@@ -335,10 +354,18 @@ export async function findAstGrepFindings({
   const relByOriginal = new Map();
   const findings = [];
   try {
-    for (const { file, added } of checkable.slice(0, MAX_AST_GREP_FILES)) {
-      const target = path.resolve(dir, file.filename);
-      if (!target.startsWith(`${dir}${path.sep}`)) continue;
-      const content = await fileAt(file.filename, headSha).catch(() => null);
+    const batch = checkable.slice(0, MAX_AST_GREP_FILES);
+    const fetched = await Promise.all(
+      batch.map(async entry => {
+        const target = path.resolve(dir, entry.file.filename);
+        if (!target.startsWith(`${dir}${path.sep}`)) return null;
+        const content = await fileAt(entry.file.filename, headSha).catch(() => null);
+        return { ...entry, target, content };
+      })
+    );
+    for (const item of fetched) {
+      if (!item) continue;
+      const { file, added, target, content } = item;
       if (typeof content !== 'string' || Buffer.byteLength(content, 'utf8') > MAX_AST_GREP_BYTES) {
         miss(file.filename, wantedBy(file.filename));
         continue;

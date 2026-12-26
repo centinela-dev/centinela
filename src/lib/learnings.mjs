@@ -1,4 +1,4 @@
-import { escapeGlob, highestSeverity, matcher, regexRisk, sha256 } from './core.mjs';
+import { escapeGlob, highestSeverity, matcher, regexRisk, sanitizeProse, sha256 } from './core.mjs';
 import { parseRemoteRef } from './config.mjs';
 
 export const EMPTY_LEARNINGS = {
@@ -191,7 +191,13 @@ export function mergeLearningLayers(layers, activeStacks = []) {
 /** Path-scoped retrieval: selects only learnings relevant to the files touched by a PR. */
 export function selectLearningsForFiles({ learnings = [], suppressions = [], files = [], limit = 25 }) {
   const filenames = files.map(f => (typeof f === 'string' ? f : f.filename));
-  const pathSuppressions = suppressions.filter(s => s.learningId && s.paths?.length);
+  const suppressedByLearning = new Map();
+  for (const s of suppressions) {
+    if (!s.learningId || !s.paths?.length) continue;
+    const list = suppressedByLearning.get(s.learningId) ?? [];
+    list.push(matcher(s.paths));
+    suppressedByLearning.set(s.learningId, list);
+  }
 
   const relevant = learnings.filter(entry => {
     const matchesPath =
@@ -201,34 +207,38 @@ export function selectLearningsForFiles({ learnings = [], suppressions = [], fil
         return filenames.some(name => match(name));
       })();
     if (!matchesPath) return false;
-    const suppressed = pathSuppressions.some(
-      s => s.learningId === entry.id && filenames.every(name => matcher(s.paths)(name))
-    );
-    return !suppressed;
+    const matchers = suppressedByLearning.get(entry.id);
+    if (!matchers) return true;
+    return !matchers.some(match => filenames.every(name => match(name)));
   });
 
   // Prefer higher-confidence, repo-specific and cross-project confirmed learnings first.
   const tierWeight = { repo: 3, stack: 2, global: 1 };
-  return relevant
-    .sort((a, b) => {
-      const sa = aggregateStats(a);
-      const sb = aggregateStats(b);
-      const scoreA = (tierWeight[a.scope] ?? 1) * 10 + sa.confirmedRepos * 5 - sa.dismissRate * 10;
-      const scoreB = (tierWeight[b.scope] ?? 1) * 10 + sb.confirmedRepos * 5 - sb.dismissRate * 10;
-      return scoreB - scoreA;
-    })
-    .slice(0, limit);
+  const scored = relevant.map(entry => {
+    const stats = aggregateStats(entry);
+    const score =
+      (tierWeight[entry.scope] ?? 1) * 10 + stats.confirmedRepos * 5 - stats.dismissRate * 10;
+    return { entry, score };
+  });
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, limit).map(s => s.entry);
 }
 
 /** Filters deterministic findings suppressed by repo or shared suppression entries. */
 export function applySuppressions(findings, suppressions = []) {
-  const active = suppressions.filter(s => s.ruleId);
-  if (!active.length) return findings;
+  const byRule = new Map();
+  for (const s of suppressions) {
+    if (!s.ruleId) continue;
+    const list = byRule.get(s.ruleId) ?? [];
+    list.push(s.paths?.length ? matcher(s.paths) : null);
+    byRule.set(s.ruleId, list);
+  }
+  if (!byRule.size) return findings;
   const isSuppressed = (f, ruleId) => {
-    for (const s of active) {
-      if (s.ruleId !== ruleId) continue;
-      if (!s.paths?.length) return true;
-      const match = matcher(s.paths);
+    const matchers = byRule.get(ruleId);
+    if (!matchers) return false;
+    for (const match of matchers) {
+      if (!match) return true;
       const targets = f.file
         ? [f.file]
         : Array.isArray(f.params?.unread)
@@ -384,24 +394,6 @@ const IGNORED_REGRESSION_PATHS = matcher([
 
 const prNumberFromUrl = url => Number(String(url ?? '').match(/\/pulls\/(\d+)/)?.[1]) || 0;
 const byteLength = text => UTF8.encode(String(text ?? '')).length;
-
-/** Neutralizes mentions, images and raw HTML in rendered Markdown prose outside code spans. */
-function sanitizeProse(text = '', max = 400) {
-  return String(text ?? '')
-    .slice(0, max)
-    .replace(/\s*\n\s*/g, ' ')
-    .split(/(`[^`]*`)/)
-    .map(part =>
-      part.startsWith('`') && part.endsWith('`') && part.length > 1
-        ? part
-        : part
-            .replace(/@(?=\w)/g, '@\u200b')
-            .replace(/!\[/g, '[')
-            .replace(/</g, '&lt;')
-    )
-    .join('')
-    .trim();
-}
 
 const PROMPT_XML_TAGS =
   /<\s*\/?\s*(?:existing_learnings|existing_ast_grep|existing_path_instructions|maintainer_comments|regression|regressed_pr|revert_or_hotfix_pr|pr_body|diff)\b[^>]*>/gi;

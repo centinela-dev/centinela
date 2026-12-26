@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { matcher, sha256 } from './core.mjs';
+import { matcher, sanitizeProse, sha256 } from './core.mjs';
 import {
   createFetchProvider,
   estimateCostUsd,
@@ -862,7 +862,8 @@ export function buildPrompt({
   config,
 }) {
   const reviewed = reviewable(files, config);
-  const skipped = files.filter(f => !reviewed.includes(f)).map(f => f.filename);
+  const reviewedSet = new Set(reviewed);
+  const skipped = files.filter(f => !reviewedSet.has(f)).map(f => f.filename);
   const diff = reviewed.map(f => `--- ${f.filename} (${f.status})\n${f.patch}`).join('\n\n');
   const learningLines = learnings.map(
     l => `- [${l.scope}/${l.category}] (${l.id}): ${l.rule}`
@@ -1108,18 +1109,20 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
     if (!toolUses.length || response.stop_reason !== 'tool_use') break;
 
     messages.push({ role: 'assistant', content: response.content });
-    const results = [];
-    for (const use of toolUses.slice(0, EXPLORE_MAX_TOOL_CALLS_PER_STEP)) {
-      steps++;
-      const out = await executeReadOnlyTool({
-        name: use.name,
-        input: use.input,
-        client,
-        pr,
-        tracked,
-      }).catch(err => `Tool error: ${err.message}`);
-      results.push({ type: 'tool_result', tool_use_id: use.id, content: out });
-    }
+    const batch = toolUses.slice(0, EXPLORE_MAX_TOOL_CALLS_PER_STEP);
+    steps += batch.length;
+    const results = await Promise.all(
+      batch.map(async use => {
+        const out = await executeReadOnlyTool({
+          name: use.name,
+          input: use.input,
+          client,
+          pr,
+          tracked,
+        }).catch(err => `Tool error: ${err.message}`);
+        return { type: 'tool_result', tool_use_id: use.id, content: out };
+      })
+    );
     messages.push({ role: 'user', content: results });
   }
   return {
@@ -1397,21 +1400,7 @@ export async function askClaude({ model, prompt, config, tier = 'deep' }) {
 
 // Model output is shown to everyone on the pull request: no mentions, images or raw HTML.
 // Code spans stay literal, since GitHub never renders HTML inside them.
-const clean = (text = '', max = 700) =>
-  String(text)
-    .slice(0, max)
-    .replace(/\s*\n\s*/g, ' ')
-    .split(/(`[^`]*`)/)
-    .map(part =>
-      part.startsWith('`') && part.endsWith('`') && part.length > 1
-        ? part
-        : part
-            .replace(/@(?=\w)/g, '@\u200b')
-            .replace(/!\[/g, '[')
-            .replace(/</g, '&lt;')
-    )
-    .join('')
-    .trim();
+const clean = (text = '', max = 700) => sanitizeProse(text, max);
 
 const codeRef = f => `\`${f.file.replace(/`/g, "'")}${f.line > 0 ? `:${f.line}` : ''}\``;
 

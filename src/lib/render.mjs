@@ -511,7 +511,7 @@ const TEXT = {
     threadsOwnOpen: count =>
       `${count} ${count === 1 ? 'hilo de Centinela sigue abierto' : 'hilos de Centinela siguen abiertos'}`,
     threadsOtherOpen: (count, outdated) =>
-      `${count} ${count === 1 ? 'hilo abierto' : 'hilos abiertos'} de otros revisores${outdated ? ` (${outdated} desactualizados)` : ''}.`,
+      `${count} ${count === 1 ? 'hilo abierto' : 'hilos abiertos'} de otros revisores${outdated ? ` (${outdated} ${outdated === 1 ? 'desactualizado' : 'desactualizados'})` : ''}.`,
     isNew: 'nuevo',
     rules: 'reglas',
     footer: pr =>
