@@ -639,6 +639,7 @@ export const PROMPT_BOUNDARY_TAGS = Object.freeze([
   'existing_reviews',
   'ci_failures',
   'unchanged_pr_files',
+  'skipped_files',
   'file_evidence',
   'patch',
   'code_context',
@@ -679,19 +680,27 @@ export function buildXmlTagRegex(tags, { caseSensitive = false, guardOpenerIdent
   const openerGuard = guardOpenerIdent ? '(?<![A-Za-z0-9_$])' : '';
   const pattern =
     `(?:<\\s*\\/\\s*(?:${names})(?![\\w-])(?:[ \\t]*>)?` +
-    `|${openerGuard}<(?:${names})(?![\\w-])(?:[ \\t]*(?:\\/[ \\t]*)?>|(?=\\s|\\/|$))` +
-    `|<\\s+(?:${names})(?![\\w-])(?:[ \\t]*(?:\\/[ \\t]*)?>|(?=\\s+(?:>|\\/[ \\t]*>|[a-zA-Z_][\\w:-]*[ \\t]*=[ \\t]*["'])|[ \\t]*$)))`;
+    `|${openerGuard}<(?:${names})(?![\\w-])(?:[ \\t]*(?:\\/[ \\t]*)?>)?` +
+    `|<\\s+(?:${names})(?![\\w-])(?:[ \\t]*(?:\\/[ \\t]*)?>|(?=[ \\t]*$|(?:[ \\t]+|\\/)[a-zA-Z_][\\w:-]*(?:\\s*=\\s*[^\\s<>]|\\s*(?:\\/[ \\t]*)?>)|\\s+(?:(?:\\/[ \\t]*)?>|[a-zA-Z_][\\w:-]*(?:\\s*=\\s*["']|=[^\\s"'=<>\`]|\\/?>)))))`;
   return new RegExp(pattern, caseSensitive ? 'g' : 'gi');
 }
 
 const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 const PROMPT_XML_RE = buildXmlTagRegex(PROMPT_BOUNDARY_TAGS);
+const PROMPT_SINGLE_TAGS = PROMPT_BOUNDARY_TAGS.filter(t => !t.includes('_'));
 const PROMPT_CODE_COMPOUND_RE = buildXmlTagRegex(PROMPT_BOUNDARY_TAGS.filter(t => t.includes('_')));
-const PROMPT_CODE_SINGLE_RE = buildXmlTagRegex(
-  PROMPT_BOUNDARY_TAGS.filter(t => !t.includes('_')).flatMap(t => [t, t.toUpperCase()]),
+const PROMPT_CODE_SINGLE_LOWER_RE = buildXmlTagRegex(PROMPT_SINGLE_TAGS, {
+  caseSensitive: true,
+  guardOpenerIdent: false,
+});
+const PROMPT_CODE_SINGLE_UPPER_RE = buildXmlTagRegex(
+  PROMPT_SINGLE_TAGS.map(t => t.toUpperCase()),
   { caseSensitive: true, guardOpenerIdent: true }
 );
-const PROMPT_CODE_CI_CLOSER_RE = /<\s*\/\s*(?:diff|files|patch)(?![\w-])(?:[ \t]*>)?/gi;
+const PROMPT_CODE_CI_CLOSER_RE =
+  /<\s*\/\s*(?:diff|files|patch|pr|thread|regression|replies|glossary|candidates)(?![\w-])(?:[ \t]*>)?/gi;
+const PROMPT_CODE_MIXED_CLOSER_RE = /<\s*\/\s*(file|item|issue)(?![\w-])(?:[ \t]*>)?/gi;
+const PASCAL_CASE_TAG_RE = /^[A-Z][a-z]+$/;
 
 /**
  * Sanitizes untrusted text before wrapping it in an XML prompt boundary: strips ASCII control
@@ -705,8 +714,12 @@ export function sanitizePromptText(value = '', max = null, { code = false } = {}
   if (code) {
     return text
       .replace(PROMPT_CODE_COMPOUND_RE, '[redacted-tag]')
-      .replace(PROMPT_CODE_SINGLE_RE, '[redacted-tag]')
-      .replace(PROMPT_CODE_CI_CLOSER_RE, '[redacted-tag]');
+      .replace(PROMPT_CODE_SINGLE_LOWER_RE, '[redacted-tag]')
+      .replace(PROMPT_CODE_SINGLE_UPPER_RE, '[redacted-tag]')
+      .replace(PROMPT_CODE_CI_CLOSER_RE, '[redacted-tag]')
+      .replace(PROMPT_CODE_MIXED_CLOSER_RE, (match, name) =>
+        PASCAL_CASE_TAG_RE.test(name) ? match : '[redacted-tag]'
+      );
   }
   return text.replace(PROMPT_XML_RE, '[redacted-tag]');
 }

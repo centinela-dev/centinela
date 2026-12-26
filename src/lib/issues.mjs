@@ -197,19 +197,23 @@ export async function triageIssueWithAi({
       ? `<cited_code_on_main>\n${citedCode.map(c => `--- ${sanitizePromptText(c.file)}:${Number(c.from) || 0}-${Number(c.to) || 0}\n${sanitizePromptText(c.slice, null, { code: true })}`).join('\n\n')}\n</cited_code_on_main>`
       : '',
     similar.length
-      ? `<similar_items>\n${similar
-          .map(s => {
-            const tag = s.isPr
-              ? s.merged
-                ? 'merged PR'
-                : `${sanitizePromptText(s.state)} PR`
-              : `${sanitizePromptText(s.state)} Issue`;
-            const snippet = s.body
-              ? ` — ${sanitizePromptText(String(s.body).replace(/\s+/g, ' '), 180)}`
-              : '';
-            return `#${Number(s.number) || 0} [${tag}]: ${sanitizePromptText(s.title)}${snippet}`;
-          })
-          .join('\n')}\n</similar_items>`
+      ? `<similar_items>\n${sanitizePromptText(
+          similar
+            .map(s => {
+              const state = String(s.state ?? '').replace(/[\r\n]+/g, ' ');
+              const tag = s.isPr
+                ? s.merged
+                  ? 'merged PR'
+                  : `${sanitizePromptText(state)} PR`
+                : `${sanitizePromptText(state)} Issue`;
+              const snippet = s.body
+                ? ` — ${sanitizePromptText(String(s.body).replace(/\s+/g, ' '), 180)}`
+                : '';
+              const title = sanitizePromptText(String(s.title ?? '').replace(/[\r\n]+/g, ' '));
+              return `#${Number(s.number) || 0} [${tag}]: ${title}${snippet}`;
+            })
+            .join('\n')
+        )}\n</similar_items>`
       : '',
     mergedPrs.length
       ? `<recent_merged_prs>\n${mergedPrs.map(p => `#${Number(p.number) || 0} (merged ${sanitizePromptText(p.mergedAt, 10)}): ${sanitizePromptText(p.title)}`).join('\n')}\n</recent_merged_prs>`
@@ -222,7 +226,12 @@ export async function triageIssueWithAi({
       ? `<project_learnings>\n${learnings.slice(0, 15).map(l => sanitizePromptText(`- (${l.id}): ${l.rule}`)).join('\n')}\n</project_learnings>`
       : '',
     tracked.length
-      ? `<file_tree>\n${tracked.slice(0, 250).map(p => sanitizePromptText(p)).join('\n')}\n</file_tree>`
+      ? `<file_tree>\n${sanitizePromptText(
+          tracked
+            .slice(0, 250)
+            .map(p => String(p ?? '').replace(/[\r\n]+/g, ' '))
+            .join('\n')
+        )}\n</file_tree>`
       : '',
     `Write summary, questions and contributionBrief in ${resolveReviewLanguage({ language, config })}. Keep summary under 100 words and contributionBrief under 160 words.`,
   ]
