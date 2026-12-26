@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { addedLines, matcher } from './core.mjs';
+import { fetchWithRetry } from './http.mjs';
 
 const run = promisify(execFile);
 const DEP_FIELDS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
@@ -94,10 +95,28 @@ export function pinnedVersion(spec) {
   return spec.match(/\d+\.\d+\.\d+(?:-[\w.]+)?/)?.[0] ?? null;
 }
 
-export async function registryInfo(name, version, { fetchImpl = fetch, now = Date.now() } = {}) {
+export async function registryInfo(
+  name,
+  version,
+  { fetchImpl = fetch, now = Date.now(), onRetry = null, retry = {} } = {}
+) {
   const url = `https://registry.npmjs.org/${name.replace('/', '%2f')}`;
   try {
-    const response = await fetchImpl(url, { signal: AbortSignal.timeout(10_000) });
+    const response = await fetchWithRetry(
+      fetchImpl,
+      url,
+      {},
+      {
+        retries: 1,
+        maxDelayMs: 2_000,
+        idempotent: true,
+        timeoutMs: 10_000,
+        retryOnTimeout: false,
+        onRetry,
+        ...retry,
+        now: retry.now ?? (() => now),
+      }
+    );
     if (!response.ok) return { license: null, ageDays: null };
     const doc = await response.json();
     const manifest = doc.versions?.[version];
@@ -117,6 +136,7 @@ export async function dependencyChanges({
   headSha,
   lookup = registryInfo,
   limit = 10,
+  onRetry = null,
 }) {
   const results = [];
   for (const file of files) {
@@ -129,7 +149,11 @@ export async function dependencyChanges({
     for (const change of changedDependencies(parseJson(base), parseJson(head))) {
       if (results.length >= limit) return results;
       const version = pinnedVersion(change.spec);
-      const info = version ? await lookup(change.name, version) : { license: null, ageDays: null };
+      const info = version
+        ? lookup === registryInfo && onRetry
+          ? await registryInfo(change.name, version, { onRetry })
+          : await lookup(change.name, version)
+        : { license: null, ageDays: null };
       results.push({ name: change.name, version: version ?? change.spec, ...info });
     }
   }

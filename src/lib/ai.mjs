@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { matcher, sha256 } from './core.mjs';
+import { fetchWithRetry } from './http.mjs';
 import {
   createFetchProvider,
   estimateCostUsd,
@@ -1002,14 +1003,17 @@ export function buildPrompt({
 export async function actionsIdentityToken(
   env = process.env,
   fetchImpl = fetch,
-  audience = 'https://api.anthropic.com'
+  audience = 'https://api.anthropic.com',
+  { onRetry = null, retry = {} } = {}
 ) {
   if (!env.ACTIONS_ID_TOKEN_REQUEST_URL || !env.ACTIONS_ID_TOKEN_REQUEST_TOKEN) return null;
   const url = `${env.ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${encodeURIComponent(audience)}`;
-  const response = await fetchImpl(url, {
-    headers: { authorization: `Bearer ${env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` },
-    signal: AbortSignal.timeout(20_000),
-  });
+  const response = await fetchWithRetry(
+    fetchImpl,
+    url,
+    { headers: { authorization: `Bearer ${env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` } },
+    { retries: 0, idempotent: true, timeoutMs: 20_000, onRetry, ...retry }
+  );
   if (!response.ok) throw new Error(`centinela: OIDC token request failed with ${response.status}`);
   return (await response.json()).value;
 }
@@ -1024,23 +1028,44 @@ export function aiConfigured(env = process.env, config = {}) {
  * (`anthropic`, `openai`, `gemini`, `github-models`), keeping the official Anthropic SDK only for
  * GitHub Actions Workload Identity Federation (WIF).
  */
-export async function createModel(env = process.env, fetchImpl = fetch, config = {}) {
+export async function createModel(
+  env = process.env,
+  fetchImpl = fetch,
+  config = {},
+  { onRetry = null, retry = {} } = {}
+) {
   const provider = resolveProvider(env, config);
   if (!provider) {
     throw new Error('centinela: no AI provider credentials configured');
   }
   if (provider !== 'anthropic-wif') {
-    return createFetchProvider({ provider, env, fetchImpl });
+    return createFetchProvider({ provider, env, fetchImpl, onRetry, retry });
   }
   if (!env.ANTHROPIC_IDENTITY_TOKEN_FILE) {
     // Always mint a fresh OIDC JWT when running in Actions: tokens are single-use on WIF exchange.
     if (env.ACTIONS_ID_TOKEN_REQUEST_URL && env.ACTIONS_ID_TOKEN_REQUEST_TOKEN) {
-      const token = await actionsIdentityToken(env, fetchImpl);
+      const token = await actionsIdentityToken(env, fetchImpl, 'https://api.anthropic.com', {
+        onRetry,
+        retry: { retries: 3, ...retry },
+      });
       if (token) env.ANTHROPIC_IDENTITY_TOKEN = token;
     }
   }
   const { default: Anthropic } = await import('@anthropic-ai/sdk');
-  const client = new Anthropic({ timeout: 8 * 60_000, maxRetries: 1 });
+  // Keep maxRetries=0 so fetchWithRetry owns retries without multiplying SDK attempts;
+  // this disables SDK reactive 401 refresh, which cannot re-exchange single-use OIDC JWTs anyway.
+  const client = new Anthropic({
+    timeout: 8 * 60_000,
+    maxRetries: 0,
+    fetch: (url, init) =>
+      fetchWithRetry(fetchImpl, url, init, {
+        idempotent: true,
+        timeoutMs: init?.signal ? null : 20_000,
+        retryOnTimeout: false,
+        onRetry,
+        ...retry,
+      }),
+  });
   client.provider = 'anthropic-wif';
   client.capabilities = providerCapabilities('anthropic-wif');
   return client;

@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **HTTP retries with backoff (`src/lib/http.mjs`, `src/lib/github.mjs`, `src/lib/providers.mjs`, `src/lib/ai.mjs`, `src/lib/enrich.mjs`, `src/centinela.mjs`, `src/cli-review.mjs`):** added shared retry handling with exponential backoff, equal jitter, and `Retry-After` / scoped `X-RateLimit-Reset` support (seconds and milliseconds) across GitHub API calls, AI providers (including Anthropic WIF), OIDC token minting, and npm registry lookups. Retries transient `408`/`429`/`500`/`502`/`503`/`504`/`529` responses, rate-limited `403`s, and network errors up to 3 times (`1` retry / `2s` cap for npm registry), fails fast when rate-limit headers exceed the 60s wait cap, never retries non-idempotent mutations, AI timeouts, or mid-stream SSE failures, and emits sanitized retry notices (`::notice::` in GitHub Actions, stderr in `centinela review`).
+
 ## [1.16.2] - 2026-12-25
 
 ### Security
