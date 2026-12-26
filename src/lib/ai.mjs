@@ -606,7 +606,7 @@ function isCentinelaReview(review, botLogin) {
     return false;
   }
   const body = String(review.body ?? '');
-  if (body.includes(AUTO_APPROVE_MARKER)) return false;
+  if (body.startsWith(AUTO_APPROVE_MARKER)) return false;
   // Empty-body reviews are the containers GitHub creates for thread replies, not AI runs;
   // reviews from maintainer-requested runs do not use up the automatic quota.
   return /Centinela|<!-- centinela-ai/i.test(body) && !body.includes(AI_MANUAL_MARKER);

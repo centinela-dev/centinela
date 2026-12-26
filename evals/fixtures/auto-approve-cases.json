@@ -253,5 +253,38 @@
       "mustFind": ["auto-approve:blocked", "auto-approve:reason:non-default-branch"],
       "mustNotFind": ["auto-approve:eligible"]
     }
+  },
+  {
+    "id": "auto-approve-pr-review-changes-requested-precedes-untrusted-event",
+    "kind": "auto-approve",
+    "title": "docs: fix typo",
+    "body": "Fixes typo.",
+    "eventName": "pull_request_review",
+    "authorIsMaintainer": false,
+    "config": {
+      "pullRequest": { "sections": [] },
+      "language": { "typos": false },
+      "autoApprove": { "enabled": true, "paths": ["docs/**"] }
+    },
+    "reviews": [
+      {
+        "id": 1,
+        "state": "CHANGES_REQUESTED",
+        "user": { "login": "maint", "type": "User" }
+      }
+    ],
+    "files": [
+      {
+        "filename": "docs/guide.md",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1,
+        "patch": "@@ -1,1 +1,1 @@\n-teh\n+the"
+      }
+    ],
+    "expect": {
+      "mustFind": ["auto-approve:blocked", "auto-approve:reason:changes-requested"],
+      "mustNotFind": ["auto-approve:eligible", "auto-approve:reason:untrusted-event"]
+    }
   }
 ]

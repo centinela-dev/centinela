@@ -35,6 +35,7 @@ import {
   readAutoPending,
 } from '../src/lib/core.mjs';
 import { createClient } from '../src/lib/github.mjs';
+import { scaffoldForRepo } from '../src/cli-init.mjs';
 import {
   nativeReviewApprovalFor,
   relevantEvent,
@@ -517,15 +518,15 @@ test('planAutoApproveActions handles stale SHA/base and respects manual dismissa
     { dismiss: [activeRel], approve: true }
   );
 
-  // Manual dismissal respected unless recheck === true.
+  // Manual dismissal respected unless recheckByMaintainer === true.
   const dismissed = { id: 12, state: 'DISMISSED', commit_id: 'aaaa111', user: { login: bot, type: 'Bot' }, body: bodyMain };
   assert.equal(hasDismissedAutoApproval([dismissed], { botLogin: bot, headSha: 'aaaa111', baseRef: 'main' }), true);
   assert.deepEqual(
-    planAutoApproveActions({ reviews: [dismissed], botLogin: bot, headSha: 'aaaa111', baseRef: 'main', eligible: true, recheck: false }),
+    planAutoApproveActions({ reviews: [dismissed], botLogin: bot, headSha: 'aaaa111', baseRef: 'main', eligible: true, recheckByMaintainer: false }),
     { dismiss: [], approve: false }
   );
   assert.deepEqual(
-    planAutoApproveActions({ reviews: [dismissed], botLogin: bot, headSha: 'aaaa111', baseRef: 'main', eligible: true, recheck: true }),
+    planAutoApproveActions({ reviews: [dismissed], botLogin: bot, headSha: 'aaaa111', baseRef: 'main', eligible: true, recheckByMaintainer: true }),
     { dismiss: [], approve: true }
   );
 });
@@ -893,6 +894,25 @@ test('triagePullRequest handles base-branch retargets, synchronize transitions, 
     dryRun: false,
     force: false,
     recheck: true,
+    recheckByMaintainer: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'issue_comment',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(manualClient.createdReviews.length, 0);
+
+  await triagePullRequest({
+    client: manualClient,
+    config: autoConfig(),
+    number: 77,
+    dryRun: false,
+    force: false,
+    recheck: true,
+    recheckByMaintainer: true,
     repo: 'acme/repo',
     version: 'v1',
     botLogin: 'centinela[bot]',
@@ -1466,4 +1486,625 @@ test('transient retries, dismissal-failure lock across all status paths, 403 han
     log: () => {},
   });
   assert.equal(stackSensitiveClient.createdReviews.length, 0);
+});
+
+test('Finding 1: non-maintainer /centinela recheck cannot override manual dismissal; maintainer can', async () => {
+  const head = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const dismissedByHuman = {
+    id: 801,
+    state: 'DISMISSED',
+    commit_id: head,
+    user: { login: 'centinela[bot]', type: 'Bot' },
+    body: renderAutoApproveBody({ sha: head, baseRef: 'main' }),
+  };
+
+  // External PR author runs /centinela recheck -> blocked from re-approving.
+  const authorClient = makeClient({ reviews: [dismissedByHuman], collaboratorPermission: 'read' });
+  await runCommand({
+    command: {
+      name: 'recheck',
+      login: 'outside-dev',
+      association: 'CONTRIBUTOR',
+      itemAuthor: 'outside-dev',
+      commentId: 11,
+      language: 'en',
+    },
+    options: {
+      client: authorClient,
+      config: autoConfig(),
+      number: 77,
+      dryRun: false,
+      force: false,
+      repo: 'acme/repo',
+      version: 'v1',
+      botLogin: 'centinela[bot]',
+      eventName: 'issue_comment',
+      defaultBranch: true,
+      log: () => {},
+    },
+    kind: 'pr',
+    env: {},
+  });
+  assert.equal(authorClient.createdReviews.length, 0);
+
+  // Verified maintainer runs /centinela recheck -> allowed to re-approve.
+  const maintClient = makeClient({ reviews: [dismissedByHuman], collaboratorPermission: 'read' });
+  maintClient.collaboratorPermission = async login => (login === 'maint' ? 'write' : 'read');
+  await runCommand({
+    command: {
+      name: 'recheck',
+      login: 'maint',
+      association: 'MEMBER',
+      itemAuthor: 'outside-dev',
+      commentId: 12,
+      language: 'en',
+    },
+    options: {
+      client: maintClient,
+      config: autoConfig(),
+      number: 77,
+      dryRun: false,
+      force: false,
+      repo: 'acme/repo',
+      version: 'v1',
+      botLogin: 'centinela[bot]',
+      eventName: 'issue_comment',
+      defaultBranch: true,
+      log: () => {},
+    },
+    kind: 'pr',
+    env: {},
+  });
+  assert.equal(maintClient.createdReviews.length, 1);
+});
+
+test('Finding 2: manual AI findings block auto-approve and trigger dismissal even when ai.autoReview is off', async () => {
+  const head = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const activeReview = {
+    id: 811,
+    state: 'APPROVED',
+    commit_id: head,
+    user: { login: 'centinela[bot]', type: 'Bot' },
+    body: renderAutoApproveBody({ sha: head, baseRef: 'main' }),
+  };
+  const manualAiFindings = renderAiComment({
+    head,
+    language: 'en',
+    model: 'claude-sonnet-5-5',
+    outcome: {
+      result: {
+        summary: 'Found a defect.',
+        findings: [
+          {
+            file: 'docs/guide.md',
+            line: 2,
+            category: 'correctness',
+            severity: 'maintainer',
+            title: 'Broken command',
+            detail: 'Flag does not exist.',
+          },
+        ],
+      },
+    },
+    files: ['docs/guide.md'],
+    findingsMarker: serializeFindings([
+      {
+        file: 'docs/guide.md',
+        line: 2,
+        category: 'correctness',
+        severity: 'maintainer',
+        title: 'Broken command',
+        detail: 'Flag does not exist.',
+      },
+    ]),
+  });
+
+  // 1. With active approval and dismiss succeeding: dismisses approval and posts no new approval.
+  const dismissOk = makeClient({
+    reviews: [activeReview],
+    comments: [{ id: 21, user: { login: 'centinela[bot]', type: 'Bot' }, body: manualAiFindings }],
+  });
+  await triagePullRequest({
+    client: dismissOk,
+    config: autoConfig({ ai: { autoReview: 'off' } }),
+    number: 77,
+    dryRun: false,
+    force: false,
+    action: 'edited',
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.deepEqual(dismissOk.dismissedReviews.map(d => d.id), [811]);
+  assert.equal(dismissOk.createdReviews.length, 0);
+
+  // 2. With active approval and dismiss failing: never posts success; locks status to failure.
+  const dismissFail = makeClient({
+    reviews: [activeReview],
+    comments: [{ id: 22, user: { login: 'centinela[bot]', type: 'Bot' }, body: manualAiFindings }],
+    dismissReviewImpl: async () => {
+      throw Object.assign(new Error('422 Unprocessable Entity'), { status: 422 });
+    },
+  });
+  await triagePullRequest({
+    client: dismissFail,
+    config: autoConfig({ ai: { autoReview: 'off' } }),
+    number: 77,
+    dryRun: false,
+    force: false,
+    action: 'edited',
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(dismissFail.createdReviews.length, 0);
+  assert.ok(
+    dismissFail.statuses.every(s => s.state !== 'success'),
+    `must never post success when dismissal fails, got: ${JSON.stringify(dismissFail.statuses)}`
+  );
+  assert.equal(dismissFail.statuses.at(-1)?.state, 'failure');
+});
+
+test('Finding 3: green status never precedes dismissal failure and dismissActiveForPr fails closed on reviews() error', async () => {
+  const head = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const activeSameHead = {
+    id: 821,
+    state: 'APPROVED',
+    commit_id: head,
+    user: { login: 'centinela[bot]', type: 'Bot' },
+    body: renderAutoApproveBody({ sha: head, baseRef: 'main' }),
+  };
+
+  // 1. Same-head ineligibility (open thread, narrowed paths) with failing dismissReview must NEVER post success first.
+  for (const scenario of [
+    {
+      name: 'openThreads > 0',
+      clientOpts: {
+        reviews: [activeSameHead],
+        threads: [
+          {
+            id: 't-open',
+            isResolved: false,
+            isOutdated: false,
+            path: 'docs/guide.md',
+            comments: { nodes: [{ id: 'c1', author: { login: 'reviewer', __typename: 'User' }, body: 'Fix this.' }] },
+          },
+        ],
+      },
+      config: autoConfig(),
+    },
+    {
+      name: 'narrowed paths',
+      clientOpts: { reviews: [activeSameHead] },
+      config: autoConfig({ autoApprove: { enabled: true, paths: ['changelog/**'] } }),
+    },
+  ]) {
+    const c = makeClient({
+      ...scenario.clientOpts,
+      dismissReviewImpl: async () => {
+        throw Object.assign(new Error('422 Unprocessable Entity'), { status: 422 });
+      },
+    });
+    await triagePullRequest({
+      client: c,
+      config: scenario.config,
+      number: 77,
+      dryRun: false,
+      force: false,
+      repo: 'acme/repo',
+      version: 'v1',
+      botLogin: 'centinela[bot]',
+      env: {},
+      eventName: 'pull_request_target',
+      defaultBranch: true,
+      log: () => {},
+    });
+    assert.ok(
+      c.statuses.every(s => s.state !== 'success'),
+      `${scenario.name}: must never post success before/after dismissal failure, got ${JSON.stringify(c.statuses)}`
+    );
+    assert.equal(c.statuses.at(-1)?.state, 'failure', `${scenario.name}: must post failure`);
+  }
+
+  // 2. dismissActiveForPr failing closed when client.reviews() rejects across paused, draft, isAutomation, skip, pause command, and runAiReview.
+  for (const earlyCase of [
+    { name: 'paused', prOverrides: { labels: [{ name: 'centinela: paused' }] }, config: autoConfig() },
+    { name: 'draft', prOverrides: { draft: true }, config: autoConfig() },
+    { name: 'isAutomation', prOverrides: { user: { login: 'dependabot[bot]' } }, config: autoConfig() },
+    { name: 'skip', prOverrides: { labels: [] }, config: autoConfig({ mode: 'team' }) },
+  ]) {
+    const c = makeClient({
+      prOverrides: earlyCase.prOverrides,
+      reviewsImpl: async () => {
+        throw new Error('503 Service Unavailable');
+      },
+    });
+    await triagePullRequest({
+      client: c,
+      config: earlyCase.config,
+      number: 77,
+      dryRun: false,
+      force: false,
+      repo: 'acme/repo',
+      version: 'v1',
+      botLogin: 'centinela[bot]',
+      env: {},
+      eventName: 'pull_request_target',
+      defaultBranch: true,
+      log: () => {},
+    });
+    assert.ok(
+      c.statuses.every(s => s.state !== 'success'),
+      `${earlyCase.name}: reviews() error must never post success`
+    );
+    assert.equal(c.statuses.at(-1)?.state, 'failure', `${earlyCase.name}: reviews() error must lock failure`);
+  }
+
+  // /centinela pause with reviews() error locks failure.
+  const pauseErrClient = makeClient({
+    collaboratorPermission: 'write',
+    reviewsImpl: async () => {
+      throw new Error('503 Service Unavailable');
+    },
+  });
+  await runCommand({
+    command: { name: 'pause', login: 'maint', association: 'MEMBER', commentId: 13, language: 'en' },
+    options: {
+      client: pauseErrClient,
+      config: autoConfig(),
+      number: 77,
+      dryRun: false,
+      botLogin: 'centinela[bot]',
+      log: () => {},
+    },
+    kind: 'pr',
+    env: {},
+  });
+  assert.equal(pauseErrClient.statuses.at(-1)?.state, 'failure');
+
+  // runAiReview with findings and reviews() error locks failure and sets dismissFailed.
+  const aiErrClient = makeClient({
+    reviewsImpl: async () => {
+      throw new Error('503 Service Unavailable');
+    },
+  });
+  const aiRes = await runAiReview({
+    options: {
+      client: aiErrClient,
+      config: autoConfig({ ai: { inline: false } }),
+      number: 77,
+      dryRun: false,
+      botLogin: 'centinela[bot]',
+      repo: 'acme/repo',
+      version: 'v1',
+      log: () => {},
+    },
+    again: true,
+    tier: 'deep',
+    env: {},
+    model: makeFakeModel([
+      {
+        file: 'docs/guide.md',
+        line: 2,
+        category: 'correctness',
+        severity: 'maintainer',
+        title: 'Defect',
+        detail: 'Fix.',
+      },
+    ]),
+  });
+  assert.equal(aiRes.dismissFailed, true);
+  assert.equal(aiErrClient.statuses.at(-1)?.state, 'failure');
+});
+
+test('Finding 4: unchanged fast-path revokes auto-approval on new open review threads or reviewThreads error', async () => {
+  const head = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  let currentReviews = [];
+  let currentThreads = [];
+  let failThreads = false;
+  const client = makeClient({
+    reviewsImpl: async () => currentReviews,
+    reviewThreadsImpl: async () => {
+      if (failThreads) throw new Error('GraphQL 502');
+      return currentThreads;
+    },
+  });
+  const baseRun = {
+    client,
+    config: autoConfig(),
+    number: 77,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  };
+
+  // Run 1: clean PR gets auto-approved.
+  await triagePullRequest(baseRun);
+  assert.equal(client.createdReviews.length, 1);
+  currentReviews = [
+    {
+      id: 831,
+      state: 'APPROVED',
+      commit_id: head,
+      user: { login: 'centinela[bot]', type: 'Bot' },
+      body: client.createdReviews[0].review.body,
+    },
+  ];
+
+  // Run 2: new open review thread appears without changing PR title/body/SHA -> must revoke approval.
+  currentThreads = [
+    {
+      id: 't-new',
+      isResolved: false,
+      isOutdated: false,
+      path: 'docs/guide.md',
+      comments: {
+        nodes: [{ id: 'c2', author: { login: 'human', __typename: 'User' }, body: 'Please clarify.' }],
+      },
+    },
+  ];
+  await triagePullRequest({ ...baseRun, eventName: 'pull_request_review_comment' });
+  assert.deepEqual(client.dismissedReviews.map(d => d.id), [831]);
+
+  // Run 3: reviewThreads failure on unchanged event with active approval fails closed and revokes.
+  client.dismissedReviews.length = 0;
+  currentThreads = [];
+  failThreads = true;
+  await triagePullRequest(baseRun);
+  assert.deepEqual(client.dismissedReviews.map(d => d.id), [831]);
+});
+
+test('Finding 5: AUTO_APPROVE_MARKER and AUTO_APPROVE_META_RE are anchored strictly to leading header', () => {
+  const spoofedReview = {
+    id: 841,
+    state: 'APPROVED',
+    commit_id: 'aaa',
+    submitted_at: '2026-12-26T11:59:00Z',
+    user: { login: 'other-bot[bot]', type: 'Bot' },
+    body: `Quoted PR text:\n${AUTO_APPROVE_MARKER}\n<!-- centinela-auto-approve-meta base=main -->`,
+  };
+  assert.equal(isCentinelaAutoApproveReview(spoofedReview, null), false);
+  assert.equal(readAutoApproveBase(spoofedReview.body), null);
+  assert.equal(
+    readAutoApproveBase(`<!-- centinela-auto-approve-meta base=main -->\nNot preceded by marker`),
+    null
+  );
+  assert.equal(
+    readAutoApproveBase(`${AUTO_APPROVE_MARKER}\nExtra line\n<!-- centinela-auto-approve-meta base=main -->`),
+    null
+  );
+
+  // Legitimate header still parses cleanly.
+  const legitBody = renderAutoApproveBody({ sha: 'aaa', baseRef: 'main' });
+  assert.equal(
+    isCentinelaAutoApproveReview({ user: { login: 'centinela[bot]', type: 'Bot' }, body: legitBody }, 'centinela[bot]'),
+    true
+  );
+  assert.equal(readAutoApproveBase(legitBody), 'main');
+
+  // AI quota must NOT ignore a Centinela AI review that quotes AUTO_APPROVE_MARKER mid-body.
+  const now = Date.parse('2026-12-26T12:00:00Z');
+  const aiQuotingMarker = {
+    id: 842,
+    state: 'COMMENTED',
+    submitted_at: new Date(now - 60_000).toISOString(),
+    user: { login: 'centinela[bot]', type: 'Bot' },
+    body: `<!-- centinela-ai head=aaa -->\nSummary quoting ${AUTO_APPROVE_MARKER}`,
+  };
+  const quota = checkAutoReviewQuota({
+    reviews: [aiQuotingMarker],
+    botLogin: 'centinela[bot]',
+    now,
+    config: resolveConfig({ ai: { maxAutoReviewsPerHour: 1, maxAutoReviewsPerPr: 1 } }),
+  });
+  assert.equal(quota.allowed, false);
+  assert.equal(quota.total, 1);
+});
+
+test('Finding 6: maintainer APPROVED review on external PR preserves Centinela auto-approval; CHANGES_REQUESTED dismisses it', async () => {
+  const head = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const activeAuto = {
+    id: 851,
+    state: 'APPROVED',
+    commit_id: head,
+    user: { login: 'centinela[bot]', type: 'Bot' },
+    body: renderAutoApproveBody({ sha: head, baseRef: 'main' }),
+  };
+  const staleAuto = {
+    id: 852,
+    state: 'APPROVED',
+    commit_id: '0000000000000000000000000000000000000000',
+    user: { login: 'centinela[bot]', type: 'Bot' },
+    body: renderAutoApproveBody({ sha: '0000000', baseRef: 'main' }),
+  };
+
+  // Unit check: planAutoApproveActions preserves matching active approval on untrusted-event, still dismisses stale.
+  assert.deepEqual(
+    planAutoApproveActions({
+      reviews: [activeAuto, staleAuto],
+      botLogin: 'centinela[bot]',
+      headSha: head,
+      baseRef: 'main',
+      eligible: false,
+      reason: 'untrusted-event',
+    }),
+    { dismiss: [staleAuto], approve: false }
+  );
+
+  // Unit check: CHANGES_REQUESTED is checked before untrusted-event.
+  const crEval = evaluateAutoApprove({
+    config: autoConfig(),
+    files: [DOC_FILE],
+    totals: { files: 1, commits: 1 },
+    commits: [{ sha: 'c1', message: 'docs: fix', verified: true }],
+    findings: [],
+    aiStatus: 'not-required',
+    reviews: [
+      activeAuto,
+      { id: 853, state: 'CHANGES_REQUESTED', commit_id: head, user: { login: 'maint', type: 'User' } },
+    ],
+    reviewsLoaded: true,
+    openThreads: 0,
+    threadsLoaded: true,
+    defaultBranch: true,
+    baseRef: 'main',
+    repoDefaultBranch: 'main',
+    eventName: 'pull_request_review',
+    authorIsMaintainer: false,
+  });
+  assert.equal(crEval.eligible, false);
+  assert.equal(crEval.reason, 'changes-requested');
+
+  // End-to-end: maintainer submits APPROVED on external PR -> Centinela keeps its auto-approval.
+  const maintApprovedClient = makeClient({
+    reviews: [
+      activeAuto,
+      {
+        id: 854,
+        state: 'APPROVED',
+        commit_id: head,
+        author_association: 'MEMBER',
+        user: { login: 'maint', type: 'User' },
+      },
+    ],
+  });
+  await triagePullRequest({
+    client: maintApprovedClient,
+    config: autoConfig(),
+    number: 77,
+    dryRun: false,
+    force: false,
+    action: 'submitted',
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_review',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.deepEqual(maintApprovedClient.dismissedReviews, []);
+  assert.equal(maintApprovedClient.createdReviews.length, 0);
+
+  // End-to-end: human submits CHANGES_REQUESTED on external PR -> Centinela dismisses its auto-approval.
+  const crClient = makeClient({
+    reviews: [
+      activeAuto,
+      {
+        id: 855,
+        state: 'CHANGES_REQUESTED',
+        commit_id: head,
+        author_association: 'MEMBER',
+        user: { login: 'maint', type: 'User' },
+      },
+    ],
+  });
+  await triagePullRequest({
+    client: crClient,
+    config: autoConfig(),
+    number: 77,
+    dryRun: false,
+    force: false,
+    action: 'submitted',
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_review',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.deepEqual(crClient.dismissedReviews.map(d => d.id), [851]);
+});
+
+test('Finding 7: shipped workflows and init scaffold include auto-approve dismissal triggers', () => {
+  const reusable = readFileSync(new URL('../.github/workflows/reusable-centinela.yml', import.meta.url), 'utf8');
+  const workflow = readFileSync(new URL('../.github/workflows/centinela.yml', import.meta.url), 'utf8');
+  const example = readFileSync(new URL('../examples/centinela.yml', import.meta.url), 'utf8');
+  const initReusable = scaffoldForRepo({ dir: process.cwd(), mode: 'external', provider: 'auto' }).workflow;
+  const initModels = scaffoldForRepo({ dir: process.cwd(), mode: 'external', provider: 'github-models' }).workflow;
+
+  for (const [name, content] of [
+    ['.github/workflows/centinela.yml', workflow],
+    ['examples/centinela.yml', example],
+    ['cli-init reusable', initReusable],
+    ['cli-init github-models', initModels],
+  ]) {
+    assert.match(content, /converted_to_draft/, `${name} must include converted_to_draft trigger`);
+  }
+
+  for (const [name, content] of [
+    ['.github/workflows/reusable-centinela.yml', reusable],
+    ['examples/centinela.yml', example],
+    ['cli-init github-models', initModels],
+  ]) {
+    assert.match(content, /centinela: paused/, `${name} must allow "centinela: paused" labeled event`);
+    assert.match(
+      content,
+      /contains\(fromJSON\('\["approved",\s*"changes_requested"\]'\),\s*github\.event\.review\.state\)/,
+      `${name} must allow changes_requested pull_request_review events`
+    );
+  }
+});
+
+test('Finding 8: auto=1 is cleared after AI error or too-large on the same head SHA', async () => {
+  const head = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  for (const prevOutcome of [{ error: 'api' }, { tooLarge: true }]) {
+    const prevComment = renderAiComment({
+      head,
+      language: 'en',
+      model: 'claude-sonnet-5-5',
+      outcome: prevOutcome,
+      files: ['docs/guide.md'],
+    });
+    let pullFilesCalls = 0;
+    const c = makeClient({
+      comments: [{ id: 30, user: { login: 'centinela[bot]', type: 'Bot' }, body: prevComment }],
+    });
+    const origPullFiles = c.pullFiles;
+    c.pullFiles = async (...args) => {
+      pullFilesCalls++;
+      return origPullFiles(...args);
+    };
+    const logs = [];
+    const runOpts = {
+      client: c,
+      config: autoConfig({ ai: { autoReview: 'always' } }),
+      number: 77,
+      dryRun: false,
+      force: false,
+      repo: 'acme/repo',
+      version: 'v1',
+      botLogin: 'centinela[bot]',
+      env: {},
+      model: makeFakeModel([]),
+      eventName: 'pull_request_target',
+      defaultBranch: true,
+      log: m => logs.push(m),
+    };
+
+    await triagePullRequest(runOpts);
+    assert.equal(c.createdReviews.length, 0);
+    assert.equal(readAutoPending(c.upsertedComments.at(-1)), false, 'auto=1 must be cleared on terminal AI failure');
+    assert.equal(pullFilesCalls, 1);
+
+    // Subsequent unchanged event must hit the unchanged fast-path (no second pullFiles call).
+    await triagePullRequest(runOpts);
+    assert.equal(pullFilesCalls, 1, 'subsequent unchanged run must use unchanged fast-path');
+    assert.ok(logs.some(l => l.includes('unchanged')));
+  }
 });

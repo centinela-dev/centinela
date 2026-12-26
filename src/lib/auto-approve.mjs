@@ -3,7 +3,8 @@ import { escapeGlob, isOverlyBroadGlob, matcher } from './core.mjs';
 import { estimateEffort } from './walkthrough.mjs';
 
 export const AUTO_APPROVE_MARKER = '<!-- centinela-auto-approve -->';
-const AUTO_APPROVE_META_RE = /<!-- centinela-auto-approve-meta base=([^\s>]+) -->/;
+const AUTO_APPROVE_META_RE =
+  /^<!-- centinela-auto-approve -->\r?\n<!-- centinela-auto-approve-meta base=([^\s>]+) -->(?:\r?\n|$)/;
 
 export const MAX_AUTO_APPROVE_LINES = 250;
 export const MAX_AUTO_APPROVE_LAYERS = 2;
@@ -33,7 +34,7 @@ export function isCentinelaAutoApproveReview(review, botLogin = null) {
   } else if (review.user?.type !== 'Bot') {
     return false;
   }
-  return String(review.body ?? '').includes(AUTO_APPROVE_MARKER);
+  return String(review.body ?? '').startsWith(AUTO_APPROVE_MARKER);
 }
 
 /** All currently active (`APPROVED`) Centinela auto-approval reviews. */
@@ -143,9 +144,6 @@ export function evaluateAutoApprove({
   if (!onDefaultBranch) {
     return { eligible: false, reason: 'non-default-branch', effort: null };
   }
-  if (eventName && PR_HEAD_EVENTS.has(eventName) && authorIsMaintainer !== true) {
-    return { eligible: false, reason: 'untrusted-event', effort: null };
-  }
   if (reviewsLoaded !== true) {
     return { eligible: false, reason: 'reviews-unavailable', effort: null };
   }
@@ -217,6 +215,11 @@ export function evaluateAutoApprove({
   ) {
     return { eligible: false, reason: 'high-effort', effort };
   }
+  // Checked last so real disqualifiers still trigger dismissal on PR-head events while
+  // untrusted-event only prevents granting a new approval.
+  if (eventName && PR_HEAD_EVENTS.has(eventName) && authorIsMaintainer !== true) {
+    return { eligible: false, reason: 'untrusted-event', effort };
+  }
   return { eligible: true, reason: 'eligible', effort };
 }
 
@@ -227,10 +230,19 @@ export function planAutoApproveActions({
   headSha,
   baseRef = null,
   eligible = false,
-  recheck = false,
+  reason = null,
+  recheckByMaintainer = false,
 } = {}) {
   const active = activeAutoApprovals(reviews, botLogin);
   if (!eligible) {
+    if (reason === 'untrusted-event') {
+      return {
+        dismiss: active.filter(
+          r => r.commit_id !== headSha || readAutoApproveBase(r.body) !== (baseRef ?? null)
+        ),
+        approve: false,
+      };
+    }
     return { dismiss: active, approve: false };
   }
   const dismiss = [];
@@ -243,7 +255,7 @@ export function planAutoApproveActions({
     }
   }
   const blockedByManualDismissal =
-    !recheck && hasDismissedAutoApproval(reviews, { botLogin, headSha, baseRef });
+    !recheckByMaintainer && hasDismissedAutoApproval(reviews, { botLogin, headSha, baseRef });
   return {
     dismiss,
     approve: Boolean(headSha) && !hasMatchingActive && !blockedByManualDismissal,
