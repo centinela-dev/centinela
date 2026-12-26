@@ -4,7 +4,7 @@ import { appendFileSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkIssue, checkPullRequest, sizeOf } from './lib/checks.mjs';
-import { merge, parseConfig, parseRemoteRef, resolveConfig } from './lib/config.mjs';
+import { parseRemoteRef, resolveConfig, resolveExtendedConfig } from './lib/config.mjs';
 import {
   compareFindings,
   detectLanguage,
@@ -174,29 +174,7 @@ export async function loadConfig({ client, file, ref, warn = null }) {
     rawText = await client.fileAt(CONFIG_PATH, base);
   }
   if (!rawText) return resolveConfig({});
-  let parsed;
-  try {
-    parsed = JSON.parse(rawText);
-  } catch (error) {
-    throw new Error(`centinela: invalid config: ${error.message}`);
-  }
-  if (parsed?.extends && client?.externalFileAt) {
-    const remote = parseRemoteRef(parsed.extends);
-    if (remote?.path) {
-      const baseText = await client
-        .externalFileAt(remote.repo, remote.path, remote.ref)
-        .catch(() => null);
-      if (baseText) {
-        try {
-          const baseObj = JSON.parse(baseText);
-          parsed = merge(baseObj, parsed);
-        } catch {
-          // Ignore malformed remote base and fall back to local config.
-        }
-      }
-    }
-  }
-  return parseConfig(JSON.stringify(parsed), { warn });
+  return resolveExtendedConfig({ rawText, client, warn });
 }
 
 /** Changes whenever Centinela or the project config changes, so open items are reviewed once more. */
@@ -2445,11 +2423,19 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
   const target = parseTarget(argv, env);
   const repo = env.GITHUB_REPOSITORY;
   const token = env.GITHUB_TOKEN ?? env.GH_TOKEN;
+  const sanitizeActionsCommand = value =>
+    String(value ?? '')
+      .replace(/%/g, '%25')
+      .replace(/[\r\n]+/g, ' ');
+  const warn =
+    env.GITHUB_ACTIONS === 'true'
+      ? msg => log(`::warning::${sanitizeActionsCommand(msg)}`)
+      : log;
   const config = await loadConfig({
     client: createClient({ token, repo }),
     file: target.configFile,
     ref: target.ref,
-    warn: log,
+    warn,
   });
   const badProvider = invalidProviderSetting(env);
   if (badProvider && (config.ai?.provider ?? 'auto') === 'auto') {

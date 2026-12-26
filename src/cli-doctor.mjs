@@ -8,7 +8,12 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { parseConfig, resolveConfig } from './lib/config.mjs';
+import {
+  parseConfig,
+  parseRemoteRef,
+  resolveConfig,
+  validateMergedRemoteBase,
+} from './lib/config.mjs';
 import { invalidProviderSetting, resolveProvider } from './lib/providers.mjs';
 
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -213,6 +218,56 @@ function ghFailure(error) {
   return '`gh api` failed';
 }
 
+/** Verifies `extends` reachability and merged validity via read-only `gh api` calls. */
+export function checkExtendsBase({ config, localRaw = {}, ghRaw, offline = false }) {
+  if (!config?.extends) return null;
+  const spec = String(config.extends).trim();
+  const remote = parseRemoteRef(spec);
+  if (!remote?.path) {
+    return {
+      name: 'extends',
+      status: config.extendsRequired ? 'fail' : 'warn',
+      detail: `extends "${spec}" has no file path (expected owner/repo/path.json[@ref]).`,
+    };
+  }
+  if (offline) return null;
+  const encodedPath = remote.path.split('/').map(encodeURIComponent).join('/');
+  const apiPath = `repos/${remote.repo}/contents/${encodedPath}?ref=${encodeURIComponent(remote.ref)}`;
+  let rawText;
+  try {
+    rawText = ghRaw(apiPath);
+  } catch (error) {
+    const stderr = String(error?.stderr ?? '');
+    const localGhIssue = error?.code === 'ENOENT' || /auth login|not logged/i.test(stderr);
+    return {
+      name: 'extends',
+      status: localGhIssue ? 'warn' : config.extendsRequired ? 'fail' : 'warn',
+      detail: `could not read extends "${spec}" via gh (${ghFailure(error)}). Confirm the file exists, your gh login can read ${remote.repo}, and CI has App access + extends-repo / CENTINELA_EXTENDS_REPO.`,
+    };
+  }
+  const validation = validateMergedRemoteBase(rawText, localRaw);
+  if (!validation.ok) {
+    const why =
+      validation.code === 'invalid-json'
+        ? 'is not valid JSON'
+        : 'is not a valid Centinela configuration';
+    return {
+      name: 'extends',
+      status: config.extendsRequired ? 'fail' : 'warn',
+      detail: `extends "${spec}" ${why} (run \`centinela check-config ${remote.path}\` in ${remote.repo} for details).`,
+    };
+  }
+  const pinNote =
+    remote.ref === 'main' || remote.ref === 'master'
+      ? ' Consider pinning a tag or commit SHA instead of a mutable branch.'
+      : '';
+  return {
+    name: 'extends',
+    status: 'ok',
+    detail: `readable with your gh login (${spec}); CI access not verified (confirm App installation on ${remote.repo} and extends-repo / CENTINELA_EXTENDS_REPO).${pinNote}`,
+  };
+}
+
 /**
  * Public repositories block `pull_request_target` unless an Actions policy allows it; a blocked run ends in
  * `startup_failure` with no logs. `gh` answers API paths whose `{owner}/{repo}` it fills in. Never reports a
@@ -382,6 +437,7 @@ export function diagnoseRepo({
 
   // 3. Centinela config validation.
   let config = resolveConfig({});
+  let localRaw = {};
   const explicitConfig = configFile !== null && configFile !== undefined;
   if (explicitConfig && String(configFile).trim() === '') {
     checks.push({ name: 'config', status: 'fail', detail: 'config file path is empty' });
@@ -391,10 +447,16 @@ export function diagnoseRepo({
       : path.join(repoRoot, '.github/centinela.json');
     try {
       if (existsSync(targetConfig) && statSync(targetConfig).isFile()) {
+        const rawConfigText = readFileSync(targetConfig, 'utf8');
         const configWarnings = [];
-        config = parseConfig(readFileSync(targetConfig, 'utf8'), {
+        config = parseConfig(rawConfigText, {
           warn: msg => configWarnings.push(msg),
+          suppressExtendsPathWarn: true,
         });
+        const parsedRaw = JSON.parse(rawConfigText);
+        if (parsedRaw && typeof parsedRaw === 'object' && !Array.isArray(parsedRaw)) {
+          localRaw = parsedRaw;
+        }
         const relCfg = path.relative(repoRoot, targetConfig) || path.basename(targetConfig);
         checks.push({
           name: 'config',
@@ -508,6 +570,18 @@ export function diagnoseRepo({
     const gh = apiPath => JSON.parse(runExec('gh', ['api', apiPath], { cwd: repoRoot, env: ghEnv, timeout: GH_TIMEOUT_MS }));
     const policyCheck = checkEventPolicy({ workflow, gh });
     if (policyCheck) checks.push(policyCheck);
+  }
+
+  // 9. Remote `extends` base config reachability and merged validation (runs even without a workflow file).
+  if (config.extends) {
+    const ghRaw = apiPath =>
+      runExec('gh', ['api', '-H', 'Accept:application/vnd.github.raw+json', apiPath], {
+        cwd: repoRoot,
+        env,
+        timeout: GH_TIMEOUT_MS,
+      });
+    const extendsCheck = checkExtendsBase({ config, localRaw, ghRaw, offline });
+    if (extendsCheck) checks.push(extendsCheck);
   }
 
   const ok = checks.every(c => c.status !== 'fail');

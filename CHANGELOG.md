@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Visible warnings and fail-hard option for `extends` (`src/lib/config.mjs`, `src/lib/github.mjs`, `src/lib/render.mjs`, `src/centinela.mjs`, `src/cli-*.mjs`, `action.yml`):** unreadable, missing-path, inaccessible (403/404), malformed, or invalid `extends` base configurations now emit a content-free GitHub Actions `::warning::` annotation and a status comment notice instead of failing silently, while keeping the run non-blocking by default; set `"extendsRequired": true` to fail instead. Added `extends-repo` (`CENTINELA_EXTENDS_REPO`) with automatic fallback App token minting, `extends` reachability and merged validation in `centinela doctor`, and consistent warnings/validation in `centinela review`, `centinela check-config`, and `centinela init`.
+
 ## [1.16.2] - 2026-12-25
 
 ### Security

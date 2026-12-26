@@ -33,6 +33,10 @@ inputs:
     description: Optional repo name (same owner) holding shared Centinela config/learnings (e.g. centinela-memory).
     required: false
     default: ''
+  extends-repo:
+    description: Optional repo name (same owner) holding the extends base config (e.g. centinela-policy). Shares the minted GitHub App token permissions (including contents write on PR events); protect its default branch with branch protection or rulesets.
+    required: false
+    default: ''
   allow-learning-prs:
     description: Grant contents write so lifecycle/learn runs can open learning PRs.
     required: false
@@ -199,17 +203,118 @@ runs:
     - name: Repository name
       id: repo
       shell: bash
-      run: echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
+      env:
+        SHARED_MEMORY_REPO: ${{ inputs.shared-memory-repo }}
+        EXTENDS_REPO: ${{ inputs.extends-repo }}
+      run: |
+        owner="${GITHUB_REPOSITORY%%/*}"
+        current="${GITHUB_REPOSITORY#*/}"
+        owner_lc="$(printf '%s' "$owner" | tr '[:upper:]' '[:lower:]')"
+        current_lc="$(printf '%s' "$current" | tr '[:upper:]' '[:lower:]')"
+
+        NORMALIZED_REPO=""
+        normalize_repo() {
+          NORMALIZED_REPO=""
+          local label="$1"
+          local raw="$2"
+          case "$raw" in
+            *$'\n'*|*$'\r'*|*,*)
+              echo "::warning::Ignoring ${label}: value must be a single repository name without newlines or commas."
+              return 0
+              ;;
+          esac
+          local val="${raw#"${raw%%[![:space:]]*}"}"
+          val="${val%"${val##*[![:space:]]}"}"
+          if [ -z "$val" ]; then
+            return 0
+          fi
+          case "$val" in
+            */*/*)
+              echo "::warning::Ignoring ${label}: expected repo name or ${owner}/<repo>."
+              return 0
+              ;;
+            */*)
+              local val_owner="${val%%/*}"
+              local val_name="${val#*/}"
+              local val_owner_lc
+              val_owner_lc="$(printf '%s' "$val_owner" | tr '[:upper:]' '[:lower:]')"
+              if [ "$val_owner_lc" != "$owner_lc" ] || [ -z "$val_name" ]; then
+                echo "::warning::Ignoring ${label}: GitHub App token scoping only supports repositories under owner ${owner}."
+                return 0
+              fi
+              val="$val_name"
+              ;;
+          esac
+          if ! printf '%s' "$val" | grep -Eq '^[A-Za-z0-9._-]+$' || [ "$val" = "." ] || [ "$val" = ".." ]; then
+            echo "::warning::Ignoring ${label}: invalid repository name."
+            return 0
+          fi
+          NORMALIZED_REPO="$val"
+        }
+
+        mem_repo=""
+        if [ -n "$SHARED_MEMORY_REPO" ]; then
+          normalize_repo 'shared-memory-repo' "$SHARED_MEMORY_REPO"
+          mem_repo="$NORMALIZED_REPO"
+        fi
+        ext_repo=""
+        if [ -n "$EXTENDS_REPO" ]; then
+          normalize_repo 'extends-repo' "$EXTENDS_REPO"
+          ext_repo="$NORMALIZED_REPO"
+        fi
+
+        mem_lc="$(printf '%s' "$mem_repo" | tr '[:upper:]' '[:lower:]')"
+        ext_lc="$(printf '%s' "$ext_repo" | tr '[:upper:]' '[:lower:]')"
+
+        repos="$current"
+        if [ -n "$mem_repo" ] && [ "$mem_lc" != "$current_lc" ]; then
+          repos="${repos},${mem_repo}"
+        fi
+        if [ -n "$ext_repo" ] && [ "$ext_lc" != "$current_lc" ] && [ "$ext_lc" != "$mem_lc" ]; then
+          repos="${repos},${ext_repo}"
+        fi
+
+        fallback_repos="$current"
+        if [ -n "$mem_repo" ] && [ "$mem_lc" != "$current_lc" ] && [ "$mem_lc" != "$ext_lc" ]; then
+          fallback_repos="${fallback_repos},${mem_repo}"
+        fi
+
+        has_extends="false"
+        if [ "$repos" != "$fallback_repos" ]; then
+          has_extends="true"
+        fi
+
+        {
+          echo "name=${current}"
+          echo "repositories=${repos}"
+          echo "fallback_repositories=${fallback_repos}"
+          echo "has_extends_repo=${has_extends}"
+        } >> "$GITHUB_OUTPUT"
 
     - name: Mint Centinela app token
       id: app
       if: ${{ inputs.app-client-id != '' }}
+      continue-on-error: ${{ steps.repo.outputs.has_extends_repo == 'true' }}
       uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
       with:
         client-id: ${{ inputs.app-client-id }}
         private-key: ${{ inputs.app-private-key }}
-        repositories: ${{ inputs.shared-memory-repo != '' && format('{0},{1}', steps.repo.outputs.name, inputs.shared-memory-repo) || steps.repo.outputs.name }}
+        repositories: ${{ steps.repo.outputs.repositories }}
         # Grant contents:write only when learning PRs, GraphQL PR thread resolution, or PR permission checks can run.
+        permission-contents: ${{ (inputs.allow-learning-prs == 'true' || github.event_name == 'pull_request' || github.event_name == 'pull_request_target' || github.event_name == 'pull_request_review' || github.event_name == 'pull_request_review_comment' || (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)) && 'write' || 'read' }}
+        permission-checks: read
+        permission-issues: write
+        permission-pull-requests: write
+        permission-statuses: write
+
+    - name: Mint Centinela app token (fallback)
+      id: app_fallback
+      if: ${{ inputs.app-client-id != '' && steps.repo.outputs.has_extends_repo == 'true' && steps.app.outcome == 'failure' }}
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ inputs.app-client-id }}
+        private-key: ${{ inputs.app-private-key }}
+        repositories: ${{ steps.repo.outputs.fallback_repositories }}
         permission-contents: ${{ (inputs.allow-learning-prs == 'true' || github.event_name == 'pull_request' || github.event_name == 'pull_request_target' || github.event_name == 'pull_request_review' || github.event_name == 'pull_request_review_comment' || (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)) && 'write' || 'read' }}
         permission-checks: read
         permission-issues: write
@@ -219,8 +324,8 @@ runs:
     - name: Review
       shell: bash
       env:
-        GITHUB_TOKEN: ${{ steps.app.outputs.token || inputs.github-token }}
-        CENTINELA_BOT_LOGIN: ${{ steps.app.outputs.app-slug && format('{0}[bot]', steps.app.outputs.app-slug) || 'github-actions[bot]' }}
+        GITHUB_TOKEN: ${{ steps.app.outputs.token || steps.app_fallback.outputs.token || inputs.github-token }}
+        CENTINELA_BOT_LOGIN: ${{ (steps.app.outputs.app-slug || steps.app_fallback.outputs.app-slug) && format('{0}[bot]', steps.app.outputs.app-slug || steps.app_fallback.outputs.app-slug) || 'github-actions[bot]' }}
         CENTINELA_REQUIRE_TYPOS: ${{ steps.typos.outputs.installed == 'true' && '1' || '0' }}
         CENTINELA_AST_GREP_INSTALLED_BIN: ${{ steps.ast_grep.outputs.bin }}
         CENTINELA_REQUIRE_AST_GREP: ${{ steps.ast_grep.outputs.installed == 'true' && '1' || '0' }}

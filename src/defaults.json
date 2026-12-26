@@ -1,5 +1,6 @@
 {
   "extends": null,
+  "extendsRequired": false,
   "mode": "external",
   "maintainers": [],
   "skipAuthors": ["dependabot[bot]", "renovate[bot]", "github-actions[bot]", "release-please[bot]"],

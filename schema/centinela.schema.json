@@ -9,7 +9,12 @@
     "$schema": { "type": "string" },
     "extends": {
       "type": ["string", "null"],
-      "description": "Remote base config reference, e.g. owner/centinela-memory/base.json@main"
+      "description": "Remote base config reference; prefer pinning a commit SHA or tag, e.g. owner/centinela-memory/base.json@<sha-or-tag>"
+    },
+    "extendsRequired": {
+      "type": "boolean",
+      "default": false,
+      "description": "Fail the run when the remote extends base config cannot be read or is invalid instead of warning and falling back to local config."
     },
     "mode": {
       "type": "string",
