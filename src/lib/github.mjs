@@ -307,6 +307,11 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
       }
       return request('POST', `/{repo}/issues/${number}/comments`, { body: { body } });
     },
+    updateComment: (commentId, body) =>
+      request('PATCH', `/{repo}/issues/comments/${commentId}`, {
+        body: { body },
+        allow: [403, 404],
+      }),
     openItems: () => paginate('/{repo}/issues?state=open&sort=created&direction=desc', 100),
     timeline: number => paginate(`/{repo}/issues/${number}/timeline`, 1000),
     waitingOn: label =>

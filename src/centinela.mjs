@@ -49,9 +49,12 @@ import {
   exploreContext,
   formatUsageTelemetry,
   inlineComment,
+  isAiReviewPending,
+  isPendingActive,
   loadFileContents,
   loadRelatedFiles,
   loadProjectRules,
+  patchAiLedger,
   planInline,
   postedFingerprints,
   findingFingerprint,
@@ -59,6 +62,7 @@ import {
   readAiCost,
   readAiFindings,
   readAiHead,
+  readAiPending,
   readAiRunTimestamps,
   renderAiComment,
   reviewBody,
@@ -67,9 +71,11 @@ import {
   selectReviewTier,
   serializeBlobMap,
   serializeFindings,
+  stripAiPending,
   sumMonthlyCostUsd,
   validFindings,
   verifyFindings,
+  withAiPending,
 } from './lib/ai.mjs';
 import {
   ISSUE_AI_MARKER,
@@ -482,6 +488,56 @@ export function ownComment(comments, botLogin = null) {
   );
 }
 
+function findAiComment(comments, botLogin = null) {
+  return (
+    comments.findLast(
+      c =>
+        c.user?.type === 'Bot' &&
+        (!botLogin || c.user.login === botLogin) &&
+        c.body?.startsWith(AI_MARKER)
+    ) ?? null
+  );
+}
+
+function findIssueAiComment(comments, botLogin = null) {
+  return (
+    comments.findLast(
+      c =>
+        c.user?.type === 'Bot' &&
+        (!botLogin || c.user.login === botLogin) &&
+        c.body?.startsWith(ISSUE_AI_MARKER)
+    ) ?? null
+  );
+}
+
+function makeRunId(runId, startedAt) {
+  return String(runId || startedAt).replace(/[^A-Za-z0-9_-]/g, '') || String(startedAt);
+}
+
+async function latestComment(client, number, existing, finder) {
+  if (existing || typeof client.comments !== 'function') return existing;
+  const comments = await client.comments(number).catch(() => null);
+  return comments ? (finder(comments) ?? existing) : existing;
+}
+
+async function clearPendingMarker(client, number, commentId, expected) {
+  if (!commentId || !expected || typeof client.updateComment !== 'function') return;
+  const comments = await client.comments(number).catch(() => null);
+  const current = comments?.find(c => c.id === commentId);
+  if (!current) return;
+  const pending = readAiPending(current.body);
+  if (
+    !pending ||
+    pending.head !== expected.head ||
+    pending.at !== expected.at ||
+    pending.src !== expected.src ||
+    pending.run !== expected.run
+  ) {
+    return;
+  }
+  await client.updateComment(commentId, stripAiPending(current.body)).catch(() => null);
+}
+
 /**
  * The head SHA a maintainer approval covers, or null. Applying the label approves the head
  * the event carried; later runs keep it only while the PR still points at that head. A new
@@ -591,6 +647,8 @@ export async function triagePullRequest({
   repo,
   version,
   botLogin = null,
+  runId = null,
+  triageQueue = false,
   env = process.env,
   model = null,
   log,
@@ -601,6 +659,8 @@ export async function triagePullRequest({
   clock = Date.now,
 }) {
   const startedAt = clock();
+  const isTriageQueue = Boolean(triageQueue && !recheck);
+  const runToken = makeRunId(runId, startedAt);
   const pr = await client.pull(number);
   const labels = pr.labels.map(label => label.name);
   if (pr.state !== 'open' && !force) return log(`#${number} is ${pr.state}; nothing to do`);
@@ -661,13 +721,7 @@ export async function triagePullRequest({
 
   const comments = await client.comments(number);
   const existing = ownComment(comments, botLogin);
-  const previousAi =
-    comments.findLast(
-      c =>
-        c.user?.type === 'Bot' &&
-        (!botLogin || c.user.login === botLogin) &&
-        c.body?.startsWith(AI_MARKER)
-    ) ?? null;
+  const previousAi = findAiComment(comments, botLogin);
   const previous = parseMarker(existing?.body);
   const prReviews = client.reviews ? await client.reviews(number).catch(() => []) : [];
   let approvedSha =
@@ -699,7 +753,10 @@ export async function triagePullRequest({
       approvedSha ?? (carrying ? `tree:${tree}` : ''),
     ],
   });
-  if (existing && readMarker(existing.body) === key && !force && !recheck)
+  const existingPending = readAiPending(existing?.body);
+  const staleTriageLease =
+    isTriageQueue && existingPending?.src === 'triage' && existingPending?.head === pr.head.sha;
+  if (existing && readMarker(existing.body) === key && !force && !recheck && !staleTriageLease)
     return log(`#${number} unchanged since the last review`);
 
   const [files, commits] = await Promise.all([
@@ -1023,55 +1080,107 @@ export async function triagePullRequest({
   const current = await client.pull(number);
   if (current.head.sha !== pr.head.sha)
     return log(`#${number} moved to a new head; leaving it to the next run`);
-  await client.upsertComment(number, existing, body);
-  const managed = [
-    ...sizeLabels,
-    names.waitingOnAuthor.name,
-    names.needsMaintainer.name,
-    ...(names.readyForMaintainer ? [names.readyForMaintainer.name] : []),
-  ];
-  await syncLabels(client, number, labels, wanted, managed);
-  await client.setStatus(pr.head.sha, result.state, description);
-  log(`#${number} reviewed: ${result.state} (${findings.length} findings)`);
-  await reportRun(
-    { onRunComplete, log },
-    {
-      ...runContext({
-        item: pr,
-        config: effective,
-        version,
-        engineVersion,
-        repositoryIds,
-        defaultBranch,
-        maintainer: authorIsMaintainer,
-      }),
-      phase: 'triage',
-      kind: 'pr',
-      headSha: pr.head.sha,
-      language,
-      state: result.state,
-      approved,
-      status: [
-        wanted.has(names.waitingOnAuthor.name) && 'waiting-on-author',
-        wanted.has(names.needsMaintainer.name) && 'needs-maintainer',
-        names.readyForMaintainer && wanted.has(names.readyForMaintainer.name) && 'ready-for-maintainer',
-      ],
-      findings,
-      resolved: compared.resolved,
-      size,
-      usage: triageCalls,
-      startedAt,
-      endedAt: Math.max(startedAt, clock()),
-    }
+  const currentLabels = Array.isArray(current.labels)
+    ? current.labels.map(l => (typeof l === 'string' ? l : l.name))
+    : labels;
+  let willAutoAi = Boolean(
+    willConsiderAutoAi &&
+      quota?.allowed &&
+      !(config.labels?.paused?.name && currentLabels.includes(config.labels.paused.name))
   );
+  const freshComments = await client.comments(number).catch(() => null);
+  const targetComment = (freshComments ? ownComment(freshComments, botLogin) : null) ?? existing;
+  if (willAutoAi && freshComments) {
+    const freshAi = findAiComment(freshComments, botLogin);
+    if (
+      readAiHead(freshAi?.body) === pr.head.sha ||
+      isAiReviewPending(freshComments, {
+        head: pr.head.sha,
+        botLogin,
+        now: clock(),
+        ignoreTriage: isTriageQueue,
+      })
+    ) {
+      willAutoAi = false;
+      log(`#${number} auto AI review skipped (already reviewed or in progress for ${pr.head.sha})`);
+    }
+  }
+  let pendingLease = null;
+  let summaryBody = body;
+  if (willAutoAi && typeof client.updateComment === 'function') {
+    pendingLease = {
+      head: pr.head.sha,
+      at: Math.floor(clock()),
+      src: isTriageQueue ? 'triage' : 'cmd',
+      run: runToken,
+    };
+    summaryBody = withAiPending(body, pendingLease.head, pendingLease.at, pendingLease);
+  } else {
+    const existingPending = readAiPending(targetComment?.body);
+    if (
+      isPendingActive(existingPending, {
+        head: pr.head.sha,
+        now: clock(),
+        ignoreTriage: isTriageQueue,
+      })
+    ) {
+      summaryBody = withAiPending(body, existingPending.head, existingPending.at, existingPending);
+    }
+  }
+  const savedSummary = await client.upsertComment(number, targetComment, summaryBody);
+  const pendingCommentId = pendingLease
+    ? (savedSummary?.data?.id ?? savedSummary?.id ?? targetComment?.id ?? null)
+    : null;
+  let handoffToAi = false;
+  try {
+    const managed = [
+      ...sizeLabels,
+      names.waitingOnAuthor.name,
+      names.needsMaintainer.name,
+      ...(names.readyForMaintainer ? [names.readyForMaintainer.name] : []),
+    ];
+    await syncLabels(client, number, currentLabels, wanted, managed);
+    await client.setStatus(pr.head.sha, result.state, description);
+    log(`#${number} reviewed: ${result.state} (${findings.length} findings)`);
+    await reportRun(
+      { onRunComplete, log },
+      {
+        ...runContext({
+          item: pr,
+          config: effective,
+          version,
+          engineVersion,
+          repositoryIds,
+          defaultBranch,
+          maintainer: authorIsMaintainer,
+        }),
+        phase: 'triage',
+        kind: 'pr',
+        headSha: pr.head.sha,
+        language,
+        state: result.state,
+        approved,
+        status: [
+          wanted.has(names.waitingOnAuthor.name) && 'waiting-on-author',
+          wanted.has(names.needsMaintainer.name) && 'needs-maintainer',
+          names.readyForMaintainer && wanted.has(names.readyForMaintainer.name) && 'ready-for-maintainer',
+        ],
+        findings,
+        resolved: compared.resolved,
+        size,
+        usage: triageCalls,
+        startedAt,
+        endedAt: Math.max(startedAt, clock()),
+      }
+    );
 
-  // Cost-tiered automatic AI review for ready external PRs when credentials are configured.
-  if (willConsiderAutoAi && quota) {
-    if (!quota.allowed) {
+    // Cost-tiered automatic AI review for ready external PRs when credentials are configured.
+    if (willConsiderAutoAi && quota && !quota.allowed) {
       log(
         `#${number} auto AI review paused (${quota.reason}: ${quota.inLastHour}/hr, ${quota.total} total); comment /centinela review when ready`
       );
-    } else {
+    } else if (willAutoAi) {
+      handoffToAi = true;
       await runAiReview({
         options: {
           client,
@@ -1082,6 +1191,7 @@ export async function triagePullRequest({
           repo,
           version,
           botLogin,
+          runId,
           log,
           onRunComplete,
           repositoryIds,
@@ -1094,7 +1204,15 @@ export async function triagePullRequest({
         env,
         model: sharedAiModel,
         automatic: true,
+        pendingClaimed: Boolean(pendingLease),
+        pendingCommentId,
+        pendingLease,
+        pendingSrc: isTriageQueue ? 'triage' : 'cmd',
       }).catch(error => log(`auto AI review (${tier}) failed: ${error.message}`));
+    }
+  } finally {
+    if (!dryRun && !handoffToAi && pendingCommentId && pendingLease) {
+      await clearPendingMarker(client, number, pendingCommentId, pendingLease);
     }
   }
   return { findings, result };
@@ -1197,17 +1315,24 @@ export async function triageIssue({
     } else {
       const needsInfo = config.labels.needsInfo;
       const wanted = new Set(findings.some(f => f.severity === 'blocking') ? [needsInfo.name] : []);
-      const labelsChanged = (wanted.size > 0) !== labels.includes(needsInfo.name);
+      const targetExisting = await latestComment(client, number, existing, cs =>
+        ownComment(cs, botLogin)
+      );
+      const currentIssue = client.issue ? await client.issue(number).catch(() => null) : null;
+      const currentLabels = Array.isArray(currentIssue?.labels)
+        ? currentIssue.labels.map(l => (typeof l === 'string' ? l : l.name))
+        : labels;
+      const labelsChanged = (wanted.size > 0) !== currentLabels.includes(needsInfo.name);
       if (wanted.size) await client.ensureLabel(needsInfo);
-      if (findings.length || existing) await client.upsertComment(number, existing, body);
-      await syncLabels(client, number, labels, wanted, [needsInfo.name]);
+      if (findings.length || targetExisting) await client.upsertComment(number, targetExisting, body);
+      await syncLabels(client, number, currentLabels, wanted, [needsInfo.name]);
       log(`#${number} reviewed (${findings.length} findings)`);
       const needsOptIn = Boolean(
         shouldSkip({ ...skipInput, labels: labels.filter(name => name !== config.optInLabel) })
       );
       const reportsClean =
         reportClean && (!labelEvent || reportsCleanIssue(labelEvent, config, needsOptIn));
-      if (reportsClean || findings.length || existing || labelsChanged) {
+      if (reportsClean || findings.length || targetExisting || labelsChanged) {
         await reportRun(
           { onRunComplete, log },
           {
@@ -1234,13 +1359,7 @@ export async function triageIssue({
     (runAi || config.issues?.aiTriage !== false) && (model || aiConfigured(env, config));
   if (shouldRunAi) {
     const aiStartedAt = clock();
-    const existingAi =
-      comments.findLast(
-        c =>
-          c.user?.type === 'Bot' &&
-          (!botLogin || c.user.login === botLogin) &&
-          c.body?.startsWith(ISSUE_AI_MARKER)
-      ) ?? null;
+    const existingAi = findIssueAiComment(comments, botLogin);
     if (existingAi && readIssueAiKey(existingAi.body) === issueAiKey(issue) && !runAi && !force) {
       return { findings };
     }
@@ -1317,9 +1436,16 @@ export async function triageIssue({
         log(commentBody);
         if (shouldClose) log(`#${number} would close as completed (fixed by #${outcome.result.fixedByPr})`);
       } else {
-        await client.upsertComment(number, existingAi, commentBody);
+        const targetExistingAi = await latestComment(client, number, existingAi, cs =>
+          findIssueAiComment(cs, botLogin)
+        );
+        await client.upsertComment(number, targetExistingAi, commentBody);
         if (config.issues?.autoLabel !== false && outcome.result.labels?.length) {
-          const toAdd = outcome.result.labels.filter(l => !labels.includes(l));
+          const latestIssue = client.issue ? await client.issue(number).catch(() => null) : null;
+          const latestLabels = Array.isArray(latestIssue?.labels)
+            ? latestIssue.labels.map(l => (typeof l === 'string' ? l : l.name))
+            : labels;
+          const toAdd = outcome.result.labels.filter(l => !latestLabels.includes(l));
           for (const name of toAdd) {
             await client.ensureLabel({ name, color: name.startsWith('area:') ? '5319e7' : 'ededed' });
           }
@@ -1353,8 +1479,10 @@ export async function runCommand({ command, options, kind, env = process.env }) 
       options,
       again: command.again,
       full: command.full === true,
+      ignorePending: Boolean(command.again || command.full),
       tier: command.tier ?? 'deep',
       env,
+      model: options.model ?? null,
     });
   }
   if (command.manual && command.name === 'triage') {
@@ -1387,8 +1515,10 @@ export async function runCommand({ command, options, kind, env = process.env }) 
       options,
       again: command.again,
       full: command.full === true,
+      ignorePending: Boolean(command.again || command.full),
       tier: 'deep',
       env,
+      model: options.model ?? null,
     }).catch(error => {
       log(`AI review failed: ${error.message}`);
       return null;
@@ -1519,15 +1649,49 @@ export async function runCommand({ command, options, kind, env = process.env }) 
  * A Claude review of the pull request diff, posted as its own comment and kept apart from the
  * status: model output never approves or blocks. Once per head unless asked again.
  */
-export async function runAiReview({
-  options,
-  again = false,
-  full = false,
-  tier = 'deep',
-  env = process.env,
-  model = null,
-  automatic = false,
-}) {
+export async function runAiReview(params) {
+  const {
+    options,
+    pendingClaimed = false,
+    pendingCommentId = null,
+    pendingLease = null,
+  } = params;
+  const lease = {
+    claimId: pendingClaimed ? pendingCommentId : null,
+    expected: pendingClaimed ? pendingLease : null,
+    onAiComment: false,
+    published: false,
+    publishedCommentId: null,
+  };
+  try {
+    return await executeAiReview(params, lease);
+  } finally {
+    if (
+      !options.dryRun &&
+      lease.claimId &&
+      lease.expected &&
+      (!lease.published || !lease.onAiComment || lease.publishedCommentId !== lease.claimId)
+    ) {
+      await clearPendingMarker(options.client, options.number, lease.claimId, lease.expected);
+    }
+  }
+}
+
+async function executeAiReview(
+  {
+    options,
+    again = false,
+    full = false,
+    ignorePending = false,
+    pendingClaimed = false,
+    pendingSrc = 'cmd',
+    tier = 'deep',
+    env = process.env,
+    model = null,
+    automatic = false,
+  },
+  lease
+) {
   const { client, config, number, dryRun, botLogin, log, clock = Date.now } = options;
   const startedAt = clock();
   const pr = await client.pull(number);
@@ -1538,15 +1702,18 @@ export async function runAiReview({
     return log(`#${number} paused by maintainer (${pausedLabel}); skipping auto AI review`);
   }
   const language = resolveUiLanguage({ title: pr.title, body: pr.body ?? '', config });
-  const existing =
-    (await client.comments(number)).findLast(
-      c =>
-        c.user?.type === 'Bot' &&
-        (!botLogin || c.user.login === botLogin) &&
-        c.body?.startsWith(AI_MARKER)
-    ) ?? null;
+  const comments = await client.comments(number);
+  const existing = findAiComment(comments, botLogin);
   if (existing && readAiHead(existing.body) === pr.head.sha && !again && !full) {
     log(`#${number} already has an AI review for ${pr.head.sha}`);
+    return true;
+  }
+  if (
+    !pendingClaimed &&
+    !ignorePending &&
+    isAiReviewPending(comments, { head: pr.head.sha, botLogin, now: startedAt })
+  ) {
+    log(`#${number} AI review already in progress for ${pr.head.sha}; skipping`);
     return true;
   }
   const [files, rules, stack, rawReviewComments, rawCheckRuns, linkedIssues] = await Promise.all([
@@ -1706,6 +1873,51 @@ export async function runAiReview({
     );
   }
 
+  if (!dryRun && !pendingClaimed && !prompt.tooLarge && typeof client.updateComment === 'function') {
+    const preClaimPr = await client.pull(number).catch(() => null);
+    if (preClaimPr?.head?.sha && preClaimPr.head.sha !== pr.head.sha) {
+      log(`#${number} moved to ${preClaimPr.head.sha} before AI review started; skipping`);
+      return true;
+    }
+    const preClaimComments = await client.comments(number).catch(() => null);
+    if (preClaimComments) {
+      const preClaimAi = findAiComment(preClaimComments, botLogin);
+      if (!again && !full && preClaimAi && readAiHead(preClaimAi.body) === pr.head.sha) {
+        log(`#${number} already has an AI review for ${pr.head.sha}`);
+        return true;
+      }
+      if (!ignorePending && isAiReviewPending(preClaimComments, { head: pr.head.sha, botLogin, now: clock() })) {
+        log(`#${number} AI review already in progress for ${pr.head.sha}; skipping`);
+        return true;
+      }
+    }
+    const claimTarget =
+      (preClaimComments
+        ? (findAiComment(preClaimComments, botLogin) ?? ownComment(preClaimComments, botLogin))
+        : null) ??
+      existing ??
+      ownComment(comments, botLogin);
+    if (claimTarget?.id) {
+      const localLease = {
+        head: pr.head.sha,
+        at: Math.floor(clock()),
+        src: pendingSrc,
+        run: makeRunId(options.runId, startedAt),
+      };
+      const patchedClaim = await client
+        .updateComment(
+          claimTarget.id,
+          withAiPending(claimTarget.body, localLease.head, localLease.at, localLease)
+        )
+        .catch(() => null);
+      if (patchedClaim && patchedClaim.data !== null) {
+        lease.claimId = claimTarget.id;
+        lease.expected = localLease;
+        lease.onAiComment = Boolean(claimTarget.body?.startsWith(AI_MARKER));
+      }
+    }
+  }
+
   // Phase 1: Agentic read-only exploration for cross-package callers, policies and contracts.
   let exploredSummary = '';
   if (!prompt.tooLarge && activeModel && effectiveAgentic) {
@@ -1790,13 +2002,36 @@ export async function runAiReview({
   }
 
   const profile = config.ai?.profile ?? 'chill';
+  let latestExisting = existing;
+  let skipPublish = false;
+  let effectiveReviewComments = rawReviewComments;
+  if (!dryRun) {
+    const [currentPr, freshComments] = await Promise.all([
+      client.pull(number).catch(() => null),
+      client.comments(number).catch(() => null),
+    ]);
+    latestExisting = (freshComments ? findAiComment(freshComments, botLogin) : null) ?? existing;
+    const headMoved = Boolean(currentPr?.head?.sha && currentPr.head.sha !== pr.head.sha);
+    const alreadyPublished = Boolean(
+      !again && !full && latestExisting && readAiHead(latestExisting.body) === pr.head.sha
+    );
+    skipPublish = headMoved || alreadyPublished;
+    if (headMoved) {
+      log(`#${number} moved to ${currentPr.head.sha} during AI review; skipping stale publish for ${pr.head.sha}`);
+    } else if (alreadyPublished) {
+      log(`#${number} AI review for ${pr.head.sha} was already published by another run; skipping duplicate publish`);
+    }
+  }
   // Line-level findings go out in one batch review; file-level fallbacks use the standalone PR comment API.
   let inline = [];
-  if (outcome.result) {
+  if (outcome.result && !skipPublish) {
+    if (!dryRun && client.reviewComments) {
+      effectiveReviewComments = await client.reviewComments(number).catch(() => rawReviewComments);
+    }
     const plan = planInline({
       findings: validFindings(outcome.result, prompt.files),
       files: reviewFiles,
-      posted: dryRun ? new Set() : postedFingerprints(rawReviewComments, botLogin),
+      posted: dryRun ? new Set() : postedFingerprints(effectiveReviewComments, botLogin),
       enabled: config.ai.inline,
       profile,
     });
@@ -1841,6 +2076,15 @@ export async function runAiReview({
         }
       }
       inline = [...postedLine, ...postedFile];
+      if (inline.length) {
+        const afterInlinePr = await client.pull(number).catch(() => null);
+        if (afterInlinePr?.head?.sha && afterInlinePr.head.sha !== pr.head.sha) {
+          skipPublish = true;
+          log(`#${number} moved to ${afterInlinePr.head.sha} during inline review; skipping stale publish for ${pr.head.sha}`);
+          const afterComments = await client.comments(number).catch(() => null);
+          if (afterComments) latestExisting = findAiComment(afterComments, botLogin) ?? latestExisting;
+        }
+      }
     }
   }
   const blobs = outcome.result
@@ -1852,13 +2096,13 @@ export async function runAiReview({
   // Refused, truncated and unreadable outcomes are still paid calls, so they count toward the quota.
   const finishedAt = clock();
   const runTimestamps = automatic && (outcome.result || outcome.error)
-    ? [...readAiRunTimestamps(existing?.body), finishedAt]
-    : readAiRunTimestamps(existing?.body);
+    ? [...readAiRunTimestamps(latestExisting?.body), finishedAt]
+    : readAiRunTimestamps(latestExisting?.body);
   const runCostUsd = summarizeUsage(modelCalls)?.usd ?? null;
   if (modelCalls.length > 0 && runCostUsd === null) {
     log(`#${number} AI review cost unknown (model price not listed); this month's recorded spend is now partial`);
   }
-  const previousCost = readAiCost(existing?.body);
+  const previousCost = readAiCost(latestExisting?.body);
   const cost = modelCalls.length
     ? addAiCost(previousCost, { now: finishedAt, usd: runCostUsd })
     : previousCost;
@@ -1867,7 +2111,7 @@ export async function runAiReview({
     delta.incremental && outcome.result
       ? validFindings({ findings: readAiFindings(existing?.body) }, unchangedFiles.map(f => f.filename))
       : [];
-  const posted = dryRun ? new Set() : postedFingerprints(rawReviewComments, botLogin);
+  const posted = dryRun ? new Set() : postedFingerprints(effectiveReviewComments, botLogin);
   const shown = outcome.result ? [...validFindings(outcome.result, prompt.files), ...carried] : [];
   // Fail closed: missing head/base repo metadata (e.g. deleted fork) is treated as an untrusted fork.
   const isForkPr =
@@ -1902,7 +2146,19 @@ export async function runAiReview({
     for (const f of inline) log(`inline ${f.file}:${f.line}\n${inlineComment(f, language)}`);
     return { prompt, outcome, inline };
   }
-  await client.upsertComment(number, existing, body);
+  if (!skipPublish) {
+    const savedAi = await client.upsertComment(number, latestExisting, body);
+    lease.published = true;
+    lease.publishedCommentId = savedAi?.data?.id ?? savedAi?.id ?? latestExisting?.id ?? null;
+  } else if (
+    latestExisting?.id &&
+    typeof client.updateComment === 'function' &&
+    (modelCalls.length > 0 || (automatic && (outcome.result || outcome.error)))
+  ) {
+    await client
+      .updateComment(latestExisting.id, patchAiLedger(latestExisting.body, { runTimestamps, cost }))
+      .catch(() => null);
+  }
   const authorIsMaintainer =
     typeof options.authorIsMaintainer === 'boolean' || !options.onRunComplete
       ? options.authorIsMaintainer === true
@@ -1914,7 +2170,7 @@ export async function runAiReview({
         });
   // Same rule as deterministic findings: new or resolved relative to the previous summary.
   const previousAi = new Set(
-    outcome.result ? readAiFindings(existing?.body).map(findingFingerprint) : []
+    outcome.result ? readAiFindings(latestExisting?.body).map(findingFingerprint) : []
   );
   const shownAi = new Set(shown.map(findingFingerprint));
   await reportRun(
@@ -1946,7 +2202,7 @@ export async function runAiReview({
       endedAt: Math.max(startedAt, clock()),
     }
   );
-  return { prompt, outcome, inline };
+  return { prompt, outcome, inline: skipPublish ? [] : inline };
 }
 
 /**
@@ -2437,7 +2693,14 @@ export async function runLabeledAction(options, labelName, fn) {
 
 export async function runLabeledAiReview(options) {
   return runLabeledAction(options, options.config.labels.aiReview.name, () =>
-    runAiReview({ options, again: true, tier: 'deep', env: options.env, model: options.model })
+    runAiReview({
+      options,
+      again: true,
+      ignorePending: false,
+      tier: 'deep',
+      env: options.env,
+      model: options.model,
+    })
   );
 }
 
@@ -2480,6 +2743,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     version: rulesVersion(config),
     // Inside Actions the identity is always known; dry runs accept any bot.
     botLogin,
+    runId: env.GITHUB_RUN_ID || null,
     number: target.number,
     dryRun: target.dryRun,
     action: target.action,
@@ -2528,7 +2792,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
       runLearn({ options, openPr: !target.dryRun, env })
     );
   return target.kind === 'pr'
-    ? triagePullRequest({ ...options, env })
+    ? triagePullRequest({ ...options, env, triageQueue: Boolean(target.action) })
     : triageIssue({ ...options, env, labelEvent: target });
 }
 

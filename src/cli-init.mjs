@@ -150,7 +150,8 @@ jobs:
       (startsWith(github.event.comment.body, '/centinela') ||
       contains(github.event.comment.body, '@centinela'))) ||
       (github.event_name == 'pull_request_review_comment' &&
-      github.event.comment.user.type != 'Bot') ||
+      github.event.comment.user.type != 'Bot' &&
+      github.event.comment.in_reply_to_id != null) ||
       (github.event_name == 'pull_request_review' &&
       github.event.review.state == 'approved' &&
       github.event.review.user.type != 'Bot') ||
@@ -161,8 +162,21 @@ jobs:
       (github.event.action == 'labeled' &&
       contains(fromJSON('["centinela: ai-review", "centinela: triage", "centinela: learn"]'), github.event.label.name))))
     concurrency:
-      group: centinela-\${{ github.event.pull_request.number || github.event.issue.number }}
-      cancel-in-progress: "\${{ github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment' && !contains(fromJSON('[\\"centinela: ai-review\\", \\"centinela: triage\\", \\"centinela: learn\\"]'), github.event.label.name) }}"
+      # Triage cancels older triage; commands and request labels get their own run so nothing drops them; replies share a separate queue.
+      group: >-
+        centinela-\${{ github.event.pull_request.number || github.event.issue.number || 'lifecycle' }}\${{
+        ((github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/centinela')) ||
+        (github.event.action == 'labeled' && contains(fromJSON('["centinela: ai-review", "centinela: triage", "centinela: learn"]'), github.event.label.name))) &&
+        format('-cmd-{0}', github.run_id) ||
+        ((github.event_name == 'issue_comment' || github.event_name == 'pull_request_review_comment') && '-reply') ||
+        '' }}
+      cancel-in-progress: >-
+        \${{ github.event_name != 'schedule' &&
+        github.event_name != 'workflow_dispatch' &&
+        github.event_name != 'issue_comment' &&
+        github.event_name != 'pull_request_review_comment' &&
+        !(github.event.action == 'labeled' &&
+        contains(fromJSON('["centinela: ai-review", "centinela: triage", "centinela: learn"]'), github.event.label.name)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 12
     permissions:

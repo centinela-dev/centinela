@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Separated PR/issue concurrency queues and overlap guards (`.github/workflows/reusable-centinela.yml`, `examples/centinela.yml`, `src/cli-init.mjs`, `src/centinela.mjs`, `src/lib/ai.mjs`, `src/lib/github.mjs`):** split GitHub Actions concurrency into three queues per item — triage (`centinela-<N>`, cancelling older triage), commands and request labels (`centinela-<N>-cmd-<run_id>`, never displaced by pushes, replies, or other commands), and conversation replies (`centinela-<N>-reply`, serialized without cancelling) — and filtered out top-level `pull_request_review_comment` events (`in_reply_to_id != null`) so ordinary line comments no longer boot a runner or drop waiting commands. Added runtime overlap guards (fresh comment/label re-checks, owner-tagged in-progress AI review leases, stale-head publish skips, and fresh cost/quota ledger merges) so concurrent runs never post duplicate summaries, call the LLM twice on the same head, overwrite a newer head's AI summary, or lose recorded monthly spend. Repositories using a copied `examples/centinela.yml` should update their workflow file to pick up the separated queues.
+
 ## [1.16.2] - 2026-12-25
 
 ### Security

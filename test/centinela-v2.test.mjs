@@ -2565,7 +2565,9 @@ test('audience modes keep untrusted authors gated and maintainers out of reminde
 
 test('init and check-config reject what would fail at runtime', () => {
   const { workflow } = scaffoldForRepo({ dir: '.', mode: 'team', provider: 'github-models', schedule: true });
-  assert.match(workflow, /concurrency:\n {6}group: centinela-/);
+  assert.match(workflow, /concurrency:\n(?: {6}#[^\n]*\n)? {6}group: >-\n {8}centinela-/);
+  assert.match(workflow, /in_reply_to_id != null/);
+  assert.match(workflow, /format\('-cmd-\{0\}', github\.run_id\)/);
   assert.match(workflow, /github\.event_name == 'schedule' \|\|/);
   assert.match(workflow, /github\.event\.pull_request\.head\.repo\.full_name == github\.repository/);
   assert.throws(() => scaffoldForRepo({ dir: '.', extendsRef: 'garbage' }), /centinela init: extends must look like/);
