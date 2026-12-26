@@ -202,6 +202,16 @@ function isGemini3PlusModel(model) {
   return /^gemini-(?:[3-9]|\d{2,})(?:[.-]|$)/i.test(String(model ?? '').trim());
 }
 
+function gemini3ThinkingLevel(model, effort) {
+  const mapped = mapOpenAiEffort(effort);
+  if (!mapped) return null;
+  // Gemini 3.0 Pro only accepts low and high (medium returns HTTP 400); Flash and 3.1+ accept medium.
+  if (mapped === 'medium' && /^gemini-3-pro(?:[-.]|$)/i.test(String(model ?? '').trim())) {
+    return 'high';
+  }
+  return mapped;
+}
+
 function geminiThinkingConfig(model, effort) {
   const normalized = String(effort ?? '').trim().toLowerCase();
   if (!normalized) return null;
@@ -210,7 +220,7 @@ function geminiThinkingConfig(model, effort) {
     return thinkingBudget !== undefined ? { thinkingBudget } : null;
   }
   if (isGemini3PlusModel(model)) {
-    const thinkingLevel = mapOpenAiEffort(normalized);
+    const thinkingLevel = gemini3ThinkingLevel(model, normalized);
     return thinkingLevel ? { thinkingLevel } : null;
   }
   return null;
@@ -222,6 +232,7 @@ export function modelMaxOutputTokens(model, provider) {
   if (provider === 'github-models') return PROVIDER_CAPABILITIES['github-models'].maxOutputTokens;
   const name = String(model ?? '').trim();
   if (provider === 'openai') {
+    if (/chat-latest/i.test(name)) return 16_384;
     if (/^(?:openai\/)?gpt-[56](?:[.-]|$)/i.test(name)) return 128_000;
     if (/^(?:openai\/)?o1-preview\b/i.test(name)) return 32_768;
     if (/^(?:openai\/)?o1-mini\b/i.test(name)) return 65_536;
@@ -248,7 +259,8 @@ function reasoningHeadroom(model, provider, effort) {
       return GEMINI_25_THINKING_BUDGETS[normalized] ?? GEMINI_25_THINKING_BUDGETS.medium;
     }
     if (isGemini3PlusModel(model)) {
-      return REASONING_HEADROOM[normalized] ?? REASONING_HEADROOM.medium;
+      const level = gemini3ThinkingLevel(model, normalized) ?? 'medium';
+      return REASONING_HEADROOM[level] ?? REASONING_HEADROOM.medium;
     }
   }
   return 0;

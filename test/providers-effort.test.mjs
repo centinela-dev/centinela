@@ -99,7 +99,7 @@ test('OpenAI effort mapping, compatibility gating, and non-reasoning exclusions'
   });
   assert.equal(bodies.at(-1).reasoning_effort, undefined);
 
-  // Non-reasoning models never get reasoning_effort or reasoning headroom.
+  // Non-reasoning models never get reasoning_effort or reasoning headroom, and chat-latest caps at 16k.
   for (const model of ['gpt-4.1-mini', 'gpt-4o', 'gpt-5-chat-latest']) {
     await openai.messages.create({
       model,
@@ -110,6 +110,14 @@ test('OpenAI effort mapping, compatibility gating, and non-reasoning exclusions'
     assert.equal(bodies.at(-1).reasoning_effort, undefined, `${model} omits reasoning_effort`);
     assert.equal(bodies.at(-1).max_completion_tokens, 4096, `${model} adds no headroom`);
   }
+  await openai.messages.create({
+    model: 'gpt-5-chat-latest',
+    max_tokens: 64_000,
+    output_config: { effort: 'high' },
+    messages: [{ role: 'user', content: 'diff' }],
+  });
+  assert.equal(bodies.at(-1).reasoning_effort, undefined);
+  assert.equal(bodies.at(-1).max_completion_tokens, 16_384);
 
   // o1-mini and o1-preview spend reasoning tokens (get headroom) but reject reasoning_effort.
   for (const [model, expectedTokens] of [
@@ -170,6 +178,8 @@ test('OpenAI effort mapping, compatibility gating, and non-reasoning exclusions'
 
 test('per-model output caps, reasoning headroom, and exploreContext effort propagation', async () => {
   assert.equal(modelMaxOutputTokens('gpt-5', 'openai'), 128_000);
+  assert.equal(modelMaxOutputTokens('gpt-5-chat-latest', 'openai'), 16_384);
+  assert.equal(modelMaxOutputTokens('gpt-5.2-chat-latest', 'openai'), 16_384);
   assert.equal(modelMaxOutputTokens('o3', 'openai'), 100_000);
   assert.equal(modelMaxOutputTokens('o1-mini', 'openai'), 65_536);
   assert.equal(modelMaxOutputTokens('o1-preview', 'openai'), 32_768);
@@ -209,6 +219,15 @@ test('per-model output caps, reasoning headroom, and exploreContext effort propa
   );
   assert.equal(
     effectiveMaxOutputTokens({ model: 'gpt-4o', provider: 'openai', maxTokens: 64_000, effort: 'high' }),
+    16_384
+  );
+  assert.equal(
+    effectiveMaxOutputTokens({
+      model: 'gpt-5-chat-latest',
+      provider: 'openai',
+      maxTokens: 64_000,
+      effort: 'high',
+    }),
     16_384
   );
   assert.equal(
@@ -323,9 +342,15 @@ test('Gemini thinkingConfig mapping for 2.5, 3+, older models, and omitted effor
   }
 
   // Gemini 3+ uses thinkingLevel (never thinkingBudget) and adds qualitative headroom capped at 65,536.
+  // Gemini 3.0 Pro only accepts low/high (medium promotes to high); Flash and 3.1+ accept medium.
   for (const [model, effort, level, requested, expectedMax] of [
+    ['gemini-3-flash', 'medium', 'medium', 4_096, 12_288],
     ['gemini-3.8-flash', 'low', 'low', 4_096, 8_192],
     ['gemini-3.8-flash', 'medium', 'medium', 4_096, 12_288],
+    ['gemini-3.1-pro', 'medium', 'medium', 4_096, 12_288],
+    ['gemini-3-pro', 'low', 'low', 4_096, 8_192],
+    ['gemini-3-pro', 'medium', 'high', 4_096, 20_480],
+    ['gemini-3-pro-preview', 'medium', 'high', 4_096, 20_480],
     ['gemini-3-pro', 'high', 'high', 64_000, 65_536],
     ['gemini-3-pro', 'max', 'high', 16_000, 32_384],
   ]) {
