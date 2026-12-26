@@ -667,6 +667,15 @@ export function sumMonthlyCostUsd({ comments = [], botLogin = null, now = Date.n
  * Estimates worst-case USD cost for one AI review across exploration, main review, and verification.
  * Returns null if any active model has unknown pricing so callers fail open instead of assuming $0.
  */
+function isSameProvider(a, b) {
+  return (
+    Boolean(a && b) &&
+    (a === b ||
+      (a === 'anthropic' && b === 'anthropic-wif') ||
+      (a === 'anthropic-wif' && b === 'anthropic'))
+  );
+}
+
 export function estimateMaxReviewCostUsd({
   promptTokens,
   config = {},
@@ -748,7 +757,10 @@ export function estimateMaxReviewCostUsd({
     const resolvedVerifierModel =
       verifierModel ||
       resolveModelForProvider(
-        config.ai?.verifierModel || config.ai?.fastModel || config.ai?.model,
+        config.ai?.verifierModel ||
+          (!verifierProvider || isSameProvider(activeVerifierProvider, provider)
+            ? config.ai?.fastModel || config.ai?.model
+            : null),
         { provider: activeVerifierProvider, tier: 'fast' }
       );
     const verifierMaxInput = Math.min(
@@ -1079,9 +1091,12 @@ export function planVerifierTarget({
 } = {}) {
   const resolveModel = (targetProvider, ignoreVerifierModel = false) => {
     if (!targetProvider) return null;
-    const requested = ignoreVerifierModel
-      ? config.ai?.fastModel || config.ai?.model
-      : config.ai?.verifierModel || config.ai?.fastModel || config.ai?.model;
+    const requested =
+      !ignoreVerifierModel && config.ai?.verifierModel
+        ? config.ai.verifierModel
+        : !reviewerProvider || isSameProvider(targetProvider, reviewerProvider)
+          ? config.ai?.fastModel || config.ai?.model
+          : null;
     return resolveModelForProvider(requested, { provider: targetProvider, tier: 'fast' });
   };
   if (verifierModel) {
@@ -1104,10 +1119,7 @@ export function planVerifierTarget({
       suppressMismatch: false,
     };
   }
-  if (
-    configured === reviewerProvider ||
-    (configured === 'anthropic' && reviewerProvider === 'anthropic-wif')
-  ) {
+  if (isSameProvider(configured, reviewerProvider)) {
     return {
       provider: reviewerProvider,
       model: resolveModel(reviewerProvider),

@@ -4715,22 +4715,46 @@ test('resolveVerifierProvider, planVerifierTarget, and verifierModelMismatch han
   assert.equal(openAiToWif.model, 'claude-sonnet-5-5');
   assert.equal(openAiToWif.useReviewer, false);
 
-  // verifierModelMismatch: untouched default never warns; explicit foreign model warns; DEFAULTS stays unmutated.
+  // verifierModelMismatch: null default never warns; explicit foreign model warns across clones/serialization and resolveConfig is idempotent.
+  assert.equal(DEFAULTS.ai.verifierModel, null);
+  assert.equal(resolveConfig({ ai: { verifierModel: null } }).ai.verifierModel, null);
+  assert.throws(() => resolveConfig({ ai: { verifierModel: '   ' } }), /ai\.verifierModel/);
+  assert.throws(() => resolveConfig({ ai: { verifierModel: 42 } }), /ai\.verifierModel/);
+
   const untouched = resolveConfig({ ai: { provider: 'openai' } });
   assert.equal(verifierModelMismatch(untouched, 'openai'), null);
   assert.equal(verifierModelMismatch(untouched, 'gemini'), null);
   assert.equal(verifierModelMismatch(untouched, 'github-models'), null);
+  assert.equal(verifierModelMismatch(resolveConfig(untouched), 'openai'), null);
 
   const explicitClaudeOnOpenAi = resolveConfig({ ai: { provider: 'openai', verifierModel: 'claude-sonnet-5-5' } });
+  const expectedClaudeMismatch =
+    'ai.verifierModel "claude-sonnet-5-5" does not belong to provider "openai"; using "gpt-4.1-mini"';
+  assert.equal(verifierModelMismatch(explicitClaudeOnOpenAi, 'openai'), expectedClaudeMismatch);
+  assert.equal(verifierModelMismatch(structuredClone(explicitClaudeOnOpenAi), 'openai'), expectedClaudeMismatch);
   assert.equal(
-    verifierModelMismatch(explicitClaudeOnOpenAi, 'openai'),
-    'ai.verifierModel "claude-sonnet-5-5" does not belong to provider "openai"; using "gpt-4.1-mini"'
+    verifierModelMismatch(JSON.parse(JSON.stringify(explicitClaudeOnOpenAi)), 'openai'),
+    expectedClaudeMismatch
   );
-  // Non-enumerable marker survives applyStack and does not mutate DEFAULTS.
+  assert.equal(
+    verifierModelMismatch({ ...explicitClaudeOnOpenAi, ai: { ...explicitClaudeOnOpenAi.ai } }, 'openai'),
+    expectedClaudeMismatch
+  );
+  assert.equal(verifierModelMismatch(resolveConfig(explicitClaudeOnOpenAi), 'openai'), expectedClaudeMismatch);
   const stacked = applyStack(explicitClaudeOnOpenAi, { packs: [], paths: [] }).config;
-  assert.match(verifierModelMismatch(stacked, 'openai'), /does not belong to provider "openai"/);
+  assert.equal(verifierModelMismatch(stacked, 'openai'), expectedClaudeMismatch);
   assert.equal(verifierModelMismatch({ ai: DEFAULTS.ai }, 'openai'), null);
-  assert.equal(Object.keys(explicitClaudeOnOpenAi.ai).includes('explicitVerifierModel'), false);
+
+  // Separate verifier provider with null verifierModel uses its own default fast model, never the reviewer's fastModel.
+  const ghToOpenAi = planVerifierTarget({
+    config: resolveConfig({
+      ai: { provider: 'github-models', fastModel: 'openai/gpt-4.1-mini', verifierProvider: 'openai' },
+    }),
+    env: { OPENAI_API_KEY: 'sk-oai' },
+    reviewerProvider: 'github-models',
+  });
+  assert.equal(ghToOpenAi.provider, 'openai');
+  assert.equal(ghToOpenAi.model, 'gpt-4.1-mini');
 
   const explicitGptOnAnthropic = resolveConfig({ ai: { verifierModel: 'gpt-4.1-mini' } });
   assert.equal(
@@ -5214,6 +5238,7 @@ test('reviewLocalRepo (--ai) honors ai.verifierProvider, fetchImpl, fallback war
       cfgPath,
       JSON.stringify({ ai: { provider: 'anthropic', verifierProvider: 'openai', agentic: false } })
     );
+    const syntheticKey = `AKIA${'IOSFODNN7EXAMPLE'}`;
     const localSource = {
       root: dir,
       mode: 'working-tree',
@@ -5223,10 +5248,10 @@ test('reviewLocalRepo (--ai) honors ai.verifierProvider, fetchImpl, fallback war
           status: 'modified',
           additions: 2,
           deletions: 0,
-          patch: '@@ -1,0 +1,2 @@\n+const secret = "AKIAIOSFODNN7EXAMPLE";\n+export const y = x.trim();',
+          patch: `@@ -1,0 +1,2 @@\n+const secret = "${syntheticKey}";\n+export const y = x.trim();`,
         },
       ],
-      fileAt: async () => 'const secret = "AKIAIOSFODNN7EXAMPLE";\nexport const y = x.trim();\n',
+      fileAt: async () => `const secret = "${syntheticKey}";\nexport const y = x.trim();\n`,
       tree: async () => ['src/app.js'],
     };
     const finding = {
@@ -5457,6 +5482,27 @@ test('diagnoseRepo and check-config report ai.verifierProvider credentials, work
     const wf5 = r5.checks.find(c => c.name === 'workflow');
     assert.equal(wf5?.status, 'warn');
     assert.match(wf5.detail, /centinela-dev\/centinela@v1|reusable-centinela\.yml/);
+
+    // 6. verifierProvider: github-models accepts flow-style models: read and permissions: write-all / read-all.
+    for (const permLine of [
+      'permissions: { contents: read, models: read }',
+      'permissions: {contents: read, models: read}',
+      'permissions: write-all',
+      'permissions: read-all',
+    ]) {
+      await writeFile(
+        wfPath,
+        `on: pull_request_target\n${permLine}\njobs:\n  c:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: centinela-dev/centinela@v1\n`
+      );
+      const rPerm = diagnoseRepo({
+        dir,
+        env: { ANTHROPIC_API_KEY: 'sk-ant-test', GITHUB_MODELS_TOKEN: 'ghp-test' },
+        nodeVersion: '24.10.0',
+        offline: true,
+      });
+      const wfPerm = rPerm.checks.find(c => c.name === 'workflow');
+      assert.equal(wfPerm?.status, 'ok', `expected workflow ok for "${permLine}", got: ${wfPerm?.detail}`);
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

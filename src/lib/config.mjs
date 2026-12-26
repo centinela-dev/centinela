@@ -8,7 +8,6 @@ import {
 } from './providers.mjs';
 
 export const DEFAULTS = defaults;
-const EXPLICIT_VERIFIER_MODEL = Symbol('centinela.explicitVerifierModel');
 
 // Always reviewed by a maintainer; a project config can add paths but never remove these.
 export const SENSITIVE_FLOOR = [
@@ -133,15 +132,11 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
     );
   }
   if (
-    isObject(rest.ai) &&
-    Object.prototype.hasOwnProperty.call(rest.ai, 'verifierModel') &&
-    typeof rest.ai.verifierModel === 'string' &&
-    rest.ai.verifierModel.trim()
+    config.ai.verifierModel !== null &&
+    config.ai.verifierModel !== undefined &&
+    (typeof config.ai.verifierModel !== 'string' || !config.ai.verifierModel.trim())
   ) {
-    Object.defineProperty(config.ai, EXPLICIT_VERIFIER_MODEL, {
-      value: true,
-      enumerable: false,
-    });
+    throw new Error('centinela: ai.verifierModel must be a non-empty string or null');
   }
   for (const key of ['effort', 'fastEffort']) {
     if (config.ai[key] && !['low', 'medium', 'high', 'xhigh', 'max'].includes(config.ai[key]))
@@ -339,9 +334,6 @@ export function verifierModelMismatch(config, activeProvider) {
   if (!activeProvider || config?.ai?.verify === false) return null;
   const requested = String(config?.ai?.verifierModel ?? '').trim();
   if (!requested) return null;
-  const explicit =
-    Boolean(config?.ai?.[EXPLICIT_VERIFIER_MODEL]) || requested !== DEFAULTS.ai.verifierModel;
-  if (!explicit) return null;
   if (matchesProviderModel(requested, activeProvider)) return null;
   const resolved = resolveModelForProvider(requested, { provider: activeProvider, tier: 'fast' });
   return `ai.verifierModel "${requested}" does not belong to provider "${activeProvider}"; using "${resolved}"`;

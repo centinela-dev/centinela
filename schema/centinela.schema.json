@@ -206,7 +206,11 @@
         "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
         "fastModel": { "type": "string" },
         "fastEffort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
-        "verifierModel": { "type": "string" },
+        "verifierModel": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Optional model override for the Phase 2 finding verifier (null uses the active verifier provider's fast model)."
+        },
         "verifierProvider": {
           "type": ["string", "null"],
           "enum": ["anthropic", "openai", "gemini", "github-models", null],

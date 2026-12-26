@@ -130,13 +130,16 @@ function checkWorkflowFile({ root, config }) {
   const usesReusable = /(?:^|\s)uses\s*:\s*\S*reusable-centinela\.yml\b/.test(text);
   const grantsIdToken =
     /(?:^|[\s,{])id-token\s*:\s*write(?=[\s,}]|$)/m.test(text) || /(?:^|\s)permissions\s*:\s*write-all(?=\s|$)/m.test(text);
+  const grantsModelsRead =
+    /(?:^|[\s,{])models\s*:\s*read(?=[\s,}]|$)/m.test(text) ||
+    /(?:^|\s)permissions\s*:\s*(?:read-all|write-all)(?=\s|$)/m.test(text);
   if (usesReusable && !grantsIdToken) {
     errors.push('calls reusable-centinela.yml without `id-token: write` permission (Actions will reject startup)');
   }
   if (config?.mode === 'team' && /\bpull_request_target\b/.test(text)) {
     warnings.push('uses `pull_request_target` with `mode: "team"`; prefer standard `pull_request` for internal repos');
   }
-  if (config?.ai?.provider === 'github-models' && !/(?:^|\s)models\s*:\s*read(?=\s|$)/.test(text)) {
+  if (config?.ai?.provider === 'github-models' && !grantsModelsRead) {
     warnings.push('`ai.provider` is `github-models` but workflow is missing `models: read` permission');
   }
   if (
@@ -148,7 +151,7 @@ function checkWorkflowFile({ root, config }) {
       warnings.push(
         '`ai.verifierProvider` is `github-models`, which requires calling `centinela-dev/centinela@v1` directly with `github-models-token` and `models: read` (`reusable-centinela.yml` does not declare them)'
       );
-    } else if (!/(?:^|\s)models\s*:\s*read(?=\s|$)/.test(text)) {
+    } else if (!grantsModelsRead) {
       warnings.push(
         '`ai.verifierProvider` is `github-models` but workflow is missing `models: read` permission'
       );
