@@ -20,6 +20,7 @@
   "exports": {
     ".": "./src/lib/index.mjs",
     "./ai": "./src/lib/ai.mjs",
+    "./auto-approve": "./src/lib/auto-approve.mjs",
     "./checks": "./src/lib/checks.mjs",
     "./commands": "./src/lib/commands.mjs",
     "./config": "./src/lib/config.mjs",

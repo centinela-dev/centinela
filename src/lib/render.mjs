@@ -567,6 +567,7 @@ export function renderComment({
   walkthrough = null,
   stack = [],
   aiBudgetNotice = null,
+  autoPending = false,
 }) {
   const formality = config?.language?.formality === 'tu' ? 'tu' : 'usted';
   const text = language === 'es' && formality === 'tu' ? { ...TEXT.es, ...TEXT_ES_TU } : TEXT[language];
@@ -585,7 +586,7 @@ export function renderComment({
     {
       key: 'header',
       text: [
-        markerFor(key, { approved: approvedSha, tree, seen }),
+        markerFor(key, { approved: approvedSha, tree, seen, autoPending }),
         pr ? text.thanksPr(author) : text.thanksIssue(author),
       ].join('\n'),
     },

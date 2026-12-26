@@ -1,8 +1,9 @@
 import defaults from '../defaults.json' with { type: 'json' };
-import { regexRisk } from './core.mjs';
+import { isOverlyBroadGlob, MAX_AUTO_APPROVE_GLOB_LENGTH, regexRisk } from './core.mjs';
 import { AI_PROVIDERS } from './providers.mjs';
 
 export const DEFAULTS = defaults;
+export const MAX_AUTO_APPROVE_PATHS = 20;
 
 // Always reviewed by a maintainer; a project config can add paths but never remove these.
 export const SENSITIVE_FLOOR = [
@@ -232,7 +233,58 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
   if (!sizes.includes(config.ai.deepFromSize)) {
     throw new Error(`centinela: ai.deepFromSize must be one of ${sizes.join(', ')}`);
   }
+  validateAutoApprove(config.autoApprove);
   return config;
+}
+
+const ALLOWED_AUTO_APPROVE_KEYS = new Set(['enabled', 'paths']);
+
+function validateAutoApprove(autoApprove) {
+  if (!isObject(autoApprove)) {
+    throw new Error('centinela: autoApprove must be an object');
+  }
+  for (const key of Object.keys(autoApprove)) {
+    if (!ALLOWED_AUTO_APPROVE_KEYS.has(key)) {
+      throw new Error(`centinela: unknown config key "autoApprove.${key}"`);
+    }
+  }
+  if (typeof autoApprove.enabled !== 'boolean') {
+    throw new Error('centinela: autoApprove.enabled must be a boolean');
+  }
+  if (!Array.isArray(autoApprove.paths)) {
+    throw new Error('centinela: autoApprove.paths must be a list of globs');
+  }
+  if (autoApprove.paths.length > MAX_AUTO_APPROVE_PATHS) {
+    throw new Error(`centinela: autoApprove.paths may have at most ${MAX_AUTO_APPROVE_PATHS} globs`);
+  }
+  autoApprove.paths.forEach((glob, index) => {
+    if (
+      typeof glob !== 'string' ||
+      !glob.trim() ||
+      glob !== glob.trim() ||
+      /[\r\n\0]/.test(glob) ||
+      glob.length > MAX_AUTO_APPROVE_GLOB_LENGTH
+    ) {
+      throw new Error(
+        `centinela: autoApprove.paths[${index}] must be a non-empty trimmed glob (<= ${MAX_AUTO_APPROVE_GLOB_LENGTH} chars)`
+      );
+    }
+    if (glob.startsWith('/') || glob.endsWith('/') || /(^|\/)\.\.?(\/|$)/.test(glob)) {
+      throw new Error(
+        `centinela: autoApprove.paths[${index}] must be a relative path glob without leading/trailing "/" or "."/".." segments`
+      );
+    }
+    if (isOverlyBroadGlob(glob)) {
+      throw new Error(
+        `centinela: autoApprove.paths[${index}] ("${glob}") is too broad for autoApprove`
+      );
+    }
+  });
+  if (autoApprove.enabled && autoApprove.paths.length === 0) {
+    throw new Error(
+      'centinela: autoApprove.paths must be a non-empty list of globs when autoApprove.enabled is true'
+    );
+  }
 }
 
 const SEVERITIES = ['blocking', 'maintainer', 'suggestion'];

@@ -120,7 +120,7 @@ function buildWorkflow({ mode = 'external', provider = 'auto', schedule = false 
 ${policyComment}
 on:
   ${prEvent}:
-    types: [opened, reopened, synchronize, edited, ready_for_review, labeled, unlabeled]
+    types: [opened, reopened, synchronize, edited, ready_for_review, converted_to_draft, labeled, unlabeled]
   issues:
     types: [opened, reopened, edited, labeled, unlabeled]
   issue_comment:
@@ -152,14 +152,14 @@ jobs:
       (github.event_name == 'pull_request_review_comment' &&
       github.event.comment.user.type != 'Bot') ||
       (github.event_name == 'pull_request_review' &&
-      github.event.review.state == 'approved' &&
+      contains(fromJSON('["approved", "changes_requested"]'), github.event.review.state) &&
       github.event.review.user.type != 'Bot') ||
       ((${prCondition} ||
       github.event_name == 'issues') &&
       ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
       contains(fromJSON('["triage", "triage: approved", "bug"]'), github.event.label.name) ||
       (github.event.action == 'labeled' &&
-      contains(fromJSON('["centinela: ai-review", "centinela: triage", "centinela: learn"]'), github.event.label.name))))
+      contains(fromJSON('["centinela: ai-review", "centinela: triage", "centinela: learn", "centinela: paused"]'), github.event.label.name))))
     concurrency:
       group: centinela-\${{ github.event.pull_request.number || github.event.issue.number }}
       cancel-in-progress: "\${{ github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment' && !contains(fromJSON('[\\"centinela: ai-review\\", \\"centinela: triage\\", \\"centinela: learn\\"]'), github.event.label.name) }}"

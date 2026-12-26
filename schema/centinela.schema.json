@@ -333,6 +333,29 @@
         "rules": { "type": ["string", "object", "null"] },
         "contributing": { "type": ["string", "object", "null"] }
       }
+    },
+    "autoApprove": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional automatic APPROVE pull request reviews for low-risk changes matching scoped path globs. Off by default.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable optional automatic approval for eligible low-risk pull requests."
+        },
+        "paths": {
+          "type": "array",
+          "default": [],
+          "maxItems": 20,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "description": "Scoped relative path globs eligible for automatic approval; every changed file must match and none may touch sensitive or rule paths."
+        }
+      }
     }
   }
 }
