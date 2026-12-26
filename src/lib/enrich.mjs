@@ -94,6 +94,26 @@ export function pinnedVersion(spec) {
   return spec.match(/\d+\.\d+\.\d+(?:-[\w.]+)?/)?.[0] ?? null;
 }
 
+export function extractManifestLicense(manifest) {
+  if (typeof manifest?.license === 'string' && manifest.license.trim()) {
+    return manifest.license.trim();
+  }
+  if (typeof manifest?.license?.type === 'string' && manifest.license.type.trim()) {
+    return manifest.license.type.trim();
+  }
+  if (Array.isArray(manifest?.licenses)) {
+    const items = manifest.licenses
+      .map(entry => (typeof entry === 'string' ? entry : entry?.type))
+      .filter(value => typeof value === 'string' && value.trim())
+      .map(value => value.trim());
+    if (items.length === 1) return items[0];
+    if (items.length > 1) {
+      return `(${items.map(item => (/\s/.test(item) ? `(${item})` : item)).join(' OR ')})`;
+    }
+  }
+  return null;
+}
+
 export async function registryInfo(name, version, { fetchImpl = fetch, now = Date.now() } = {}) {
   const url = `https://registry.npmjs.org/${name.replace('/', '%2f')}`;
   try {
@@ -101,8 +121,7 @@ export async function registryInfo(name, version, { fetchImpl = fetch, now = Dat
     if (!response.ok) return { license: null, ageDays: null };
     const doc = await response.json();
     const manifest = doc.versions?.[version];
-    const license =
-      typeof manifest?.license === 'string' ? manifest.license : (manifest?.license?.type ?? null);
+    const license = extractManifestLicense(manifest);
     const published = doc.time?.[version];
     return { license, ageDays: published ? Math.floor((now - Date.parse(published)) / DAY) : null };
   } catch {

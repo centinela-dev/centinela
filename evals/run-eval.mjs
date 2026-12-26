@@ -140,6 +140,7 @@ const DEFAULT_FIXTURES = [
   path.join(here, 'fixtures/regression-learning-cases.json'),
   path.join(here, 'fixtures/glob-cases.json'),
   path.join(here, 'fixtures/regex-safety-cases.json'),
+  path.join(here, 'fixtures/dep-license-cases.json'),
 ];
 
 export function runSuite(fixturePath = DEFAULT_FIXTURES) {
