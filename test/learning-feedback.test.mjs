@@ -1657,3 +1657,102 @@ test('runAiReview allowlists loaded learningId on inline comments and strips hal
   assert.equal(serialized[0].learningId, 'require-tenant-filter');
   assert.equal('learningId' in serialized[1], false);
 });
+
+test('runLearn opens distinct shared hub branches for public repos sharing a short name or hyphenated slug while keeping private repos anonymized', async () => {
+  const now = Date.parse('2026-11-25T00:00:00Z');
+  const sharedDoc = {
+    version: 1,
+    learnings: [
+      {
+        id: 'shared-branch-rule',
+        scope: 'global',
+        category: 'convention',
+        severity: 'maintainer',
+        rule: 'Shared rule for branch isolation test.',
+        status: 'active',
+      },
+    ],
+  };
+
+  const runFor = async (repo, { isPrivate = false, shareScope = 'public-only' } = {}) => {
+    const ops = [];
+    const cfg = resolveConfig({
+      maintainers: ['alice'],
+      learnings: { shared: 'hub/shared-memory@main', shareScope },
+    });
+    const res = await runLearn({
+      options: {
+        client: {
+          repository: async () => ({ default_branch: 'main', private: isPrivate }),
+          fileAt: async () => null,
+          externalFileAt: async (_repo, p) => (p.endsWith('global.json') ? JSON.stringify(sharedDoc) : null),
+          tree: async () => [],
+          repoReviewComments: async () => [
+            {
+              id: 11,
+              pull_request_url: `https://api.github.com/repos/${repo}/pulls/61`,
+              path: 'src/app.js',
+              user: { type: 'Bot', login: 'centinela[bot]' },
+              body: '**Rule**\n\n<!-- centinela-ai-finding fp=ddd444 sev=maintainer rule=shared-branch-rule -->',
+              position: 1,
+              original_position: 1,
+            },
+          ],
+          reactions: async () => [{ content: '+1', user: { login: 'alice', type: 'User' } }],
+          ensureBranch: async args => ops.push({ kind: 'branch', ...args }),
+          upsertRepoFile: async args => ops.push({ kind: 'file', ...args }),
+          openOrUpdatePull: async args => {
+            ops.push({ kind: 'pr', ...args });
+            return { html_url: `https://github.com/${args.targetRepo}/pull/11` };
+          },
+        },
+        config: cfg,
+        dryRun: false,
+        repo,
+        botLogin: 'centinela[bot]',
+        log: () => {},
+      },
+      openPr: true,
+      now,
+    });
+    const branchOp = ops.find(o => o.kind === 'branch' && o.targetRepo === 'hub/shared-memory');
+    const fileOp = ops.find(o => o.kind === 'file' && o.targetRepo === 'hub/shared-memory');
+    const prOp = ops.find(o => o.kind === 'pr' && o.targetRepo === 'hub/shared-memory');
+    return { res, branchOp, fileOp, prOp };
+  };
+
+  const a = await runFor('org-a/app');
+  const b = await runFor('org-b/app');
+  const aAgain = await runFor('org-a/app');
+  assert.ok(a.branchOp && b.branchOp, 'both public repos open a shared hub branch');
+  assert.notEqual(
+    a.branchOp.branch,
+    b.branchOp.branch,
+    'public repos sharing a short name must not collide on the shared hub branch'
+  );
+  assert.equal(a.branchOp.branch, aAgain.branchOp.branch, 'branch name is deterministic across runs');
+  assert.equal(a.fileOp.branch, a.branchOp.branch);
+  assert.equal(a.prOp.head, a.branchOp.branch);
+  assert.equal(b.fileOp.branch, b.branchOp.branch);
+  assert.equal(b.prOp.head, b.branchOp.branch);
+  assert.match(a.branchOp.branch, /^chore\/centinela-learnings-org-a-app-/);
+  assert.match(b.branchOp.branch, /^chore\/centinela-learnings-org-b-app-/);
+  assert.match(a.prOp.title, /org-a\/app/);
+  assert.match(b.prOp.title, /org-b\/app/);
+  assert.match(a.fileOp.message, /org-a\/app/);
+  assert.match(b.fileOp.message, /org-b\/app/);
+
+  const c = await runFor('org-a/b-c');
+  const d = await runFor('org-a-b/c');
+  assert.notEqual(
+    c.branchOp.branch,
+    d.branchOp.branch,
+    'public repos with colliding hyphenated slugs must still get distinct shared hub branches'
+  );
+
+  const priv = await runFor('org-a/secret-app', { isPrivate: true, shareScope: 'all' });
+  assert.match(priv.branchOp.branch, /^chore\/centinela-learnings-private-[0-9a-f]{8}$/);
+  assert.doesNotMatch(priv.branchOp.branch, /org-a|secret/i);
+  assert.doesNotMatch(priv.prOp.title, /org-a|secret/i);
+  assert.doesNotMatch(priv.fileOp.message, /org-a|secret/i);
+});

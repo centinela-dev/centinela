@@ -2109,6 +2109,23 @@ export async function runConversation({
   return effectiveResponse;
 }
 
+function sharedHubIdentity(repo, isPrivate) {
+  const key = String(repo ?? '');
+  const hash = sha256(key).slice(0, 8);
+  if (isPrivate) {
+    const label = `private-${hash}`;
+    return { sourceLabel: label, sharedBranch: `chore/centinela-learnings-${label}` };
+  }
+  const slug = key
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/\.{2,}/g, '-')
+    .replace(/^[.-]+|[.-]+$/g, '')
+    .slice(0, 64)
+    .replace(/[.-]+$/g, '');
+  const branchSlug = slug ? `${slug}-${hash}` : hash;
+  return { sourceLabel: key, sharedBranch: `chore/centinela-learnings-${branchSlug}` };
+}
+
 /**
  * Self-learning pass: harvests maintainer reviews, feedback reactions & post-merge regressions,
  * routes candidates to local repo or shared multi-project memory, retires noisy rules, and
@@ -2280,8 +2297,7 @@ export async function runLearn({
     localPrUrl = pr?.html_url ?? null;
   }
   if (sharedRef && plan.sharedUpdates.size && client.ensureBranch) {
-    const sourceLabel = isPrivate ? `private-${sha256(repo).slice(0, 8)}` : repo.split('/').pop();
-    const sharedBranch = `chore/centinela-learnings-${sourceLabel}`;
+    const { sourceLabel, sharedBranch } = sharedHubIdentity(repo, isPrivate);
     const prefix = sharedRef.path ? `${sharedRef.path.replace(/\/+$/, '')}/` : 'learnings/';
     await client.ensureBranch({
       targetRepo: sharedRef.repo,
