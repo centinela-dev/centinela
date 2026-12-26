@@ -236,7 +236,7 @@ test('distillSignalsWithAi and distillRegressionsWithAi handle max_tokens trunca
   assert.equal(okRes.usage.reasoning_tokens, 25);
 });
 
-test('dynamic-code ignores method calls like model.eval() while catching bare eval() and new Function()', () => {
+test('dynamic-code ignores method calls like model.eval() while catching bare eval(), global indirect eval(), and new Function()', () => {
   const safe = checkSensitive({
     config: defaults,
     files: [
@@ -244,11 +244,12 @@ test('dynamic-code ignores method calls like model.eval() while catching bare ev
         filename: 'train.py',
         status: 'modified',
         patch: [
-          '@@ -1,0 +1,4 @@',
+          '@@ -1,0 +1,5 @@',
           '+model.eval()',
           '+self.model.eval()',
           '+torch_net.eval(  )',
           '+obj.my_eval(x)',
+          '+wrapper.window.eval(x)',
         ].join('\n'),
       },
     ],
@@ -266,11 +267,14 @@ test('dynamic-code ignores method calls like model.eval() while catching bare ev
         filename: 'src/run.js',
         status: 'modified',
         patch: [
-          '@@ -1,0 +1,4 @@',
+          '@@ -1,0 +1,7 @@',
           '+eval(userInput)',
           '+const out = eval (code);',
           '+const fn = new Function("a", "return a");',
           '+return (eval(expr));',
+          '+window.eval(code);',
+          '+globalThis.eval(code);',
+          '+global.eval(code);',
         ].join('\n'),
       },
     ],
@@ -278,7 +282,7 @@ test('dynamic-code ignores method calls like model.eval() while catching bare ev
   const dyn = risky.filter(f => f.id === 'dynamic-code');
   assert.deepEqual(
     dyn.map(f => f.line),
-    [1, 2, 3, 4]
+    [1, 2, 3, 4, 5, 6, 7]
   );
 });
 

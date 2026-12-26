@@ -398,5 +398,24 @@
       "mustFind": ["dynamic-code"],
       "mustNotFind": []
     }
+  },
+  {
+    "id": "dynamic-code-global-indirect-eval",
+    "kind": "pr",
+    "title": "feat(calc): run expression on globalThis",
+    "body": "## What\nRuns expression globally.\n## Why\nEvaluate user input.\n## How to test\n1. Run calc.",
+    "files": [
+      {
+        "filename": "src/calc.js",
+        "status": "modified",
+        "additions": 3,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,3 @@\n+window.eval(expr);\n+globalThis.eval(expr);\n+global.eval(expr);\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["dynamic-code"],
+      "mustNotFind": []
+    }
   }
 ]

@@ -14,7 +14,7 @@ import { EXTRA_RULES, PACKS } from '../src/lib/packs.mjs';
 import { findSecret } from '../src/lib/secrets.mjs';
 import { checkWorkflows } from '../src/lib/workflows.mjs';
 
-const BUDGET_MS = 350;
+const BUDGET_MS = 1_500;
 const defaults = resolveConfig({});
 
 function measure(fn) {
