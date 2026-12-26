@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Community health files and README sample review (`SECURITY.md`, `CONTRIBUTING.md`, `.github/pull_request_template.md`, `.github/ISSUE_TEMPLATE/`, `assets/sample-review.png`, `README.md`, `README.es.md`):** added the repository security policy, contributing guide, pull request template, YAML issue forms (`bug_report.yml`, `feature_request.yml`, `config.yml`), a real pull request review screenshot with expanded walkthrough and commit status, and the deterministic `npm run eval` precision/recall table in both READMEs.
+
 ### Fixed
 - **Pull request checkouts started by a comment (`src/lib/workflows.mjs`, `src/lib/render.mjs`):** `workflow-pr-target-checkout` now covers `issue_comment` workflows, which run with the base repository's token and secrets. Fetching `refs/pull/N`, `pull/N/head` or `gh pr checkout` blocks, and a `ref` computed in an earlier step needs a maintainer. Before, only `pull_request_target` and `workflow_run` were checked.
 - **Actions in the workflow checks (`src/lib/workflows.mjs`, `src/centinela.mjs`, `src/cli-review.mjs`):** changed `action.yml` files get the script injection, pull request checkout and pinning checks. Before, moving a step from a workflow to a composite action hid it from them.

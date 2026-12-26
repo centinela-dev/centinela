@@ -14,6 +14,20 @@ A maintainer still reviews every contribution.
 - **Zero code custody, zero checkout:** your private diffs go directly from your GitHub runner to your model provider without passing through a third-party review SaaS, and contributed code is never checked out or executed.
 - **Signal over comment spam:** deterministic gates catch missing context, workflow hazards and risky dependencies before spending a token; a critic pass drops low-signal AI findings before posting, and suggestion threads close automatically once a push fixes them, while maintainer findings stay open for a maintainer to confirm.
 
+## What a review looks like
+
+![Centinela pull request comment showing findings, an expanded walkthrough, and the centinela commit status check](./assets/sample-review.png)
+
+The `centinela` commit status fails while findings are open under **To move forward** or **Needs a maintainer review** (until the author fixes them or a maintainer approves with `triage: approved`).
+
+Measured on `v1.16.2` (`554e607`) with `npm run eval`:
+
+| Version | Suite | Cases | Passed | Precision | Recall |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `v1.16.2` (`554e607`) | Deterministic (`npm run eval`) | 27 | 27/27 | 100.0% | 100.0% |
+
+Results cover the labeled expectations in the default deterministic fixture suite (excluding live LLM `--ai` runs) and do not measure accuracy on live pull requests.
+
 ## What it checks
 
 | Area         | Pull request                                                                                      |

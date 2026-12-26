@@ -14,6 +14,20 @@ Un mantenedor revisa igualmente cada contribución.
 - **Cero custodia de su código, cero checkout:** los diffs privados viajan directo desde su runner de GitHub a su proveedor de modelos sin pasar por un SaaS intermediario, y el código contribuido nunca se descarga ni se ejecuta.
 - **Señal sin ruido:** los chequeos determinísticos filtran falta de contexto, riesgos en workflows y dependencias antes de gastar un solo token; una pasada crítica descarta falsos positivos antes de publicar y los hilos de sugerencias se cierran solos al subir el arreglo, mientras que los hallazgos para un mantenedor quedan abiertos hasta que este los confirme.
 
+## Cómo se ve una revisión
+
+![Comentario de Centinela en una pull request con hallazgos, recorrido desplegado y el estado de commit centinela](./assets/sample-review.png)
+
+El estado de commit `centinela` falla mientras queden puntos abiertos en **Para avanzar** o **Requiere revisión de un mantenedor** (hasta que el autor los corrija o un mantenedor los apruebe con `triage: approved`).
+
+Medido en `v1.16.2` (`554e607`) con `npm run eval`:
+
+| Versión | Suite | Casos | Aprobados | Precisión | Recall |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `v1.16.2` (`554e607`) | Determinística (`npm run eval`) | 27 | 27/27 | 100.0% | 100.0% |
+
+Los resultados cubren las expectativas etiquetadas de la suite determinística por defecto (excluyendo ejecuciones con LLM en vivo `--ai`) y no miden precisión sobre pull requests reales.
+
 ## Qué revisa
 
 | Área         | Pull request                                                                                                             |
