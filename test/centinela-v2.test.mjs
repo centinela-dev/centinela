@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -114,7 +114,7 @@ import {
   suggestCustomRulesFromMarkdown,
 } from '../src/cli-init.mjs';
 import { checkConfigFile, runCli } from '../src/cli.mjs';
-import { diagnoseRepo, formatDoctorReport, runDoctorCli } from '../src/cli-doctor.mjs';
+import { diagnoseRepo, findReusableSecretsInherit, formatDoctorReport, runDoctorCli } from '../src/cli-doctor.mjs';
 import { createGitLocalSource, parseUnifiedDiff, reviewLocalRepo, runReviewCli, unquoteGitPath } from '../src/cli-review.mjs';
 import {
   applyTeamRelaxation,
@@ -3803,6 +3803,285 @@ test('centinela doctor accepts write-all and flow-style id-token permissions', a
     assert.equal(await statusFor(workflows.missing), 'fail');
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('findReusableSecretsInherit detects secrets: inherit on Centinela reusable workflow calls', () => {
+  const sample = [
+    'on: [pull_request_target]',
+    'jobs: # caller jobs',
+    '  review:',
+    '    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1',
+    '    secrets: inherit',
+    '  review-single:',
+    "    uses: './.github/workflows/reusable-centinela.yml' # local",
+    "    secrets: 'inherit' # inline comment",
+    '  execute-double:',
+    '    uses: "centinela-dev/centinela/.github/workflows/reusable-centinela-execute.yml@v1"',
+    '    secrets: "inherit"',
+    '  local-unquoted:',
+    '    uses: ./.github/workflows/reusable-centinela.yml # local',
+    '    secrets: inherit',
+    '  commented:',
+    '    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1',
+    '    # secrets: inherit',
+    '  mismatched-single:',
+    '    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1',
+    `    secrets: 'inherit"`,
+    '  mismatched-double:',
+    '    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1',
+    `    secrets: "inherit'`,
+    '  unrelated:',
+    '    uses: acme/ci/.github/workflows/deploy.yml@v1',
+    '    secrets: inherit',
+    '  explicit:',
+    '    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1',
+    '    secrets:',
+    '      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}',
+  ].join('\r\n');
+
+  assert.deepEqual(findReusableSecretsInherit(sample), [
+    { job: 'review', target: 'reusable-centinela.yml' },
+    { job: 'review-single', target: 'reusable-centinela.yml' },
+    { job: 'execute-double', target: 'reusable-centinela-execute.yml' },
+    { job: 'local-unquoted', target: 'reusable-centinela.yml' },
+  ]);
+
+  // Extended YAML forms: multiline plain, block scalar, flow map, escapes, anchors/tags, quoted keys, decoy jobs:.
+  const extended = [
+    'name: "CI',
+    'jobs:',
+    '  decoy:',
+    '    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1',
+    '    secrets: inherit',
+    '"',
+    '"jobs" :',
+    '  multiline-plain:',
+    '    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1',
+    '    secrets:',
+    '      inherit',
+    '  block-folded:',
+    '    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1',
+    '    secrets: >-',
+    '      inherit',
+    '  flow-job: { "uses": "centinela-dev/centinela/.github/workflows/reusable-centinela-execute.yml@v1", "secrets": "\\x69nherit" }',
+    '  tagged:',
+    '    "uses": &u ./.github/workflows/reusable-centinela.yml',
+    '    "secrets": !!str &s inherit',
+  ].join('\n');
+  assert.deepEqual(findReusableSecretsInherit(extended), [
+    { job: 'multiline-plain', target: 'reusable-centinela.yml' },
+    { job: 'block-folded', target: 'reusable-centinela.yml' },
+    { job: 'flow-job', target: 'reusable-centinela-execute.yml' },
+    { job: 'tagged', target: 'reusable-centinela.yml' },
+  ]);
+
+  // Stays linear on crafted long workflow lines.
+  const longLine = `    uses: ${' '.repeat(200_000)}centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1`;
+  const longSecrets = `    secrets: ${' '.repeat(200_000)}'inherit"`;
+  const start = performance.now();
+  assert.deepEqual(findReusableSecretsInherit(`jobs:\n  a:\n${longLine}\n${longSecrets}\n`), []);
+  assert.ok(performance.now() - start < 2_000, 'findReusableSecretsInherit stayed linear');
+});
+
+test('centinela doctor warns on secrets: inherit in centinela and centinela-execute workflows', async () => {
+  const mkRepo = async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'centinela-doctor-secrets-'));
+    await mkdir(path.join(dir, '.github/workflows'), { recursive: true });
+    return dir;
+  };
+  const runDoctor = dir =>
+    diagnoseRepo({
+      dir,
+      offline: true,
+      nodeVersion: '26.14.0',
+      env: {},
+      execImpl: bin => {
+        if (bin === 'git') return `${dir}\n`;
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+    });
+  const cleanMain = [
+    'on: [pull_request_target]',
+    'jobs:',
+    '  centinela:',
+    '    permissions:',
+    '      id-token: write',
+    '    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1',
+    '    secrets:',
+    '      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}',
+  ].join('\n');
+  const inheritMain = [
+    'on: [pull_request_target]',
+    'jobs:',
+    '  centinela:',
+    '    permissions:',
+    '      id-token: write',
+    '    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1',
+    '    secrets: inherit',
+  ].join('\n');
+  const cleanExecute = [
+    'on: [issues]',
+    'jobs:',
+    '  execute:',
+    '    uses: centinela-dev/centinela/.github/workflows/reusable-centinela-execute.yml@v1',
+  ].join('\n');
+  const inheritExecute = `${cleanExecute}\n    secrets: inherit\n`;
+
+  // 1. centinela.yml with secrets: inherit warns with explicit named secrets guidance; no execute check when absent.
+  const dir1 = await mkRepo();
+  try {
+    await writeFile(path.join(dir1, '.github/workflows/centinela.yml'), inheritMain);
+    const report = runDoctor(dir1);
+    assert.equal(report.ok, true);
+    const wf = report.checks.find(c => c.name === 'workflow');
+    assert.equal(wf.status, 'warn');
+    assert.match(wf.detail, /secrets: inherit/);
+    for (const secret of ['CENTINELA_APP_PRIVATE_KEY', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY']) {
+      assert.match(wf.detail, new RegExp(secret));
+    }
+    assert.equal(report.checks.find(c => c.name === 'workflow-execute'), undefined);
+  } finally {
+    await rm(dir1, { recursive: true, force: true });
+  }
+
+  // 2. centinela-execute.yml and .yaml with secrets: inherit warn on workflow-execute while clean centinela.yml stays ok.
+  for (const ext of ['yml', 'yaml']) {
+    const dir2 = await mkRepo();
+    try {
+      await writeFile(path.join(dir2, '.github/workflows/centinela.yml'), cleanMain);
+      await writeFile(path.join(dir2, `.github/workflows/centinela-execute.${ext}`), inheritExecute);
+      const report = runDoctor(dir2);
+      assert.equal(report.ok, true);
+      assert.equal(report.checks.find(c => c.name === 'workflow').status, 'ok');
+      const execCheck = report.checks.find(c => c.name === 'workflow-execute');
+      assert.equal(execCheck.status, 'warn');
+      assert.match(execCheck.detail, new RegExp(`\\.github/workflows/centinela-execute\\.${ext}`));
+      assert.match(execCheck.detail, /zero caller-supplied secrets|consumes zero/i);
+      assert.doesNotMatch(execCheck.detail, /\.github\/workflows\/centinela\.yml\b/);
+    } finally {
+      await rm(dir2, { recursive: true, force: true });
+    }
+  }
+
+  // 3. Both files clean -> both ok with scoped execute detail.
+  const dir3 = await mkRepo();
+  try {
+    await writeFile(path.join(dir3, '.github/workflows/centinela.yml'), cleanMain);
+    await writeFile(path.join(dir3, '.github/workflows/centinela-execute.yml'), cleanExecute);
+    const report = runDoctor(dir3);
+    assert.equal(report.ok, true);
+    assert.equal(report.checks.find(c => c.name === 'workflow').status, 'ok');
+    const execCheck = report.checks.find(c => c.name === 'workflow-execute');
+    assert.equal(execCheck.status, 'ok');
+    assert.equal(
+      execCheck.detail,
+      '.github/workflows/centinela-execute.yml does not pass secrets: inherit to Centinela.'
+    );
+  } finally {
+    await rm(dir3, { recursive: true, force: true });
+  }
+
+  // 4. centinela.yml missing while centinela-execute.yml has secrets: inherit -> both warn.
+  const dir4 = await mkRepo();
+  try {
+    await writeFile(path.join(dir4, '.github/workflows/centinela-execute.yml'), inheritExecute);
+    const report = runDoctor(dir4);
+    assert.equal(report.ok, true);
+    assert.equal(report.checks.find(c => c.name === 'workflow').status, 'warn');
+    assert.equal(report.checks.find(c => c.name === 'workflow-execute').status, 'warn');
+  } finally {
+    await rm(dir4, { recursive: true, force: true });
+  }
+
+  // 5. Unreadable centinela-execute.yml -> workflow-execute fail and report.ok === false.
+  if (typeof process.getuid !== 'function' || process.getuid() !== 0) {
+    const dir5 = await mkRepo();
+    const execPath = path.join(dir5, '.github/workflows/centinela-execute.yml');
+    try {
+      await writeFile(path.join(dir5, '.github/workflows/centinela.yml'), cleanMain);
+      await writeFile(execPath, cleanExecute);
+      await chmod(execPath, 0o000);
+      const report = runDoctor(dir5);
+      assert.equal(report.ok, false);
+      const execCheck = report.checks.find(c => c.name === 'workflow-execute');
+      assert.equal(execCheck.status, 'fail');
+    } finally {
+      await chmod(execPath, 0o600).catch(() => {});
+      await rm(dir5, { recursive: true, force: true });
+    }
+  }
+
+  // 6. Single file calling both reusable-centinela.yml and reusable-centinela-execute.yml with secrets: inherit.
+  const dir6 = await mkRepo();
+  try {
+    const combined = [
+      'on: [pull_request_target, issues]',
+      'jobs:',
+      '  review:',
+      '    permissions:',
+      '      id-token: write',
+      '    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1',
+      '    secrets: inherit',
+      '  execute:',
+      '    uses: centinela-dev/centinela/.github/workflows/reusable-centinela-execute.yml@v1',
+      '    secrets: inherit',
+    ].join('\n');
+    await writeFile(path.join(dir6, '.github/workflows/centinela.yml'), combined);
+    const report = runDoctor(dir6);
+    assert.equal(report.ok, true);
+    const wf = report.checks.find(c => c.name === 'workflow');
+    assert.equal(wf.status, 'warn');
+    assert.match(wf.detail, /reusable-centinela\.yml.*ANTHROPIC_API_KEY/);
+    assert.match(wf.detail, /reusable-centinela-execute\.yml.*zero/i);
+  } finally {
+    await rm(dir6, { recursive: true, force: true });
+  }
+});
+
+test('WIF CEL federation rules in README.md and README.es.md match and separate main vs PR-ref events', async () => {
+  const read = file => readFile(new URL(`../${file}`, import.meta.url), 'utf8');
+  const extractTextBlocks = md =>
+    [...md.matchAll(/```text\r?\n([\s\S]*?)```/g)].map(m => m[1]);
+
+  const en = await read('README.md');
+  const es = await read('README.es.md');
+  const enBlocks = extractTextBlocks(en);
+  const esBlocks = extractTextBlocks(es);
+  assert.equal(enBlocks.length, 2, 'README.md documents both base and combined WIF CEL rules');
+  assert.equal(esBlocks.length, 2, 'README.es.md documents both base and combined WIF CEL rules');
+  assert.deepEqual(enBlocks, esBlocks, 'WIF CEL blocks are byte-for-byte identical between EN and ES');
+
+  for (const [lang, doc] of [
+    ['README.md', en],
+    ['README.es.md', es],
+  ]) {
+    assert.match(doc, /Send write tokens to workflows from pull requests/, `${lang} documents fork write-token setting`);
+    assert.match(
+      doc,
+      /claims\.job_workflow_ref\.startsWith\("centinela-dev\/centinela\/\.github\/workflows\/reusable-centinela\.yml@"\)/,
+      `${lang} documents pinning claims.job_workflow_ref`
+    );
+  }
+
+  const prRefEvents = ['pull_request', 'pull_request_review', 'pull_request_review_comment'];
+  for (const block of enBlocks) {
+    for (const clause of block.split('||')) {
+      if (!clause.includes('@refs/heads/main')) continue;
+      for (const ev of prRefEvents) {
+        assert.doesNotMatch(
+          clause,
+          new RegExp(`"${ev}"`),
+          `clause locked to @refs/heads/main must not list PR-ref event "${ev}"`
+        );
+      }
+    }
+  }
+  const combinedClauses = enBlocks[1].split('||');
+  assert.equal(combinedClauses.length, 2, 'combined WIF rule has two clauses joined by ||');
+  assert.match(combinedClauses[1], /@refs\/pull\//);
+  for (const ev of prRefEvents) {
+    assert.match(combinedClauses[1], new RegExp(`"${ev}"`));
   }
 });
 

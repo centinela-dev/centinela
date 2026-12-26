@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseConfig, resolveConfig } from './lib/config.mjs';
 import { invalidProviderSetting, resolveProvider } from './lib/providers.mjs';
+import { jobs } from './lib/workflows.mjs';
 
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
@@ -91,6 +92,27 @@ function stripYamlComments(text = '') {
     .join('\n');
 }
 
+const REUSABLE_CENTINELA_TARGET = /(?:^|\/)(reusable-centinela(?:-execute)?\.yml)(?:@|$)/;
+
+/** Finds jobs that pass `secrets: inherit` to Centinela's reusable workflows. */
+export function findReusableSecretsInherit(rawText = '') {
+  const matches = [];
+  for (const job of jobs(String(rawText ?? ''))) {
+    if (!job.secretsInherit || !job.uses) continue;
+    const target = job.uses.match(REUSABLE_CENTINELA_TARGET)?.[1];
+    if (target) matches.push({ job: job.name, target });
+  }
+  return matches;
+}
+
+function secretsInheritWarnings(rawText) {
+  return findReusableSecretsInherit(rawText).map(({ job, target }) =>
+    target === 'reusable-centinela-execute.yml'
+      ? `job \`${job}\` passes \`secrets: inherit\` to \`${target}\`, which consumes zero caller-supplied secrets; remove \`secrets: inherit\``
+      : `job \`${job}\` passes \`secrets: inherit\` to \`${target}\`; pass only the declared secrets explicitly by name (\`CENTINELA_APP_PRIVATE_KEY\`, \`ANTHROPIC_API_KEY\`, \`OPENAI_API_KEY\`, \`GEMINI_API_KEY\`)`
+  );
+}
+
 function checkWorkflowFile({ root, config }) {
   const wfDir = path.join(root, '.github/workflows');
   const candidateNames = ['centinela.yml', 'centinela.yaml'];
@@ -151,6 +173,7 @@ function checkWorkflowFile({ root, config }) {
       warnings.push('`rules.astGrep` is configured but workflow does not pass `ast-grep: \'true\'`');
     }
   }
+  warnings.push(...secretsInheritWarnings(rawText));
   const workflow = { rel, text };
   if (errors.length) {
     return { workflow, check: { name: 'workflow', status: 'fail', detail: `${rel}: ${[...errors, ...warnings].join('; ')}` } };
@@ -159,6 +182,40 @@ function checkWorkflowFile({ root, config }) {
     return { workflow, check: { name: 'workflow', status: 'warn', detail: `${rel}: ${warnings.join('; ')}` } };
   }
   return { workflow, check: { name: 'workflow', status: 'ok', detail: `${rel} looks aligned with config.` } };
+}
+
+function checkExecuteWorkflowFile({ root }) {
+  const wfDir = path.join(root, '.github/workflows');
+  const candidateNames = ['centinela-execute.yml', 'centinela-execute.yaml'];
+  let wfPath = null;
+  for (const name of candidateNames) {
+    const candidate = path.join(wfDir, name);
+    try {
+      if (existsSync(candidate) && statSync(candidate).isFile()) {
+        wfPath = candidate;
+        break;
+      }
+    } catch (error) {
+      return { name: 'workflow-execute', status: 'fail', detail: `could not inspect ${name}: ${error.message}` };
+    }
+  }
+  if (!wfPath) return null;
+  let rawText;
+  try {
+    rawText = readFileSync(wfPath, 'utf8');
+  } catch (error) {
+    return { name: 'workflow-execute', status: 'fail', detail: `could not read execute workflow: ${error.message}` };
+  }
+  const rel = path.relative(root, wfPath).split(path.sep).join('/');
+  const warnings = secretsInheritWarnings(rawText);
+  if (warnings.length) {
+    return { name: 'workflow-execute', status: 'warn', detail: `${rel}: ${warnings.join('; ')}` };
+  }
+  return {
+    name: 'workflow-execute',
+    status: 'ok',
+    detail: `${rel} does not pass secrets: inherit to Centinela.`,
+  };
 }
 
 const ON_KEY = /^['"]?on['"]?\s*:/;
@@ -501,6 +558,8 @@ export function diagnoseRepo({
   // 7. Workflow alignment check.
   const { check: workflowCheck, workflow } = checkWorkflowFile({ root: repoRoot, config });
   checks.push(workflowCheck);
+  const executeWorkflowCheck = checkExecuteWorkflowFile({ root: repoRoot });
+  if (executeWorkflowCheck) checks.push(executeWorkflowCheck);
 
   // 8. Event policy for pull_request_target: read-only `gh api` calls, with the repository from the git remotes or --repo.
   if (workflow && !offline) {

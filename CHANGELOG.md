@@ -4,6 +4,10 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Security
+- **Flag `secrets: inherit` in workflow checks and `centinela doctor` (`src/lib/workflows.mjs`, `src/lib/render.mjs`, `src/cli-doctor.mjs`):** PR workflow review now emits a `workflow-secrets-inherit` suggestion when a workflow adds `secrets: inherit`, and `centinela doctor` warns when `.github/workflows/centinela.{yml,yaml}` or `.github/workflows/centinela-execute.{yml,yaml}` passes `secrets: inherit` to Centinela's reusable workflows, recommending explicit named secrets (or removing `secrets: inherit` for Tier 2, which consumes none).
+- **WIF federation rule for PR-ref events (`README.md`, `README.es.md`):** removed `pull_request_review_comment` from the `@refs/heads/main`-locked CEL example (where OIDC emits `@refs/pull/<n>/merge` and caused 401) and documented the opt-in combined CEL rule for PR-ref events (`pull_request`, `pull_request_review`, `pull_request_review_comment`) with its trust boundary.
+
 ### Fixed
 - **Pull request checkouts started by a comment (`src/lib/workflows.mjs`, `src/lib/render.mjs`):** `workflow-pr-target-checkout` now covers `issue_comment` workflows, which run with the base repository's token and secrets. Fetching `refs/pull/N`, `pull/N/head` or `gh pr checkout` blocks, and a `ref` computed in an earlier step needs a maintainer. Before, only `pull_request_target` and `workflow_run` were checked.
 - **Actions in the workflow checks (`src/lib/workflows.mjs`, `src/centinela.mjs`, `src/cli-review.mjs`):** changed `action.yml` files get the script injection, pull request checkout and pinning checks. Before, moving a step from a workflow to a composite action hid it from them.

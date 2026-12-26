@@ -2790,6 +2790,630 @@ test('comment workflows and composite actions get the privileged checkout and in
   assert.match(render('en', {}), /`issue_comment`/);
 });
 
+test('workflow checks flag added secrets: inherit on reusable calls without false positives', async () => {
+  const { checkWorkflows, jobs } = await import('../src/lib/workflows.mjs');
+  const check = (filename, content, patch) => {
+    const lines = content.split(/\r?\n/);
+    const effectivePatch =
+      patch ?? `@@ -0,0 +1,${lines.length} @@\n${lines.map(l => `+${l}`).join('\n')}`;
+    return checkWorkflows({
+      files: [file(filename, lines, { status: patch ? 'modified' : 'added', patch: effectivePatch })],
+      owner: 'o',
+      workflows: [{ file: filename, content }],
+    }).map(f => `${f.id}:${f.severity}:${f.line}`);
+  };
+  const wfPath = '.github/workflows/call.yml';
+
+  for (const [label, header, secretLine] of [
+    ['plain', 'jobs:', '    secrets: inherit'],
+    ['single-quoted', 'jobs:', "    secrets: 'inherit'"],
+    ['double-quoted', 'jobs:', '    secrets: "inherit"'],
+    ['trailing comment', 'jobs:', '    secrets: inherit # forwards all'],
+    ['jobs header comment', 'jobs: # comment', '    secrets: inherit'],
+    ['CRLF', 'jobs:', '    secrets: inherit\r'],
+  ]) {
+    const content = [
+      'on: pull_request_target',
+      header,
+      '  call:',
+      '    uses: ./.github/workflows/reusable.yml',
+      secretLine,
+    ].join('\n');
+    assert.deepEqual(check(wfPath, content), ['workflow-secrets-inherit:suggestion:5'], label);
+  }
+
+  // Negative cases: comments, mismatched quotes, explicit map, block scalars, pre-existing lines, composite action.
+  const negatives = [
+    [
+      'commented',
+      wfPath,
+      ['on: push', 'jobs:', '  call:', '    uses: ./.github/workflows/reusable.yml', '    # secrets: inherit'].join('\n'),
+    ],
+    [
+      'mismatched quotes',
+      wfPath,
+      ['on: push', 'jobs:', '  call:', '    uses: ./.github/workflows/reusable.yml', `    secrets: 'inherit"`].join('\n'),
+    ],
+    [
+      'explicit map',
+      wfPath,
+      [
+        'on: push',
+        'jobs:',
+        '  call:',
+        '    uses: ./.github/workflows/reusable.yml',
+        '    secrets:',
+        '      TOKEN: ${{ secrets.TOKEN }}',
+      ].join('\n'),
+    ],
+    [
+      'inside run, prompt, and script block scalars',
+      wfPath,
+      [
+        'on: push',
+        'jobs:',
+        '  docs:',
+        '    runs-on: ubuntu-latest',
+        '    timeout-minutes: 5',
+        '    steps:',
+        '      - run: |',
+        '          secrets: inherit',
+        '      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd',
+        '        with:',
+        '          prompt: |',
+        '            secrets: inherit',
+        '          script: |',
+        '            secrets: inherit',
+      ].join('\n'),
+    ],
+    [
+      'composite action',
+      '.github/actions/a/action.yml',
+      ['jobs:', '  call:', '    uses: ./.github/workflows/reusable.yml', '    secrets: inherit'].join('\n'),
+    ],
+  ];
+  for (const [label, filename, content] of negatives) {
+    assert.deepEqual(check(filename, content), [], label);
+  }
+
+  // Unmodified pre-existing secrets: inherit is not flagged when another line changes.
+  const existing = [
+    'on: pull_request_target',
+    'jobs:',
+    '  call:',
+    '    uses: ./.github/workflows/reusable.yml',
+    '    secrets: inherit',
+  ].join('\n');
+  assert.deepEqual(
+    check(wfPath, existing, '@@ -1,1 +1,1 @@\n-on: push\n+on: pull_request_target'),
+    [],
+    'unchanged secrets: inherit line is not flagged'
+  );
+
+  // Pathological long lines and deep indentation stay strictly linear (O(N)).
+  const longSpaces = ' '.repeat(200_000);
+  const pathological = [
+    `jobs:${longSpaces}# comment`,
+    '  a:',
+    `    uses: ${longSpaces}./.github/workflows/reusable.yml`,
+    `    secrets: '${'a'.repeat(200_000)}"`,
+    ...Array.from({ length: 2000 }, (_, i) => `      line_${i}: value`),
+  ].join('\n');
+  const start = performance.now();
+  assert.equal(jobs(pathological).length, 1);
+  assert.deepEqual(check(wfPath, pathological), []);
+  assert.ok(performance.now() - start < 2_000, 'jobs/checkWorkflows stayed linear');
+
+  // Render coverage in en, es (usted), and esTu (tú).
+  const finding = [{ id: 'workflow-secrets-inherit', severity: 'suggestion', params: {}, file: wfPath, line: 5 }];
+  const en = renderComment({ kind: 'pr', repo: 'o/r', config, author: 'ana', language: 'en', rulesVersion: 'abc', key: 'k', findings: finding });
+  const esUsted = renderComment({ kind: 'pr', repo: 'o/r', config, author: 'ana', language: 'es', rulesVersion: 'abc', key: 'k', findings: finding });
+  const esTu = renderComment({
+    kind: 'pr',
+    repo: 'o/r',
+    config: resolveConfig({ language: { formality: 'tu' } }),
+    author: 'ana',
+    language: 'es',
+    rulesVersion: 'abc',
+    key: 'k',
+    findings: finding,
+  });
+  assert.match(en, /secrets: inherit/);
+  assert.match(esUsted, /secrets: inherit/);
+  assert.match(esUsted, /pase solo/);
+  assert.match(esTu, /secrets: inherit/);
+  assert.match(esTu, /pasa solo/);
+});
+
+test('workflow-secrets-inherit covers multiline, block scalars, flow maps, escapes, anchors/tags, quoted keys, and multiline quotes', async () => {
+  const { checkWorkflows, jobs } = await import('../src/lib/workflows.mjs');
+  const wfPath = '.github/workflows/call.yml';
+  const check = (content, patch) => {
+    const lines = content.split(/\r?\n/);
+    const effectivePatch =
+      patch ?? `@@ -0,0 +1,${lines.length} @@\n${lines.map(l => `+${l}`).join('\n')}`;
+    return checkWorkflows({
+      files: [file(wfPath, lines, { status: patch ? 'modified' : 'added', patch: effectivePatch })],
+      owner: 'o',
+      workflows: [{ file: wfPath, content }],
+    }).map(f => `${f.id}:${f.severity}:${f.line}`);
+  };
+
+  // Positive cases: multiline plain, block scalars, flow maps, escapes, anchors/tags, quoted/spaced keys.
+  const positives = [
+    [
+      'multiline plain secrets',
+      ['on: push', 'jobs:', '  call:', '    uses: ./.github/workflows/r.yml', '    secrets:', '      inherit'].join('\n'),
+      6,
+    ],
+    [
+      'block scalar >-',
+      ['on: push', 'jobs:', '  call:', '    uses: ./.github/workflows/r.yml', '    secrets: >-', '      inherit'].join('\n'),
+      6,
+    ],
+    [
+      'block scalar |',
+      ['on: push', 'jobs:', '  call:', '    uses: ./.github/workflows/r.yml', '    secrets: |', '      inherit'].join('\n'),
+      6,
+    ],
+    [
+      'block scalar |-',
+      ['on: push', 'jobs:', '  call:', '    uses: ./.github/workflows/r.yml', '    secrets: |-', '      inherit'].join('\n'),
+      6,
+    ],
+    [
+      'block scalar >+',
+      ['on: push', 'jobs:', '  call:', '    uses: ./.github/workflows/r.yml', '    secrets: >+', '      inherit'].join('\n'),
+      6,
+    ],
+    [
+      'single-line flow map job',
+      ['on: push', 'jobs:', '  c: { uses: ./.github/workflows/r.yml, secrets: inherit }'].join('\n'),
+      3,
+    ],
+    [
+      'multi-line flow map job',
+      [
+        'on: push',
+        'jobs:',
+        '  c: {',
+        '    uses: ./.github/workflows/r.yml,',
+        '    secrets: inherit',
+        '  }',
+      ].join('\n'),
+      5,
+    ],
+    [
+      'flow-map jobs root',
+      ['on: push', 'jobs: { c: { uses: ./.github/workflows/r.yml, secrets: inherit } }'].join('\n'),
+      2,
+    ],
+    [
+      'double-quoted hex escape \\x69',
+      ['on: push', 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', '    secrets: "\\x69nherit"'].join('\n'),
+      5,
+    ],
+    [
+      'double-quoted unicode escape \\u0069',
+      ['on: push', 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', '    secrets: "\\u0069nherit"'].join('\n'),
+      5,
+    ],
+    [
+      'double-quoted 32-bit unicode escape \\U00000069',
+      ['on: push', 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', '    secrets: "\\U00000069nherit"'].join('\n'),
+      5,
+    ],
+    [
+      'anchor on secrets value',
+      ['on: push', 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', '    secrets: &s inherit'].join('\n'),
+      5,
+    ],
+    [
+      'shorthand tag on secrets value',
+      ['on: push', 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', '    secrets: !!str inherit'].join('\n'),
+      5,
+    ],
+    [
+      'verbatim tag on secrets value',
+      ['on: push', 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', '    secrets: !<tag:yaml.org,2002:str> inherit'].join('\n'),
+      5,
+    ],
+    [
+      'double-quoted keys',
+      ['on: push', '"jobs":', '  "c":', '    "uses": ./.github/workflows/r.yml', '    "secrets": inherit'].join('\n'),
+      5,
+    ],
+    [
+      'single-quoted keys and spaced colons',
+      ['on: push', "'jobs' :", '  c :', "    'uses' : ./.github/workflows/r.yml", "    'secrets' : 'inherit'"].join('\n'),
+      5,
+    ],
+    [
+      'top-level multiline quoted scalar decoy jobs:',
+      [
+        'name: "CI',
+        'jobs:',
+        '  d:',
+        '    runs-on: ubuntu-latest',
+        '"',
+        'jobs:',
+        '  real:',
+        '    uses: ./.github/workflows/r.yml',
+        '    secrets: inherit',
+      ].join('\n'),
+      9,
+    ],
+    [
+      'plain scalar with apostrophe before jobs:',
+      [
+        "name: Don't break CI",
+        'jobs:',
+        '  real:',
+        '    uses: ./.github/workflows/r.yml',
+        '    secrets: inherit',
+      ].join('\n'),
+      5,
+    ],
+    [
+      'top-level block scalar decoy jobs:',
+      [
+        'name: |',
+        '  jobs:',
+        '    d:',
+        '      runs-on: ubuntu-latest',
+        'jobs:',
+        '  real:',
+        '    uses: ./.github/workflows/r.yml',
+        '    secrets: inherit',
+      ].join('\n'),
+      8,
+    ],
+    [
+      'multiline double-quoted continuation',
+      ['on: push', 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', '    secrets: "in\\', '      herit"'].join('\n'),
+      6,
+    ],
+    [
+      'next-line flow map under jobs:',
+      ['on: push', 'jobs:', '  { c: { uses: ./.github/workflows/r.yml, secrets: inherit } }'].join('\n'),
+      3,
+    ],
+    [
+      'next-line flow map as job body',
+      ['on: push', 'jobs:', '  c:', '    { uses: ./.github/workflows/r.yml, secrets: inherit }'].join('\n'),
+      4,
+    ],
+    [
+      'multiline next-line flow map as job body followed by another job',
+      [
+        'on: push',
+        'jobs:',
+        '  c:',
+        '    {',
+        '      uses: ./.github/workflows/r.yml,',
+        '      secrets: inherit',
+        '    }',
+        '  d:',
+        '    runs-on: ubuntu-latest',
+        '    timeout-minutes: 5',
+      ].join('\n'),
+      6,
+    ],
+    [
+      'root flow map single-line',
+      '{ on: push, jobs: { c: { uses: ./.github/workflows/r.yml, secrets: inherit } } }',
+      1,
+    ],
+    [
+      'root flow map multiline after document marker',
+      [
+        '---',
+        '{',
+        '  on: push,',
+        '  jobs: {',
+        '    c: {',
+        '      uses: ./.github/workflows/r.yml,',
+        '      secrets: inherit',
+        '    }',
+        '  }',
+        '}',
+      ].join('\n'),
+      7,
+    ],
+    [
+      'top-level multiline plain scalar with leading single quote',
+      ['name: Deploy', "  'quoted", 'on: push', 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', '    secrets: inherit'].join('\n'),
+      7,
+    ],
+    [
+      'top-level multiline plain scalar with leading double quote',
+      ['name: Deploy', '  "quoted', 'on: push', 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', '    secrets: inherit'].join('\n'),
+      7,
+    ],
+    [
+      'top-level multiline plain scalar with leading brace',
+      ['name: Deploy', '  {unclosed', 'on: push', 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', '    secrets: inherit'].join('\n'),
+      7,
+    ],
+    [
+      'top-level multiline plain scalar with leading bracket',
+      ['name: Deploy', '  [unclosed', 'on: push', 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', '    secrets: inherit'].join('\n'),
+      7,
+    ],
+    [
+      'top-level next-line multiline plain scalar with leading single quote',
+      ['name:', '  Deploy', "  'quoted", 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', '    secrets: inherit'].join('\n'),
+      7,
+    ],
+    [
+      'job-level multiline plain scalar with leading single quote',
+      ['on: push', 'jobs:', '  c:', '    name: Run', "      'deploy", '    uses: ./.github/workflows/r.yml', '    secrets: inherit'].join('\n'),
+      7,
+    ],
+    [
+      'job-level multiline plain scalar with leading double quote',
+      ['on: push', 'jobs:', '  c:', '    name: Run', '      "deploy', '    uses: ./.github/workflows/r.yml', '    secrets: inherit'].join('\n'),
+      7,
+    ],
+    [
+      'job-level multiline plain scalar with leading brace',
+      ['on: push', 'jobs:', '  c:', '    name: Run', '      {deploy', '    uses: ./.github/workflows/r.yml', '    secrets: inherit'].join('\n'),
+      7,
+    ],
+    [
+      'job-level multiline plain scalar with leading bracket',
+      ['on: push', 'jobs:', '  c:', '    name: Run', '      [deploy', '    uses: ./.github/workflows/r.yml', '    secrets: inherit'].join('\n'),
+      7,
+    ],
+    [
+      'top-level dedented next-line plain continuation with leading single quote',
+      ['name:', '    Deploy', "  'quoted", 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', '    secrets: inherit'].join('\n'),
+      7,
+    ],
+    [
+      'job-level dedented next-line plain continuation with leading double quote',
+      ['on: push', 'jobs:', '  c:', '    name:', '        Run', '      "deploy', '    uses: ./.github/workflows/r.yml', '    secrets: inherit'].join('\n'),
+      8,
+    ],
+    [
+      'bare sequence item dedented next-line plain continuation',
+      ['on:', '  w:', '    -', '        Deploy', "      'quoted", 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', '    secrets: inherit'].join('\n'),
+      9,
+    ],
+    [
+      'indented root flow map after document marker',
+      ['---', '  { on: push, jobs: { c: { uses: ./.github/workflows/r.yml, secrets: inherit } } }'].join('\n'),
+      2,
+    ],
+    [
+      'standalone anchor line before job flow map',
+      ['on: push', 'jobs:', '  c:', '    &a', '    { uses: ./.github/workflows/r.yml, secrets: inherit }'].join('\n'),
+      5,
+    ],
+    [
+      'standalone anchor line before jobs flow map',
+      ['on: push', 'jobs:', '  &a', '  { c: { uses: ./.github/workflows/r.yml, secrets: inherit } }'].join('\n'),
+      4,
+    ],
+  ];
+  for (const [label, content, expectedLine] of positives) {
+    assert.deepEqual(check(content), [`workflow-secrets-inherit:suggestion:${expectedLine}`], label);
+  }
+
+  // Replacing an explicit secret map entry with multiline `inherit` flags only the added line.
+  const replacedMap = [
+    'on: push',
+    'jobs:',
+    '  call:',
+    '    uses: ./.github/workflows/r.yml',
+    '    secrets:',
+    '      inherit',
+  ].join('\n');
+  assert.deepEqual(
+    check(replacedMap, '@@ -6,1 +6,1 @@\n-      TOKEN: ${{ secrets.TOKEN }}\n+      inherit'),
+    ['workflow-secrets-inherit:suggestion:6'],
+    'modified multiline inherit line flagged without touching secrets: line'
+  );
+
+  // Negative cases: escaped quotes/backslashes, single-quoted '' escape, map with key named inherit, multiline quoted prompt.
+  const negatives = [
+    [
+      'double-quoted trailing escaped backslash',
+      ['on: push', 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', '    secrets: "inherit\\\\"'].join('\n'),
+    ],
+    [
+      'double-quoted escaped quote',
+      ['on: push', 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', '    secrets: "inherit\\""'].join('\n'),
+    ],
+    [
+      'single-quoted escaped single quote',
+      ['on: push', 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', "    secrets: 'in''herit'"].join('\n'),
+    ],
+    [
+      'explicit map with key literally named inherit',
+      [
+        'on: push',
+        'jobs:',
+        '  c:',
+        '    uses: ./.github/workflows/r.yml',
+        '    secrets:',
+        '      inherit: ${{ secrets.MY_SECRET }}',
+      ].join('\n'),
+    ],
+    [
+      'multiline quoted string inside with.prompt containing job-indent secrets: inherit',
+      [
+        'on: push',
+        'jobs:',
+        '  docs:',
+        '    runs-on: ubuntu-latest',
+        '    timeout-minutes: 5',
+        '    steps:',
+        '      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd',
+        '        with:',
+        '          prompt: "hello',
+        '    secrets: inherit',
+        '    "',
+      ].join('\n'),
+    ],
+    [
+      'nested flow map under env: containing secrets: inherit',
+      [
+        'on: push',
+        'jobs:',
+        '  docs:',
+        '    runs-on: ubuntu-latest',
+        '    timeout-minutes: 5',
+        '    env: { secrets: inherit }',
+      ].join('\n'),
+    ],
+    [
+      'next-line flow map under env: containing secrets: inherit',
+      [
+        'on: push',
+        'jobs:',
+        '  docs:',
+        '    runs-on: ubuntu-latest',
+        '    timeout-minutes: 5',
+        '    env:',
+        '      { secrets: inherit }',
+      ].join('\n'),
+    ],
+    [
+      'step with plain scalar before nested with.prompt multiline quote',
+      [
+        'on:',
+        '  push:',
+        '    branches: [main]',
+        'jobs:',
+        '  docs:',
+        '    runs-on: ubuntu-latest',
+        '    timeout-minutes: 5',
+        '    steps:',
+        '      - name: Run',
+        '        with:',
+        '          prompt: "hello',
+        '    secrets: inherit',
+        '    "',
+      ].join('\n'),
+    ],
+    [
+      'double-quoted whitespace before line break folds to space',
+      ['on: push', 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', '    secrets: "in  ', '      herit"'].join('\n'),
+    ],
+    [
+      'single-quoted trailing whitespace preserved',
+      ['on: push', 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', "    secrets: 'inherit  '"].join('\n'),
+    ],
+    [
+      'nested sequence before quoted sibling containing fake jobs block',
+      [
+        'on:',
+        '  w:',
+        '    - - a',
+        '      - "b',
+        'jobs:',
+        '  fake:',
+        '    uses: ./r.yml',
+        '    secrets: inherit',
+        '"',
+        'jobs:',
+        '  real:',
+        '    runs-on: u',
+        '    timeout-minutes: 5',
+      ].join('\n'),
+    ],
+    [
+      'nested sequence inside job before quoted sibling containing fake secrets: inherit',
+      [
+        'on: push',
+        'jobs:',
+        '  docs:',
+        '    runs-on: u',
+        '    timeout-minutes: 5',
+        '    steps:',
+        '      - with:',
+        '          matrix:',
+        '            - - a',
+        '              - "b',
+        '    secrets: inherit',
+        '"',
+      ].join('\n'),
+    ],
+    [
+      'empty mapping value followed by next-line quoted scalar containing fake secrets: inherit',
+      [
+        'on: push',
+        'jobs:',
+        '  docs:',
+        '    runs-on: u',
+        '    timeout-minutes: 5',
+        '    name:',
+        '      "multi',
+        '    secrets: inherit',
+        '    "',
+      ].join('\n'),
+    ],
+    [
+      'indented flow map under root block key is not treated as root flow map',
+      [
+        'on:',
+        '  { jobs: { fake: { uses: ./r.yml, secrets: inherit } } }',
+        'jobs:',
+        '  real:',
+        '    runs-on: u',
+        '    timeout-minutes: 5',
+      ].join('\n'),
+    ],
+  ];
+  for (const [label, content] of negatives) {
+    assert.deepEqual(check(content), [], label);
+  }
+
+  // Nested sequence with quoted sibling exposes only the real job after the closing quote.
+  const nestedSeqJobs = jobs(
+    'on:\n  w:\n    - - a\n      - "b\njobs:\n  fake:\n    uses: ./r.yml\n    secrets: inherit\n"\njobs:\n  real:\n    runs-on: u\n    timeout-minutes: 5\n'
+  );
+  assert.deepEqual(
+    nestedSeqJobs.map(j => j.name),
+    ['real'],
+    'nested sequence returns only real job'
+  );
+
+  // Adversarial O(N) stress inputs must finish well under their budgets.
+  const stressInputs = [
+    ['verbatim-tag commas', `jobs:\n  c: { ${'!<,'.repeat(20_000)} }\n`, 250],
+    ['repeated anchors', `jobs:\n  c:\n    secrets: ${'&a '.repeat(20_000)}inherit\n`, 250],
+    ['repeated quotes', `jobs:\n  c: { ${'"'.repeat(50_000)} }\n`, 250],
+    [
+      '50,000 jobs',
+      `jobs:\n${Array.from({ length: 50_000 }, (_, i) => `  j${i}:\n    runs-on: u\n    timeout-minutes: 1`).join('\n')}\n`,
+      250,
+    ],
+    [
+      '160k-line double-quoted trailing-ws fold',
+      `jobs:\n  c:\n    uses: ./r.yml\n    secrets: "${'a \n'.repeat(160_000)}"\n`,
+      400,
+    ],
+    [
+      '160k-line single-quoted trailing-ws fold',
+      `jobs:\n  c:\n    uses: ./r.yml\n    secrets: '${'a \n'.repeat(160_000)}'\n`,
+      400,
+    ],
+    [
+      '50k empty keys with comments and blanks',
+      `${Array.from({ length: 50_000 }, (_, i) => `k${i}:\n  # c\n`).join('\n')}jobs:\n  c:\n    uses: ./r.yml\n    secrets: inherit\n`,
+      400,
+    ],
+  ];
+  for (const [label, input, limitMs] of stressInputs) {
+    const start = performance.now();
+    jobs(input);
+    const elapsed = performance.now() - start;
+    assert.ok(elapsed < limitMs, `${label} took ${elapsed.toFixed(1)} ms (expected < ${limitMs} ms)`);
+  }
+});
+
 test('a pull request review reads changed composite actions', async () => {
   process.env.TYPOS_BIN = '/nonexistent/typos';
   const pr = {
