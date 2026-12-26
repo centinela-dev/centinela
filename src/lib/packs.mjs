@@ -5,6 +5,48 @@
  */
 const MANIFEST_SKIP = /(^|\/)(node_modules|fixtures|examples|test|tests|e2e|vendor)\//;
 const NODE_SERVERS = ['fastify', 'express', '@trpc/server', 'koa', 'hono', '@nestjs/core'];
+const PYTHON_MANIFEST = /(?:^|\/)(?:pyproject\.toml|requirements\.txt|setup\.py|Pipfile)$/;
+const PYTHON_ROOT_MANIFESTS = ['pyproject.toml', 'requirements.txt', 'setup.py', 'Pipfile'];
+const DOCKER_NON_EXTS = [
+  'md',
+  'txt',
+  'rst',
+  'dockerignore',
+  'ts',
+  'tsx',
+  'js',
+  'jsx',
+  'mjs',
+  'cjs',
+  'py',
+  'go',
+  'rs',
+  'swift',
+  'java',
+  'rb',
+  'php',
+  'json',
+  'yml',
+  'yaml',
+  'toml',
+  'sh',
+  'bash',
+  'htm',
+  'html',
+  'css',
+  'svg',
+  'png',
+  'jpg',
+  'jpeg',
+  'gif',
+  'lock',
+  'log',
+];
+const DOCKERFILE_PATHS = ['**/Dockerfile', '**/*.Dockerfile', '**/Dockerfile.*'];
+const DOCKERFILE_EXCLUDE = [`**/*.{${DOCKER_NON_EXTS.join(',')}}`];
+const DOCKER_FILE = new RegExp(
+  `(?:^|/)(?:Dockerfile(?:\\.(?!(?:${DOCKER_NON_EXTS.join('|')})$)[A-Za-z0-9_-]+)?|[A-Za-z0-9._-]+\\.Dockerfile|(?:docker-)?compose(?:[.-][A-Za-z0-9_.-]+)?\\.ya?ml)$`
+);
 
 export const PACKS = {
   electron: {
@@ -184,13 +226,98 @@ export const PACKS = {
       },
     ],
   },
+  python: {
+    name: 'Python',
+    detect: ({ paths }) => paths.some(p => !MANIFEST_SKIP.test(p) && PYTHON_MANIFEST.test(p)),
+    paths: {
+      source: ['**/*.py'],
+      tests: ['**/test_*.py', '**/*_test.py', '**/tests/**'],
+      sensitive: ['**/pyproject.toml', '**/requirements*.txt', '**/poetry.lock', '**/uv.lock'],
+    },
+    rules: [
+      {
+        id: 'python-subprocess-shell',
+        tests: true,
+        severity: 'maintainer',
+        paths: ['**/*.py'],
+        pattern:
+          /\b(?:subprocess\.[A-Za-z_]\w*|Popen)\s*\((?:(?!\b(?:subprocess\.[A-Za-z_]\w*|Popen)\s*\()[^\n])*\bshell\s*=\s*True\b/,
+        unless: /^\s*#/,
+      },
+      {
+        id: 'python-unsafe-yaml',
+        tests: true,
+        severity: 'maintainer',
+        paths: ['**/*.py'],
+        pattern:
+          /\byaml\.(?:unsafe_load(?:_all)?\s*\(|load(?:_all)?\s*\((?!(?:\s*Loader\s*=\s*|(?:[^()\n]|\((?:[^()\n]|\([^()\n]*\))*\)){0,200},\s*(?:Loader\s*=\s*)?)(?:yaml\.)?(?:C?SafeLoader|C?BaseLoader)\s*[,)]))/,
+        unless: /^\s*#/,
+      },
+      {
+        id: 'python-unsafe-deserialization',
+        tests: true,
+        severity: 'maintainer',
+        paths: ['**/*.py'],
+        pattern: /\b(?:cP|_?p)ickle\.loads?\s*\(/,
+        unless: /^\s*#/,
+      },
+      {
+        id: 'python-dynamic-exec',
+        tests: true,
+        severity: 'maintainer',
+        paths: ['**/*.py'],
+        pattern:
+          /(?<![\w.])(?:eval|exec)\s*\((?!\s*(?:(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*)?\))/,
+        unless: /^\s*(?:#|(?:async\s+)?def\s+(?:eval|exec)\s*\((?![^\n]*(?<![\w.])(?:eval|exec)\s*\())/,
+      },
+      {
+        id: 'python-sql-fstring',
+        tests: true,
+        severity: 'maintainer',
+        paths: ['**/*.py'],
+        pattern: /\.execute(?:many|script)?\s*\(\s*(?:(?:[A-Za-z_]\w*\.)*text\s*\(\s*)?(?:r?f|fr)["']/i,
+        unless: /^\s*#/,
+      },
+    ],
+  },
+  docker: {
+    name: 'Docker',
+    detect: ({ paths }) => paths.some(p => !MANIFEST_SKIP.test(p) && DOCKER_FILE.test(p)),
+    rules: [
+      {
+        id: 'docker-unpinned-base',
+        severity: 'suggestion',
+        paths: DOCKERFILE_PATHS,
+        exclude: DOCKERFILE_EXCLUDE,
+        pattern: /^\s*FROM\s+(?:--[A-Za-z0-9_-]+=\S+\s+)?\S+:latest(?=\s|#|$)/i,
+      },
+      {
+        id: 'docker-curl-pipe-shell',
+        tests: true,
+        severity: 'blocking',
+        paths: DOCKERFILE_PATHS,
+        exclude: DOCKERFILE_EXCLUDE,
+        pattern:
+          /\b(?:curl|wget)\b(?:(?!\b(?:curl|wget)\b)[^|\n])*\|\s*(?:sudo\s+)?(?:\/(?:usr\/)?bin\/)?(?:env\s+)?(?:ba|z|da|a)?sh\b/,
+        unless: /^\s*#/,
+      },
+      {
+        id: 'docker-privileged-compose',
+        tests: true,
+        severity: 'maintainer',
+        paths: ['**/docker-compose*.{yml,yaml}', '**/compose*.{yml,yaml}'],
+        pattern: /^\s*privileged\s*:\s*(?:true|True|TRUE)(?:\s|#|$)/,
+      },
+    ],
+  },
   shell: {
     name: 'Shell',
     detect: ({ paths }) =>
       paths.some(p => /^[^/]+\.sh$/.test(p)) &&
       !paths.includes('package.json') &&
       !paths.includes('go.mod') &&
-      !paths.includes('Cargo.toml'),
+      !paths.includes('Cargo.toml') &&
+      !PYTHON_ROOT_MANIFESTS.some(m => paths.includes(m)),
     paths: {
       source: ['**/*.sh', 'bin/**'],
     },
