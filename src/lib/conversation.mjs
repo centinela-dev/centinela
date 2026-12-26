@@ -97,6 +97,13 @@ export async function answerThread({
     },
     messages: [{ role: 'user', content: user }],
   });
+  const reasoning = response.usage?.reasoning_tokens ?? 0;
+  if (response.stop_reason === 'max_tokens') {
+    return {
+      error: 'truncated',
+      ...(reasoning > 0 ? { reasoningTokens: reasoning } : {}),
+    };
+  }
   const text = response.content?.find(b => b.type === 'text')?.text ?? '';
   try {
     const result = JSON.parse(text);
@@ -252,6 +259,7 @@ export async function verifyOpenThreads(args) {
   const calls = [];
   let usage = null;
   let error;
+  let reasoningTokens = 0;
   // Past the per-run cap, start at a head-SHA offset so successive pushes cover every thread.
   const cap = THREAD_BATCH * MAX_THREAD_BATCHES;
   const seed = Number.parseInt(String(args.pr?.head?.sha ?? '').slice(0, 8), 16) || 0;
@@ -275,17 +283,27 @@ export async function verifyOpenThreads(args) {
     if (result.usage) {
       const cacheRead = (usage?.cacheRead ?? 0) + (result.usage.cacheRead ?? 0);
       const cacheWrite = (usage?.cacheWrite ?? 0) + (result.usage.cacheWrite ?? 0);
+      const reasoning = (usage?.reasoning ?? 0) + (result.usage.reasoning ?? 0);
       usage = {
         input: (usage?.input ?? 0) + (result.usage.input ?? 0),
         output: (usage?.output ?? 0) + (result.usage.output ?? 0),
         ...(cacheRead ? { cacheRead } : {}),
         ...(cacheWrite ? { cacheWrite } : {}),
+        ...(reasoning ? { reasoning } : {}),
       };
       calls.push({ model: result.model, usage: result.usage, provider: model?.provider });
     }
+    if (result.reasoningTokens > 0) reasoningTokens += result.reasoningTokens;
     error ??= result.error;
   }
-  return { resolved, stillOpen, usage, calls, ...(error ? { error } : {}) };
+  return {
+    resolved,
+    stillOpen,
+    usage,
+    calls,
+    ...(error ? { error } : {}),
+    ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
+  };
 }
 
 async function verifyThreadBatch({
@@ -358,6 +376,7 @@ async function verifyThreadBatch({
   const usedModel =
     response.model ??
     resolveModelForProvider(chosenModel, { provider: model?.provider, tier: 'fast' });
+  const reasoning = response.usage?.reasoning_tokens ?? 0;
   const usage = response.usage
     ? {
         input: response.usage.input_tokens ?? 0,
@@ -368,8 +387,19 @@ async function verifyThreadBatch({
         ...(response.usage.cache_creation_input_tokens
           ? { cacheWrite: response.usage.cache_creation_input_tokens }
           : {}),
+        ...(reasoning > 0 ? { reasoning } : {}),
       }
     : null;
+  if (response.stop_reason === 'max_tokens') {
+    return {
+      resolved: [],
+      stillOpen: threads,
+      usage,
+      model: usedModel,
+      error: 'truncated',
+      ...(reasoning > 0 ? { reasoningTokens: reasoning } : {}),
+    };
+  }
   const text = response.content?.find(b => b.type === 'text')?.text ?? '';
   let parsed;
   try {

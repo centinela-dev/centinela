@@ -31,9 +31,9 @@ export const PROVIDER_CAPABILITIES = {
   },
   openai: {
     maxInputTokens: 120_000,
-    maxOutputTokens: 16_384,
+    maxOutputTokens: 128_000,
     supportsCaching: false,
-    supportsEffort: false,
+    supportsEffort: true,
     supportsTools: true,
     cacheReadMultiplier: 0.5,
     defaultModel: 'gpt-5',
@@ -43,7 +43,7 @@ export const PROVIDER_CAPABILITIES = {
     maxInputTokens: 180_000,
     maxOutputTokens: 65_536,
     supportsCaching: false,
-    supportsEffort: false,
+    supportsEffort: true,
     supportsTools: true,
     cacheReadMultiplier: 0.25,
     defaultModel: 'gemini-2.5-pro',
@@ -148,6 +148,122 @@ export function resolveProvider(env = {}, config = {}) {
 
 export function providerCapabilities(provider) {
   return PROVIDER_CAPABILITIES[provider] ?? PROVIDER_CAPABILITIES.anthropic;
+}
+
+const GEMINI_25_THINKING_BUDGETS = {
+  low: 1_024,
+  medium: 8_192,
+  high: 24_576,
+  xhigh: 24_576,
+  max: 24_576,
+};
+
+const REASONING_HEADROOM = {
+  low: 4_096,
+  medium: 8_192,
+  high: 16_384,
+  xhigh: 16_384,
+  max: 16_384,
+};
+
+function isOfficialOpenAiBaseUrl(baseUrl) {
+  try {
+    return new URL(String(baseUrl ?? '')).origin === 'https://api.openai.com';
+  } catch {
+    return false;
+  }
+}
+
+function isOpenAiReasoningModel(model) {
+  const name = String(model ?? '').trim();
+  if (/chat-latest/i.test(name)) return false;
+  return /^(?:openai\/)?(?:o[134](?:[-.]|$)|gpt-[56](?:[.-]|$))/i.test(name);
+}
+
+// o1-mini and o1-preview spend reasoning tokens but reject reasoning_effort with HTTP 400.
+function supportsOpenAiReasoningEffort(model) {
+  const name = String(model ?? '').trim();
+  if (/chat-latest/i.test(name)) return false;
+  return /^(?:openai\/)?(?:o1(?:-pro)?(?:-\d|$)|o[34](?:[-.]|$)|gpt-[56](?:[.-]|$))/i.test(name);
+}
+
+function mapOpenAiEffort(effort) {
+  const normalized = String(effort ?? '').trim().toLowerCase();
+  if (normalized === 'low' || normalized === 'medium') return normalized;
+  if (normalized === 'high' || normalized === 'xhigh' || normalized === 'max') return 'high';
+  return null;
+}
+
+function isGemini25Model(model) {
+  return /^gemini-2\.5(?:[.-]|$)/i.test(String(model ?? '').trim());
+}
+
+function isGemini3PlusModel(model) {
+  return /^gemini-(?:[3-9]|\d{2,})(?:[.-]|$)/i.test(String(model ?? '').trim());
+}
+
+function geminiThinkingConfig(model, effort) {
+  const normalized = String(effort ?? '').trim().toLowerCase();
+  if (!normalized) return null;
+  if (isGemini25Model(model)) {
+    const thinkingBudget = GEMINI_25_THINKING_BUDGETS[normalized];
+    return thinkingBudget !== undefined ? { thinkingBudget } : null;
+  }
+  if (isGemini3PlusModel(model)) {
+    const thinkingLevel = mapOpenAiEffort(normalized);
+    return thinkingLevel ? { thinkingLevel } : null;
+  }
+  return null;
+}
+
+/** Per-model output token ceiling so capable models are not capped at a 16k fallback. */
+export function modelMaxOutputTokens(model, provider) {
+  if (!provider || provider === 'anthropic' || provider === 'anthropic-wif') return Infinity;
+  if (provider === 'github-models') return PROVIDER_CAPABILITIES['github-models'].maxOutputTokens;
+  const name = String(model ?? '').trim();
+  if (provider === 'openai') {
+    if (/^(?:openai\/)?gpt-[56](?:[.-]|$)/i.test(name)) return 128_000;
+    if (/^(?:openai\/)?o1-preview\b/i.test(name)) return 32_768;
+    if (/^(?:openai\/)?o1-mini\b/i.test(name)) return 65_536;
+    if (/^(?:openai\/)?o[134](?:[-.]|$)/i.test(name)) return 100_000;
+    if (/^(?:openai\/)?gpt-4\.1(?:[-.]|$)/i.test(name)) return 32_768;
+    if (/^(?:openai\/)?gpt-4o(?:[-.]|$)/i.test(name)) return 16_384;
+    return 16_384;
+  }
+  if (provider === 'gemini') {
+    if (/^gemini-(?:2\.5|[3-9]|\d{2,})(?:[.-]|$)/i.test(name)) return 65_536;
+    if (/^gemini-(?:1\.5|2\.0)(?:[.-]|$)/i.test(name)) return 8_192;
+    return PROVIDER_CAPABILITIES.gemini.maxOutputTokens;
+  }
+  return providerCapabilities(provider).maxOutputTokens ?? Infinity;
+}
+
+function reasoningHeadroom(model, provider, effort) {
+  const normalized = String(effort ?? '').trim().toLowerCase() || 'medium';
+  if (provider === 'openai' && isOpenAiReasoningModel(model)) {
+    return REASONING_HEADROOM[normalized] ?? REASONING_HEADROOM.medium;
+  }
+  if (provider === 'gemini') {
+    if (isGemini25Model(model)) {
+      return GEMINI_25_THINKING_BUDGETS[normalized] ?? GEMINI_25_THINKING_BUDGETS.medium;
+    }
+    if (isGemini3PlusModel(model)) {
+      return REASONING_HEADROOM[normalized] ?? REASONING_HEADROOM.medium;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Computes the effective output token budget sent to a provider, adding reasoning headroom on
+ * models whose hidden thinking shares the completion cap, then clamping to the model limit.
+ */
+export function effectiveMaxOutputTokens({ model, provider, maxTokens, effort } = {}) {
+  const defaultFallback = provider === 'gemini' ? 8_192 : 4_096;
+  const requested = Number(maxTokens) > 0 ? Number(maxTokens) : defaultFallback;
+  const cap = modelMaxOutputTokens(model, provider);
+  const headroom = reasoningHeadroom(model, provider, effort);
+  return Math.min(requested + headroom, cap);
 }
 
 function matchesProviderModel(name, provider) {
@@ -394,6 +510,8 @@ export function createOpenAiFetchModel({
 }) {
   const endpoint = `${baseUrl.replace(/\/+$/, '')}/chat/completions`;
   const caps = providerCapabilities(provider);
+  const officialOpenAi = provider === 'openai' && isOfficialOpenAiBaseUrl(baseUrl);
+  const instanceCaps = { ...caps, supportsEffort: officialOpenAi };
 
   function toOpenAiMessages(system, messages = []) {
     const out = [];
@@ -439,11 +557,21 @@ export function createOpenAiFetchModel({
 
   async function create(params) {
     const model = resolveModelForProvider(params.model, { provider });
+    const effort = params.output_config?.effort;
     const body = {
       model,
       messages: toOpenAiMessages(params.system, params.messages),
-      max_completion_tokens: Math.min(params.max_tokens ?? 4096, caps.maxOutputTokens),
+      max_completion_tokens: effectiveMaxOutputTokens({
+        model,
+        provider,
+        maxTokens: params.max_tokens ?? 4096,
+        effort,
+      }),
     };
+    if (officialOpenAi && supportsOpenAiReasoningEffort(model)) {
+      const reasoningEffort = mapOpenAiEffort(effort);
+      if (reasoningEffort) body.reasoning_effort = reasoningEffort;
+    }
     if (params.tools?.length && caps.supportsTools) {
       body.tools = params.tools.map(t => ({
         type: 'function',
@@ -503,6 +631,7 @@ export function createOpenAiFetchModel({
     };
     const promptTokens = data.usage?.prompt_tokens ?? 0;
     const cachedTokens = data.usage?.prompt_tokens_details?.cached_tokens ?? 0;
+    const reasoningTokens = data.usage?.completion_tokens_details?.reasoning_tokens ?? 0;
     return {
       model: data.model ?? model,
       stop_reason: hasRefusal ? 'refusal' : (stopMap[choice?.finish_reason] ?? 'end_turn'),
@@ -512,13 +641,14 @@ export function createOpenAiFetchModel({
         output_tokens: data.usage?.completion_tokens ?? 0,
         cache_read_input_tokens: cachedTokens,
         cache_creation_input_tokens: 0,
+        ...(reasoningTokens > 0 ? { reasoning_tokens: reasoningTokens } : {}),
       },
     };
   }
 
   return {
     provider,
-    capabilities: caps,
+    capabilities: instanceCaps,
     messages: { create },
     beta: {
       messages: {
@@ -579,9 +709,17 @@ export function createGeminiFetchModel({ apiKey, baseUrl = GEMINI_API, fetchImpl
     const model = resolveModelForProvider(params.model, { provider: 'gemini' });
     const endpoint = `${baseUrl.replace(/\/+$/, '')}/models/${encodeURIComponent(model)}:generateContent`;
     const sysText = flattenText(params.system);
+    const effort = params.output_config?.effort;
     const generationConfig = {
-      maxOutputTokens: Math.min(params.max_tokens ?? 8192, caps.maxOutputTokens),
+      maxOutputTokens: effectiveMaxOutputTokens({
+        model,
+        provider: 'gemini',
+        maxTokens: params.max_tokens ?? 8192,
+        effort,
+      }),
     };
+    const thinkingConfig = geminiThinkingConfig(model, effort);
+    if (thinkingConfig) generationConfig.thinkingConfig = thinkingConfig;
     const schema = params.output_config?.format?.schema;
     if (schema) {
       generationConfig.responseMimeType = 'application/json';
@@ -657,6 +795,7 @@ export function createGeminiFetchModel({ apiKey, baseUrl = GEMINI_API, fetchImpl
         output_tokens: (data.usageMetadata?.candidatesTokenCount ?? 0) + thoughtsTokens,
         cache_read_input_tokens: cachedTokens,
         cache_creation_input_tokens: 0,
+        ...(thoughtsTokens > 0 ? { reasoning_tokens: thoughtsTokens } : {}),
       },
     };
   }
