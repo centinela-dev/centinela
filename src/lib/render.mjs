@@ -714,6 +714,8 @@ export const QUEUE_TEXT = {
     empty: 'No open pull requests in scope right now.',
     truncated: count =>
       `Showing the oldest ${count} open pull requests in scope; additional open pull requests were not scored.`,
+    truncatedEmpty:
+      'No open pull requests in scope were found within the scan limit; additional open pull requests were not scored.',
     omitted: count =>
       `${count} more pull ${count === 1 ? 'request' : 'requests'} omitted due to comment length limit.`,
     headers: {
@@ -755,6 +757,8 @@ export const QUEUE_TEXT = {
     empty: 'No hay pull requests abiertas en alcance en este momento.',
     truncated: count =>
       `Se muestran las ${count} pull requests abiertas más antiguas en alcance; las demás no se puntuaron.`,
+    truncatedEmpty:
+      'No se encontraron pull requests abiertas en alcance dentro del límite de escaneo; las demás pull requests abiertas no se puntuaron.',
     omitted: count =>
       `Se omitieron ${count} pull ${count === 1 ? 'request adicional' : 'requests adicionales'} por el límite de longitud del comentario.`,
     headers: {
@@ -777,7 +781,7 @@ export const QUEUE_TEXT = {
       stale: 'Commits nuevos tras revisión',
       clean: 'Lista para revisar',
     },
-    blockingDetail: count => `${count} bloqueantes`,
+    blockingDetail: count => `${count} ${count === 1 ? 'bloqueante' : 'bloqueantes'}`,
     maintainerDetail: count => `${count} mantenedor`,
     waitingDetail: days => `${days}d esperando`,
     firstTimerDetail: 'primera vez',
@@ -796,6 +800,8 @@ export const QUEUE_TEXT = {
     empty: 'No hay pull requests abiertas en alcance en este momento.',
     truncated: count =>
       `Se muestran las ${count} pull requests abiertas más antiguas en alcance; las demás no se puntuaron.`,
+    truncatedEmpty:
+      'No se encontraron pull requests abiertas en alcance dentro del límite de escaneo; las demás pull requests abiertas no se puntuaron.',
     omitted: count =>
       `Se omitieron ${count} pull ${count === 1 ? 'request adicional' : 'requests adicionales'} por el límite de longitud del comentario.`,
     headers: {
@@ -818,7 +824,7 @@ export const QUEUE_TEXT = {
       stale: 'Commits nuevos tras revisión',
       clean: 'Lista para revisar',
     },
-    blockingDetail: count => `${count} bloqueantes`,
+    blockingDetail: count => `${count} ${count === 1 ? 'bloqueante' : 'bloqueantes'}`,
     maintainerDetail: count => `${count} mantenedor`,
     waitingDetail: days => `${days}d esperando`,
     firstTimerDetail: 'primera vez',
@@ -894,7 +900,10 @@ export function renderQueue({
   const footer = `\n\n${footerParts.join('\n\n')}`;
 
   if (!entries.length) {
-    return `${QUEUE_MARKER}\n${text.intro}\n\n${text.empty}${footer}`;
+    const emptyLines = [QUEUE_MARKER, text.intro];
+    if (truncated) emptyLines.push('', `> ${text.truncatedEmpty}`);
+    else emptyLines.push('', text.empty);
+    return `${emptyLines.join('\n')}${footer}`;
   }
 
   const headerLines = [QUEUE_MARKER, text.intro];

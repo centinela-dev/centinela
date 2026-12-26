@@ -2390,6 +2390,7 @@ export async function runLifecycle({ client, config, dryRun, botLogin, log, now 
   }
   const actions = [];
   for (const item of waiting.values()) {
+    if (isOwnQueueIssue(item, botLogin)) continue;
     const labels = item.labels.map(label => (typeof label === 'string' ? label : label.name));
     const held = [config.overrideLabel, config.labels.needsMaintainer.name].some(name =>
       labels.includes(name)
@@ -2453,8 +2454,10 @@ export async function runQueue({
   const candidates = rawPulls.slice(0, scanLimit);
 
   const skipAuthors = new Set((config.skipAuthors ?? []).map(a => String(a).toLowerCase()));
+  const maintainers = new Set((config.maintainers ?? []).map(m => String(m).toLowerCase()));
   const maintainerCache = new Map();
   const filtered = [];
+  const needBursts = Boolean(config.queue.suggestLabel);
 
   for (const pr of candidates) {
     if (pr.draft === true) continue;
@@ -2462,34 +2465,44 @@ export async function runQueue({
     const lowerLogin = String(login ?? '').toLowerCase();
     if (skipAuthors.has(lowerLogin)) continue;
     if ((config.mode ?? 'external') !== 'all') {
-      let isMaint = maintainerCache.get(lowerLogin);
-      if (isMaint === undefined) {
-        isMaint = await isVerifiedMaintainer({
-          client,
-          login,
-          association: pr.author_association,
-          config,
-        });
-        maintainerCache.set(lowerLogin, isMaint);
-      }
       const prLabels = (pr.labels ?? []).map(l => (typeof l === 'string' ? l : l.name));
-      if (
-        shouldSkip({
-          author: login,
-          association: pr.author_association,
-          labels: prLabels,
-          draft: false,
-          config,
-          isMaintainerOverride: isMaint,
-        })
-      ) {
-        continue;
+      if (!prLabels.includes(config.optInLabel)) {
+        let isMaint;
+        if (maintainers.has(lowerLogin) || pr.author_association === 'OWNER') {
+          isMaint = true;
+        } else if (pr.author_association && !MAINTAINER_ASSOCIATIONS.has(pr.author_association)) {
+          isMaint = false;
+        } else {
+          isMaint = maintainerCache.get(lowerLogin);
+          if (isMaint === undefined) {
+            isMaint = await isVerifiedMaintainer({
+              client,
+              login,
+              association: pr.author_association,
+              config,
+            });
+            maintainerCache.set(lowerLogin, isMaint);
+          }
+        }
+        if (
+          shouldSkip({
+            author: login,
+            association: pr.author_association,
+            labels: prLabels,
+            draft: false,
+            config,
+            isMaintainerOverride: isMaint,
+          })
+        ) {
+          continue;
+        }
       }
     }
     filtered.push(pr);
+    if (!needBursts && filtered.length > config.queue.maxPrs) break;
   }
 
-  const burstCounts = countAuthorBursts(filtered);
+  const burstCounts = needBursts ? countAuthorBursts(filtered) : null;
   const truncated = filtered.length > config.queue.maxPrs || scanTruncated;
   const pulls = filtered.slice(0, config.queue.maxPrs);
 
@@ -2515,7 +2528,7 @@ export async function runQueue({
           c.body?.startsWith(`${AI_MARKER} `)
       ) ?? null;
 
-    const state = parsePrState({ pr, triageComment, aiComment, config });
+    const state = parsePrState({ pr, triageComment, aiComment, timeline, config });
     const daysWaiting = daysWithoutResponse({
       pr,
       timeline,
@@ -2524,16 +2537,18 @@ export async function runQueue({
       botLogin,
       now,
     });
-    const authorBurstCount = burstCounts.get(pr.number) ?? 1;
-    let massSignals = detectMassGeneratedSignals({ pr, authorBurstCount });
-    if (
-      config.queue.suggestLabel &&
-      massSignals.length === 1 &&
-      !massSignals.includes('tool-signature') &&
-      typeof client.pullCommits === 'function'
-    ) {
-      const commits = await client.pullCommits(pr.number).catch(() => []);
-      massSignals = detectMassGeneratedSignals({ pr, authorBurstCount, commits });
+    let massSignals = [];
+    if (config.queue.suggestLabel) {
+      const authorBurstCount = burstCounts?.get(pr.number) ?? 1;
+      massSignals = detectMassGeneratedSignals({ pr, authorBurstCount });
+      if (
+        massSignals.length === 1 &&
+        !massSignals.includes('tool-signature') &&
+        typeof client.pullCommits === 'function'
+      ) {
+        const commits = await client.pullCommits(pr.number).catch(() => []);
+        massSignals = detectMassGeneratedSignals({ pr, authorBurstCount, commits });
+      }
     }
     entries.push(scorePullRequest({ pr, state, daysWaiting, massSignals, config }));
   }
@@ -2565,8 +2580,13 @@ export async function runQueue({
   if (existing) {
     await client.updateIssue(existing.number, { title, body });
     if (config.queue.pin && !existing.pinned && existing.node_id) {
-      const pinned = await client.pinIssue(existing.node_id);
-      if (!pinned) log(`queue: could not pin #${existing.number} (3-pin cap or token permissions)`);
+      const pinned = await client.pinIssue(existing.node_id).catch(err => {
+        log(`queue: could not pin #${existing.number} (${err.message})`);
+        return null;
+      });
+      if (pinned === false) {
+        log(`queue: could not pin #${existing.number} (3-pin cap, token permissions, or transient error)`);
+      }
     }
     log(`queue: updated #${existing.number} (${ranked.length} PR(s))`);
     return { entries: ranked, title, body, issueNumber: existing.number, action: 'updated' };
@@ -2581,8 +2601,13 @@ export async function runQueue({
 
   const created = await client.createIssue({ title, body });
   if (config.queue.pin && created?.node_id) {
-    const pinned = await client.pinIssue(created.node_id);
-    if (!pinned) log(`queue: could not pin #${created.number} (3-pin cap or token permissions)`);
+    const pinned = await client.pinIssue(created.node_id).catch(err => {
+      log(`queue: could not pin #${created.number} (${err.message})`);
+      return null;
+    });
+    if (pinned === false) {
+      log(`queue: could not pin #${created.number} (3-pin cap, token permissions, or transient error)`);
+    }
   }
   log(`queue: created #${created?.number ?? '?'} (${ranked.length} PR(s))`);
   return {

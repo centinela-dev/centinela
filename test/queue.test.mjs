@@ -28,6 +28,7 @@ import {
   main,
   parseTarget,
   runBackfill,
+  runLifecycle,
   runQueue,
   triageIssue,
   triagePullRequest,
@@ -383,7 +384,7 @@ test('parsePrState extracts legacy renderComment counts in EN/ES and invalidates
   assert.equal(staleAi.headStale, true);
 });
 
-test('daysWithoutResponse handles real GitHub timeline reviewed and committed event shapes', () => {
+test('daysWithoutResponse uses server-recorded timeline timestamps and ignores spoofable committed dates', () => {
   const config = resolveConfig({});
   const pr = makePr({ user: { login: 'Contrib1' }, created_at: isoDaysAgo(10) });
 
@@ -401,15 +402,28 @@ test('daysWithoutResponse handles real GitHub timeline reviewed and committed ev
   ];
   assert.equal(daysWithoutResponse({ pr, timeline: reviewedTimeline, config, now: NOW }), 0);
 
-  // Subsequent author commit (committer.date, no actor/user/created_at) restarts waiting days.
-  const commitAfterReview = [
+  // A backdated committed event right after the maintainer review must NOT inflate waiting days.
+  const backdatedCommit = [
     ...reviewedTimeline,
     {
       event: 'committed',
-      committer: { date: isoDaysAgo(3) },
+      committer: { date: new Date(Date.parse(isoDaysAgo(4)) + 1000).toISOString() },
+      author: { date: new Date(Date.parse(isoDaysAgo(4)) + 1000).toISOString() },
     },
   ];
-  assert.equal(daysWithoutResponse({ pr, timeline: commitAfterReview, config, now: NOW }), 3);
+  assert.equal(daysWithoutResponse({ pr, timeline: backdatedCommit, config, now: NOW }), 0);
+
+  // A server-recorded author comment after maintainer review restarts waiting days accurately.
+  const authorReplyAfterReview = [
+    ...backdatedCommit,
+    {
+      event: 'commented',
+      user: { login: 'contrib1', type: 'User' },
+      author_association: 'NONE',
+      created_at: isoDaysAgo(2),
+    },
+  ];
+  assert.equal(daysWithoutResponse({ pr, timeline: authorReplyAfterReview, config, now: NOW }), 2);
 
   // Bot comments do not count as a maintainer response.
   const botOnly = [
@@ -1253,4 +1267,502 @@ test('main schedule runs queue only when queue.enabled is true and skips it by d
     globalThis.fetch = originalFetch;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('tool-signature detection stays linear-time on pathological input and is skipped when suggestLabel is null', async () => {
+  const pathological = 'co-authored-by:'.repeat(13333);
+  const start = performance.now();
+  const signals = detectMassGeneratedSignals({
+    pr: makePr({ body: pathological }),
+    commits: [{ commit: { message: pathological } }],
+  });
+  const elapsedMs = performance.now() - start;
+  assert.equal(signals.includes('tool-signature'), false);
+  assert.ok(elapsedMs < 20, `expected <20ms, took ${elapsedMs.toFixed(1)}ms`);
+
+  // Valid Co-Authored-By line still matches.
+  const matched = detectMassGeneratedSignals({
+    pr: makePr({ body: 'Fix\n\nCo-Authored-By: Claude <noreply@anthropic.com>' }),
+  });
+  assert.ok(matched.includes('tool-signature'));
+
+  // When suggestLabel is null, runQueue does not compute massSignals or scan PR bodies.
+  const result = await runQueue({
+    client: {
+      openPulls: async () => [
+        makePr({
+          number: 1,
+          body: '<!-- empty -->\n\nCo-Authored-By: Claude <noreply@anthropic.com>',
+        }),
+      ],
+      timeline: async () => [],
+    },
+    config: resolveConfig({ queue: { enabled: true, suggestLabel: null } }),
+    repo: 'owner/repo',
+    dryRun: true,
+    now: NOW,
+  });
+  assert.deepEqual(result.entries[0].massSignals, []);
+  assert.equal(result.entries[0].suggestedLabel, null);
+});
+
+test('runQueue avoids collaboratorPermission amplification for non-maintainer associations, optInLabel, and caps scanning when suggestLabel is null', async () => {
+  // 300 distinct external PRs (author_association: 'NONE') with maxPrs: 10, suggestLabel: null -> 0 permission calls.
+  let extPermCalls = 0;
+  const externalPrs = Array.from({ length: 300 }, (_, i) =>
+    makePr({
+      number: i + 1,
+      user: { login: `ext-${i + 1}`, type: 'User' },
+      author_association: 'NONE',
+      created_at: isoDaysAgo(10),
+    })
+  );
+  const extResult = await runQueue({
+    client: {
+      openPulls: async () => externalPrs,
+      collaboratorPermission: async () => {
+        extPermCalls++;
+        return 'none';
+      },
+      timeline: async () => [],
+    },
+    config: resolveConfig({ queue: { enabled: true, maxPrs: 10, suggestLabel: null } }),
+    repo: 'owner/repo',
+    dryRun: true,
+    now: NOW,
+  });
+  assert.equal(extPermCalls, 0);
+  assert.equal(extResult.entries.length, 10);
+  assert.match(extResult.body, /additional open pull requests were not scored/);
+
+  // PR with optInLabel bypasses collaboratorPermission even for COLLABORATOR association.
+  let optInPermCalls = 0;
+  const optInConfig = resolveConfig({ queue: { enabled: true, maxPrs: 10, suggestLabel: null } });
+  const optInResult = await runQueue({
+    client: {
+      openPulls: async () => [
+        makePr({
+          number: 5,
+          user: { login: 'collab-optin', type: 'User' },
+          author_association: 'COLLABORATOR',
+          labels: [{ name: optInConfig.optInLabel }],
+        }),
+      ],
+      collaboratorPermission: async () => {
+        optInPermCalls++;
+        return 'admin';
+      },
+      timeline: async () => [],
+    },
+    config: optInConfig,
+    repo: 'owner/repo',
+    dryRun: true,
+    now: NOW,
+  });
+  assert.equal(optInPermCalls, 0);
+  assert.deepEqual(
+    optInResult.entries.map(e => e.number),
+    [5]
+  );
+
+  // 250 distinct read-only COLLABORATOR PRs with maxPrs: 10, suggestLabel: null -> <= maxPrs + 1 permission calls.
+  let collabPermCalls = 0;
+  const collabPrs = Array.from({ length: 250 }, (_, i) =>
+    makePr({
+      number: i + 1,
+      user: { login: `collab-${i + 1}`, type: 'User' },
+      author_association: 'COLLABORATOR',
+      created_at: isoDaysAgo(10),
+    })
+  );
+  const collabResult = await runQueue({
+    client: {
+      openPulls: async () => collabPrs,
+      collaboratorPermission: async () => {
+        collabPermCalls++;
+        return 'read';
+      },
+      timeline: async () => [],
+    },
+    config: resolveConfig({ queue: { enabled: true, maxPrs: 10, suggestLabel: null } }),
+    repo: 'owner/repo',
+    dryRun: true,
+    now: NOW,
+  });
+  assert.ok(collabPermCalls <= 11, `expected <= 11 calls, got ${collabPermCalls}`);
+  assert.equal(collabResult.entries.length, 10);
+  assert.match(collabResult.body, /additional open pull requests were not scored/);
+});
+
+test('parsePrState recognizes active native maintainer approvals and rejects dismissed, stale-SHA, changes-requested, or label-removed approvals', async () => {
+  const config = resolveConfig({});
+  const headSha = 'a'.repeat(40);
+  const oldSha = 'b'.repeat(40);
+  const pr = makePr({ number: 40, head: { sha: headSha }, labels: [] });
+  const triage = makeTriageComment({
+    approved: headSha,
+    state: { head: headSha, size: 'L', blocking: 1, maintainer: 1, suggestion: 0, rules: ['sensitive-paths'] },
+  });
+
+  // 1. Native maintainer approval (timeline lowercase 'approved') on headSha -> approved & demoted.
+  const nativeApproved = parsePrState({
+    pr,
+    triageComment: triage,
+    timeline: [
+      {
+        id: 11,
+        event: 'reviewed',
+        user: { login: 'owner1', type: 'User' },
+        author_association: 'OWNER',
+        state: 'approved',
+        commit_id: headSha,
+        submitted_at: isoDaysAgo(1),
+      },
+    ],
+    config,
+  });
+  assert.equal(nativeApproved.approved, true);
+  const scoredApproved = scorePullRequest({ pr, state: nativeApproved, daysWaiting: 5, config });
+  assert.ok(scoredApproved.reasons.includes('approved'));
+  assert.equal(scoredApproved.breakdown.blocking, 0);
+  assert.equal(scoredApproved.breakdown.sensitivePath, 0);
+
+  // 2. Label removed without native approval -> NOT approved even when marker.approved === headSha.
+  const labelRemoved = parsePrState({
+    pr,
+    triageComment: triage,
+    timeline: [],
+    config,
+  });
+  assert.equal(labelRemoved.approved, false);
+
+  // 3. Stale-SHA native approval -> NOT approved.
+  const staleNative = parsePrState({
+    pr,
+    triageComment: triage,
+    timeline: [
+      {
+        id: 12,
+        event: 'reviewed',
+        user: { login: 'owner1', type: 'User' },
+        author_association: 'OWNER',
+        state: 'approved',
+        commit_id: oldSha,
+        submitted_at: isoDaysAgo(2),
+      },
+    ],
+    config,
+  });
+  assert.equal(staleNative.approved, false);
+
+  // 4. Dismissed native approval (via state: 'dismissed' or review_dismissed event) -> NOT approved.
+  const dismissedState = parsePrState({
+    pr,
+    triageComment: triage,
+    timeline: [
+      {
+        id: 13,
+        event: 'reviewed',
+        user: { login: 'owner1', type: 'User' },
+        author_association: 'OWNER',
+        state: 'dismissed',
+        commit_id: headSha,
+        submitted_at: isoDaysAgo(1),
+      },
+    ],
+    config,
+  });
+  assert.equal(dismissedState.approved, false);
+
+  const dismissedEvent = parsePrState({
+    pr,
+    triageComment: triage,
+    timeline: [
+      {
+        id: 14,
+        event: 'reviewed',
+        user: { login: 'owner1', type: 'User' },
+        author_association: 'OWNER',
+        state: 'approved',
+        commit_id: headSha,
+        submitted_at: isoDaysAgo(2),
+      },
+      {
+        event: 'review_dismissed',
+        dismissed_review: { review_id: 14 },
+      },
+    ],
+    config,
+  });
+  assert.equal(dismissedEvent.approved, false);
+
+  // 5. Maintainer requested changes after approval -> NOT approved.
+  const changesRequested = parsePrState({
+    pr,
+    triageComment: triage,
+    timeline: [
+      {
+        id: 15,
+        event: 'reviewed',
+        user: { login: 'owner1', type: 'User' },
+        author_association: 'OWNER',
+        state: 'approved',
+        commit_id: headSha,
+        submitted_at: isoDaysAgo(2),
+      },
+      {
+        id: 16,
+        event: 'reviewed',
+        user: { login: 'maint2', type: 'User' },
+        author_association: 'COLLABORATOR',
+        state: 'changes_requested',
+        commit_id: headSha,
+        submitted_at: isoDaysAgo(1),
+      },
+    ],
+    config,
+  });
+  assert.equal(changesRequested.approved, false);
+
+  // 6. Non-maintainer or Bot approval -> NOT approved.
+  const nonMaint = parsePrState({
+    pr,
+    triageComment: triage,
+    timeline: [
+      {
+        id: 17,
+        event: 'reviewed',
+        user: { login: 'random', type: 'User' },
+        author_association: 'NONE',
+        state: 'approved',
+        commit_id: headSha,
+        submitted_at: isoDaysAgo(1),
+      },
+      {
+        id: 18,
+        event: 'reviewed',
+        user: { login: 'bot[bot]', type: 'Bot' },
+        author_association: 'COLLABORATOR',
+        state: 'approved',
+        commit_id: headSha,
+        submitted_at: isoDaysAgo(1),
+      },
+    ],
+    config,
+  });
+  assert.equal(nonMaint.approved, false);
+
+  // 7. End-to-end through runQueue: natively-approved PR demotes below unapproved PR.
+  const prNative = makePr({ number: 41, head: { sha: headSha }, labels: [] });
+  const prUnapproved = makePr({ number: 42, head: { sha: headSha }, labels: [] });
+  const endToEnd = await runQueue({
+    client: {
+      openPulls: async () => [prNative, prUnapproved],
+      timeline: async number =>
+        number === 41
+          ? [
+              triage,
+              {
+                id: 21,
+                event: 'reviewed',
+                user: { login: 'owner1', type: 'User' },
+                author_association: 'OWNER',
+                state: 'approved',
+                commit_id: headSha,
+                submitted_at: isoDaysAgo(1),
+              },
+            ]
+          : [],
+    },
+    config: resolveConfig({ queue: { enabled: true } }),
+    repo: 'owner/repo',
+    dryRun: true,
+    now: NOW,
+  });
+  assert.deepEqual(
+    endToEnd.entries.map(e => e.number),
+    [42, 41]
+  );
+  assert.equal(endToEnd.entries[1].state.approved, true);
+  assert.match(endToEnd.body, /\| \[#41\]\([^)]+\) [^|]+ \| \d+ \| `contrib41` \| Approved \|/);
+});
+
+test('pinIssue swallows transient 5xx/422/network errors and openIssues REST fallback respects stopWhen', async () => {
+  // 5a: pinIssue returns false on HTTP 500, 422, and network throw.
+  const pin500 = createClient({
+    token: 'tok',
+    repo: 'owner/repo',
+    fetchImpl: async () => new Response('Internal Server Error', { status: 500 }),
+  });
+  assert.equal(await pin500.pinIssue('I_1'), false);
+
+  const pin422 = createClient({
+    token: 'tok',
+    repo: 'owner/repo',
+    fetchImpl: async () => new Response('Unprocessable Entity', { status: 422 }),
+  });
+  assert.equal(await pin422.pinIssue('I_1'), false);
+
+  const pinNetworkErr = createClient({
+    token: 'tok',
+    repo: 'owner/repo',
+    fetchImpl: async () => {
+      throw new TypeError('fetch failed');
+    },
+  });
+  assert.equal(await pinNetworkErr.pinIssue('I_1'), false);
+
+  // Even if a custom client.pinIssue rejects, runQueue still succeeds with a warning log.
+  const logs = [];
+  const res = await runQueue({
+    client: {
+      openPulls: async () => [],
+      openIssues: async () => ({ issues: [], complete: true }),
+      createIssue: async () => ({ number: 99, node_id: 'I_99' }),
+      pinIssue: async () => {
+        throw new Error('502 Bad Gateway');
+      },
+    },
+    config: resolveConfig({ queue: { enabled: true, pin: true } }),
+    repo: 'owner/repo',
+    botLogin: 'centinela[bot]',
+    log: m => logs.push(m),
+    now: NOW,
+  });
+  assert.equal(res.action, 'created');
+  assert.equal(res.issueNumber, 99);
+  assert.ok(logs.some(m => m.includes('could not pin #99')));
+
+  // Also succeeds with a warning log when pinning fails after updateIssue.
+  const updateLogs = [];
+  const updateRes = await runQueue({
+    client: {
+      openPulls: async () => [],
+      openIssues: async () => ({
+        issues: [
+          {
+            number: 99,
+            node_id: 'I_99',
+            pinned: false,
+            title: 'Pull request queue',
+            body: `${QUEUE_MARKER}\nold`,
+            user: { login: 'centinela[bot]', type: 'Bot' },
+          },
+        ],
+        complete: true,
+      }),
+      updateIssue: async () => ({ number: 99, node_id: 'I_99' }),
+      pinIssue: async () => {
+        throw new Error('503 Service Unavailable');
+      },
+    },
+    config: resolveConfig({ queue: { enabled: true, pin: true } }),
+    repo: 'owner/repo',
+    botLogin: 'centinela[bot]',
+    log: m => updateLogs.push(m),
+    now: NOW,
+  });
+  assert.equal(updateRes.action, 'updated');
+  assert.equal(updateRes.issueNumber, 99);
+  assert.ok(updateLogs.some(m => m.includes('could not pin #99')));
+
+  // 5b: openIssues REST fallback stops on page 1 when stopWhen matches.
+  let restPages = 0;
+  const restStopClient = createClient({
+    token: 'tok',
+    repo: 'owner/repo',
+    fetchImpl: async url => {
+      if (url.endsWith('/graphql')) return new Response('Forbidden', { status: 403 });
+      restPages++;
+      return new Response(
+        JSON.stringify([
+          { number: 1, title: 'PR', pull_request: {}, body: `${QUEUE_MARKER}\nPR`, user: { login: 'centinela[bot]', type: 'Bot' } },
+          { number: 2, title: 'Queue', body: `${QUEUE_MARKER}\nQueue`, user: { login: 'centinela[bot]', type: 'Bot' } },
+        ]),
+        {
+          status: 200,
+          headers: { link: '<https://api.github.com/repos/owner/repo/issues?page=2>; rel="next"' },
+        }
+      );
+    },
+  });
+  const restFound = await restStopClient.openIssues(2000, {
+    stopWhen: issue => isOwnQueueIssue(issue, 'centinela[bot]'),
+  });
+  assert.equal(restPages, 1);
+  assert.equal(restFound.complete, true);
+  assert.deepEqual(
+    restFound.issues.map(i => i.number),
+    [2]
+  );
+});
+
+test('runLifecycle skips Centinela own queue issue even when labeled needs-info', async () => {
+  const config = resolveConfig({});
+  const queueIssue = {
+    number: 88,
+    title: 'Pull request queue',
+    body: `${QUEUE_MARKER}\nQueue table`,
+    labels: [{ name: config.labels.needsInfo.name }],
+    user: { login: 'centinela[bot]', type: 'Bot' },
+    author_association: 'NONE',
+    created_at: isoDaysAgo(30),
+  };
+  let timelineCalls = 0;
+  let commentCalls = 0;
+  const actions = await runLifecycle({
+    client: {
+      ensureLabel: async () => {},
+      waitingOn: async label => (label === config.labels.needsInfo.name ? [queueIssue] : []),
+      timeline: async () => {
+        timelineCalls++;
+        return [];
+      },
+      comment: async () => {
+        commentCalls++;
+      },
+      close: async () => {
+        commentCalls++;
+      },
+    },
+    config,
+    dryRun: false,
+    botLogin: 'centinela[bot]',
+    log: () => {},
+    now: NOW,
+  });
+  assert.deepEqual(actions, []);
+  assert.equal(timelineCalls, 0);
+  assert.equal(commentCalls, 0);
+});
+
+test('Spanish singularizes 1 bloqueante and renderQueue shows truncation note when entries is empty', () => {
+  assert.equal(QUEUE_TEXT.es.blockingDetail(1), '1 bloqueante');
+  assert.equal(QUEUE_TEXT.es.blockingDetail(2), '2 bloqueantes');
+  assert.equal(QUEUE_TEXT.esTu.blockingDetail(1), '1 bloqueante');
+  assert.equal(QUEUE_TEXT.esTu.blockingDetail(3), '3 bloqueantes');
+
+  const config = resolveConfig({ queue: { enabled: true } });
+  const emptyTruncEn = renderQueue({
+    entries: [],
+    repo: 'owner/repo',
+    config,
+    language: 'en',
+    now: NOW,
+    truncated: true,
+  });
+  assert.match(emptyTruncEn, /additional open pull requests were not scored/);
+  assert.equal(emptyTruncEn.includes(QUEUE_TEXT.en.empty), false);
+
+  const emptyTruncEs = renderQueue({
+    entries: [],
+    repo: 'owner/repo',
+    config,
+    language: 'es',
+    formality: 'tu',
+    now: NOW,
+    truncated: true,
+  });
+  assert.match(emptyTruncEs, /no se puntuaron/);
+  assert.equal(emptyTruncEs.includes(QUEUE_TEXT.esTu.empty), false);
 });

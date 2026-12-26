@@ -44,12 +44,15 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
     return { status: response.status, data, link: response.headers.get('link') };
   }
 
-  async function paginateWithMeta(path, limit = 3000) {
+  async function paginateWithMeta(path, limit = 3000, { stopWhen = null } = {}) {
     const items = [];
     let next = `${path}${path.includes('?') ? '&' : '?'}per_page=100`;
     while (next && items.length < limit) {
       const { data, link } = await request('GET', next);
-      items.push(...data);
+      for (const item of data) {
+        items.push(item);
+        if (stopWhen?.(item)) return { items, complete: true };
+      }
       next = link?.match(/<([^>]+)>;\s*rel="next"/)?.[1] ?? null;
     }
     return { items, complete: !next };
@@ -264,7 +267,8 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
       if (useRestFallback) {
         const rest = await paginateWithMeta(
           '/{repo}/issues?state=open&sort=updated&direction=desc',
-          limit
+          limit,
+          { stopWhen: stopWhen ? item => !item.pull_request && Boolean(stopWhen(item)) : null }
         );
         return {
           issues: rest.items.filter(item => !item.pull_request),
@@ -278,12 +282,16 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
       const mutation = `mutation($issueId: ID!) {
         pinIssue(input: { issueId: $issueId }) { issue { id number } }
       }`;
-      const res = await request('POST', `${API}/graphql`, {
-        body: { query: mutation, variables: { issueId: issueNodeId } },
-        allow: [403],
-      });
-      if (!res.data || res.data.errors?.length) return false;
-      return Boolean(res.data?.data?.pinIssue?.issue?.id);
+      try {
+        const res = await request('POST', `${API}/graphql`, {
+          body: { query: mutation, variables: { issueId: issueNodeId } },
+          allow: [403],
+        });
+        if (!res.data || res.data.errors?.length) return false;
+        return Boolean(res.data?.data?.pinIssue?.issue?.id);
+      } catch {
+        return false;
+      }
     },
     async tree(ref) {
       const { data } = await request('GET', `/{repo}/git/trees/${ref}?recursive=1`);
