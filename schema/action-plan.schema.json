@@ -1,0 +1,394 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/centinela-dev/centinela/v1/schema/action-plan.schema.json",
+  "title": "Centinela Action Plan",
+  "description": "Typed, schema-validated write plan emitted by read-only analysis (--emit) and executed by a write-capable publisher (--apply).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "repo", "target", "actions", "runEvents"],
+  "properties": {
+    "schema": { "const": 1 },
+    "repo": { "type": "string", "pattern": "^[\\w.-]+/[\\w.-]+$" },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "number", "action", "eventName"],
+      "properties": {
+        "kind": { "enum": ["pr", "issue", "lifecycle", "learn"] },
+        "number": { "type": ["integer", "null"], "minimum": 1 },
+        "action": { "type": ["string", "null"], "maxLength": 64 },
+        "eventName": { "type": ["string", "null"], "maxLength": 64 }
+      }
+    },
+    "actions": {
+      "type": "array",
+      "maxItems": 2500,
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "name", "color"],
+            "properties": {
+              "type": { "const": "ensureLabel" },
+              "name": { "type": "string", "minLength": 1, "maxLength": 50 },
+              "color": { "type": "string", "pattern": "^[0-9a-fA-F]{6}$" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "number", "labels"],
+            "properties": {
+              "type": { "const": "addLabels" },
+              "number": { "type": "integer", "minimum": 1 },
+              "labels": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 10,
+                "items": { "type": "string", "minLength": 1, "maxLength": 50 }
+              },
+              "expectedHeadSha": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}$" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "number", "name"],
+            "properties": {
+              "type": { "const": "removeLabel" },
+              "number": { "type": "integer", "minimum": 1 },
+              "name": { "type": "string", "minLength": 1, "maxLength": 50 },
+              "expectedHeadSha": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}$" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "number", "markerKind", "existingCommentId", "body"],
+            "properties": {
+              "type": { "const": "upsertComment" },
+              "number": { "type": "integer", "minimum": 1 },
+              "markerKind": { "enum": ["triage", "ai", "issue-ai"] },
+              "existingCommentId": { "type": ["integer", "null"], "minimum": 1 },
+              "body": { "type": "string", "minLength": 1, "maxLength": 65000 },
+              "fallbackBody": { "type": ["string", "null"], "minLength": 1, "maxLength": 65000 },
+              "expectedHeadSha": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}$" },
+              "aiMeta": {
+                "type": ["object", "null"],
+                "additionalProperties": false,
+                "required": ["runCostUsd", "finishedAt", "automatic"],
+                "properties": {
+                  "runCostUsd": { "type": ["number", "null"], "minimum": 0 },
+                  "finishedAt": { "type": "integer", "minimum": 1 },
+                  "automatic": { "type": "boolean" }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "number", "body"],
+            "properties": {
+              "type": { "const": "comment" },
+              "number": { "type": "integer", "minimum": 1 },
+              "body": { "type": "string", "minLength": 1, "maxLength": 65000 },
+              "fallbackBody": { "type": ["string", "null"], "minLength": 1, "maxLength": 65000 },
+              "resolveSummary": {
+                "type": ["object", "null"],
+                "additionalProperties": false,
+                "required": ["language", "formality", "totalTargets"],
+                "properties": {
+                  "language": { "enum": ["en", "es"] },
+                  "formality": { "enum": ["tu", "usted"] },
+                  "totalTargets": { "type": "integer", "minimum": 0 }
+                }
+              },
+              "suppressOnRepoWriteFailure": { "type": "boolean" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "number", "commitId", "event", "body", "comments"],
+            "properties": {
+              "type": { "const": "createReview" },
+              "number": { "type": "integer", "minimum": 1 },
+              "commitId": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+              "event": { "const": "COMMENT" },
+              "body": { "type": "string", "maxLength": 65000 },
+              "comments": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 30,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["path", "body", "line", "side"],
+                  "properties": {
+                    "path": { "type": "string", "minLength": 1, "maxLength": 1024 },
+                    "body": { "type": "string", "minLength": 1, "maxLength": 65000 },
+                    "line": { "type": "integer", "minimum": 1 },
+                    "side": { "enum": ["LEFT", "RIGHT"] },
+                    "start_line": { "type": "integer", "minimum": 1 },
+                    "start_side": { "enum": ["LEFT", "RIGHT"] }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "number", "commitId", "path", "subjectType", "body"],
+            "properties": {
+              "type": { "const": "createReviewComment" },
+              "number": { "type": "integer", "minimum": 1 },
+              "commitId": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+              "path": { "type": "string", "minLength": 1, "maxLength": 1024 },
+              "subjectType": { "const": "file" },
+              "body": { "type": "string", "minLength": 1, "maxLength": 65000 }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "number", "commentId", "body"],
+            "properties": {
+              "type": { "const": "replyToReviewComment" },
+              "number": { "type": "integer", "minimum": 1 },
+              "commentId": { "type": "integer", "minimum": 1 },
+              "body": { "type": "string", "minLength": 1, "maxLength": 65000 }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "number", "threadId"],
+            "properties": {
+              "type": { "const": "resolveReviewThread" },
+              "number": { "type": "integer", "minimum": 1 },
+              "threadId": { "type": "string", "minLength": 1, "maxLength": 256 }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "number", "commentId"],
+            "properties": {
+              "type": { "const": "resolveReviewThreadForComment" },
+              "number": { "type": "integer", "minimum": 1 },
+              "commentId": { "type": "integer", "minimum": 1 }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "commentId", "content"],
+            "properties": {
+              "type": { "const": "react" },
+              "commentId": { "type": "integer", "minimum": 1 },
+              "content": { "enum": ["eyes", "+1", "confused"] },
+              "fallbackContent": { "enum": ["confused", null] }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "number", "sha", "state", "description"],
+            "properties": {
+              "type": { "const": "setStatus" },
+              "number": { "type": "integer", "minimum": 1 },
+              "sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+              "state": { "enum": ["success", "failure", "pending"] },
+              "description": { "type": "string", "maxLength": 140 },
+              "expectedHeadSha": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}$" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "number", "pull", "reason", "fixedByPr"],
+            "properties": {
+              "type": { "const": "close" },
+              "number": { "type": "integer", "minimum": 1 },
+              "pull": { "type": "boolean" },
+              "reason": { "enum": ["completed", "not_planned"] },
+              "fixedByPr": { "type": ["integer", "null"], "minimum": 1 }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "targetRepo", "branch", "from"],
+            "properties": {
+              "type": { "const": "ensureBranch" },
+              "targetRepo": { "type": "string", "pattern": "^[\\w.-]+/[\\w.-]+$" },
+              "branch": { "type": "string", "minLength": 1, "maxLength": 255 },
+              "from": { "type": "string", "minLength": 1, "maxLength": 255 }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "targetRepo", "filePath", "content", "branch", "message"],
+            "properties": {
+              "type": { "const": "upsertRepoFile" },
+              "targetRepo": { "type": "string", "pattern": "^[\\w.-]+/[\\w.-]+$" },
+              "filePath": { "type": "string", "minLength": 1, "maxLength": 512 },
+              "content": { "type": "string", "maxLength": 500000 },
+              "branch": { "type": "string", "minLength": 1, "maxLength": 255 },
+              "message": { "type": "string", "minLength": 1, "maxLength": 256 }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "targetRepo", "head", "base", "title", "body"],
+            "properties": {
+              "type": { "const": "openOrUpdatePull" },
+              "targetRepo": { "type": "string", "pattern": "^[\\w.-]+/[\\w.-]+$" },
+              "head": { "type": "string", "minLength": 1, "maxLength": 255 },
+              "base": { "type": "string", "minLength": 1, "maxLength": 255 },
+              "title": { "type": "string", "minLength": 1, "maxLength": 256 },
+              "body": { "type": "string", "maxLength": 65000 }
+            }
+          }
+        ]
+      }
+    },
+    "runEvents": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "schema",
+          "phase",
+          "kind",
+          "at",
+          "durationMs",
+          "repository",
+          "number",
+          "headSha",
+          "engine",
+          "author",
+          "language",
+          "mode",
+          "profile",
+          "state",
+          "outcome",
+          "approved",
+          "status",
+          "counts",
+          "findings",
+          "size",
+          "usage"
+        ],
+        "properties": {
+          "schema": { "const": 1 },
+          "phase": { "enum": ["triage", "ai-review", "ai-triage"] },
+          "kind": { "enum": ["pr", "issue"] },
+          "at": { "type": "string", "format": "date-time" },
+          "durationMs": { "type": "integer", "minimum": 0 },
+          "repository": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["id", "ownerId"],
+            "properties": {
+              "id": { "type": "integer", "minimum": 1 },
+              "ownerId": { "type": "integer", "minimum": 1 }
+            }
+          },
+          "number": { "type": "integer", "minimum": 1 },
+          "headSha": { "type": ["string", "null"], "pattern": "^[a-f0-9]{7,64}$" },
+          "defaultBranch": { "type": ["boolean", "null"] },
+          "engine": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["version", "rules"],
+            "properties": {
+              "version": { "type": ["string", "null"], "maxLength": 80 },
+              "rules": { "type": ["string", "null"], "maxLength": 80 }
+            }
+          },
+          "author": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["firstTime", "bot", "maintainer"],
+            "properties": {
+              "firstTime": { "type": "boolean" },
+              "bot": { "type": "boolean" },
+              "maintainer": { "type": "boolean" }
+            }
+          },
+          "language": { "type": ["string", "null"], "maxLength": 80 },
+          "mode": { "type": ["string", "null"], "maxLength": 80 },
+          "profile": { "type": ["string", "null"], "maxLength": 80 },
+          "state": { "enum": ["success", "failure", "pending", null] },
+          "outcome": { "enum": ["ok", "too-large", "refusal", "truncated", "unreadable"] },
+          "approved": { "type": "boolean" },
+          "status": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "enum": ["waiting-on-author", "needs-maintainer", "ready-for-maintainer", "needs-info"]
+            }
+          },
+          "counts": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["blocking", "maintainer", "suggestion", "new", "resolved"],
+            "properties": {
+              "blocking": { "type": "integer", "minimum": 0 },
+              "maintainer": { "type": "integer", "minimum": 0 },
+              "suggestion": { "type": "integer", "minimum": 0 },
+              "new": { "type": "integer", "minimum": 0 },
+              "resolved": { "type": "integer", "minimum": 0 }
+            }
+          },
+          "findings": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "severity", "fingerprint", "new"],
+              "properties": {
+                "id": { "type": "string", "minLength": 1, "maxLength": 80 },
+                "severity": { "enum": ["blocking", "maintainer", "suggestion"] },
+                "fingerprint": { "type": "string", "minLength": 8, "maxLength": 64, "pattern": "^[a-f0-9]{8,64}$" },
+                "new": { "type": "boolean" }
+              }
+            }
+          },
+          "size": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["label", "lines"],
+            "properties": {
+              "label": { "type": "string", "maxLength": 8 },
+              "lines": { "type": "integer", "minimum": 0 }
+            }
+          },
+          "usage": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["input", "output", "cacheRead", "cacheWrite", "usd", "models", "provider"],
+            "properties": {
+              "input": { "type": "integer", "minimum": 0 },
+              "output": { "type": "integer", "minimum": 0 },
+              "cacheRead": { "type": "integer", "minimum": 0 },
+              "cacheWrite": { "type": "integer", "minimum": 0 },
+              "usd": { "type": ["number", "null"], "minimum": 0 },
+              "models": { "type": "array", "items": { "type": "string", "maxLength": 80 } },
+              "provider": { "type": ["string", "null"], "maxLength": 80 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

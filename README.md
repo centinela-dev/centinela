@@ -90,6 +90,8 @@ Once a day it also gives a first review to open contributions it never saw, such
 ## How it stays safe
 
 - It runs on `pull_request_target`, `issues`, `issue_comment` and a daily `schedule`, and never checks out or executes contributed code. It reads the pull request only through the GitHub API.
+- **Privilege-separated split jobs (`split-jobs: true` / `--emit` + `--apply`):** `analyze` runs with read-only repository permissions and AI credentials and emits a schema-validated action plan ([`schema/action-plan.schema.json`](./schema/action-plan.schema.json)) without any write tokens or App private key. A separate `apply` job holds the write token (and no AI secrets), validates every action against the base-branch `.github/centinela.json` policy (never approving PRs, adding `triage: approved`, removing unmanaged labels, or closing unmerged `fixedByPr` issues), and publishes the results.
+  - Note the remaining boundaries: `setStatus` still permits `state: "success"` so required `centinela` status checks work, and interactive command reactions (`👀`) are published when `apply` runs rather than immediately at command start.
 - It reads its config from the base branch, so a pull request cannot change its own rules.
 - When the API returns a truncated diff it fails closed and asks for a maintainer.
 - It reviews an item again only when something it reads changes: a new commit, the title, the description, the opt-in or approval labels, or its rules.
@@ -109,20 +111,25 @@ Or install globally (`npm i -g github:centinela-dev/centinela`) to run `centinel
 
 Run `centinela doctor` to verify Node version, config schema, local BYOK credentials, `typos`/`ast-grep` binaries, workflow alignment, and, in public repositories, the [event policy](#public-repositories-allow-pull_request_target) (read-only through `gh`; `--offline` skips it). Run `centinela review` locally before opening a PR (`--staged` reads directly from the git index, `--base main` diffs against a branch, `--ai` enables BYOK AI review, and `--format prompt` outputs a structured prompt for coding agents such as Claude Code, Cursor or Antigravity).
 
-Use `--mode team` for private/internal repositories (generates a safer `pull_request` workflow), `--mode external` for outside-contributor triage, or `--mode all` for both. Add `--schedule` if you also want daily stale reminders and backfill. With `pull_request`, the workflow file comes from the pull request branch, so `team` trusts every same-repo author not to edit it.
+Use `--mode team` for private/internal repositories (generates a safer `pull_request` workflow), `--mode external` for outside-contributor triage, or `--mode all` for both. Add `--schedule` if you also want daily stale reminders and backfill. `centinela init` generates privilege-separated split jobs by default (`split-jobs: true` for reusable workflows, or a 2-job `analyze` + `apply` workflow for `github-models`); pass `--single-job` for the legacy single-job layout. With `pull_request`, the workflow file comes from the pull request branch, so `team` trusts every same-repo author not to edit it.
 
 Or set it up manually:
 
-1. Copy [examples/centinela.yml](./examples/centinela.yml) to `.github/workflows/centinela.yml` (or call [reusable-centinela.yml](./.github/workflows/reusable-centinela.yml)).
+1. Copy [examples/centinela.yml](./examples/centinela.yml) to `.github/workflows/centinela.yml` (or call [reusable-centinela.yml](./.github/workflows/reusable-centinela.yml) with `split-jobs: true`; existing `@v1` callers default to `split-jobs: false` until opted in).
 2. Add `.github/centinela.json` with what is specific to your project. Every key is optional; see [Configuration](#configuration).
-3. Optional, to post with the Centinela name and avatar: install the Centinela GitHub App on the repository and set its credentials.
+3. Optional, to post with the Centinela name and avatar: install the Centinela GitHub App on the repository and set its credentials. When using `split-jobs: true`, also set `CENTINELA_BOT_LOGIN` (including the `[bot]` suffix) so the read-only `analyze` job knows which sticky comments belong to the App without holding its private key:
 
    ```bash
    gh variable set CENTINELA_APP_CLIENT_ID --body <client-id>
+   gh variable set CENTINELA_BOT_LOGIN --body "<app-slug>[bot]"
    gh secret set CENTINELA_APP_PRIVATE_KEY < centinela.private-key.pem
    ```
 
    Without them it posts as `github-actions`.
+
+   Split-job notes:
+   - Organization repositories with non-`OWNER` maintainers (`MEMBER` / `COLLABORATOR`) should list maintainer logins under `maintainers` in `.github/centinela.json`, because the read-only `analyze` token (`contents: read`) cannot query collaborator permissions.
+   - Private `extends` configs and private `shared-memory-repo` targets cannot be read by the repo-scoped read-only `analyze` token; keep `split-jobs: false` (`--single-job`) until a separate read-only token is configured.
 
 4. After the first run, make the `centinela` status a required check in the branch rules.
 

@@ -22,7 +22,7 @@ const USAGE = `centinela v${pkg.version}
 Usage:
   centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|github-models|wif|none]
                  [--formality usted|tu] [--output auto|en|es] [--maintainer <login>]
-                 [--shared <owner/repo@ref>] [--extends <owner/repo/path.json@ref>] [--schedule] [--write]
+                 [--shared <owner/repo@ref>] [--extends <owner/repo/path.json@ref>] [--schedule] [--single-job] [--write]
   centinela review [--dir .] [--staged | --base <ref>] [--format text|json|prompt] [--ai] [--config <path>] [--no-fail]
   centinela doctor [--dir .] [--config <path>] [--repo owner/name] [--offline] [--json]
   centinela check-config [path]   Validate .github/centinela.json (or a given file)

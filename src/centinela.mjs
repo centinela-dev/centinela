@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /** Autonomous triage, agentic review, issue management and self-learning for GitHub repos. */
-import { appendFileSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkIssue, checkPullRequest, sizeOf } from './lib/checks.mjs';
@@ -18,6 +18,13 @@ import { dependencyChanges, findAstGrepFindings, findTypos, localeGaps } from '.
 import { createClient } from './lib/github.mjs';
 import { collectHygiene } from './lib/hygiene.mjs';
 import { applyStack, detectStack } from './lib/packs.mjs';
+import {
+  applyActionPlan,
+  createActionRecorder,
+  createEmittingClient,
+  formatResolveThreadsMessage,
+  planLimitsForKind,
+} from './lib/plan.mjs';
 import { findContributing, loadTemplateSections } from './lib/template.mjs';
 import { isWorkflow } from './lib/workflows.mjs';
 import { renderComment, resolveUiLanguage } from './lib/render.mjs';
@@ -165,7 +172,7 @@ const runContext = ({
  * The project config, read from the base branch through the API so a pull request can never
  * change its own rules. Supports `"extends": "owner/repo/path.json[@ref]"` for fleet sharing.
  */
-export async function loadConfig({ client, file, ref, warn = null }) {
+export async function loadConfig({ client, file, ref, warn = null, emitMode = false }) {
   let rawText;
   if (file) {
     rawText = readFileSync(file, 'utf8');
@@ -193,6 +200,10 @@ export async function loadConfig({ client, file, ref, warn = null }) {
         } catch {
           // Ignore malformed remote base and fall back to local config.
         }
+      } else if (emitMode) {
+        warn?.(
+          `centinela: could not read remote extends "${parsed.extends}" in split --emit mode; private extends configs require split-jobs: false or a separate read-only token`
+        );
       }
     }
   }
@@ -260,11 +271,39 @@ export function parseTarget(argv, env) {
     const index = argv.indexOf(name);
     return index >= 0 ? argv[index + 1] : null;
   };
+  const requirePathFlag = name => {
+    const index = argv.indexOf(name);
+    if (index < 0) return null;
+    const value = argv[index + 1];
+    if (!value || value.startsWith('-')) {
+      throw new Error(`centinela: ${name} requires a file path`);
+    }
+    return value;
+  };
   const dryRun = argv.includes('--dry-run');
+  const emitPath = requirePathFlag('--emit');
+  const applyPath = requirePathFlag('--apply');
+  const allowRepoWrites =
+    argv.includes('--allow-repo-writes') || env.CENTINELA_ALLOW_REPO_WRITES === '1';
+  if (emitPath && applyPath) {
+    throw new Error('centinela: --emit and --apply are mutually exclusive');
+  }
+  if (emitPath && dryRun) {
+    throw new Error('centinela: --emit cannot be combined with --dry-run');
+  }
+  if (applyPath && dryRun) {
+    throw new Error('centinela: --apply cannot be combined with --dry-run');
+  }
   const configFile = strFlag('--config');
   // --force replays closed, skipped or unchanged items; only allowed with --dry-run.
   const force = dryRun && argv.includes('--force');
-  const manual = { dryRun, force, configFile, action: null, ref: null };
+  const shared = {
+    ...(emitPath ? { emitPath } : {}),
+    ...(applyPath ? { applyPath } : {}),
+    ...(allowRepoWrites ? { allowRepoWrites: true } : {}),
+    ...(env.GITHUB_EVENT_NAME ? { eventName: env.GITHUB_EVENT_NAME } : {}),
+  };
+  const manual = { dryRun, force, configFile, action: null, ref: null, ...shared };
   if (argv.includes('--lifecycle')) return { kind: 'lifecycle', ...manual };
   if (argv.includes('--learn')) return { kind: 'learn', ...manual };
   // A manual AI review; with --dry-run it only reports the prompt size and calls nothing.
@@ -296,13 +335,23 @@ export function parseTarget(argv, env) {
   if (!env.GITHUB_EVENT_PATH)
     throw new Error('centinela: pass --pr <n> or --issue <n>, or run inside GitHub Actions');
   const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
+  const senderActor = event.sender?.login ? { login: event.sender.login, association: null } : null;
   if (['schedule', 'workflow_dispatch'].includes(env.GITHUB_EVENT_NAME)) {
     const inputs = event.inputs ?? {};
     const mode = String(inputs.mode ?? '').toLowerCase();
     const num = Number(inputs.number) || null;
     const dispatchDry = dryRun || inputs.dry_run === 'true' || inputs.dry_run === true;
+    const baseDispatch = { ...shared, ...(senderActor ? { actor: senderActor } : {}) };
     if (mode === 'learn') {
-      return { kind: 'learn', dryRun: dispatchDry, force: dispatchDry, configFile, action: null, ref: null };
+      return {
+        kind: 'learn',
+        dryRun: dispatchDry,
+        force: dispatchDry,
+        configFile,
+        action: null,
+        ref: null,
+        ...baseDispatch,
+      };
     }
     if (mode === 'review' && num) {
       return {
@@ -314,6 +363,7 @@ export function parseTarget(argv, env) {
         action: null,
         ref: env.GITHUB_SHA ?? null,
         command: { name: 'review', manual: true, again: true, tier: 'deep', language: 'en' },
+        ...baseDispatch,
       };
     }
     if (mode === 'triage' && num) {
@@ -326,9 +376,18 @@ export function parseTarget(argv, env) {
         action: null,
         ref: env.GITHUB_SHA ?? null,
         command: { name: 'triage', manual: true, language: 'en' },
+        ...baseDispatch,
       };
     }
-    return { kind: 'lifecycle', dryRun: dispatchDry, force: false, configFile, action: null, ref: null };
+    return {
+      kind: 'lifecycle',
+      dryRun: dispatchDry,
+      force: false,
+      configFile,
+      action: null,
+      ref: null,
+      ...baseDispatch,
+    };
   }
   if (env.GITHUB_EVENT_NAME === 'pull_request_review') {
     return {
@@ -341,6 +400,12 @@ export function parseTarget(argv, env) {
       action: event.action ?? null,
       eventHeadSha: event.pull_request?.head?.sha ?? null,
       eventLabel: null,
+      ...shared,
+      ...(event.review?.user?.login
+        ? { actor: { login: event.review.user.login, association: event.review.author_association ?? null } }
+        : senderActor
+          ? { actor: senderActor }
+          : {}),
     };
   }
   if (env.GITHUB_EVENT_NAME === 'pull_request_review_comment') {
@@ -358,6 +423,12 @@ export function parseTarget(argv, env) {
         inReplyToId: event.comment?.in_reply_to_id ?? null,
         language: detectLanguage(event.comment?.body ?? ''),
       },
+      ...shared,
+      ...(event.comment?.user?.login
+        ? { actor: { login: event.comment.user.login, association: event.comment.author_association ?? null } }
+        : senderActor
+          ? { actor: senderActor }
+          : {}),
     };
   }
   if (env.GITHUB_EVENT_NAME === 'issue_comment') {
@@ -392,6 +463,12 @@ export function parseTarget(argv, env) {
             language: detectLanguage(event.comment?.body ?? ''),
           }
         : null,
+      ...shared,
+      ...(event.comment?.user?.login
+        ? { actor: { login: event.comment.user.login, association: event.comment.author_association ?? null } }
+        : senderActor
+          ? { actor: senderActor }
+          : {}),
     };
   }
   const number = event.pull_request?.number ?? event.issue?.number;
@@ -409,6 +486,8 @@ export function parseTarget(argv, env) {
     // The head the maintainer saw when they applied a label, immune to a later push.
     eventHeadSha: event.pull_request?.head?.sha ?? null,
     eventLabel: event.label?.name ?? null,
+    ...shared,
+    ...(senderActor ? { actor: senderActor } : {}),
   };
 }
 
@@ -543,12 +622,18 @@ export function outcome(findings, approved) {
   return { state: blocking || maintainer ? 'failure' : 'success', blocking, maintainer };
 }
 
-async function syncLabels(client, number, current, wanted, managed) {
+async function syncLabels(client, number, current, wanted, managed, meta = null) {
   for (const name of managed) {
-    if (current.includes(name) && !wanted.has(name)) await client.removeLabel(number, name);
+    if (current.includes(name) && !wanted.has(name)) {
+      if (client.isEmitting && meta) await client.removeLabel(number, name, meta);
+      else await client.removeLabel(number, name);
+    }
   }
   const missing = [...wanted].filter(name => !current.includes(name));
-  if (missing.length) await client.addLabels(number, missing);
+  if (missing.length) {
+    if (client.isEmitting && meta) await client.addLabels(number, missing, meta);
+    else await client.addLabels(number, missing);
+  }
 }
 
 const MONTHLY_COMMENTS_LIMIT = 3000;
@@ -623,9 +708,12 @@ export async function triagePullRequest({
   );
   if (isAutomation && !force) {
     if (!dryRun) {
-      await client
-        .setStatus(pr.head.sha, 'success', 'Skipped: automation author')
-        .catch(error => log(`could not set the skipped status: ${error.message}`));
+      const setStatusCall = client.isEmitting
+        ? client.setStatus(pr.head.sha, 'success', 'Skipped: automation author', number, {
+            expectedHeadSha: pr.head.sha,
+          })
+        : client.setStatus(pr.head.sha, 'success', 'Skipped: automation author');
+      await setStatusCall.catch(error => log(`could not set the skipped status: ${error.message}`));
     }
     return log(`#${number} skipped: automation author`);
   }
@@ -648,13 +736,12 @@ export async function triagePullRequest({
     if (skip !== 'draft' && !dryRun) {
       // Untrusted authors in team mode wait for a maintainer's opt-in instead of passing the gate.
       const awaitingOptIn = skip === 'external contributor without opt-in label';
-      await client
-        .setStatus(
-          pr.head.sha,
-          awaitingOptIn ? 'pending' : 'success',
-          awaitingOptIn ? `Waiting for the ${config.optInLabel} label` : `Skipped: ${skip}`
-        )
-        .catch(error => log(`could not set the skipped status: ${error.message}`));
+      const skipState = awaitingOptIn ? 'pending' : 'success';
+      const skipDesc = awaitingOptIn ? `Waiting for the ${config.optInLabel} label` : `Skipped: ${skip}`;
+      const setStatusCall = client.isEmitting
+        ? client.setStatus(pr.head.sha, skipState, skipDesc, number, { expectedHeadSha: pr.head.sha })
+        : client.setStatus(pr.head.sha, skipState, skipDesc);
+      await setStatusCall.catch(error => log(`could not set the skipped status: ${error.message}`));
     }
     return log(`#${number} skipped: ${skip}`);
   }
@@ -686,7 +773,11 @@ export async function triagePullRequest({
   const tree = approvedSha || carry ? await client.commitTree(pr.head.sha) : null;
   const carrying = carry && tree === previous.tree;
   if (labeled && !approvedSha && !carrying && !dryRun) {
-    await client.removeLabel(number, config.overrideLabel);
+    if (client.isEmitting) {
+      await client.removeLabel(number, config.overrideLabel, { expectedHeadSha: pr.head.sha });
+    } else {
+      await client.removeLabel(number, config.overrideLabel);
+    }
   }
   const key = reviewKey({
     rulesVersion: version,
@@ -805,7 +896,13 @@ export async function triagePullRequest({
   const { findings } = compared;
   if (carrying) {
     if (carryApproval({ previous, tree, findings })) approvedSha = pr.head.sha;
-    else if (!dryRun) await client.removeLabel(number, config.overrideLabel);
+    else if (!dryRun) {
+      if (client.isEmitting) {
+        await client.removeLabel(number, config.overrideLabel, { expectedHeadSha: pr.head.sha });
+      } else {
+        await client.removeLabel(number, config.overrideLabel);
+      }
+    }
   }
   const welcome = await welcomeFor({
     association: pr.author_association,
@@ -892,12 +989,13 @@ export async function triagePullRequest({
           if (needsMaintainer) {
             remainingOwn = [...remainingOwn, { ...t, pendingMaintainer: true }];
           } else if (client.resolveReviewThread) {
-            const ok = await client
-              .resolveReviewThread(t.id)
-              .catch(error => {
-                log(`resolveReviewThread(${t.id}) failed: ${error.message}`);
-                return false;
-              });
+            const resolveCall = client.isEmitting
+              ? client.resolveReviewThread(t.id, number)
+              : client.resolveReviewThread(t.id);
+            const ok = await resolveCall.catch(error => {
+              log(`resolveReviewThread(${t.id}) failed: ${error.message}`);
+              return false;
+            });
             if (ok) resolvedNow.push(t);
             else remainingOwn = [...remainingOwn, t];
           }
@@ -1023,15 +1121,63 @@ export async function triagePullRequest({
   const current = await client.pull(number);
   if (current.head.sha !== pr.head.sha)
     return log(`#${number} moved to a new head; leaving it to the next run`);
-  await client.upsertComment(number, existing, body);
+  if (client.isEmitting) {
+    const fallbackBody =
+      threadProgress?.resolvedNow?.length
+        ? renderComment({
+            kind: 'pr',
+            repo,
+            config,
+            stack: stack.packs,
+            author: pr.user.login,
+            findings,
+            language,
+            key,
+            rulesVersion: version,
+            approved,
+            approvedSha,
+            tree: approved ? tree : null,
+            seen: compared.seen,
+            resolved: compared.resolved,
+            threadProgress: {
+              ...threadProgress,
+              resolvedNow: [],
+              ownOpen: [...threadProgress.ownOpen, ...threadProgress.resolvedNow],
+            },
+            welcome,
+            walkthrough,
+            aiBudgetNotice,
+          })
+        : null;
+    await client.upsertComment(number, existing, body, {
+      markerKind: 'triage',
+      expectedHeadSha: pr.head.sha,
+      fallbackBody,
+    });
+  } else {
+    await client.upsertComment(number, existing, body);
+  }
   const managed = [
     ...sizeLabels,
     names.waitingOnAuthor.name,
     names.needsMaintainer.name,
     ...(names.readyForMaintainer ? [names.readyForMaintainer.name] : []),
   ];
-  await syncLabels(client, number, labels, wanted, managed);
-  await client.setStatus(pr.head.sha, result.state, description);
+  await syncLabels(
+    client,
+    number,
+    labels,
+    wanted,
+    managed,
+    client.isEmitting ? { expectedHeadSha: pr.head.sha } : null
+  );
+  if (client.isEmitting) {
+    await client.setStatus(pr.head.sha, result.state, description, number, {
+      expectedHeadSha: pr.head.sha,
+    });
+  } else {
+    await client.setStatus(pr.head.sha, result.state, description);
+  }
   log(`#${number} reviewed: ${result.state} (${findings.length} findings)`);
   await reportRun(
     { onRunComplete, log },
@@ -1199,7 +1345,13 @@ export async function triageIssue({
       const wanted = new Set(findings.some(f => f.severity === 'blocking') ? [needsInfo.name] : []);
       const labelsChanged = (wanted.size > 0) !== labels.includes(needsInfo.name);
       if (wanted.size) await client.ensureLabel(needsInfo);
-      if (findings.length || existing) await client.upsertComment(number, existing, body);
+      if (findings.length || existing) {
+        if (client.isEmitting) {
+          await client.upsertComment(number, existing, body, { markerKind: 'triage' });
+        } else {
+          await client.upsertComment(number, existing, body);
+        }
+      }
       await syncLabels(client, number, labels, wanted, [needsInfo.name]);
       log(`#${number} reviewed (${findings.length} findings)`);
       const needsOptIn = Boolean(
@@ -1317,7 +1469,11 @@ export async function triageIssue({
         log(commentBody);
         if (shouldClose) log(`#${number} would close as completed (fixed by #${outcome.result.fixedByPr})`);
       } else {
-        await client.upsertComment(number, existingAi, commentBody);
+        if (client.isEmitting) {
+          await client.upsertComment(number, existingAi, commentBody, { markerKind: 'issue-ai' });
+        } else {
+          await client.upsertComment(number, existingAi, commentBody);
+        }
         if (config.issues?.autoLabel !== false && outcome.result.labels?.length) {
           const toAdd = outcome.result.labels.filter(l => !labels.includes(l));
           for (const name of toAdd) {
@@ -1326,7 +1482,11 @@ export async function triageIssue({
           if (toAdd.length) await client.addLabels(number, toAdd);
         }
         if (shouldClose && client.close) {
-          await client.close(number, false, 'completed');
+          if (client.isEmitting) {
+            await client.close(number, false, 'completed', { fixedByPr: outcome.result.fixedByPr });
+          } else {
+            await client.close(number, false, 'completed');
+          }
           log(`#${number} closed as completed (fixed by merged PR #${outcome.result.fixedByPr})`);
         }
         const aiStatus =
@@ -1372,8 +1532,12 @@ export async function runCommand({ command, options, kind, env = process.env }) 
         config,
       })));
   if (!allowed) return log(`${command.login} may not run Centinela commands here`);
-  const react = content =>
-    dryRun ? log(`react ${content}`) : client.react(command.commentId, content);
+  const react = (content, meta = null) =>
+    dryRun
+      ? log(`react ${content}`)
+      : client.isEmitting && meta
+        ? client.react(command.commentId, content, meta)
+        : client.react(command.commentId, content);
   if (!knownCommand(command.name) || command.name === 'help') {
     await react(knownCommand(command.name) ? 'eyes' : 'confused');
     return dryRun
@@ -1424,9 +1588,12 @@ export async function runCommand({ command, options, kind, env = process.env }) 
         localPrUrl: learned.localPrUrl ?? null,
         sharedPrUrl: learned.sharedPrUrl ?? null,
       });
-      await client.comment(options.number, reply).catch(() => null);
+      const commentCall = client.isEmitting
+        ? client.comment(options.number, reply, { suppressOnRepoWriteFailure: true })
+        : client.comment(options.number, reply);
+      await commentCall.catch(() => null);
     }
-    return react(learned ? '+1' : 'confused');
+    return react(learned ? '+1' : 'confused', learned ? { fallbackContent: 'confused' } : null);
   }
   if (command.name === 'pause') {
     if (kind !== 'pr') return react('confused');
@@ -1478,31 +1645,35 @@ export async function runCommand({ command, options, kind, env = process.env }) 
         continue;
       }
       if (client.resolveReviewThread) {
-        const ok = await client.resolveReviewThread(thread.id).catch(() => false);
+        const resolveCall = client.isEmitting
+          ? client.resolveReviewThread(thread.id, options.number)
+          : client.resolveReviewThread(thread.id);
+        const ok = await resolveCall.catch(() => false);
         if (ok) resolvedCount++;
       }
     }
     const failedCount = targets.length - resolvedCount;
-    const checkPermissions = config.language?.formality === 'tu' ? 'verifica' : 'verifique';
-    const msg =
-      command.language === 'es'
-        ? targets.length === 0
-          ? 'No se encontraron hilos abiertos de Centinela listos para resolver.'
-          : resolvedCount === 0
-            ? `No se pudo resolver ninguno de los ${targets.length} hilos de Centinela (${checkPermissions} los permisos de la app o del token).`
-            : failedCount > 0
-              ? `Se resolvieron ${resolvedCount} de ${targets.length} hilos de Centinela (${failedCount} fallaron).`
-              : `${resolvedCount === 1 ? 'Se resolvió 1 hilo' : `Se resolvieron ${resolvedCount} hilos`} de Centinela.`
-        : targets.length === 0
-          ? 'No open Centinela review threads matched for resolution.'
-          : resolvedCount === 0
-            ? `Could not resolve any of the ${targets.length} matching Centinela review threads (check token permissions).`
-            : failedCount > 0
-              ? `Resolved ${resolvedCount} of ${targets.length} Centinela review threads (${failedCount} failed).`
-              : `Resolved ${resolvedCount} Centinela review ${resolvedCount === 1 ? 'thread' : 'threads'}.`;
+    const formality = config.language?.formality === 'tu' ? 'tu' : 'usted';
+    const msg = formatResolveThreadsMessage({
+      language: command.language === 'es' ? 'es' : 'en',
+      formality,
+      totalTargets: targets.length,
+      resolvedCount,
+    });
     if (dryRun) log(msg);
-    else await client.comment?.(options.number, msg);
-    await react(targets.length > 0 && resolvedCount === 0 ? 'confused' : '+1');
+    else if (client.isEmitting) {
+      await client.comment?.(options.number, msg, {
+        resolveSummary: {
+          language: command.language === 'es' ? 'es' : 'en',
+          formality,
+          totalTargets: targets.length,
+        },
+      });
+    } else await client.comment?.(options.number, msg);
+    await react(
+      targets.length > 0 && resolvedCount === 0 ? 'confused' : '+1',
+      targets.length > 0 ? { fallbackContent: 'confused' } : null
+    );
     return { resolvedCount, failedCount, totalOwnOpen: ownOpen.length };
   }
   if (command.name === 'draft-pr' || command.name === 'fix-nits') {
@@ -1878,7 +2049,8 @@ export async function runAiReview({
   const showAgentPrompt =
     agentPromptMode === 'always' ||
     (agentPromptMode === 'auto' && config.mode === 'team' && !isForkPr);
-  const body = renderAiComment({
+  const carriedInline = carried.filter(f => posted.has(findingFingerprint(f)));
+  const renderParams = {
     head: pr.head.sha,
     language,
     formality: config.language?.formality,
@@ -1891,18 +2063,34 @@ export async function runAiReview({
     blobs,
     runTimestamps,
     tokens: prompt.tokens,
-    inline: [...inline, ...carried.filter(f => posted.has(findingFingerprint(f)))],
+    inline: [...inline, ...carriedInline],
     findingsMarker: serializeFindings(shown),
     cost,
     costUsd: runCostUsd,
     showCost: config.ai?.showCost === true,
-  });
+  };
+  const body = renderAiComment(renderParams);
   if (dryRun) {
     log(body);
     for (const f of inline) log(`inline ${f.file}:${f.line}\n${inlineComment(f, language)}`);
     return { prompt, outcome, inline };
   }
-  await client.upsertComment(number, existing, body);
+  if (client.isEmitting) {
+    const fallbackBody = inline.length
+      ? renderAiComment({ ...renderParams, inline: carriedInline })
+      : null;
+    const aiMeta =
+      modelCalls.length > 0 || (automatic && (outcome.result || outcome.error))
+        ? { runCostUsd, finishedAt, automatic: Boolean(automatic) }
+        : null;
+    await client.upsertComment(number, existing, body, {
+      markerKind: 'ai',
+      fallbackBody,
+      aiMeta,
+    });
+  } else {
+    await client.upsertComment(number, existing, body);
+  }
   const authorIsMaintainer =
     typeof options.authorIsMaintainer === 'boolean' || !options.onRunComplete
       ? options.authorIsMaintainer === true
@@ -2445,25 +2633,86 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
   const target = parseTarget(argv, env);
   const repo = env.GITHUB_REPOSITORY;
   const token = env.GITHUB_TOKEN ?? env.GH_TOKEN;
+
+  // Fail fast before any API or model call when --emit runs with a GitHub App but no [bot] login.
+  if (target.emitPath && String(env.CENTINELA_APP_CLIENT_ID ?? '').trim()) {
+    const configuredBot = String(env.CENTINELA_BOT_LOGIN ?? '').trim();
+    if (!configuredBot || !configuredBot.endsWith('[bot]')) {
+      throw new Error(
+        'centinela: --emit with a GitHub App requires CENTINELA_BOT_LOGIN ending in "[bot]" (set vars.CENTINELA_BOT_LOGIN or inputs.bot-login)'
+      );
+    }
+  }
+
+  const writePlanFile = (filePath, plan) => {
+    mkdirSync(path.dirname(path.resolve(filePath)), { recursive: true });
+    writeFileSync(filePath, `${JSON.stringify(plan, null, 2)}\n`);
+  };
+
+  if (target.applyPath) {
+    const raw = readFileSync(target.applyPath, 'utf8');
+    const maxBytes = planLimitsForKind(target.kind).maxBytes;
+    const rawBytes = Buffer.byteLength(raw, 'utf8');
+    if (rawBytes > maxBytes) {
+      throw new Error(
+        `centinela: action plan file is too large (${rawBytes} bytes > ${maxBytes} bytes limit)`
+      );
+    }
+    let plan;
+    try {
+      plan = JSON.parse(raw);
+    } catch (error) {
+      throw new Error(`centinela: invalid action plan JSON: ${error.message}`);
+    }
+    const baseClient = createClient({ token, repo });
+    const config = await loadConfig({
+      client: baseClient,
+      file: target.configFile,
+      ref: target.ref,
+      warn: log,
+    });
+    const client = createClient({ token, repo, statusContext: config.statusContext });
+    const botLogin =
+      env.CENTINELA_BOT_LOGIN || (env.GITHUB_ACTIONS === 'true' ? 'github-actions[bot]' : null);
+    const onRunComplete = combineReporters([runEventSink(env), cloudReporter(env)]);
+    return applyActionPlan({
+      plan,
+      client,
+      config,
+      repo,
+      target,
+      botLogin,
+      allowRepoWrites: target.allowRepoWrites,
+      log,
+      onRunComplete,
+    });
+  }
+
   const config = await loadConfig({
     client: createClient({ token, repo }),
     file: target.configFile,
     ref: target.ref,
     warn: log,
+    emitMode: Boolean(target.emitPath),
   });
   const badProvider = invalidProviderSetting(env);
   if (badProvider && (config.ai?.provider ?? 'auto') === 'auto') {
     log(`centinela: CENTINELA_AI_PROVIDER="${badProvider}" is not one of ${AI_PROVIDERS.join(', ')}; AI stays off until it is fixed`);
   }
-  const client = createClient({ token, repo, statusContext: config.statusContext });
+  const baseClient = createClient({ token, repo, statusContext: config.statusContext });
+  const recorder = target.emitPath ? createActionRecorder({ repo, target }) : null;
+  const client = recorder ? createEmittingClient(baseClient, recorder) : baseClient;
   const botLogin =
     env.CENTINELA_BOT_LOGIN || (env.GITHUB_ACTIONS === 'true' ? 'github-actions[bot]' : null);
   if (
     target.kind !== 'lifecycle' &&
     target.kind !== 'learn' &&
     !relevantEvent(target, config)
-  )
-    return log(`label ${target.eventLabel} does not affect the review`);
+  ) {
+    log(`label ${target.eventLabel} does not affect the review`);
+    if (recorder) writePlanFile(target.emitPath, recorder.toPlan());
+    return;
+  }
   const writeSummary = message => {
     log(message);
     if (target.dryRun && env.GITHUB_STEP_SUMMARY) {
@@ -2489,15 +2738,17 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     ref: target.ref,
     repo,
     log: writeSummary,
-    onRunComplete: combineReporters([runEventSink(env), cloudReporter(env)]),
+    onRunComplete: recorder
+      ? event => recorder.recordRunEvent(event)
+      : combineReporters([runEventSink(env), cloudReporter(env)]),
     repositoryIds: { id: env.GITHUB_REPOSITORY_ID, ownerId: env.GITHUB_REPOSITORY_OWNER_ID },
     defaultBranch: configOnDefaultBranch(target, env),
     engineVersion: engineVersion(),
   };
+  let result;
   if (target.kind === 'learn') {
-    return runLearn({ options, openPr: !target.dryRun, env });
-  }
-  if (target.kind === 'lifecycle') {
+    result = await runLearn({ options, openPr: !target.dryRun, env });
+  } else if (target.kind === 'lifecycle') {
     await runLifecycle({ client, config, dryRun: target.dryRun, botLogin, log: writeSummary });
     await runBackfill(options);
     if (config.learnings?.weeklyPr && new Date().getUTCDay() === 1) {
@@ -2505,31 +2756,38 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
         writeSummary(`weekly learning pass failed: ${error.message}`)
       );
     }
-    return;
-  }
-  if (target.command) return runCommand({ command: target.command, options, kind: target.kind, env });
-  if (target.conversation) return runConversation({ options, conversation: target.conversation, env });
-  if (
+  } else if (target.command) {
+    result = await runCommand({ command: target.command, options, kind: target.kind, env });
+  } else if (target.conversation) {
+    result = await runConversation({ options, conversation: target.conversation, env });
+  } else if (
     target.kind === 'pr' &&
     target.action === 'labeled' &&
     target.eventLabel === config.labels.aiReview?.name
-  )
-    return runLabeledAiReview(options);
-  if (
+  ) {
+    result = await runLabeledAiReview(options);
+  } else if (
     target.kind === 'issue' &&
     target.action === 'labeled' &&
     target.eventLabel === config.labels.aiTriage?.name
-  )
-    return runLabeledAction(options, config.labels.aiTriage.name, () =>
+  ) {
+    result = await runLabeledAction(options, config.labels.aiTriage.name, () =>
       triageIssue({ ...options, runAi: true, env, labelEvent: target })
     );
-  if (target.action === 'labeled' && target.eventLabel === config.labels.learn?.name)
-    return runLabeledAction(options, config.labels.learn.name, () =>
+  } else if (target.action === 'labeled' && target.eventLabel === config.labels.learn?.name) {
+    result = await runLabeledAction(options, config.labels.learn.name, () =>
       runLearn({ options, openPr: !target.dryRun, env })
     );
-  return target.kind === 'pr'
-    ? triagePullRequest({ ...options, env })
-    : triageIssue({ ...options, env, labelEvent: target });
+  } else {
+    result =
+      target.kind === 'pr'
+        ? await triagePullRequest({ ...options, env })
+        : await triageIssue({ ...options, env, labelEvent: target });
+  }
+  if (recorder) {
+    writePlanFile(target.emitPath, recorder.toPlan());
+  }
+  return result;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

@@ -199,15 +199,29 @@ test('the Action and every workflow Centinela offers pass the cloud URL through'
     reusable: read('.github/workflows/reusable-centinela.yml'),
     example: read('examples/centinela.yml'),
     'github-models': scaffoldForRepo({ dir: '.', provider: 'github-models' }).workflow,
+    'github-models-single': scaffoldForRepo({ dir: '.', provider: 'github-models', singleJob: true }).workflow,
   };
   for (const [name, workflow] of Object.entries(workflows)) {
-    const steps = workflow.match(/uses: centinela-dev\/centinela@/g);
+    const jobsSection = workflow.split(/^jobs:\n/m)[1] ?? '';
+    const jobBlocks = jobsSection.split(/(?=^ {2}[a-z0-9_-]+:\n)/m).filter(Boolean);
+    const publishingJobs = jobBlocks.filter(block => !/mode:\s*emit\b/.test(block));
+    const emitJobs = jobBlocks.filter(block => /mode:\s*emit\b/.test(block));
+    assert.ok(publishingJobs.length >= 1, `${name}: has publishing job(s)`);
     // The reusable workflow lets its caller name the server under `with:`, as Cloud's own workflow link does.
     const source = name === 'reusable' ? 'inputs\\.cloud-url \\|\\| vars' : 'vars';
-    const passed = workflow.match(new RegExp(`cloud-url: \\$\\{\\{ ${source}\\.CENTINELA_CLOUD_URL \\}\\}`, 'g'));
-    const identity = workflow.match(/^ {6}id-token: write$/gm);
-    assert.equal(passed?.length, steps.length, name);
-    assert.equal(identity?.length, steps.length, name);
+    for (const job of publishingJobs) {
+      assert.match(job, new RegExp(`cloud-url: \\$\\{\\{ ${source}\\.CENTINELA_CLOUD_URL \\}\\}`), name);
+      assert.match(job, /^ {6}id-token: write$/m, name);
+    }
+    for (const job of emitJobs) {
+      assert.doesNotMatch(job, /cloud-url:/, `${name}: emit job must not pass cloud-url`);
+      // Analyze jobs only request id-token: write when Anthropic WIF can run.
+      if (/anthropic-federation-rule-id:/.test(job)) {
+        assert.match(job, /^ {6}id-token: write$/m, `${name}: WIF emit job needs id-token: write`);
+      } else {
+        assert.doesNotMatch(job, /^ {6}id-token: write$/m, `${name}: non-WIF emit job omits id-token: write`);
+      }
+    }
   }
   assert.match(workflows.reusable, /^ {6}cloud-url:\n {8}description: .+\n {8}required: false\n {8}type: string\n {8}default: ''$/m);
 });
