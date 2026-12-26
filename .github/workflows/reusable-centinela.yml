@@ -93,7 +93,8 @@ jobs:
           anthropic-service-account-id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
           anthropic-workspace-id: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
       - name: Upload run events
-        if: ${{ !cancelled() && inputs.run-events-file != '' }}
+        if: ${{ always() && inputs.run-events-file != '' }}
+        timeout-minutes: 1
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -139,7 +140,8 @@ jobs:
           anthropic-service-account-id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
           anthropic-workspace-id: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
       - name: Upload run events
-        if: ${{ !cancelled() && inputs.run-events-file != '' }}
+        if: ${{ always() && inputs.run-events-file != '' }}
+        timeout-minutes: 1
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

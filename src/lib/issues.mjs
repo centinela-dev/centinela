@@ -186,6 +186,7 @@ export async function triageIssueWithAi({
   ref = 'main',
   language = 'en',
   config,
+  beforeCall = null,
 }) {
   const [{ similar, mergedPrs }, citedCode] = await Promise.all([
     collectIssueContext({ client, issue, config }),
@@ -225,6 +226,7 @@ export async function triageIssueWithAi({
     .join('\n\n');
 
   const chosenModel = config.issues?.aiModel || config.ai?.fastModel || config.ai?.model;
+  beforeCall?.();
   const response = await model.messages.create({
     model: chosenModel,
     max_tokens: 8192,

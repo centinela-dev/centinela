@@ -245,7 +245,7 @@ const MAX_THREAD_BATCHES = 4;
  * so threads past the first batch are not skipped and later dropped by the delta filter.
  */
 export async function verifyOpenThreads(args) {
-  const { threads = [], model } = args;
+  const { threads = [], model, onCall = null, beforeCall = null } = args;
   if (!threads.length || !model) return { resolved: [], stillOpen: threads, usage: null, calls: [] };
   const resolved = [];
   const stillOpen = [];
@@ -263,13 +263,19 @@ export async function verifyOpenThreads(args) {
       stillOpen.push(...batch);
       continue;
     }
+    beforeCall?.();
     // A failed batch stays open without discarding verdicts already paid for in earlier batches.
-    const result = await verifyThreadBatch({ ...args, threads: batch }).catch(err => ({
-      resolved: [],
-      stillOpen: batch,
-      usage: null,
-      error: err.message,
-    }));
+    const result = await verifyThreadBatch({ ...args, threads: batch, onCall, beforeCall }).catch(
+      err => {
+        if (err?.code === 'CENTINELA_ABORTED') throw err;
+        return {
+          resolved: [],
+          stillOpen: batch,
+          usage: null,
+          error: err.message,
+        };
+      }
+    );
     resolved.push(...result.resolved);
     stillOpen.push(...result.stillOpen);
     if (result.usage) {
@@ -296,6 +302,8 @@ async function verifyThreadBatch({
   fileAt,
   language = 'en',
   config,
+  onCall = null,
+  beforeCall = null,
 }) {
   if (!threads.length || !model) return { resolved: [], stillOpen: threads, usage: null };
   const bounded = threads.slice(0, THREAD_BATCH);
@@ -345,6 +353,7 @@ async function verifyThreadBatch({
   ].join('\n\n');
 
   const chosenModel = config.conversation?.model || config.ai?.fastModel || config.ai?.model;
+  beforeCall?.();
   const response = await model.messages.create({
     model: chosenModel,
     max_tokens: 4096,
@@ -370,6 +379,7 @@ async function verifyThreadBatch({
           : {}),
       }
     : null;
+  if (usage) onCall?.({ model: usedModel, usage, provider: model?.provider });
   const text = response.content?.find(b => b.type === 'text')?.text ?? '';
   let parsed;
   try {
@@ -377,7 +387,8 @@ async function verifyThreadBatch({
   } catch {
     return { resolved: [], stillOpen: threads, usage, model: usedModel, error: 'unreadable' };
   }
-  const byId = new Map((parsed.decisions ?? []).map(d => [d.threadId, d]));
+  const decisions = Array.isArray(parsed?.decisions) ? parsed.decisions : [];
+  const byId = new Map(decisions.filter(d => d?.threadId).map(d => [d.threadId, d]));
   const resolved = [];
   const stillOpen = [];
   for (const t of threads) {

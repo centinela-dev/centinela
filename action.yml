@@ -54,11 +54,11 @@ inputs:
     required: false
     default: ''
   run-events-file:
-    description: Optional path where each published run is appended as one JSON line of metadata (no code, prose or logins).
+    description: Optional path where each published run (or aborted run that called a model) is appended as one JSON line of metadata (no code, prose or logins).
     required: false
     default: ''
   cloud-url:
-    description: Optional Centinela Cloud URL that receives each published run's metadata (no code, prose or logins). The job's identity token, sent with it, names the repository, branch and actor. Needs id-token write permission.
+    description: Optional Centinela Cloud URL that receives each published run's metadata (and aborted runs that called a model; no code, prose or logins). The job's identity token, sent with it, names the repository, branch and actor. Needs id-token write permission.
     required: false
     default: ''
   ai-provider:
@@ -241,4 +241,4 @@ runs:
         if [ -n "$CENTINELA_AST_GREP_INSTALLED_BIN" ]; then export AST_GREP_BIN="$CENTINELA_AST_GREP_INSTALLED_BIN"; fi
         if [ -n "$CENTINELA_RUN_EVENTS_FILE_INPUT" ]; then export CENTINELA_RUN_EVENTS_FILE="$CENTINELA_RUN_EVENTS_FILE_INPUT"; fi
         if [ -n "$CENTINELA_CLOUD_URL_INPUT" ]; then export CENTINELA_CLOUD_URL="$CENTINELA_CLOUD_URL_INPUT"; fi
-        node "$GITHUB_ACTION_PATH/src/centinela.mjs"
+        exec node "$GITHUB_ACTION_PATH/src/centinela.mjs"
