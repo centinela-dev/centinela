@@ -4619,3 +4619,52 @@ test('tracked files point at the centinela-dev org and never at the unrelated ce
   }
   assert.deepEqual(hits, []);
 });
+
+test('reviewLocalRepo formats hidden-unicode and directional-mark details', async () => {
+  const source = {
+    root: '/nonexistent-centinela-local-root',
+    mode: 'working-tree',
+    pullFiles: async () => [
+      {
+        filename: 'src/a.js',
+        status: 'modified',
+        additions: 3,
+        deletions: 0,
+        patch: [
+          '@@ -0,0 +1,3 @@',
+          '+const msg = "a\u200Bb";',
+          '+\u{E0061}\u{E0062}\u{E0063}\u{E0064}\u{E0065}',
+          '+"label": "a\u200Eb"',
+        ].join('\n'),
+      },
+    ],
+    fileAt: async () => null,
+    tree: async () => ['src/a.js'],
+  };
+  const result = await reviewLocalRepo({ source, env: {}, warn: () => {} });
+  const unicode = result.findings.filter(f => f.id === 'hidden-unicode' || f.id === 'directional-mark');
+  assert.deepEqual(
+    unicode.map(({ id, severity, line, detail }) => ({ id, severity, line, detail })),
+    [
+      {
+        id: 'hidden-unicode',
+        severity: 'blocking',
+        line: 1,
+        detail: 'Invisible or bidirectional Unicode characters: U+200B at column 15.',
+      },
+      {
+        id: 'hidden-unicode',
+        severity: 'blocking',
+        line: 2,
+        detail:
+          'Invisible or bidirectional Unicode characters: U+E0061 at column 1, U+E0062 at column 2, U+E0063 at column 3 and 2 more.',
+      },
+      {
+        id: 'directional-mark',
+        severity: 'maintainer',
+        line: 3,
+        detail: 'Unicode directional marks: U+200E at column 12.',
+      },
+    ]
+  );
+});

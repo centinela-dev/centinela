@@ -9,6 +9,7 @@ import {
   words,
 } from './core.mjs';
 import { findSecret } from './secrets.mjs';
+import { findHiddenUnicode } from './unicode.mjs';
 import { checkWorkflows } from './workflows.mjs';
 
 export { SEVERITIES } from './core.mjs';
@@ -29,7 +30,6 @@ const TUTEO = words(
 );
 
 const SUSPICIOUS = [
-  { id: 'hidden-unicode', severity: 'blocking', pattern: /[‪-‮⁦-⁩​-‍⁠﻿]/ },
   { id: 'dynamic-code', severity: 'maintainer', pattern: /\beval\s*\(|\bnew\s+Function\s*\(/ },
   {
     id: 'process-spawn',
@@ -266,6 +266,17 @@ export function checkSensitive(ctx) {
       const secret = findSecret(text);
       if (secret) {
         results.push(finding('secret', 'blocking', secret, { file: file.filename, line }));
+      }
+      const hidden = findHiddenUnicode(text);
+      if (hidden) {
+        results.push(
+          finding(
+            hidden.id,
+            hidden.severity,
+            { matches: hidden.matches, total: hidden.total },
+            { file: file.filename, line }
+          )
+        );
       }
       for (const rule of SUSPICIOUS) {
         if (rule.id === 'obfuscation' && OBFUSCATION_EXEMPT(file.filename)) continue;

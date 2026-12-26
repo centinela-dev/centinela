@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Hidden Unicode classifier and diagnostics (`src/lib/unicode.mjs`, `src/lib/checks.mjs`, `src/lib/render.mjs`, `src/cli-review.mjs`):** `hidden-unicode` now allows legitimate emoji ZWJ sequences, single `U+FE0E`/`U+FE0F` presentation selectors on pictographs and keycaps, Unicode RGI regional flag tag sequences (`gbeng`, `gbsct`, `gbwls`), and same-script ZWJ/ZWNJ in Arabic and Indic scripts, while catching Unicode Tag smuggling (`U+E0000`–`U+E007F`), variation-selector runs and supplementary selectors (`U+E0100`–`U+E01EF`), Hangul invisible fillers (`U+3164`, `U+FFA0`, `U+115F`, `U+1160`), and invisible math operators (`U+2061`–`U+2064`). Implicit directional marks (`U+200E`, `U+200F`, `U+061C`) now report under a separate `directional-mark` maintainer rule, and rendered comments and CLI output report exact code points and 1-based columns while preserving bullet grouping.
+
 ## [1.16.2] - 2026-12-25
 
 ### Security

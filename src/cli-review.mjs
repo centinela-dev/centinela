@@ -30,7 +30,7 @@ import {
 import { parseConfig, resolveConfig } from './lib/config.mjs';
 import { dependencyChanges, findAstGrepFindings, findTypos, localeGaps } from './lib/enrich.mjs';
 import { applyStack, detectStack } from './lib/packs.mjs';
-import { resolveUiLanguage } from './lib/render.mjs';
+import { formatUnicodeMatches, resolveUiLanguage } from './lib/render.mjs';
 import { buildAgentPrompt, buildWalkthrough, estimateEffort } from './lib/walkthrough.mjs';
 import { checkWorkflows, isWorkflow } from './lib/workflows.mjs';
 
@@ -352,7 +352,15 @@ function normalizeDeterministicFinding(f) {
             ? `Project rules (${f.params.rules.map(rule => rule.id).join(', ')}) did not run on ${f.params.count} line(s) longer than ${f.params.maxLength} characters. Check by hand.`
             : f.id === 'typo'
           ? `Possible typo "${f.params?.typo}"${f.params?.corrections?.length ? ` (suggestions: ${f.params.corrections.join(', ')})` : ''}.`
-          : `Deterministic rule "${f.id}" matched.`;
+          : f.id === 'hidden-unicode' || f.id === 'directional-mark'
+            ? (() => {
+                const list = formatUnicodeMatches(f.params, 'en');
+                if (!list) return `Deterministic rule "${f.id}" matched.`;
+                return f.id === 'hidden-unicode'
+                  ? `Invisible or bidirectional Unicode characters: ${list}.`
+                  : `Unicode directional marks: ${list}.`;
+              })()
+            : `Deterministic rule "${f.id}" matched.`;
   return {
     id: f.id,
     category: f.id,
