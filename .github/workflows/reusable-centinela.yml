@@ -23,6 +23,11 @@ on:
         required: false
         type: string
         default: ''
+      extends-repo:
+        description: Optional repo name (same owner) holding the extends base config; empty falls back to the CENTINELA_EXTENDS_REPO variable.
+        required: false
+        type: string
+        default: ''
     secrets:
       CENTINELA_APP_PRIVATE_KEY:
         description: Private key of the Centinela GitHub App, to post with its name.
@@ -80,6 +85,7 @@ jobs:
           run-events-file: ${{ inputs.run-events-file }}
           cloud-url: ${{ inputs.cloud-url || vars.CENTINELA_CLOUD_URL }}
           shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
+          extends-repo: ${{ inputs.extends-repo || vars.CENTINELA_EXTENDS_REPO }}
           app-client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}
           app-private-key: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
           ai-provider: ${{ vars.CENTINELA_AI_PROVIDER }}
@@ -125,6 +131,7 @@ jobs:
           run-events-file: ${{ inputs.run-events-file }}
           cloud-url: ${{ inputs.cloud-url || vars.CENTINELA_CLOUD_URL }}
           shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
+          extends-repo: ${{ inputs.extends-repo || vars.CENTINELA_EXTENDS_REPO }}
           allow-learning-prs: 'true'
           app-client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}
           app-private-key: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}

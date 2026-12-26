@@ -34,18 +34,23 @@ export function merge(base, override) {
 }
 
 export function parseRemoteRef(spec) {
-  if (typeof spec !== 'string' || !spec.trim()) return null;
-  const [left, ref = 'main'] = spec.trim().split('@');
+  if (typeof spec !== 'string') return null;
+  const trimmed = spec.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  const at = trimmed.indexOf('@');
+  const left = at === -1 ? trimmed : trimmed.slice(0, at);
+  const ref = at === -1 ? 'main' : trimmed.slice(at + 1) || 'main';
   const parts = left.split('/').filter(Boolean);
   if (parts.length < 2) return null;
+  if (parts.some(segment => segment === '.' || segment === '..')) return null;
   const repo = `${parts[0]}/${parts[1]}`;
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return null;
-  return { repo, path: parts.slice(2).join('/'), ref: ref || 'main' };
+  return { repo, path: parts.slice(2).join('/'), ref };
 }
 
 const ALLOWED_TOP_LEVEL_KEYS = new Set(Object.keys(DEFAULTS));
 
-export function resolveConfig(project = {}, { warn = null } = {}) {
+export function resolveConfig(project = {}, { warn = null, suppressExtendsPathWarn = false } = {}) {
   if (!isObject(project)) throw new Error('centinela: the config must be a JSON object');
   const { $schema: _schema, ...rest } = project;
   for (const key of Object.keys(rest)) {
@@ -212,10 +217,33 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
     if (!Array.isArray(config[key]) || !config[key].every(login => typeof login === 'string'))
       throw new Error(`centinela: ${key} must be a list of logins`);
   }
+  if (typeof config.extendsRequired !== 'boolean') {
+    throw new Error('centinela: extendsRequired must be a boolean');
+  }
   if (config.learnings.shared && !parseRemoteRef(config.learnings.shared))
     throw new Error('centinela: learnings.shared must look like owner/repo[@ref]');
-  if (config.extends && !parseRemoteRef(config.extends))
-    throw new Error('centinela: extends must look like owner/repo/path.json[@ref]');
+  if (config.extends !== null && config.extends !== undefined) {
+    const remote = parseRemoteRef(config.extends);
+    if (!remote) {
+      throw new Error('centinela: extends must look like owner/repo/path.json[@ref]');
+    }
+    if (!remote.path) {
+      if (config.extendsRequired) {
+        throw new Error('centinela: extends must include a file path (owner/repo/path.json[@ref])');
+      }
+      if (!suppressExtendsPathWarn && typeof warn === 'function') {
+        warn(
+          `centinela: warning: ${formatExtendsWarningMessage({
+            code: 'missing-path',
+            spec: config.extends.trim(),
+            repo: remote.repo,
+            path: remote.path,
+            ref: remote.ref,
+          })}`
+        );
+      }
+    }
+  }
   for (const key of ['remindAfterDays', 'closeAfterDays']) {
     const days = config.lifecycle[key];
     if (days !== null && !(Number.isInteger(days) && days > 0))
@@ -309,10 +337,244 @@ function validateAstGrepRule(rule, index) {
   return rule;
 }
 
-export function parseConfig(text, { warn = null } = {}) {
-  if (!text) return resolveConfig({}, { warn });
+export function parseRemoteBaseObject(text) {
+  if (typeof text !== 'string') return { ok: false, code: 'invalid-json' };
+  let parsed;
   try {
-    return resolveConfig(JSON.parse(text), { warn });
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, code: 'invalid-json' };
+  }
+  if (!isObject(parsed)) return { ok: false, code: 'invalid-config' };
+  return { ok: true, object: parsed };
+}
+
+export function validateMergedRemoteBase(baseText, localObj = {}, { warn = null } = {}) {
+  const parsed = parseRemoteBaseObject(baseText);
+  if (!parsed.ok) return parsed;
+  const warnings = [];
+  try {
+    const merged = isObject(localObj) ? merge(parsed.object, localObj) : parsed.object;
+    const config = resolveConfig(merged, { warn: msg => warnings.push(msg) });
+    for (const msg of warnings) warn?.(msg);
+    return { ok: true, object: parsed.object, config };
+  } catch {
+    let baseValid = false;
+    try {
+      resolveConfig(parsed.object, { suppressExtendsPathWarn: true });
+      baseValid = true;
+    } catch {
+      baseValid = false;
+    }
+    return { ok: false, code: 'invalid-config', baseValid };
+  }
+}
+
+/** Validates local config keys and `extends`/`extendsRequired` shape before any remote fetch. */
+export function validateLocalExtendsEnvelope(parsed) {
+  if (!isObject(parsed)) return null;
+  for (const key of Object.keys(parsed)) {
+    if (key !== '$schema' && !ALLOWED_TOP_LEVEL_KEYS.has(key)) {
+      throw new Error(`centinela: unknown config key "${key}"`);
+    }
+  }
+  if (parsed.extendsRequired !== undefined && typeof parsed.extendsRequired !== 'boolean') {
+    throw new Error('centinela: extendsRequired must be a boolean');
+  }
+  if (parsed.extends !== undefined && parsed.extends !== null) {
+    if (typeof parsed.extends !== 'string') {
+      throw new Error('centinela: extends must look like owner/repo/path.json[@ref]');
+    }
+    const remote = parseRemoteRef(parsed.extends);
+    if (!remote) {
+      throw new Error('centinela: extends must look like owner/repo/path.json[@ref]');
+    }
+    return remote;
+  }
+  return null;
+}
+
+export function formatExtendsWarningMessage(warning, causeOverride = null) {
+  const clean = value => String(value ?? '').replace(/[\x00-\x1f\x7f]+/g, ' ').trim();
+  const repo = clean(warning?.repo);
+  const filePath = clean(warning?.path);
+  const ref = clean(warning?.ref || 'main');
+  const target = repo
+    ? `${repo}${filePath ? `/${filePath}` : ''}@${ref}`
+    : clean(warning?.spec);
+  let cause = causeOverride ? clean(causeOverride) : null;
+  if (!cause) {
+    switch (warning?.code) {
+      case 'missing-path':
+        cause = 'reference has no file path (expected owner/repo/path.json[@ref])';
+        break;
+      case 'unsupported-client':
+        cause = 'client does not support reading external repositories';
+        break;
+      case 'forbidden':
+        cause = 'HTTP 403 (access denied or rate limited)';
+        break;
+      case 'not-found':
+        cause = 'HTTP 404 (not found or token lacks access)';
+        break;
+      case 'invalid-json':
+        cause = `remote file is not valid JSON (run \`centinela check-config ${filePath}\` in the policy repo for details)`;
+        break;
+      case 'invalid-config':
+        cause = `remote file is not a valid Centinela configuration (run \`centinela check-config ${filePath}\` in the policy repo for details)`;
+        break;
+      default:
+        cause = 'request failed';
+        break;
+    }
+  }
+  return `could not load extends "${target}": ${cause}`;
+}
+
+export async function resolveExtendedConfig({ rawText, client = null, warn = null } = {}) {
+  if (!rawText) return resolveConfig({}, { warn });
+  const wrapLocalError = error => new Error(`centinela: invalid config: ${error.message}`);
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (error) {
+    throw wrapLocalError(error);
+  }
+  if (!isObject(parsed)) {
+    try {
+      return resolveConfig(parsed, { warn });
+    } catch (error) {
+      throw wrapLocalError(error);
+    }
+  }
+  // Fail fast on malformed local envelopes before making any remote network request.
+  let remote = null;
+  try {
+    remote = validateLocalExtendsEnvelope(parsed);
+  } catch (error) {
+    throw wrapLocalError(error);
+  }
+
+  let baseObj = null;
+  let extendsWarning = null;
+  const required = parsed.extendsRequired === true;
+
+  const makeWarning = code => ({
+    code,
+    spec: parsed.extends.trim(),
+    repo: remote.repo,
+    path: remote.path,
+    ref: remote.ref,
+  });
+
+  const handleFailure = (code, causeOverride = null) => {
+    const warning = makeWarning(code);
+    const message = formatExtendsWarningMessage(warning, causeOverride);
+    if (required) throw new Error(`centinela: ${message}`);
+    warn?.(`centinela: warning: ${message}; using local config only`);
+    extendsWarning = warning;
+  };
+
+  if (remote) {
+    if (!remote.path) {
+      handleFailure('missing-path');
+    } else if (
+      typeof client?.externalFileStatus !== 'function' &&
+      typeof client?.externalFileAt !== 'function'
+    ) {
+      handleFailure('unsupported-client');
+    } else {
+      let status = null;
+      let baseText = null;
+      let fetchFailed = false;
+      try {
+        if (typeof client.externalFileStatus === 'function') {
+          const result = await client.externalFileStatus(remote.repo, remote.path, remote.ref);
+          status = result?.status ?? null;
+          baseText = result?.data ?? null;
+        } else {
+          baseText = await client.externalFileAt(remote.repo, remote.path, remote.ref);
+        }
+      } catch (error) {
+        fetchFailed = true;
+        const safeCause = Number.isInteger(error?.status)
+          ? `HTTP ${error.status}`
+          : /^[A-Za-z][A-Za-z0-9_]*$/.test(error?.name ?? '')
+            ? error.name
+            : 'request failed';
+        handleFailure('read-error', safeCause);
+      }
+      if (!fetchFailed) {
+        if (status === 403) {
+          handleFailure('forbidden');
+        } else if (status === 404 || baseText === null || baseText === undefined) {
+          handleFailure(
+            'not-found',
+            status === 404
+              ? 'HTTP 404 (not found or token lacks access)'
+              : 'file not found or token lacks access'
+          );
+        } else {
+          const baseParsed = parseRemoteBaseObject(baseText);
+          if (!baseParsed.ok) {
+            handleFailure(baseParsed.code);
+          } else {
+            baseObj = baseParsed.object;
+          }
+        }
+      }
+    }
+  }
+
+  let config;
+  if (baseObj) {
+    const mergedWarnings = [];
+    try {
+      config = resolveConfig(merge(baseObj, parsed), {
+        warn: msg => mergedWarnings.push(msg),
+      });
+      for (const msg of mergedWarnings) warn?.(msg);
+    } catch {
+      const localWarnings = [];
+      try {
+        config = resolveConfig(parsed, {
+          warn: msg => localWarnings.push(msg),
+          suppressExtendsPathWarn: true,
+        });
+      } catch (localError) {
+        let remoteInvalid = false;
+        try {
+          resolveConfig(baseObj, { suppressExtendsPathWarn: true });
+        } catch {
+          remoteInvalid = true;
+        }
+        if (remoteInvalid) {
+          warn?.(`centinela: warning: ${formatExtendsWarningMessage(makeWarning('invalid-config'))}`);
+        }
+        throw wrapLocalError(localError);
+      }
+      handleFailure('invalid-config');
+      for (const msg of localWarnings) warn?.(msg);
+    }
+  } else {
+    try {
+      config = resolveConfig(parsed, {
+        warn,
+        suppressExtendsPathWarn: Boolean(extendsWarning),
+      });
+    } catch (localError) {
+      throw wrapLocalError(localError);
+    }
+  }
+
+  if (extendsWarning) config.extendsWarning = extendsWarning;
+  return config;
+}
+
+export function parseConfig(text, { warn = null, suppressExtendsPathWarn = false } = {}) {
+  if (!text) return resolveConfig({}, { warn, suppressExtendsPathWarn });
+  try {
+    return resolveConfig(JSON.parse(text), { warn, suppressExtendsPathWarn });
   } catch (error) {
     throw new Error(`centinela: invalid config: ${error.message}`);
   }

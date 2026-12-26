@@ -27,7 +27,7 @@ import {
   checkSensitive,
   checkSize,
 } from './lib/checks.mjs';
-import { parseConfig, resolveConfig } from './lib/config.mjs';
+import { formatExtendsWarningMessage, parseConfig, parseRemoteRef, resolveConfig } from './lib/config.mjs';
 import { dependencyChanges, findAstGrepFindings, findTypos, localeGaps } from './lib/enrich.mjs';
 import { applyStack, detectStack } from './lib/packs.mjs';
 import { resolveUiLanguage } from './lib/render.mjs';
@@ -336,7 +336,39 @@ function loadLocalConfig({ dir, configFile = null, warn = console.warn }) {
     throw new Error(`centinela review: config file not found: ${configFile}`);
   }
   if (!existsSync(target)) return resolveConfig({}, { warn });
-  return parseConfig(readFileSync(target, 'utf8'), { warn });
+  const config = parseConfig(readFileSync(target, 'utf8'), { warn });
+  if (config.extends) {
+    const remote = parseRemoteRef(config.extends);
+    if (remote) {
+      if (!remote.path) {
+        config.extendsWarning = {
+          code: 'missing-path',
+          spec: config.extends.trim(),
+          repo: remote.repo,
+          path: remote.path,
+          ref: remote.ref,
+        };
+      } else {
+        const warning = {
+          code: 'unsupported-client',
+          spec: config.extends.trim(),
+          repo: remote.repo,
+          path: remote.path,
+          ref: remote.ref,
+        };
+        const message = formatExtendsWarningMessage(
+          warning,
+          'local `centinela review` does not fetch remote extends'
+        );
+        if (config.extendsRequired) {
+          throw new Error(`centinela review: ${message} (extendsRequired is true)`);
+        }
+        warn?.(`centinela: warning: ${message}; using local config only`);
+        config.extendsWarning = warning;
+      }
+    }
+  }
+  return config;
 }
 
 function normalizeDeterministicFinding(f) {
@@ -392,6 +424,7 @@ export async function reviewLocalRepo({
       walkthrough: null,
       findings: [],
       aiFindings: [],
+      ...(config.extendsWarning ? { extendsWarning: config.extendsWarning } : {}),
     };
   }
 
@@ -548,6 +581,7 @@ export async function reviewLocalRepo({
     walkthrough,
     findings: allFindings,
     aiFindings,
+    ...(config.extendsWarning ? { extendsWarning: config.extendsWarning } : {}),
   };
 }
 

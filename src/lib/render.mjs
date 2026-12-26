@@ -11,6 +11,34 @@ export function resolveUiLanguage({ title = '', body = '', config = {} } = {}) {
 }
 
 const code = value => `\`${String(value).replace(/`/g, "'").replace(/\s+/g, ' ')}\``;
+const safeExtendsSpec = value =>
+  code(
+    String(value ?? '')
+      .replace(/[\x00-\x1f\x7f]/g, ' ')
+      .replace(/</g, '&lt;')
+      .replace(/(^|\s)@(?=[a-zA-Z0-9-])/g, '$1@\u200B')
+      .replace(/!\[/g, '! [')
+  );
+const EXTENDS_REASON = {
+  en: {
+    'missing-path': 'the reference has no file path',
+    'unsupported-client': 'remote base configs are not supported in this client',
+    forbidden: 'access denied or rate limited (HTTP 403)',
+    'not-found': 'file not found or token lacks access (HTTP 404)',
+    'read-error': 'failed to read the remote file',
+    'invalid-json': 'the remote file is not valid JSON',
+    'invalid-config': 'the remote file is not a valid Centinela configuration',
+  },
+  es: {
+    'missing-path': 'la referencia no incluye ruta de archivo',
+    'unsupported-client': 'este cliente no soporta leer configuraciones base remotas',
+    forbidden: 'acceso denegado o límite de peticiones alcanzado (HTTP 403)',
+    'not-found': 'archivo no encontrado o el token no tiene acceso (HTTP 404)',
+    'read-error': 'no se pudo leer el archivo remoto',
+    'invalid-json': 'el archivo remoto no es un JSON válido',
+    'invalid-config': 'el archivo remoto no es una configuración válida de Centinela',
+  },
+};
 const list = values => values.map(code).join(', ');
 const incomplete = (p, labels) =>
   [
@@ -464,6 +492,10 @@ const TEXT = {
       `Automatic AI review skipped: monthly spending cap (${formatUsd(spent)} / ${formatUsd(limit)}) reached. Maintainers can still run \`/centinela review\`.`,
     aiBudgetUnknown: limit =>
       `Automatic AI review paused: monthly spend could not be verified against the ${formatUsd(limit)} cap. Maintainers can still run \`/centinela review\`.`,
+    extendsWarning: w => {
+      const reason = EXTENDS_REASON.en[w?.code] ?? EXTENDS_REASON.en['read-error'];
+      return `Shared base config ${safeExtendsSpec(w?.spec ?? '')} could not be applied (${reason}); this run used the local config only.`;
+    },
     welcome: link =>
       `Welcome, and thanks for your first contribution here!${link ? ` The [contributing guide](${link}) explains how we work.` : ''}`,
     resolved: count =>
@@ -493,6 +525,10 @@ const TEXT = {
       `Revisión automática con IA omitida: se alcanzó el límite mensual de gasto (${formatUsd(spent)} / ${formatUsd(limit)}). Un mantenedor puede ejecutar \`/centinela review\`.`,
     aiBudgetUnknown: limit =>
       `Revisión automática con IA en pausa: no se pudo verificar el gasto mensual frente al límite de ${formatUsd(limit)}. Un mantenedor puede ejecutar \`/centinela review\`.`,
+    extendsWarning: w => {
+      const reason = EXTENDS_REASON.es[w?.code] ?? EXTENDS_REASON.es['read-error'];
+      return `No se pudo aplicar la configuración base compartida ${safeExtendsSpec(w?.spec ?? '')} (${reason}); esta ejecución usó solo la configuración local.`;
+    },
     welcome: link =>
       `¡Le damos la bienvenida y gracias por su primera contribución aquí!${link ? ` La [guía de contribución](${link}) explica cómo trabajamos.` : ''}`,
     resolved: count =>
@@ -567,6 +603,7 @@ export function renderComment({
   walkthrough = null,
   stack = [],
   aiBudgetNotice = null,
+  extendsWarning = config?.extendsWarning ?? null,
 }) {
   const formality = config?.language?.formality === 'tu' ? 'tu' : 'usted';
   const text = language === 'es' && formality === 'tu' ? { ...TEXT.es, ...TEXT_ES_TU } : TEXT[language];
@@ -606,6 +643,12 @@ export function renderComment({
         ? text.aiBudgetReached(aiBudgetNotice.spentUsd, aiBudgetNotice.limitUsd)
         : text.aiBudgetUnknown(aiBudgetNotice.limitUsd);
     sections.push({ key: 'ai-budget', text: `> ${noticeText}` });
+  }
+  if (extendsWarning) {
+    sections.push({
+      key: 'extends-warning',
+      text: `> ${text.extendsWarning(extendsWarning)}`,
+    });
   }
   for (const severity of ['blocking', 'maintainer', 'suggestion']) {
     const items = findings.filter(f => f.severity === severity);

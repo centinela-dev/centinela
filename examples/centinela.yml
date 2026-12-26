@@ -75,6 +75,7 @@ jobs:
         with:
           cloud-url: ${{ vars.CENTINELA_CLOUD_URL }}
           shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
+          extends-repo: ${{ vars.CENTINELA_EXTENDS_REPO }}
           app-client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}
           app-private-key: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
           anthropic-federation-rule-id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
@@ -101,6 +102,7 @@ jobs:
         with:
           cloud-url: ${{ vars.CENTINELA_CLOUD_URL }}
           shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
+          extends-repo: ${{ vars.CENTINELA_EXTENDS_REPO }}
           allow-learning-prs: 'true'
           app-client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}
           app-private-key: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}

@@ -31,9 +31,11 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
     });
     if (allow.includes(response.status)) return { status: response.status, data: null };
     if (!response.ok) {
-      throw new Error(
+      const error = new Error(
         `centinela: ${method} ${url} failed with ${response.status}: ${await response.text()}`
       );
+      error.status = response.status;
+      throw error;
     }
     const data =
       response.status === 204
@@ -53,6 +55,30 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
       next = link?.match(/<([^>]+)>;\s*rel="next"/)?.[1] ?? null;
     }
     return items;
+  }
+
+  async function externalFileResult(ownerRepo, filePath, ref = 'main') {
+    if (typeof ownerRepo !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(ownerRepo)) {
+      return { status: 0, data: null };
+    }
+    const [owner, name] = ownerRepo.split('/');
+    if (owner === '.' || owner === '..' || name === '.' || name === '..') {
+      return { status: 0, data: null };
+    }
+    if (typeof filePath !== 'string' || !filePath.trim() || /[\x00-\x1f\x7f]/.test(filePath)) {
+      return { status: 0, data: null };
+    }
+    const segments = filePath.split('/');
+    if (segments.some(seg => !seg || seg === '.' || seg === '..')) {
+      return { status: 0, data: null };
+    }
+    const encoded = segments.map(encodeURIComponent).join('/');
+    const { status, data } = await request(
+      'GET',
+      `${API}/repos/${ownerRepo}/contents/${encoded}?ref=${encodeURIComponent(ref)}`,
+      { accept: 'application/vnd.github.raw+json', allow: [403, 404] }
+    );
+    return { status, data };
   }
 
   return {
@@ -195,15 +221,11 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
       });
       return data;
     },
+    async externalFileStatus(ownerRepo, filePath, ref = 'main') {
+      return externalFileResult(ownerRepo, filePath, ref);
+    },
     async externalFileAt(ownerRepo, filePath, ref = 'main') {
-      if (!/^[\w.-]+\/[\w.-]+$/.test(ownerRepo ?? '')) return null;
-      const encoded = filePath.split('/').map(encodeURIComponent).join('/');
-      const { data } = await request(
-        'GET',
-        `${API}/repos/${ownerRepo}/contents/${encoded}?ref=${encodeURIComponent(ref)}`,
-        { accept: 'application/vnd.github.raw+json', allow: [403, 404] }
-      );
-      return data;
+      return (await externalFileResult(ownerRepo, filePath, ref)).data;
     },
     async externalTree(ownerRepo, ref = 'main') {
       if (!/^[\w.-]+\/[\w.-]+$/.test(ownerRepo ?? '')) return [];

@@ -3,14 +3,14 @@
  * Onboarding CLI for adopting Centinela across repositories:
  *   centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|github-models|wif|none]
  *                  [--formality usted|tu] [--output auto|en|es] [--maintainer login] [--shared owner/centinela-memory@main]
- *                  [--extends owner/repo/base.json@main] [--schedule] [--write]
+ *                  [--extends owner/repo/base.json@v1] [--schedule] [--write]
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { EVENT_POLICY_DOCS } from './cli-doctor.mjs';
-import { resolveConfig } from './lib/config.mjs';
+import { parseRemoteRef, resolveConfig } from './lib/config.mjs';
 import { detectPacks } from './lib/packs.mjs';
 
 export const EVENT_POLICY_WARNING = `Public repositories: GitHub blocks pull_request_target unless an Actions policy allows it (Settings > Actions > Policies). Run \`centinela doctor\` after pushing the workflow. See ${EVENT_POLICY_DOCS}`;
@@ -295,6 +295,9 @@ export function scaffoldForRepo({
   } catch (error) {
     throw new Error(`centinela init: ${error.message.replace(/^centinela: /, '')}`);
   }
+  if (extendsRef && !parseRemoteRef(extendsRef)?.path) {
+    throw new Error('centinela init: extends must include a file path (owner/repo/path.json[@ref])');
+  }
   const workflow = buildWorkflow({ mode, provider, schedule });
   return { packs, config, workflow };
 }
@@ -329,11 +332,15 @@ export function runInitCli(argv = process.argv.slice(2), log = console.log) {
     schedule: Boolean(values.schedule),
   });
   const policyWarning = /^\s+pull_request_target:/m.test(plan.workflow) ? `\n${EVENT_POLICY_WARNING}` : null;
+  const extendsHint = values.extends
+    ? 'If the extends base lives in another repository under the same owner, install the Centinela GitHub App there and set CENTINELA_EXTENDS_REPO (or extends-repo in your workflow).'
+    : null;
   if (!write) {
     log(`Detected stack packs: ${plan.packs.join(', ') || 'none'}`);
     log('\n--- .github/centinela.json ---\n' + JSON.stringify(plan.config, null, 2));
     log('\n--- .github/workflows/centinela.yml ---\n' + plan.workflow);
     if (policyWarning) log(policyWarning);
+    if (extendsHint) log(extendsHint);
     log('Pass --write to write these files.');
   } else {
     mkdirSync(path.join(dir, '.github/workflows'), { recursive: true });
@@ -344,6 +351,7 @@ export function runInitCli(argv = process.argv.slice(2), log = console.log) {
     writeFileSync(path.join(dir, '.github/workflows/centinela.yml'), plan.workflow);
     log(`Wrote .github/centinela.json and .github/workflows/centinela.yml (${plan.packs.join(', ') || 'generic'})`);
     if (policyWarning) log(policyWarning);
+    if (extendsHint) log(extendsHint);
   }
   return plan;
 }
