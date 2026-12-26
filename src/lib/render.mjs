@@ -182,6 +182,10 @@ const MESSAGES = {
       'Structural rules (ast-grep) could not check this: it is too large, past the 40-file limit, missing from the GitHub diff, or ast-grep failed. A maintainer should review it by hand.',
     'pattern-line-too-long': p =>
       `These project rules did not run on ${p.count === 1 ? '1 line' : `${p.count} lines`} longer than ${p.maxLength} characters: ${p.rules.map(rule => code(rule.id)).join(', ')}. Please check by hand.`,
+    'model-retired': p =>
+      p.daysUntil <= 0
+        ? `${code(p.model)} reached its official retirement date (${p.retiresOn}). Recommended replacement: ${code(p.replacement)} ([official notice](${p.source}), checked ${p.checkedAt}).`
+        : `${code(p.model)} has an official retirement date of ${p.retiresOn}. Recommended replacement: ${code(p.replacement)} ([official notice](${p.source}), checked ${p.checkedAt}).`,
   },
   es: {
     title: p =>
@@ -322,6 +326,10 @@ const MESSAGES = {
       'Las reglas estructurales (ast-grep) no pudieron revisar esto: es muy grande, supera el límite de 40 archivos, no viene en el diff de GitHub o ast-grep falló. Un mantenedor debe revisarlo a mano.',
     'pattern-line-too-long': p =>
       `Estas reglas del proyecto no se ejecutaron en ${p.count === 1 ? '1 línea' : `${p.count} líneas`} de más de ${p.maxLength} caracteres: ${p.rules.map(rule => code(rule.id)).join(', ')}. Hace falta una revisión manual.`,
+    'model-retired': p =>
+      p.daysUntil <= 0
+        ? `${code(p.model)} alcanzó su fecha oficial de retiro (${p.retiresOn}). Reemplazo recomendado: ${code(p.replacement)} ([aviso oficial](${p.source}), revisado el ${p.checkedAt}).`
+        : `${code(p.model)} tiene fecha oficial de retiro el ${p.retiresOn}. Reemplazo recomendado: ${code(p.replacement)} ([aviso oficial](${p.source}), revisado el ${p.checkedAt}).`,
   },
   esTu: {
     'title-lines': p => `Por favor escribe el título en una sola línea: ${code(p.title)}.`,
@@ -416,6 +424,7 @@ const MESSAGES = {
 const ES_NEUTRAL = [
   'ast-grep-unchecked',
   'pattern-line-too-long',
+  'model-retired',
   'title',
   'dialect',
   'locale-parity',

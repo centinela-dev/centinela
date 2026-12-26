@@ -792,6 +792,7 @@ export async function triagePullRequest({
         dependencies,
         typos: typos ?? [],
         warn: log,
+        now: startedAt,
       }),
       ...(astGrepFindings ?? []),
       ...hygiene.findings,

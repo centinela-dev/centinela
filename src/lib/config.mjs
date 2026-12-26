@@ -63,6 +63,9 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
   if (!isObject(config.language)) {
     throw new Error('centinela: language must be an object');
   }
+  if (!isObject(config.rules)) {
+    throw new Error('centinela: rules must be an object');
+  }
   config.paths.sensitive = [...new Set([...SENSITIVE_FLOOR, ...(config.paths.sensitive ?? [])])];
   validateStack(config.stack);
   const sections = config.pullRequest.sections;
@@ -102,6 +105,9 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
       !config.language.reviewLanguage.replace(/[\r\n<>]/g, ' ').trim())
   ) {
     throw new Error('centinela: language.reviewLanguage must be a short string or null');
+  }
+  if (typeof config.rules.retiredModels !== 'boolean') {
+    throw new Error('centinela: rules.retiredModels must be a boolean');
   }
   config.rules.custom = (config.rules.custom ?? []).map((rule, index) =>
     validateRule(rule, index, warn)

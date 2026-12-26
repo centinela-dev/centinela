@@ -15,6 +15,7 @@ export * from './hygiene.mjs';
 export * from './issues.mjs';
 export * from './learnings.mjs';
 export * from './lifecycle.mjs';
+export * from './model-lifecycle.mjs';
 export * from './packs.mjs';
 export * from './providers.mjs';
 export * from './render.mjs';

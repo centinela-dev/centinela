@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "lastHarvestAt": null,
+  "learnings": [],
+  "suppressions": [
+    {
+      "id": "sup-model-retired-self",
+      "ruleId": "model-retired",
+      "paths": [
+        "src/lib/model-lifecycle.mjs",
+        "evals/fixtures/model-lifecycle-cases.json"
+      ],
+      "reason": "Catalog and eval fixtures intentionally list retired model IDs."
+    }
+  ],
+  "glossary": {}
+}

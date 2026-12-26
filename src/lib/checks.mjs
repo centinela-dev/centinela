@@ -8,6 +8,7 @@ import {
   sections,
   words,
 } from './core.mjs';
+import { checkRetiredModels } from './model-lifecycle.mjs';
 import { findSecret } from './secrets.mjs';
 import { checkWorkflows } from './workflows.mjs';
 
@@ -399,6 +400,7 @@ export function checkPullRequest(ctx) {
     ...checkSensitive(ctx),
     ...checkPatterns(ctx),
     ...(ctx.config.rules.workflows === false ? [] : checkWorkflows({ ...ctx, owner })),
+    ...(ctx.config.rules?.retiredModels === false ? [] : checkRetiredModels(ctx)),
     ...checkIdentity(ctx),
     ...checkDependencies(ctx),
   ];

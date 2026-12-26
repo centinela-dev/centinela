@@ -88,6 +88,13 @@ export function evaluateCase(entry) {
       config,
     });
   } else {
+    let now;
+    if (entry.now !== undefined) {
+      now = Date.parse(entry.now);
+      if (!Number.isFinite(now)) {
+        throw new Error(`eval case "${entry.id}" has invalid now timestamp "${entry.now}"`);
+      }
+    }
     const raw = [
       ...checkPullRequest({
         totals: entry.totals ?? { files: (entry.files ?? []).length, commits: (entry.commits ?? []).length },
@@ -103,6 +110,7 @@ export function evaluateCase(entry) {
         localeGaps: entry.localeGaps ?? [],
         dependencies: entry.dependencies ?? [],
         typos: entry.typos ?? [],
+        ...(now !== undefined ? { now } : {}),
       }),
       ...checkBranchState({ pr: entry.pr ?? {}, behindBy: entry.behindBy ?? null, config }),
       ...checkMigrationCollisions({ files: entry.files ?? [], basePaths: entry.basePaths ?? [], config }),
@@ -140,6 +148,7 @@ const DEFAULT_FIXTURES = [
   path.join(here, 'fixtures/regression-learning-cases.json'),
   path.join(here, 'fixtures/glob-cases.json'),
   path.join(here, 'fixtures/regex-safety-cases.json'),
+  path.join(here, 'fixtures/model-lifecycle-cases.json'),
 ];
 
 export function runSuite(fixturePath = DEFAULT_FIXTURES) {

@@ -150,7 +150,7 @@ La tabla completa de claves está en el [README en inglés](./README.md#configur
 
 Las secciones obligatorias salen de su plantilla de pull request: una sección con un comentario que guía al autor es obligatoria, y las listas de verificación o secciones como Screenshots o Notes son opcionales. Se aceptan sinónimos (Verification o Checks llenan Testing) y títulos en español.
 
-Centinela detecta el stack desde la rama base (Electron, React, servidor Node, Swift, Rust), activa las reglas de cada paquete y lo nombra en el pie del comentario. Además revisa siempre los workflows y las actions (`action.yml`) modificados.
+Centinela detecta el stack desde la rama base (Electron, React, servidor Node, Swift, Rust), activa las reglas de cada paquete y lo nombra en el pie del comentario. Además revisa siempre los workflows y las actions (`action.yml`) modificados, y marca líneas nuevas que referencien IDs de modelos de IA retirados o próximos a retirarse según las fechas oficiales de las APIs de cada proveedor (`rules.retiredModels`, activo por defecto; ejecute `/centinela recheck` para actualizar la severidad en una PR sin cambios).
 Con `rules.custom` puede convertir las reglas de su `AGENTS.md` en chequeos; vea [Stack packs](./README.md#stack-packs) y [Project rules](./README.md#project-rules).
 
 ## Probar un cambio

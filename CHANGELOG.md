@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Retired AI model check (`src/lib/model-lifecycle.mjs`, `src/lib/checks.mjs`, `src/cli-review.mjs`, `src/lib/render.mjs`):** added the deterministic `model-retired` rule (enabled by default; disable with `rules.retiredModels: false`) flagging added lines that reference retired or soon-to-retire first-party OpenAI, Anthropic, and Google Gemini model IDs (`suggestion` when >60 days away, `maintainer` within 60 days, and `blocking` on or after the official retirement date).
+
 ### Fixed
 - **Pull request checkouts started by a comment (`src/lib/workflows.mjs`, `src/lib/render.mjs`):** `workflow-pr-target-checkout` now covers `issue_comment` workflows, which run with the base repository's token and secrets. Fetching `refs/pull/N`, `pull/N/head` or `gh pr checkout` blocks, and a `ref` computed in an earlier step needs a maintainer. Before, only `pull_request_target` and `workflow_run` were checked.
 - **Actions in the workflow checks (`src/lib/workflows.mjs`, `src/centinela.mjs`, `src/cli-review.mjs`):** changed `action.yml` files get the script injection, pull request checkout and pinning checks. Before, moving a step from a workflow to a composite action hid it from them.

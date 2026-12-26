@@ -603,7 +603,8 @@ const MAX_SEEN = 100;
 
 /** A short id for a finding that survives line shifts: the rule, the file and its subject. */
 export function fingerprint(finding) {
-  const subject = finding.params?.sha ?? finding.params?.name ?? finding.params?.key ?? '';
+  const subject =
+    finding.params?.sha ?? finding.params?.name ?? finding.params?.key ?? finding.params?.model ?? '';
   return sha256([finding.id, finding.file ?? '', subject].join('\0')).slice(0, 8);
 }
 
