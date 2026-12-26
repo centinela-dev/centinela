@@ -356,6 +356,7 @@ export function parseTarget(argv, env) {
     };
   }
   if (env.GITHUB_EVENT_NAME === 'pull_request_review_comment') {
+    const prState = event.pull_request?.state ?? null;
     return {
       kind: 'pr',
       number: event.pull_request?.number,
@@ -365,11 +366,13 @@ export function parseTarget(argv, env) {
       ref: event.pull_request?.base?.sha ?? env.GITHUB_SHA ?? null,
       action: event.action ?? null,
       eventHeadSha: event.pull_request?.head?.sha ?? null,
+      prState,
       conversation: {
         isReviewComment: true,
         comment: event.comment,
         inReplyToId: event.comment?.in_reply_to_id ?? null,
         language: detectLanguage(event.comment?.body ?? ''),
+        prState,
       },
     };
   }
@@ -909,7 +912,6 @@ export async function triagePullRequest({
     r => r.commit_id === pr.head.sha && readAutoApproveBase(r.body) === prBaseRef
   );
   const shouldRetryPendingAuto =
-    Boolean(config.autoApprove?.enabled) &&
     readAutoPending(existing?.body) &&
     !hasActiveForHeadAndBase &&
     !hasDismissedAutoApproval(prReviews, {
@@ -1298,9 +1300,10 @@ export async function triagePullRequest({
   const aiTerminalNonClean =
     preAiStatus === 'findings' || (aiActive && alreadyReviewed && preAiStatus !== 'clean');
   const autoPending =
-    (deterministicEval.eligible || transientReadOnlyBlocker) &&
-    !aiTerminalNonClean &&
-    !hasActiveForHeadAndBase;
+    dismissFailed ||
+    ((deterministicEval.eligible || transientReadOnlyBlocker) &&
+      !aiTerminalNonClean &&
+      !hasActiveForHeadAndBase);
 
   const walkthrough = buildWalkthrough({ files, config: effective, language });
   const body = renderComment({
@@ -2564,6 +2567,16 @@ export async function runConversation({
 
   if (conversation.isReviewComment && !conversation.inReplyToId) {
     if (config.autoApprove?.enabled && !dryRun) {
+      const payloadState = conversation.prState ?? options.prState ?? null;
+      if (payloadState && payloadState !== 'open') {
+        return log(`#${number} is ${payloadState}; ignoring top-level review comment`);
+      }
+      const pr =
+        typeof client.pull === 'function' ? await client.pull(number).catch(() => null) : null;
+      const prState = pr?.state ?? payloadState;
+      if (prState && prState !== 'open') {
+        return log(`#${number} is ${prState}; ignoring top-level review comment`);
+      }
       await dismissActiveForPr({
         client,
         number,
@@ -2573,10 +2586,7 @@ export async function runConversation({
         reason: 'ineligible',
         dryRun,
         log,
-        setFailureOnHead: async () =>
-          (await client.pull?.(number).catch(() => null))?.head?.sha ??
-          options.eventHeadSha ??
-          null,
+        setFailureOnHead: pr?.head?.sha ?? options.eventHeadSha ?? null,
         failClosedOnReadError: true,
       });
     }
@@ -3105,6 +3115,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     action: target.action,
     eventHeadSha: target.eventHeadSha,
     eventLabel: target.eventLabel,
+    prState: target.prState ?? null,
     force: target.force,
     ref: target.ref,
     repo,

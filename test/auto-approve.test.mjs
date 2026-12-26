@@ -2165,7 +2165,11 @@ test('Round-2 Finding 1: client.reviews() error fails closed on unchanged pull_r
   assert.equal(unchangedClient.statuses.at(-1)?.state, 'failure');
 
   // (a2) Pure unchanged fast-path (no auto=1 marker on existing summary) also skips fast-path and posts failure.
+  assert.equal(readAutoPending(unchangedClient.upsertedComments.at(-1)), true);
+  failReviews = false;
+  await triagePullRequest({ ...baseOpts, recheck: true, eventName: 'pull_request_target' });
   assert.equal(readAutoPending(unchangedClient.upsertedComments.at(-1)), false);
+  failReviews = true;
   unchangedClient.statuses.length = 0;
   await triagePullRequest({
     ...baseOpts,
@@ -2177,6 +2181,7 @@ test('Round-2 Finding 1: client.reviews() error fails closed on unchanged pull_r
     `pure unchanged fast-path must never post success on reviews() error, got ${JSON.stringify(unchangedClient.statuses)}`
   );
   assert.equal(unchangedClient.statuses.at(-1)?.state, 'failure');
+  assert.equal(readAutoPending(unchangedClient.upsertedComments.at(-1)), true);
 
   // (b) Changed ineligible synchronize outside autoApprove.paths when client.reviews() throws 503.
   const syncClient = makeClient({
@@ -2397,6 +2402,271 @@ test('Round-2 Finding 2: top-level human pull_request_review_comment dismisses a
     });
     assert.deepEqual(botClient.dismissedReviews, []);
     assert.deepEqual(botClient.statuses, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Round-3 Finding 1: recovery rerun after transient reviews() failure dismisses stale approval, restores status, and clears auto=1', async () => {
+  const head = 'cccccccccccccccccccccccccccccccccccccccc';
+  const staleReview = {
+    id: 900,
+    state: 'APPROVED',
+    commit_id: '0000000000000000000000000000000000000000',
+    user: { login: 'centinela[bot]', type: 'Bot' },
+    body: renderAutoApproveBody({ sha: '0000000', baseRef: 'main' }),
+  };
+  let failReviews = true;
+  let storedReviews = [staleReview];
+  const syncClient = makeClient({
+    prOverrides: {
+      head: {
+        sha: head,
+        ref: 'docs-fix',
+        repo: { full_name: 'outside-dev/repo' },
+      },
+    },
+    files: [
+      {
+        filename: 'src/helper.js',
+        status: 'modified',
+        sha: 'fedcba9876543210',
+        additions: 3,
+        deletions: 1,
+        changes: 4,
+        patch: '@@ -1,2 +1,4 @@\n-export const x = 1;\n+export const x = 2;\n+export const y = 3;',
+      },
+    ],
+    reviewsImpl: async () => {
+      if (failReviews) throw new Error('503 Service Unavailable');
+      return storedReviews;
+    },
+  });
+  const logs = [];
+  const opts = {
+    client: syncClient,
+    config: autoConfig(),
+    number: 77,
+    dryRun: false,
+    force: false,
+    action: 'synchronize',
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: m => logs.push(m),
+  };
+
+  // Run 1: transient reviews() 503 fails closed with failure status and sets auto=1 for recovery.
+  await triagePullRequest(opts);
+  assert.equal(syncClient.createdReviews.length, 0);
+  assert.equal(syncClient.statuses.at(-1)?.state, 'failure');
+  assert.equal(readAutoPending(syncClient.upsertedComments.at(-1)), true);
+
+  // Run 2: reviews() recovers with stale review 900 -> dismisses [900], restores success status, clears auto=1.
+  failReviews = false;
+  syncClient.statuses.length = 0;
+  await triagePullRequest(opts);
+  assert.deepEqual(
+    syncClient.dismissedReviews.map(d => d.id),
+    [900]
+  );
+  assert.equal(syncClient.statuses.at(-1)?.state, 'success');
+  assert.equal(readAutoPending(syncClient.upsertedComments.at(-1)), false);
+  assert.equal(syncClient.createdReviews.length, 0);
+
+  // Run 3: subsequent unchanged rerun takes the unchanged fast-path cleanly.
+  storedReviews = [];
+  const upsertsBefore = syncClient.upsertedComments.length;
+  syncClient.statuses.length = 0;
+  logs.length = 0;
+  await triagePullRequest(opts);
+  assert.equal(syncClient.upsertedComments.length, upsertsBefore);
+  assert.deepEqual(syncClient.statuses, []);
+  assert.ok(logs.some(l => l.includes('unchanged')));
+});
+
+test('Round-3 Finding 2: top-level review comment on merged/closed PR does not dismiss or stamp failure', async () => {
+  const head = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const base = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const dir = mkdtempSync(path.join(tmpdir(), 'centinela-prrc-closed-'));
+  try {
+    const writeEvent = (name, payload) => {
+      const p = path.join(dir, name);
+      writeFileSync(p, JSON.stringify(payload), 'utf8');
+      return p;
+    };
+    const activeAuto = {
+      id: 882,
+      state: 'APPROVED',
+      commit_id: head,
+      user: { login: 'centinela[bot]', type: 'Bot' },
+      body: renderAutoApproveBody({ sha: head, baseRef: 'main' }),
+    };
+
+    // (a) Payload omits pull_request.state; client.pull() returns merged/closed PR.
+    const noStatePath = writeEvent('no-state.json', {
+      action: 'created',
+      pull_request: {
+        number: 77,
+        head: { sha: head },
+        base: { sha: base, ref: 'main' },
+      },
+      comment: {
+        id: 501,
+        body: 'Post-merge follow-up note.',
+        in_reply_to_id: null,
+        user: { login: 'reviewer', type: 'User' },
+        author_association: 'MEMBER',
+      },
+    });
+    const noStateEnv = {
+      GITHUB_EVENT_NAME: 'pull_request_review_comment',
+      GITHUB_EVENT_PATH: noStatePath,
+      GITHUB_SHA: base,
+    };
+    const noStateTarget = parseTarget([], noStateEnv);
+    assert.equal(noStateTarget.prState, null);
+
+    let dismissCallsA = 0;
+    const mergedClient = makeClient({
+      prOverrides: { state: 'closed', merged: true },
+      reviews: [activeAuto],
+      dismissReviewImpl: async () => {
+        dismissCallsA++;
+        throw Object.assign(new Error('422 Unprocessable'), { status: 422 });
+      },
+    });
+    await runConversation({
+      options: {
+        client: mergedClient,
+        config: autoConfig(),
+        number: noStateTarget.number,
+        dryRun: false,
+        action: noStateTarget.action,
+        eventHeadSha: noStateTarget.eventHeadSha,
+        prState: noStateTarget.prState,
+        botLogin: 'centinela[bot]',
+        log: () => {},
+      },
+      conversation: noStateTarget.conversation,
+      env: noStateEnv,
+    });
+    assert.equal(dismissCallsA, 0);
+    assert.deepEqual(mergedClient.statuses, []);
+
+    // (b) Payload has pull_request.state === 'closed' -> short-circuits before pull/dismiss/setStatus.
+    const closedPath = writeEvent('closed.json', {
+      action: 'created',
+      pull_request: {
+        number: 77,
+        state: 'closed',
+        merged: true,
+        head: { sha: head },
+        base: { sha: base, ref: 'main' },
+      },
+      comment: {
+        id: 502,
+        body: 'Another post-merge note.',
+        in_reply_to_id: null,
+        user: { login: 'reviewer', type: 'User' },
+        author_association: 'MEMBER',
+      },
+    });
+    const closedEnv = {
+      GITHUB_EVENT_NAME: 'pull_request_review_comment',
+      GITHUB_EVENT_PATH: closedPath,
+      GITHUB_SHA: base,
+    };
+    const closedTarget = parseTarget([], closedEnv);
+    assert.equal(closedTarget.prState, 'closed');
+
+    let pullCallsB = 0;
+    let dismissCallsB = 0;
+    const closedClient = makeClient({
+      prOverrides: { state: 'closed', merged: true },
+      reviews: [activeAuto],
+      pullImpl: async () => {
+        pullCallsB++;
+        return { number: 77, state: 'closed', merged: true, head: { sha: head } };
+      },
+      dismissReviewImpl: async () => {
+        dismissCallsB++;
+        throw Object.assign(new Error('422 Unprocessable'), { status: 422 });
+      },
+    });
+    await runConversation({
+      options: {
+        client: closedClient,
+        config: autoConfig(),
+        number: closedTarget.number,
+        dryRun: false,
+        action: closedTarget.action,
+        eventHeadSha: closedTarget.eventHeadSha,
+        prState: closedTarget.prState,
+        botLogin: 'centinela[bot]',
+        log: () => {},
+      },
+      conversation: closedTarget.conversation,
+      env: closedEnv,
+    });
+    assert.equal(pullCallsB, 0);
+    assert.equal(dismissCallsB, 0);
+    assert.deepEqual(closedClient.statuses, []);
+
+    // (c) Payload has state === 'open', but PR merged/closed by the time pull() runs.
+    const racedPath = writeEvent('raced.json', {
+      action: 'created',
+      pull_request: {
+        number: 77,
+        state: 'open',
+        head: { sha: head },
+        base: { sha: base, ref: 'main' },
+      },
+      comment: {
+        id: 503,
+        body: 'Comment right as PR merged.',
+        in_reply_to_id: null,
+        user: { login: 'reviewer', type: 'User' },
+        author_association: 'MEMBER',
+      },
+    });
+    const racedEnv = {
+      GITHUB_EVENT_NAME: 'pull_request_review_comment',
+      GITHUB_EVENT_PATH: racedPath,
+      GITHUB_SHA: base,
+    };
+    const racedTarget = parseTarget([], racedEnv);
+    assert.equal(racedTarget.prState, 'open');
+
+    let dismissCallsC = 0;
+    const racedClient = makeClient({
+      prOverrides: { state: 'closed', merged: true },
+      reviews: [activeAuto],
+      dismissReviewImpl: async () => {
+        dismissCallsC++;
+        throw Object.assign(new Error('422 Unprocessable'), { status: 422 });
+      },
+    });
+    await runConversation({
+      options: {
+        client: racedClient,
+        config: autoConfig(),
+        number: racedTarget.number,
+        dryRun: false,
+        action: racedTarget.action,
+        eventHeadSha: racedTarget.eventHeadSha,
+        prState: racedTarget.prState,
+        botLogin: 'centinela[bot]',
+        log: () => {},
+      },
+      conversation: racedTarget.conversation,
+      env: racedEnv,
+    });
+    assert.equal(dismissCallsC, 0);
+    assert.deepEqual(racedClient.statuses, []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
