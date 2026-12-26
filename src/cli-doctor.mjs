@@ -124,9 +124,9 @@ function parseKeyValueLine(trimmed = '') {
         continue;
       }
       if (trimmed[i] === '"') {
-        const rest = trimmed.slice(i + 1).match(/^\s*:(?:\s*(.*))?$/);
-        if (!rest) return null;
-        return { key: unquoteYamlScalar(trimmed.slice(0, i + 1)), rawValue: (rest[1] ?? '').trim() };
+        const rest = trimmed.slice(i + 1).trimStart();
+        if (!rest.startsWith(':')) return null;
+        return { key: unquoteYamlScalar(trimmed.slice(0, i + 1)), rawValue: rest.slice(1).trim() };
       }
     }
     return null;
@@ -138,88 +138,115 @@ function parseKeyValueLine(trimmed = '') {
           i++;
           continue;
         }
-        const rest = trimmed.slice(i + 1).match(/^\s*:(?:\s*(.*))?$/);
-        if (!rest) return null;
-        return { key: unquoteYamlScalar(trimmed.slice(0, i + 1)), rawValue: (rest[1] ?? '').trim() };
+        const rest = trimmed.slice(i + 1).trimStart();
+        if (!rest.startsWith(':')) return null;
+        return { key: unquoteYamlScalar(trimmed.slice(0, i + 1)), rawValue: rest.slice(1).trim() };
       }
     }
     return null;
   }
   if (trimmed[0] === '-' && (trimmed.length === 1 || /\s/.test(trimmed[1]))) return null;
-  const match = trimmed.match(/^([^:]+?)\s*:(?:\s(.*)|(\{.*))?$/);
-  if (!match) return null;
-  return { key: match[1].trim(), rawValue: (match[2] ?? match[3] ?? '').trim() };
+  if (trimmed[0] === '{' || trimmed[0] === '}' || trimmed[0] === '[' || trimmed[0] === ']') return null;
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx === -1) return null;
+  const key = trimmed.slice(0, colonIdx).trim();
+  if (!key || key.includes('\n')) return null;
+  const after = trimmed.slice(colonIdx + 1);
+  if (after.length > 0 && !/\s/.test(after[0]) && after[0] !== '{') return null;
+  return { key, rawValue: after.trim() };
 }
 
-function scanFlowStructure(text, onTopLevelComma) {
-  const stack = [];
-  let inSingle = false;
-  let inDouble = false;
-  let inExpr = false;
-  let inExprSingle = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (inExpr) {
-      if (inExprSingle) {
-        if (ch === "'" && text[i + 1] === "'") i++;
-        else if (ch === "'") inExprSingle = false;
-      } else if (ch === "'") {
-        inExprSingle = true;
-      } else if (ch === '}' && text[i + 1] === '}') {
-        inExpr = false;
-        i++;
-      }
-      continue;
-    }
-    if (inSingle) {
-      if (ch === "'" && text[i + 1] === "'") i++;
-      else if (ch === "'") inSingle = false;
-      continue;
-    }
-    if (inDouble) {
-      if (ch === '\\') i++;
-      else if (ch === '"') inDouble = false;
-      continue;
-    }
-    if (ch === '$' && text[i + 1] === '{' && text[i + 2] === '{') {
-      inExpr = true;
-      i += 2;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-    } else if (ch === '"') {
-      inDouble = true;
-    } else if (ch === '{' || ch === '[') {
-      stack.push(ch === '{' ? '}' : ']');
-    } else if (ch === '}' || ch === ']') {
-      if (stack.length === 0 || stack[stack.length - 1] !== ch) return -2;
-      stack.pop();
-      if (stack.length === 0) return i;
-    } else if (ch === ',' && stack.length === 1 && onTopLevelComma) {
-      onTopLevelComma(i);
-    }
+function createFlowScanner() {
+  return {
+    chunks: [],
+    offset: 0,
+    stack: [],
+    inSingle: false,
+    inDouble: false,
+    doubleEscape: false,
+    inExpr: false,
+    inExprSingle: false,
+    splits: [0],
+    endIdx: -1,
+  };
+}
+
+function finalizeFlowScanner(state) {
+  const flowText = state.chunks.join('');
+  if (state.endIdx === -2 || flowText.slice(state.endIdx + 1).trim()) {
+    return { mode: 'invalid', value: flowText.trim() };
   }
-  return -1;
-}
-
-function parseFlowSecrets(flowText) {
-  const endIdx = scanFlowStructure(flowText);
-  if (endIdx === -1) return null;
-  if (endIdx === -2 || flowText.slice(endIdx + 1).trim()) return { mode: 'invalid', value: flowText.trim() };
-  const body = flowText.slice(0, endIdx + 1);
-  const splits = [0];
-  scanFlowStructure(body, idx => splits.push(idx));
-  splits.push(endIdx);
+  const splits = [...state.splits, state.endIdx];
   const keys = [];
   for (let i = 0; i < splits.length - 1; i++) {
-    const entry = body.slice(splits[i] + 1, splits[i + 1]).trim();
+    const entry = flowText.slice(splits[i] + 1, splits[i + 1]).trim();
     if (!entry) continue;
     const kv = parseKeyValueLine(entry);
     if (!kv || !kv.key) return { mode: 'invalid', value: flowText.trim() };
     keys.push(kv.key);
   }
   return { mode: 'map', keys };
+}
+
+function feedFlowScanner(state, chunk) {
+  const base = state.offset;
+  state.chunks.push(chunk);
+  state.offset += chunk.length;
+  for (let i = 0; i < chunk.length; i++) {
+    const ch = chunk[i];
+    if (state.inExpr) {
+      if (state.inExprSingle) {
+        if (ch === "'" && chunk[i + 1] === "'") i++;
+        else if (ch === "'") state.inExprSingle = false;
+      } else if (ch === "'") {
+        state.inExprSingle = true;
+      } else if (ch === '}' && chunk[i + 1] === '}') {
+        state.inExpr = false;
+        i++;
+      }
+      continue;
+    }
+    if (state.inSingle) {
+      if (ch === "'" && chunk[i + 1] === "'") i++;
+      else if (ch === "'") state.inSingle = false;
+      continue;
+    }
+    if (state.inDouble) {
+      if (state.doubleEscape) {
+        state.doubleEscape = false;
+      } else if (ch === '\\') {
+        state.doubleEscape = true;
+      } else if (ch === '"') {
+        state.inDouble = false;
+      }
+      continue;
+    }
+    if (ch === '$' && chunk[i + 1] === '{' && chunk[i + 2] === '{') {
+      state.inExpr = true;
+      i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      state.inSingle = true;
+    } else if (ch === '"') {
+      state.inDouble = true;
+    } else if (ch === '{' || ch === '[') {
+      state.stack.push(ch === '{' ? '}' : ']');
+    } else if (ch === '}' || ch === ']') {
+      if (state.stack.length === 0 || state.stack[state.stack.length - 1] !== ch) {
+        state.endIdx = -2;
+        return finalizeFlowScanner(state);
+      }
+      state.stack.pop();
+      if (state.stack.length === 0) {
+        state.endIdx = base + i;
+        return finalizeFlowScanner(state);
+      }
+    } else if (ch === ',' && state.stack.length === 1) {
+      state.splits.push(base + i);
+    }
+  }
+  return null;
 }
 
 function formatSecretName(name) {
@@ -240,13 +267,20 @@ export function reusableCallerJobs(text = '') {
   let current = null;
   let inSecretsBlock = false;
   let secretIndent = null;
-  let flowBuf = null;
+  let flowScanner = null;
+
+  const startFlow = raw => {
+    const scanner = createFlowScanner();
+    const parsed = feedFlowScanner(scanner, raw);
+    if (parsed) current.secrets = parsed;
+    else flowScanner = scanner;
+  };
 
   const flush = () => {
     if (!current) return;
-    if (flowBuf !== null) {
-      current.secrets = { mode: 'invalid', value: flowBuf.trim() };
-      flowBuf = null;
+    if (flowScanner !== null) {
+      current.secrets = { mode: 'invalid', value: flowScanner.chunks.join('').trim() };
+      flowScanner = null;
     }
     if (current.isReusable) {
       callers.push({ name: current.name, secrets: current.secrets });
@@ -261,16 +295,15 @@ export function reusableCallerJobs(text = '') {
     const lead = line.search(/\S/);
     if (lead === 0) break;
 
-    if (flowBuf !== null) {
+    if (flowScanner !== null) {
       if (jobIndent !== null && lead <= jobIndent) {
-        current.secrets = { mode: 'invalid', value: flowBuf.trim() };
-        flowBuf = null;
+        current.secrets = { mode: 'invalid', value: flowScanner.chunks.join('').trim() };
+        flowScanner = null;
       } else {
-        flowBuf += `\n${line}`;
-        const parsed = parseFlowSecrets(flowBuf);
+        const parsed = feedFlowScanner(flowScanner, `\n${line}`);
         if (parsed) {
           current.secrets = parsed;
-          flowBuf = null;
+          flowScanner = null;
         }
         continue;
       }
@@ -293,9 +326,23 @@ export function reusableCallerJobs(text = '') {
 
     if (inSecretsBlock) {
       if (lead > current.childIndent) {
-        secretIndent ??= lead;
-        if (lead === secretIndent) {
-          const trimmed = line.trim();
+        const trimmed = line.trim();
+        if (secretIndent === null) {
+          if (unquoteYamlScalar(trimmed) === 'inherit') {
+            current.secrets = { mode: 'inherit' };
+            secretIndent = lead;
+            continue;
+          }
+          if (trimmed.startsWith('{')) {
+            inSecretsBlock = false;
+            startFlow(trimmed);
+            continue;
+          }
+          secretIndent = lead;
+        }
+        if (current.secrets.mode === 'inherit') {
+          current.secrets = { mode: 'invalid', value: `inherit ${trimmed}` };
+        } else if (lead === secretIndent) {
           const kv = parseKeyValueLine(trimmed);
           if (kv) {
             if (current.secrets.mode === 'map') current.secrets.keys.push(kv.key);
@@ -328,9 +375,7 @@ export function reusableCallerJobs(text = '') {
       } else if (unquoteYamlScalar(raw) === 'inherit') {
         current.secrets = { mode: 'inherit' };
       } else if (raw.startsWith('{')) {
-        const parsed = parseFlowSecrets(raw);
-        if (parsed) current.secrets = parsed;
-        else flowBuf = raw;
+        startFlow(raw);
       } else {
         current.secrets = { mode: 'invalid', value: unquoteYamlScalar(raw) };
       }

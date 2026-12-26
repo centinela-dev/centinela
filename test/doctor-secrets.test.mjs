@@ -264,3 +264,98 @@ jobs:
 `);
   assert.equal(listSecrets[0].secrets.mode, 'invalid');
 });
+
+test('reusableCallerJobs parses multi-line flow values and next-line flow maps or inherit', () => {
+  const multilineUnquoted = reusableCallerJobs(`jobs:
+  centinela:
+    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1
+    secrets: {
+      ANTHROPIC_API_KEY: \${{
+        secrets.ANTHROPIC_API_KEY
+      }}
+    }
+`);
+  assert.deepEqual(multilineUnquoted, [
+    { name: 'centinela', secrets: { mode: 'map', keys: ['ANTHROPIC_API_KEY'] } },
+  ]);
+
+  const multilineQuoted = reusableCallerJobs(`jobs:
+  centinela:
+    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1
+    secrets: {
+      "ANTHROPIC_API_KEY": \${{
+        secrets.ANTHROPIC_API_KEY
+      }},
+      'OPENAI_API_KEY': \${{
+        secrets.OPENAI_API_KEY
+      }},
+    }
+`);
+  assert.deepEqual(multilineQuoted, [
+    { name: 'centinela', secrets: { mode: 'map', keys: ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY'] } },
+  ]);
+
+  const nextLineSingleFlow = reusableCallerJobs(`jobs:
+  centinela:
+    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1
+    secrets:
+      { ANTHROPIC_API_KEY: \${{ secrets.ANTHROPIC_API_KEY }} }
+`);
+  assert.deepEqual(nextLineSingleFlow, [
+    { name: 'centinela', secrets: { mode: 'map', keys: ['ANTHROPIC_API_KEY'] } },
+  ]);
+
+  const nextLineMultiFlow = reusableCallerJobs(`jobs:
+  centinela:
+    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1
+    secrets:
+      {
+        ANTHROPIC_API_KEY: \${{
+          secrets.ANTHROPIC_API_KEY
+        }},
+        "GEMINI_API_KEY": \${{ secrets.GEMINI_API_KEY }},
+      }
+`);
+  assert.deepEqual(nextLineMultiFlow, [
+    { name: 'centinela', secrets: { mode: 'map', keys: ['ANTHROPIC_API_KEY', 'GEMINI_API_KEY'] } },
+  ]);
+
+  for (const scalar of ['inherit', "'inherit'", '"inherit"']) {
+    const nextLineInherit = reusableCallerJobs(`jobs:
+  centinela:
+    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1
+    secrets:
+      # comment before value
+      ${scalar}
+`);
+    assert.deepEqual(nextLineInherit, [{ name: 'centinela', secrets: { mode: 'inherit' } }], scalar);
+  }
+
+  const trailingAfterNextLineInherit = reusableCallerJobs(`jobs:
+  centinela:
+    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1
+    secrets:
+      inherit
+      extra
+`);
+  assert.equal(trailingAfterNextLineInherit[0].secrets.mode, 'invalid');
+});
+
+test('reusableCallerJobs parses colon-less long lines and unclosed flow maps in linear time', () => {
+  reusableCallerJobs('jobs:\n  w:\n    uses: reusable-centinela.yml\n    secrets: inherit\n');
+
+  const longLine = `a${' '.repeat(30_000)}b`;
+  const colonlessYml = `jobs:\n  centinela:\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n    secrets:\n      ${longLine}\n`;
+  const t0 = performance.now();
+  const colonlessRes = reusableCallerJobs(colonlessYml);
+  const colonlessMs = performance.now() - t0;
+  assert.equal(colonlessRes[0].secrets.mode, 'invalid');
+  assert.ok(colonlessMs < 50, `expected linear scan (<50ms), took ${colonlessMs.toFixed(1)}ms`);
+
+  const unclosedYml = `jobs:\n  centinela:\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n    secrets: {\n${'      a: b,\n'.repeat(5_000)}`;
+  const t1 = performance.now();
+  const unclosedRes = reusableCallerJobs(unclosedYml);
+  const unclosedMs = performance.now() - t1;
+  assert.equal(unclosedRes[0].secrets.mode, 'invalid');
+  assert.ok(unclosedMs < 100, `expected linear flow scan (<100ms), took ${unclosedMs.toFixed(1)}ms`);
+});
