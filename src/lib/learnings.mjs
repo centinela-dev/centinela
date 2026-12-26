@@ -1,4 +1,12 @@
-import { escapeGlob, highestSeverity, matcher, regexRisk, sha256 } from './core.mjs';
+import {
+  escapeGlob,
+  highestSeverity,
+  matcher,
+  regexRisk,
+  sanitizePromptAttr,
+  sanitizePromptText,
+  sha256,
+} from './core.mjs';
 import { parseRemoteRef } from './config.mjs';
 
 export const EMPTY_LEARNINGS = {
@@ -401,17 +409,6 @@ function sanitizeProse(text = '', max = 400) {
     )
     .join('')
     .trim();
-}
-
-const PROMPT_XML_TAGS =
-  /<\s*\/?\s*(?:existing_learnings|existing_ast_grep|existing_path_instructions|maintainer_comments|regression|regressed_pr|revert_or_hotfix_pr|pr_body|diff)\b[^>]*>/gi;
-
-/** Strips control characters and redacts prompt XML delimiters from untrusted repository text. */
-function sanitizeXmlText(value = '', max = 8_000) {
-  return String(value ?? '')
-    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
-    .replace(PROMPT_XML_TAGS, '[redacted-tag]')
-    .slice(0, max);
 }
 
 /** Wraps text in an inline code span whose fence is longer than any backtick run inside it. */
@@ -1049,14 +1046,20 @@ export async function distillSignalsWithAi({
   }
   const commentsBlock = signals.maintainerComments
     .slice(0, 30)
-    .map(c => `- PR #${c.pr} (${sanitizeXmlText(c.path ?? 'general', 200)}): ${sanitizeXmlText(c.body, 600)}`)
+    .map(
+      c =>
+        `- PR #${Number(c.pr) || 0} (${sanitizePromptText(c.path ?? 'general', 200)}): ${sanitizePromptText(c.body, 600)}`
+    )
     .join('\n');
   const existingBlock = existingLearnings
     .slice(0, 60)
-    .map(l => `- [${l.scope}] ${l.id}: ${sanitizeXmlText(l.rule, 240)}`)
+    .map(
+      l =>
+        `- [${sanitizePromptText(l.scope)}] ${sanitizePromptText(l.id)}: ${sanitizePromptText(l.rule, 240)}`
+    )
     .join('\n');
   const user = [
-    `Active stacks in this repository: ${stacks.join(', ') || 'generic'}.`,
+    `Active stacks in this repository: ${stacks.map(s => sanitizePromptText(s)).join(', ') || 'generic'}.`,
     existingBlock ? `<existing_learnings>\n${existingBlock}\n</existing_learnings>` : '',
     `<maintainer_comments>\n${commentsBlock}\n</maintainer_comments>`,
   ]
@@ -1113,17 +1116,23 @@ export function buildRegressionPrompt({
 } = {}) {
   const existingLearningsBlock = existingLearnings
     .slice(0, 60)
-    .map(l => `- [${l.scope}] ${l.id}: ${sanitizeXmlText(l.rule, 240)}`)
+    .map(
+      l =>
+        `- [${sanitizePromptText(l.scope)}] ${sanitizePromptText(l.id)}: ${sanitizePromptText(l.rule, 240)}`
+    )
     .join('\n');
   const existingAstBlock = existingAstGrep
     .slice(0, 40)
-    .map(r => `- ${r.id} (${r.language}): ${sanitizeXmlText(r.pattern, 200)}`)
+    .map(
+      r =>
+        `- ${sanitizePromptText(r.id)} (${sanitizePromptText(r.language)}): ${sanitizePromptText(r.pattern, 200)}`
+    )
     .join('\n');
   const existingPathBlock = existingPathInstructions
     .slice(0, 30)
     .map(
       p =>
-        `- [${(p.paths ?? []).map(g => sanitizeXmlText(g, 120)).join(', ')}]: ${sanitizeXmlText(p.instructions, 300)}`
+        `- [${(p.paths ?? []).map(g => sanitizePromptText(g, 120)).join(', ')}]: ${sanitizePromptText(p.instructions, 300)}`
     )
     .join('\n');
 
@@ -1131,24 +1140,24 @@ export function buildRegressionPrompt({
     const fix = reg.fixPr ?? {};
     const orig = reg.regressedPr;
     const parts = [
-      `<regression kind="${sanitizeXmlText(reg.kind ?? 'revert', 20)}" fix_pr="${Number(fix.number) || 0}" regressed_pr="${Number(orig?.number) || 0}">`,
+      `<regression kind="${sanitizePromptAttr(reg.kind ?? 'revert', 20)}" fix_pr="${Number(fix.number) || 0}" regressed_pr="${Number(orig?.number) || 0}">`,
     ];
     if (orig) {
       parts.push(
         `<regressed_pr number="${Number(orig.number) || 0}">`,
-        `Title: ${sanitizeXmlText(orig.title, 200)}`,
-        `Files: ${(orig.files ?? []).map(f => sanitizeXmlText(f, 200)).join(', ') || 'none'}`,
-        `<pr_body>\n${sanitizeXmlText(orig.body, 1500)}\n</pr_body>`,
-        orig.diff ? `<diff>\n${sanitizeXmlText(orig.diff, 8000)}\n</diff>` : '',
+        `Title: ${sanitizePromptText(orig.title, 200)}`,
+        `Files: ${(orig.files ?? []).map(f => sanitizePromptText(f, 200)).join(', ') || 'none'}`,
+        `<pr_body>\n${sanitizePromptText(orig.body, 1500)}\n</pr_body>`,
+        orig.diff ? `<diff>\n${sanitizePromptText(orig.diff, 8000, { code: true })}\n</diff>` : '',
         '</regressed_pr>'
       );
     }
     parts.push(
       `<revert_or_hotfix_pr number="${Number(fix.number) || 0}">`,
-      `Title: ${sanitizeXmlText(fix.title, 200)}`,
-      `Files: ${(fix.files ?? []).map(f => sanitizeXmlText(f, 200)).join(', ') || 'none'}`,
-      `<pr_body>\n${sanitizeXmlText(fix.body, 1500)}\n</pr_body>`,
-      fix.diff ? `<diff>\n${sanitizeXmlText(fix.diff, 8000)}\n</diff>` : '',
+      `Title: ${sanitizePromptText(fix.title, 200)}`,
+      `Files: ${(fix.files ?? []).map(f => sanitizePromptText(f, 200)).join(', ') || 'none'}`,
+      `<pr_body>\n${sanitizePromptText(fix.body, 1500)}\n</pr_body>`,
+      fix.diff ? `<diff>\n${sanitizePromptText(fix.diff, 8000, { code: true })}\n</diff>` : '',
       '</revert_or_hotfix_pr>',
       '</regression>'
     );
@@ -1156,7 +1165,7 @@ export function buildRegressionPrompt({
   });
 
   const user = [
-    `Active stacks in this repository: ${stacks.join(', ') || 'generic'}.`,
+    `Active stacks in this repository: ${stacks.map(s => sanitizePromptText(s)).join(', ') || 'generic'}.`,
     existingLearningsBlock ? `<existing_learnings>\n${existingLearningsBlock}\n</existing_learnings>` : '',
     existingAstBlock ? `<existing_ast_grep>\n${existingAstBlock}\n</existing_ast_grep>` : '',
     existingPathBlock
