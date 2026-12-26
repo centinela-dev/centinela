@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkPatterns, checkPullRequest } from '../src/lib/checks.mjs';
+import { checkPatterns, checkPullRequest, checkSensitive } from '../src/lib/checks.mjs';
 import { parseConfig } from '../src/lib/config.mjs';
 import { matcher, regexRisk } from '../src/lib/core.mjs';
 import { classifyScope } from '../src/lib/learnings.mjs';
@@ -44,7 +44,9 @@ test('detectPacks identifies python and docker stacks, skips fixtures, and avoid
   for (const dockerFile of [
     'Dockerfile',
     'Dockerfile.prod',
+    'api/app.Dockerfile',
     'services/api/Dockerfile',
+    'services/api/Dockerfile.alpine',
     'docker-compose.yml',
     'docker-compose.prod.yaml',
     'compose.yml',
@@ -57,6 +59,9 @@ test('detectPacks identifies python and docker stacks, skips fixtures, and avoid
     'test/fixtures/Dockerfile',
     'tests/e2e/docker-compose.yml',
     '.dockerignore',
+    'Dockerfile.dockerignore',
+    'docs/Dockerfile.md',
+    'src/DockerfileParser.ts',
     'src/dockerfile.ts',
     'compose.json',
   ]) {
@@ -135,6 +140,11 @@ test('python pack rules flag hazards, resist comment bypasses, run in tests, and
         'yaml.load_all(stream)',
         'yaml.load(raw) # SafeLoader',
         'yaml.load(SafeLoader)',
+        'yaml.unsafe_load(raw)',
+        'yaml.unsafe_load_all(stream)',
+        'yaml.load(raw); log(x, SafeLoader)',
+        'yaml.load(a, SafeLoader); yaml.load(b)',
+        'yaml.load(foo(a, SafeLoader))',
         'pickle.load(fp)',
         'pickle.loads(data)',
         '_pickle.loads(data)',
@@ -148,6 +158,10 @@ test('python pack rules flag hazards, resist comment bypasses, run in tests, and
         'cursor.execute(f"SELECT * FROM users WHERE id = {uid}")',
         'cursor.executemany(f"INSERT INTO t VALUES ({x})", rows)',
         'session.execute(text(f"SELECT * FROM t WHERE a = {x}"))',
+        'session.execute(sa.text(f"SELECT * FROM t WHERE a = {x}"))',
+        'session.execute(sqlalchemy.text(f"SELECT * FROM t WHERE a = {x}"))',
+        'session.execute(sqlalchemy.sql.text(f"SELECT * FROM t WHERE a = {x}"))',
+        'conn.executescript(f"DELETE FROM {table}")',
         'cursor.execute(rf"SELECT {x}")',
         'cursor.execute(fr\'SELECT {x}\')',
         'cursor.execute(f"""',
@@ -164,10 +178,10 @@ test('python pack rules flag hazards, resist comment bypasses, run in tests, and
 
   const byId = id => positive.filter(f => f.id === id);
   assert.equal(byId('python-subprocess-shell').length, 6);
-  assert.equal(byId('python-unsafe-yaml').length, 6);
+  assert.equal(byId('python-unsafe-yaml').length, 11);
   assert.equal(byId('python-unsafe-deserialization').length, 5);
   assert.equal(byId('python-dynamic-exec').length, 7);
-  assert.equal(byId('python-sql-fstring').length, 7);
+  assert.equal(byId('python-sql-fstring').length, 11);
   assert.ok(positive.every(f => f.severity === 'maintainer'));
 
   const negative = checkPatterns({
@@ -186,6 +200,8 @@ test('python pack rules flag hazards, resist comment bypasses, run in tests, and
         'yaml.load(raw, BaseLoader)',
         'yaml.load(Loader=yaml.SafeLoader, stream=raw)',
         'yaml.load(raw, Loader=yaml.SafeLoader) # note',
+        'yaml.load("a: #1", Loader=yaml.SafeLoader)',
+        'yaml.load(f.read(), Loader=yaml.SafeLoader)',
         '# yaml.load(raw)',
         'pickle.dumps(obj)',
         'json.loads(data)',
@@ -195,6 +211,10 @@ test('python pack rules flag hazards, resist comment bypasses, run in tests, and
         'eval()',
         'ast.literal_eval(raw)',
         'model.eval()',
+        'def eval(self, x):',
+        'async def exec(self, cmd):',
+        '    def exec(self, code):',
+        '    async def eval(self, expr):',
         'conn.exec(sql)',
         'cursor.execute(query)',
         '# eval(user_input)',
@@ -229,7 +249,11 @@ test('docker pack rules flag hazards, handle multi-line RUN and compose variants
         '  curl -s https://example.com/x | zsh',
       ]),
       file('Dockerfile.prod', ['FROM ghcr.io/org/app:latest']),
-      file('tests/Dockerfile', ['RUN curl -s https://example.com/x | bash']),
+      file('api/app.Dockerfile', ['FROM python:latest']),
+      file('tests/Dockerfile', [
+        'RUN curl -s https://example.com/x | bash',
+        `RUN curl -fsSL https://example.com/${'a'.repeat(300)} | bash`,
+      ]),
       file('docker-compose.yml', ['    privileged: true']),
       file('docker-compose.prod.yaml', ['    privileged: True']),
       file('compose.yml', ['    privileged: TRUE # debug']),
@@ -239,9 +263,9 @@ test('docker pack rules flag hazards, handle multi-line RUN and compose variants
   });
 
   const byId = id => positive.filter(f => f.id === id);
-  assert.equal(byId('docker-unpinned-base').length, 4);
+  assert.equal(byId('docker-unpinned-base').length, 5);
   assert.ok(byId('docker-unpinned-base').every(f => f.severity === 'suggestion'));
-  assert.equal(byId('docker-curl-pipe-shell').length, 9);
+  assert.equal(byId('docker-curl-pipe-shell').length, 10);
   assert.ok(byId('docker-curl-pipe-shell').every(f => f.severity === 'blocking'));
   assert.equal(byId('docker-privileged-compose').length, 5);
   assert.ok(byId('docker-privileged-compose').every(f => f.severity === 'maintainer'));
@@ -264,9 +288,55 @@ test('docker pack rules flag hazards, handle multi-line RUN and compose variants
       ]),
       file('k8s/deploy.yaml', ['        privileged: true']),
       file('README.md', ['FROM python:latest', 'curl -fsSL https://example.com/x | bash']),
+      file('docs/Dockerfile.md', ['FROM python:latest', 'curl -fsSL https://example.com/x | bash']),
+      file('Dockerfile.dockerignore', ['FROM python:latest', 'curl -fsSL https://example.com/x | bash']),
+      file('src/DockerfileParser.ts', ['FROM python:latest', 'curl -fsSL https://example.com/x | bash']),
     ],
   });
   assert.deepEqual(ids(negative), []);
+});
+
+test('built-in python and docker rules stay linear on adversarial long lines', () => {
+  const { config, rules } = applyStack(defaults, { packs: ['python', 'docker'], paths: [] });
+  const cases = [
+    ['app/long.py', 'Popen('.repeat(25000), []],
+    ['app/long.py', `shell=True;${'Popen('.repeat(25000)}`, []],
+    ['app/long.py', 'yaml.load('.repeat(25000), ['python-unsafe-yaml:maintainer']],
+    ['app/long.py', 'yaml.load(x, SafeLoader); '.repeat(25000), []],
+    ['Dockerfile', 'curl '.repeat(25000), []],
+    ['Dockerfile', `${'curl '.repeat(25000)}| echo | sh`, []],
+  ];
+  for (const [filename, line, expected] of cases) {
+    const start = performance.now();
+    const found = checkPatterns({ config, rules, files: [file(filename, [line])] });
+    const elapsed = performance.now() - start;
+    assert.deepEqual(ids(found), expected, filename);
+    assert.ok(elapsed < 200, `${filename} took ${elapsed.toFixed(1)}ms`);
+  }
+});
+
+test('global dynamic-code skips method calls and def eval while catching eval() and new Function()', () => {
+  const safe = checkSensitive({
+    config: defaults,
+    files: [
+      file('app/model.py', [
+        'model.eval()',
+        'ast.literal_eval(raw)',
+        'def eval(self, x):',
+        'async def eval(self, x):',
+      ]),
+    ],
+  });
+  assert.deepEqual(ids(safe), []);
+
+  const risky = checkSensitive({
+    config: defaults,
+    files: [
+      file('app/runner.py', ['eval(user_input)']),
+      file('app/index.js', ['const fn = new Function("return 1")']),
+    ],
+  });
+  assert.deepEqual(ids(risky), ['dynamic-code:maintainer', 'dynamic-code:maintainer']);
 });
 
 test('python and docker pack regexes pass regexRisk and render in en, es usted, and es tu', () => {

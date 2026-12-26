@@ -204,7 +204,7 @@ Each pack adds rules for added lines and paths that need screenshots, tests or a
 | Swift       | `Package.swift`, an Xcode project or `project.yml`  | Uncommented `@unchecked Sendable`, `nonisolated(unsafe)`, `DispatchQueue.main.sync`, thread sleeps, hand edits to an XcodeGen project |
 | Rust        | `Cargo.toml`                                        | `unsafe` code, changes to `build.rs`                                                                                                  |
 | Python      | `pyproject.toml`, `requirements.txt`, `setup.py` or `Pipfile` | `subprocess` with `shell=True`, `yaml.load` without `SafeLoader`, `pickle.load`/`loads`, dynamic `eval`/`exec`, f-string SQL `.execute` |
-| Docker      | `Dockerfile*`, `docker-compose*.{yml,yaml}` or `compose*.{yml,yaml}` | `:latest` base images, `curl`/`wget` piped to a shell in Dockerfiles, `privileged: true` in Compose |
+| Docker      | `Dockerfile`, `*.Dockerfile`, `Dockerfile.<variant>`, `docker-compose*.{yml,yaml}` or `compose*.{yml,yaml}` | `:latest` base images, `curl`/`wget` piped to a shell in Dockerfiles, `privileged: true` in Compose |
 
 Changed workflows and actions (`action.yml`) are always checked: untrusted text in `run:` scripts, `pull_request_target`, `workflow_run` and `issue_comment` jobs that reference the PR head, `permissions: write-all`, third-party actions without a SHA pin, and jobs without `timeout-minutes`.
 

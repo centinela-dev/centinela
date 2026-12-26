@@ -30,7 +30,12 @@ const TUTEO = words(
 
 const SUSPICIOUS = [
   { id: 'hidden-unicode', severity: 'blocking', pattern: /[‪-‮⁦-⁩​-‍⁠﻿]/ },
-  { id: 'dynamic-code', severity: 'maintainer', pattern: /\beval\s*\(|\bnew\s+Function\s*\(/ },
+  {
+    id: 'dynamic-code',
+    severity: 'maintainer',
+    pattern: /(?<![\w.])eval\s*\(|\bnew\s+Function\s*\(/,
+    unless: /^\s*(?:async\s+)?def\s+eval\b/,
+  },
   {
     id: 'process-spawn',
     severity: 'maintainer',
@@ -269,7 +274,7 @@ export function checkSensitive(ctx) {
       }
       for (const rule of SUSPICIOUS) {
         if (rule.id === 'obfuscation' && OBFUSCATION_EXEMPT(file.filename)) continue;
-        if (rule.pattern.test(text)) {
+        if (rule.pattern.test(text) && !rule.unless?.test(text)) {
           results.push(finding(rule.id, rule.severity, {}, { file: file.filename, line }));
         }
       }
