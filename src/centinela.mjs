@@ -57,6 +57,7 @@ import {
   planInline,
   postedFingerprints,
   findingFingerprint,
+  readAiBase,
   readAiBlobs,
   readAiCost,
   readAiFindings,
@@ -69,6 +70,7 @@ import {
   selectIncrementalFiles,
   selectReviewTier,
   selectStackedFiles,
+  serializeBaseRef,
   serializeBlobMap,
   serializeFindings,
   sumMonthlyCostUsd,
@@ -933,10 +935,12 @@ export async function triagePullRequest({
   const currentAncestors = new Set((hygiene.stack?.ancestors ?? []).map(a => a.number));
   const stackDropped =
     hygiene.openPullsOk && previousStack.some(n => !currentAncestors.has(n));
-  const exposedUnreviewed = previousStack.length === 0 && incremental && targetFiles.length > 0;
+  const previousBase = readAiBase(previousAi?.body);
+  const currentBase = serializeBaseRef(pr.base?.ref);
+  const baseChanged = Boolean(previousBase && currentBase && previousBase !== currentBase);
   const alreadyReviewed =
     !stackDropped &&
-    !exposedUnreviewed &&
+    !baseChanged &&
     (readAiHead(previousAi?.body) === pr.head.sha || (incremental && !targetFiles.length));
   const willConsiderAutoAi =
     tier !== 'off' && !alreadyReviewed && !result.blocking && (sharedAiModel || aiConfigured(env, effective));
@@ -1552,6 +1556,9 @@ export async function runAiReview({
   const language = resolveUiLanguage({ title: pr.title, body: pr.body ?? '', config });
   const existing = findAiComment(await client.comments(number), botLogin);
   const previousStack = readAiStack(existing?.body);
+  const previousBase = readAiBase(existing?.body);
+  const currentBase = serializeBaseRef(pr.base?.ref);
+  const baseChanged = Boolean(previousBase && currentBase && previousBase !== currentBase);
   let resolvedStack = stackedOn;
   let resolvedStackLookupOk = stackLookupOk;
   const ensureStack = async () => {
@@ -1586,25 +1593,18 @@ export async function runAiReview({
 
   const previousBlobs =
     !full && !again && config.ai?.incremental !== false ? readAiBlobs(existing?.body) : null;
-  let prefetchedFiles = null;
   if (existing && readAiHead(existing.body) === pr.head.sha && !again && !full) {
-    if (previousStack.length > 0) await ensureStack();
+    if (!baseChanged && previousStack.length > 0) await ensureStack();
     const currentAncestors = new Set((resolvedStack?.ancestors ?? []).map(a => a.number));
     const dropped =
       resolvedStackLookupOk === true && previousStack.some(n => !currentAncestors.has(n));
-    let exposedUnreviewed = false;
-    if (!dropped && previousStack.length === 0 && previousBlobs && client.pullFiles) {
-      prefetchedFiles = await client.pullFiles(number);
-      const probe = selectIncrementalFiles({ files: prefetchedFiles, previousBlobs, config });
-      exposedUnreviewed = probe.incremental && probe.targetFiles.length > 0;
-    }
-    if (!dropped && !exposedUnreviewed) {
+    if (!dropped && !baseChanged) {
       log(`#${number} already has an AI review for ${pr.head.sha}`);
       return true;
     }
   }
   const [files, rules, stack, rawReviewComments, rawCheckRuns, linkedIssues] = await Promise.all([
-    prefetchedFiles ?? client.pullFiles(number),
+    client.pullFiles(number),
     // The base branch tip: trusted, and newer than the commit the pull request started from.
     loadProjectRules({ client, ref: pr.base.ref, paths: config.ai.rules }),
     detectStack({ client, ref: pr.base.sha, setting: config.stack, legacy: config.rules }),
@@ -1675,6 +1675,7 @@ export async function runAiReview({
     delta.incremental &&
     reviewableRemaining.length === 0 &&
     !stackDropped &&
+    !baseChanged &&
     !findingsVisibilityChanged &&
     (parentReviewedFiles.length === 0 || unchangedFiles.length > 0)
   ) {
@@ -1684,7 +1685,7 @@ export async function runAiReview({
 
   const skipLlm =
     reviewableRemaining.length === 0 &&
-    (parentReviewedFiles.length > 0 || stackDropped || findingsVisibilityChanged);
+    (parentReviewedFiles.length > 0 || stackDropped || baseChanged || findingsVisibilityChanged);
   const modelCalls = [];
   let prompt;
   let outcome;
@@ -2066,6 +2067,7 @@ export async function runAiReview({
     (agentPromptMode === 'auto' && config.mode === 'team' && !isForkPr);
   const body = renderAiComment({
     head: pr.head.sha,
+    baseRef: pr.base?.ref,
     language,
     formality: config.language?.formality,
     profile,

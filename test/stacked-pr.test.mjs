@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { runAiReview, triagePullRequest } from '../src/centinela.mjs';
 import {
+  AI_BASE_MARKER,
   AI_STACK_MARKER,
   buildPrompt,
   findingFingerprint,
   inlineComment,
   openParentFingerprints,
+  readAiBase,
   readAiBlobs,
   readAiCost,
   readAiFindings,
@@ -15,6 +17,7 @@ import {
   readAiStack,
   renderAiComment,
   selectStackedFiles,
+  serializeBaseRef,
   serializeBlobMap,
   serializeFindings,
 } from '../src/lib/ai.mjs';
@@ -41,6 +44,7 @@ function makeFile(filename, sha, patch = '@@ -1,0 +1,2 @@\n+export const x = 1;\
 
 function makeAiBody({
   head = SHA_A,
+  baseRef = null,
   files = [],
   findings = [],
   stackedParents = [],
@@ -57,6 +61,7 @@ function makeAiBody({
       : { result: { summary: 'Reviewed.', findings }, model: 'claude-sonnet-4-6' };
   return renderAiComment({
     head,
+    baseRef,
     language: 'en',
     model: 'claude-sonnet-4-6',
     outcome,
@@ -1499,8 +1504,13 @@ test('base-branch stack records ancestor and retargeting after parent close trig
   assert.deepEqual(readAiStack(aiUpsert), []);
   assert.ok(Object.hasOwn(readAiBlobs(aiUpsert), 'src/parent-vuln.js'));
 
-  // Step 2b: Even with a pre-existing AI comment lacking AI_STACK_MARKER, runAiReview reviews newly exposed files on unchanged head.sha.
-  const legacyBody = makeAiBody({ head: SHA_B, files: [childFile], stackedParents: [] });
+  // Step 2b: Even with a pre-existing AI comment lacking AI_STACK_MARKER, retargeting baseRef reviews newly exposed files on unchanged head.sha.
+  const baseOnlyBody = makeAiBody({
+    head: SHA_B,
+    baseRef: 'feat/parent',
+    files: [childFile],
+    stackedParents: [],
+  });
   const directUpserts = [];
   const { model: m3, calls: calls3 } = makeMockModel([]);
   const res3 = await runAiReview({
@@ -1514,7 +1524,7 @@ test('base-branch stack records ancestor and retargeting after parent close trig
         ],
         openPulls: async () => [],
         comments: async () => [
-          { id: 101, user: { login: 'centinela[bot]', type: 'Bot' }, body: legacyBody },
+          { id: 101, user: { login: 'centinela[bot]', type: 'Bot' }, body: baseOnlyBody },
         ],
         reviewComments: async () => [],
         tree: async () => [],
@@ -2063,4 +2073,540 @@ test('commitMatches ignores same-repo long-lived integration/release PRs while a
   });
   assert.equal(stackedFork?.number, 10);
   assert.equal(stackedFork?.kind, 'commit-ancestor');
+});
+
+test('retargeting child PR to main while parent stays open triggers review for newly exposed parent files', async () => {
+  const cfg = resolveConfig({ mode: 'all', ai: { agentic: false, inline: false, autoReview: 'always' } });
+  const parentVulnFile = makeFile('src/parent-vuln.js', BLOB_A);
+  const childFile = makeFile('src/child.js', BLOB_B);
+  const openUnreviewedParent = {
+    number: 10,
+    state: 'open',
+    title: 'feat(core): parent',
+    base: { ref: 'main', sha: '0000000', repo: BASE_REPO },
+    head: { ref: 'feat/parent', sha: SHA_A, repo: BASE_REPO },
+  };
+  const childOnParent = {
+    number: 11,
+    state: 'open',
+    draft: false,
+    title: 'feat(core): child',
+    body: '',
+    user: { login: 'dev', association: 'MEMBER' },
+    author_association: 'MEMBER',
+    labels: [],
+    base: { ref: 'feat/parent', sha: SHA_A, repo: BASE_REPO },
+    head: { ref: 'feat/child', sha: SHA_B, repo: BASE_REPO },
+  };
+
+  // Step 1: Review #11 while targeting feat/parent (parent #10 is open & unreviewed).
+  const firstUpserts = [];
+  const { model: m1 } = makeMockModel([]);
+  await runAiReview({
+    options: {
+      client: {
+        pull: async () => childOnParent,
+        pullFiles: async () => [childFile],
+        pullCommits: async () => [{ sha: SHA_B, commit: { message: 'feat: child' } }],
+        openPulls: async () => [openUnreviewedParent],
+        comments: async () => [],
+        reviewComments: async () => [],
+        reviewThreads: async () => [],
+        tree: async () => [],
+        fileAt: async () => 'export const x = 1;\n',
+        upsertComment: async (_n, _e, body) => firstUpserts.push(body),
+      },
+      config: cfg,
+      number: 11,
+      dryRun: false,
+      botLogin: 'centinela[bot]',
+      repo: REPO,
+      log: () => {},
+    },
+    env: {},
+    model: m1,
+  });
+  assert.equal(firstUpserts.length, 1);
+  assert.deepEqual(readAiStack(firstUpserts[0]), [10]);
+  assert.equal(readAiBase(firstUpserts[0]), serializeBaseRef('feat/parent'));
+
+  // Step 2a: Retarget #11 to main on unchanged head.sha while #10 remains OPEN and unreviewed.
+  const childRetargeted = {
+    ...childOnParent,
+    base: { ref: 'main', sha: '0000000', repo: BASE_REPO },
+  };
+  const triageUpserts = [];
+  const { model: m2, calls: calls2 } = makeMockModel([]);
+  await triagePullRequest({
+    client: {
+      pull: async () => childRetargeted,
+      pullFiles: async () => [parentVulnFile, childFile],
+      pullCommits: async () => [
+        { sha: SHA_A, commit: { message: 'feat: parent' } },
+        { sha: SHA_B, commit: { message: 'feat: child' } },
+      ],
+      openPulls: async () => [openUnreviewedParent],
+      comments: async n =>
+        n === 11
+          ? [{ id: 100, user: { login: 'centinela[bot]', type: 'Bot' }, body: firstUpserts[0] }]
+          : [],
+      reviews: async () => [],
+      reviewComments: async () => [],
+      reviewThreads: async () => [],
+      checkRuns: async () => [],
+      tree: async () => ['package.json'],
+      fileAt: async () => 'export const vuln = true;\n',
+      ensureLabel: async () => {},
+      addLabels: async () => {},
+      removeLabel: async () => {},
+      setStatus: async () => {},
+      upsertComment: async (_n, _e, body) => triageUpserts.push(body),
+    },
+    config: cfg,
+    number: 11,
+    dryRun: false,
+    botLogin: 'centinela[bot]',
+    repo: REPO,
+    version: 'test',
+    env: {},
+    model: m2,
+    log: () => {},
+  });
+  assert.equal(calls2.length, 1);
+  const aiUpsert = triageUpserts.find(body => readAiHead(body) === SHA_B);
+  assert.ok(aiUpsert, 'triagePullRequest should review newly exposed parent files');
+  assert.equal(readAiBase(aiUpsert), serializeBaseRef('main'));
+  assert.ok(Object.hasOwn(readAiBlobs(aiUpsert), 'src/parent-vuln.js'));
+
+  // Step 2b: Direct runAiReview on the Step 1 comment also reviews src/parent-vuln.js.
+  const directUpserts = [];
+  const { model: m3, calls: calls3 } = makeMockModel([]);
+  const res3 = await runAiReview({
+    options: {
+      client: {
+        pull: async () => childRetargeted,
+        pullFiles: async () => [parentVulnFile, childFile],
+        pullCommits: async () => [
+          { sha: SHA_A, commit: { message: 'feat: parent' } },
+          { sha: SHA_B, commit: { message: 'feat: child' } },
+        ],
+        openPulls: async () => [openUnreviewedParent],
+        comments: async n =>
+          n === 11
+            ? [{ id: 100, user: { login: 'centinela[bot]', type: 'Bot' }, body: firstUpserts[0] }]
+            : [],
+        reviewComments: async () => [],
+        tree: async () => [],
+        fileAt: async () => 'export const vuln = true;\n',
+        upsertComment: async (_n, _e, body) => directUpserts.push(body),
+      },
+      config: cfg,
+      number: 11,
+      dryRun: false,
+      botLogin: 'centinela[bot]',
+      repo: REPO,
+      log: () => {},
+    },
+    env: {},
+    model: m3,
+  });
+  assert.equal(calls3.length, 1);
+  assert.deepEqual(res3.prompt.files, ['src/parent-vuln.js']);
+  assert.equal(readAiBase(directUpserts[0]), serializeBaseRef('main'));
+
+  // Step 2c: Open parent ALREADY reviewed on main -> retargeting updates AI_BASE_MARKER and parent-reviewed note with 0 LLM calls.
+  const reviewedParentAi = makeAiBody({ head: SHA_A, baseRef: 'main', files: [parentVulnFile] });
+  const reviewedRetargetUpserts = [];
+  const { model: m4, calls: calls4 } = makeMockModel([]);
+  await runAiReview({
+    options: {
+      client: {
+        pull: async () => childRetargeted,
+        pullFiles: async n => (n === 10 ? [parentVulnFile] : [parentVulnFile, childFile]),
+        pullCommits: async () => [
+          { sha: SHA_A, commit: { message: 'feat: parent' } },
+          { sha: SHA_B, commit: { message: 'feat: child' } },
+        ],
+        openPulls: async () => [openUnreviewedParent],
+        comments: async n =>
+          n === 10
+            ? [{ id: 99, user: { login: 'centinela[bot]', type: 'Bot' }, body: reviewedParentAi }]
+            : [{ id: 100, user: { login: 'centinela[bot]', type: 'Bot' }, body: firstUpserts[0] }],
+        reviewComments: async () => [],
+        reviewThreads: async () => [],
+        tree: async () => [],
+        fileAt: async () => 'export const x = 1;\n',
+        upsertComment: async (_n, _e, body) => reviewedRetargetUpserts.push(body),
+      },
+      config: cfg,
+      number: 11,
+      dryRun: false,
+      botLogin: 'centinela[bot]',
+      repo: REPO,
+      log: () => {},
+    },
+    env: {},
+    model: m4,
+  });
+  assert.equal(calls4.length, 0);
+  assert.equal(reviewedRetargetUpserts.length, 1);
+  assert.equal(readAiBase(reviewedRetargetUpserts[0]), serializeBaseRef('main'));
+  assert.match(reviewedRetargetUpserts[0], /#10/);
+
+  // Step 2d: Repeat on the updated comment -> skips with 0 LLM calls and 0 upserts.
+  const repeatUpserts = [];
+  const { model: m5, calls: calls5 } = makeMockModel([]);
+  await runAiReview({
+    options: {
+      client: {
+        pull: async () => childRetargeted,
+        pullFiles: async () => [parentVulnFile, childFile],
+        pullCommits: async () => [
+          { sha: SHA_A, commit: { message: 'feat: parent' } },
+          { sha: SHA_B, commit: { message: 'feat: child' } },
+        ],
+        openPulls: async () => [openUnreviewedParent],
+        comments: async n =>
+          n === 11
+            ? [{ id: 100, user: { login: 'centinela[bot]', type: 'Bot' }, body: reviewedRetargetUpserts[0] }]
+            : [],
+        reviewComments: async () => [],
+        tree: async () => [],
+        upsertComment: async (_n, _e, body) => repeatUpserts.push(body),
+      },
+      config: cfg,
+      number: 11,
+      dryRun: false,
+      botLogin: 'centinela[bot]',
+      repo: REPO,
+      log: () => {},
+    },
+    env: {},
+    model: m5,
+  });
+  assert.equal(calls5.length, 0);
+  assert.equal(repeatUpserts.length, 0);
+
+  // Step 2e: Open parent reviewed on release/v1 (different base) -> retargeting #11 to main still reviews src/parent-vuln.js.
+  const openReleaseParent = {
+    ...openUnreviewedParent,
+    base: { ref: 'release/v1', sha: '0000000', repo: BASE_REPO },
+  };
+  const releaseParentAi = makeAiBody({ head: SHA_A, baseRef: 'release/v1', files: [parentVulnFile] });
+  const releaseUpserts = [];
+  const { model: m6, calls: calls6 } = makeMockModel([]);
+  const res6 = await runAiReview({
+    options: {
+      client: {
+        pull: async () => childRetargeted,
+        pullFiles: async n => (n === 10 ? [parentVulnFile] : [parentVulnFile, childFile]),
+        pullCommits: async () => [
+          { sha: SHA_A, commit: { message: 'feat: parent' } },
+          { sha: SHA_B, commit: { message: 'feat: child' } },
+        ],
+        openPulls: async () => [openReleaseParent],
+        comments: async n =>
+          n === 10
+            ? [{ id: 98, user: { login: 'centinela[bot]', type: 'Bot' }, body: releaseParentAi }]
+            : [{ id: 100, user: { login: 'centinela[bot]', type: 'Bot' }, body: firstUpserts[0] }],
+        reviewComments: async () => [],
+        reviewThreads: async () => [],
+        tree: async () => [],
+        fileAt: async () => 'export const vuln = true;\n',
+        upsertComment: async (_n, _e, body) => releaseUpserts.push(body),
+      },
+      config: cfg,
+      number: 11,
+      dryRun: false,
+      botLogin: 'centinela[bot]',
+      repo: REPO,
+      log: () => {},
+    },
+    env: {},
+    model: m6,
+  });
+  assert.equal(calls6.length, 1);
+  assert.deepEqual(res6.prompt.files, ['src/parent-vuln.js']);
+  assert.equal(readAiBase(releaseUpserts[0]), serializeBaseRef('main'));
+});
+
+test('non-stacked PR with >200 files or unkeyed SHA skips unchanged head with 0 LLM calls, while non-stacked base retarget still reviews', async () => {
+  const cfg = resolveConfig({ mode: 'all', ai: { agentic: false, inline: false, autoReview: 'always' } });
+  const files201 = Array.from({ length: 201 }, (_, i) =>
+    makeFile(`src/file-${String(i).padStart(3, '0')}.js`, `${String(i).padStart(12, '0')}aaaaaaaaaaaaaaaaaaaaaaaaaaaa`)
+  );
+  const pr201 = {
+    number: 50,
+    state: 'open',
+    draft: false,
+    title: 'feat(core): large non-stacked change',
+    body: '',
+    user: { login: 'dev', association: 'MEMBER' },
+    author_association: 'MEMBER',
+    labels: [],
+    base: { ref: 'main', sha: '0000000', repo: BASE_REPO },
+    head: { ref: 'feat/big', sha: SHA_B, repo: BASE_REPO },
+  };
+  const existing201 = makeAiBody({ head: SHA_B, baseRef: 'main', files: files201 });
+  let pullFilesCalls = 0;
+  const { model: m1, calls: calls1 } = makeMockModel([]);
+  await runAiReview({
+    options: {
+      client: {
+        pull: async () => pr201,
+        pullFiles: async () => {
+          pullFilesCalls++;
+          return files201;
+        },
+        openPulls: async () => [],
+        pullCommits: async () => [{ sha: SHA_B, commit: { message: 'feat: big' } }],
+        comments: async () => [
+          { id: 200, user: { login: 'centinela[bot]', type: 'Bot' }, body: existing201 },
+        ],
+        reviewComments: async () => [],
+        tree: async () => [],
+        upsertComment: async () => {
+          throw new Error('should not upsert on unchanged head');
+        },
+      },
+      config: cfg,
+      number: 50,
+      dryRun: false,
+      botLogin: 'centinela[bot]',
+      repo: REPO,
+      log: () => {},
+    },
+    env: {},
+    model: m1,
+  });
+  assert.equal(calls1.length, 0);
+  assert.equal(pullFilesCalls, 0);
+
+  const { model: m2, calls: calls2 } = makeMockModel([]);
+  await triagePullRequest({
+    client: {
+      pull: async () => pr201,
+      pullFiles: async () => files201,
+      pullCommits: async () => [{ sha: SHA_B, commit: { message: 'feat: big' } }],
+      openPulls: async () => [],
+      comments: async () => [
+        { id: 200, user: { login: 'centinela[bot]', type: 'Bot' }, body: existing201 },
+      ],
+      reviews: async () => [],
+      reviewComments: async () => [],
+      reviewThreads: async () => [],
+      checkRuns: async () => [],
+      tree: async () => ['package.json'],
+      fileAt: async () => 'export const x = 1;\n',
+      ensureLabel: async () => {},
+      addLabels: async () => {},
+      removeLabel: async () => {},
+      setStatus: async () => {},
+      upsertComment: async () => {},
+    },
+    config: cfg,
+    number: 50,
+    dryRun: false,
+    botLogin: 'centinela[bot]',
+    repo: REPO,
+    version: 'test',
+    env: {},
+    model: m2,
+    log: () => {},
+  });
+  assert.equal(calls2.length, 0);
+
+  // Unkeyed SHA file on unchanged head (and legacy comment without AI_BASE_MARKER) also skips with 0 LLM calls.
+  const unkeyedFiles = [makeFile('src/a.js', BLOB_A), makeFile('src/no-sha.js', '')];
+  const legacy201 = makeAiBody({ head: SHA_B, files: unkeyedFiles });
+  assert.equal(readAiBase(legacy201), null);
+  const { model: m3, calls: calls3 } = makeMockModel([]);
+  await runAiReview({
+    options: {
+      client: {
+        pull: async () => pr201,
+        pullFiles: async () => unkeyedFiles,
+        openPulls: async () => [],
+        pullCommits: async () => [{ sha: SHA_B, commit: { message: 'feat: big' } }],
+        comments: async () => [
+          { id: 201, user: { login: 'centinela[bot]', type: 'Bot' }, body: legacy201 },
+        ],
+        reviewComments: async () => [],
+        tree: async () => [],
+        upsertComment: async () => {
+          throw new Error('should not upsert for unkeyed unchanged head');
+        },
+      },
+      config: cfg,
+      number: 50,
+      dryRun: false,
+      botLogin: 'centinela[bot]',
+      repo: REPO,
+      log: () => {},
+    },
+    env: {},
+    model: m3,
+  });
+  assert.equal(calls3.length, 0);
+
+  // Non-stacked PR retargeting from release/v1 to main on unchanged head.sha MUST still review exposed files.
+  const fileA = makeFile('src/a.js', BLOB_A);
+  const fileExtra = makeFile('src/extra.js', BLOB_B);
+  const reviewedOnRelease = makeAiBody({ head: SHA_B, baseRef: 'release/v1', files: [fileA] });
+  const retargetedNonStacked = { ...pr201, base: { ref: 'main', sha: '0000000', repo: BASE_REPO } };
+  const retargetUpserts = [];
+  const { model: m4, calls: calls4 } = makeMockModel([]);
+  await triagePullRequest({
+    client: {
+      pull: async () => retargetedNonStacked,
+      pullFiles: async () => [fileA, fileExtra],
+      pullCommits: async () => [{ sha: SHA_B, commit: { message: 'feat: big' } }],
+      openPulls: async () => [],
+      comments: async () => [
+        { id: 202, user: { login: 'centinela[bot]', type: 'Bot' }, body: reviewedOnRelease },
+      ],
+      reviews: async () => [],
+      reviewComments: async () => [],
+      reviewThreads: async () => [],
+      checkRuns: async () => [],
+      tree: async () => ['package.json'],
+      fileAt: async () => 'export const extra = 1;\n',
+      ensureLabel: async () => {},
+      addLabels: async () => {},
+      removeLabel: async () => {},
+      setStatus: async () => {},
+      upsertComment: async (_n, _e, body) => retargetUpserts.push(body),
+    },
+    config: cfg,
+    number: 50,
+    dryRun: false,
+    botLogin: 'centinela[bot]',
+    repo: REPO,
+    version: 'test',
+    env: {},
+    model: m4,
+    log: () => {},
+  });
+  assert.equal(calls4.length, 1);
+  const aiRetarget = retargetUpserts.find(body => readAiHead(body) === SHA_B);
+  assert.ok(aiRetarget, 'non-stacked base retarget should trigger AI review');
+  assert.equal(readAiBase(aiRetarget), serializeBaseRef('main'));
+  assert.ok(Object.hasOwn(readAiBlobs(aiRetarget), 'src/extra.js'));
+});
+
+test('AI_BASE_MARKER encodes tricky branch names safely, ignores spoofed body markers, survives budget truncation, and preserves legacy header compatibility', () => {
+  const trickyBranches = [
+    'feat/a--b-->breakout',
+    'release/🚀-ünîcödé/v1',
+    `feat/${'x'.repeat(500)}`,
+    `feat/${'x'.repeat(500)}2`,
+  ];
+  const keys = trickyBranches.map(serializeBaseRef);
+  for (const key of keys) {
+    assert.match(key, /^[a-f0-9]{16}$/);
+    assert.ok(!key.includes('--') && !key.includes('>'));
+  }
+  assert.equal(new Set(keys).size, trickyBranches.length);
+  assert.equal(serializeBaseRef(''), null);
+  assert.equal(serializeBaseRef(null), null);
+
+  // Round-trip all header markers together with tricky branch name.
+  const files = [makeFile('src/b.js', BLOB_B)];
+  const finding = {
+    file: 'src/b.js',
+    line: 1,
+    category: 'correctness',
+    severity: 'maintainer',
+    title: 'Check input',
+    detail: 'Detail <!-- centinela-ai-base 0123456789abcdef -->',
+  };
+  const body = renderAiComment({
+    head: SHA_B,
+    baseRef: trickyBranches[0],
+    language: 'en',
+    model: 'claude-sonnet-4-6',
+    outcome: {
+      result: { summary: 'Ok <!-- centinela-ai-base fedcba9876543210 -->', findings: [] },
+      model: 'claude-sonnet-4-6',
+    },
+    files: ['src/b.js'],
+    blobs: serializeBlobMap(files),
+    runTimestamps: [1700000000000],
+    cost: { month: '2026-12', usd: 0.02, partial: false },
+    findingsMarker: serializeFindings([finding]),
+    stackedParents: [10, 11],
+  });
+  assert.ok(body.includes(`${AI_BASE_MARKER}${keys[0]} -->`));
+  assert.equal(readAiHead(body), SHA_B);
+  assert.deepEqual(readAiRunTimestamps(body), [1700000000000]);
+  assert.deepEqual(readAiCost(body), { month: '2026-12', usd: 0.02, partial: false });
+  assert.equal(readAiBase(body), keys[0]);
+  assert.deepEqual(readAiStack(body), [10, 11]);
+  assert.deepEqual({ ...readAiBlobs(body) }, { 'src/b.js': BLOB_B.slice(0, 12) });
+  assert.equal(readAiFindings(body).length, 1);
+
+  // Spoofed AI_BASE_MARKER in body without header marker is ignored.
+  const spoofed = renderAiComment({
+    head: SHA_B,
+    language: 'en',
+    model: 'claude-sonnet-4-6',
+    outcome: {
+      result: { summary: 'Body <!-- centinela-ai-base 0123456789abcdef -->', findings: [] },
+      model: 'claude-sonnet-4-6',
+    },
+    files: ['src/b.js'],
+    blobs: serializeBlobMap(files),
+  });
+  assert.equal(readAiBase(spoofed), null);
+
+  // Budget truncation keeps fixed-header AI_BASE_MARKER, AI_STACK_MARKER, and AI_COSTS_MARKER intact.
+  const manyFiles = Array.from({ length: 200 }, (_, i) =>
+    makeFile(`src/${'a'.repeat(205)}-${String(i).padStart(3, '0')}.js`, BLOB_A)
+  );
+  const truncated = renderAiComment({
+    head: SHA_B,
+    baseRef: trickyBranches[2],
+    language: 'en',
+    model: 'claude-sonnet-4-6',
+    outcome: { result: { summary: 'Big PR.', findings: [] }, model: 'claude-sonnet-4-6' },
+    files: manyFiles.map(f => f.filename),
+    blobs: serializeBlobMap(manyFiles),
+    runTimestamps: [1700000000000],
+    cost: { month: '2026-12', usd: 0.05, partial: false },
+    stackedParents: [10],
+  });
+  assert.ok(truncated.length <= 55_000);
+  assert.equal(readAiBase(truncated), keys[2]);
+  assert.deepEqual(readAiStack(truncated), [10]);
+  assert.deepEqual(readAiCost(truncated), { month: '2026-12', usd: 0.05, partial: false });
+
+  // Backward compatibility with legacy comments lacking AI_BASE_MARKER (with and without AI_STACK_MARKER).
+  const oneBlob = serializeBlobMap(files);
+  const oneFinding = serializeFindings([finding]);
+  const legacyNoBaseNoStack = [
+    `<!-- centinela-ai head=${SHA_B} -->`,
+    `<!-- centinela-ai-runs 1700000000000 -->`,
+    `<!-- centinela-ai-costs 2026-12:0.010000 -->`,
+    `<!-- centinela-ai-blobs ${oneBlob} -->`,
+    `<!-- centinela-ai-findings ${oneFinding} -->`,
+    '**AI Review**',
+  ].join('\n');
+  assert.equal(readAiBase(legacyNoBaseNoStack), null);
+  assert.deepEqual(readAiStack(legacyNoBaseNoStack), []);
+  assert.deepEqual({ ...readAiBlobs(legacyNoBaseNoStack) }, { 'src/b.js': BLOB_B.slice(0, 12) });
+  assert.equal(readAiFindings(legacyNoBaseNoStack).length, 1);
+
+  const legacyWithStackNoBase = [
+    `<!-- centinela-ai head=${SHA_B} -->`,
+    `<!-- centinela-ai-runs 1700000000000 -->`,
+    `<!-- centinela-ai-costs 2026-12:0.010000 -->`,
+    `<!-- centinela-ai-stack 10,11 -->`,
+    `<!-- centinela-ai-blobs ${oneBlob} -->`,
+    `<!-- centinela-ai-findings ${oneFinding} -->`,
+    '**AI Review**',
+  ].join('\n');
+  assert.equal(readAiBase(legacyWithStackNoBase), null);
+  assert.deepEqual(readAiStack(legacyWithStackNoBase), [10, 11]);
+  assert.deepEqual({ ...readAiBlobs(legacyWithStackNoBase) }, { 'src/b.js': BLOB_B.slice(0, 12) });
+  assert.equal(readAiFindings(legacyWithStackNoBase).length, 1);
 });

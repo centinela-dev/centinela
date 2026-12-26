@@ -15,6 +15,7 @@ export const AI_BLOBS_MARKER = '<!-- centinela-ai-blobs ';
 export const AI_RUNS_MARKER = '<!-- centinela-ai-runs ';
 export const AI_FINDINGS_MARKER = '<!-- centinela-ai-findings ';
 export const AI_COSTS_MARKER = '<!-- centinela-ai-costs ';
+export const AI_BASE_MARKER = '<!-- centinela-ai-base ';
 export const AI_STACK_MARKER = '<!-- centinela-ai-stack ';
 export const AI_MANUAL_MARKER = '<!-- centinela-ai-manual -->';
 const FAST_MAX_OUTPUT_TOKENS = 16_000;
@@ -503,11 +504,27 @@ export function serializeBlobMap(files = [], { includedFiles = null, previousBlo
 
 const VALID_BLOB_VALUE = /^(?:[a-f0-9]{12}|removed)$/;
 
+/** Fixed-length hex key for a PR base branch ref, safe inside HTML comment headers. */
+export function serializeBaseRef(baseRef) {
+  const ref = typeof baseRef === 'string' ? baseRef.trim() : '';
+  return ref ? sha256(ref).slice(0, 16) : null;
+}
+
+/** Reads the reviewed base-branch digest anchored in Centinela's AI comment header. */
+export function readAiBase(body = '') {
+  const match = String(body ?? '')
+    .slice(0, 1000)
+    .match(
+      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-costs [0-9:.+-]+ -->\r?\n)?(?:<!-- centinela-ai-stack [0-9,]+ -->\r?\n)?<!-- centinela-ai-base ([a-f0-9]{16}) -->/
+    );
+  return match ? match[1] : null;
+}
+
 /** Reads the authenticated per-file blob map anchored directly beneath Centinela's top AI marker. */
 export function readAiBlobs(body = '') {
   const header = String(body ?? '').slice(0, MAX_HEADER_CHARS);
   const match = header.match(
-    /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-costs [0-9:.+-]+ -->\r?\n)?(?:<!-- centinela-ai-stack [0-9,]+ -->\r?\n)?<!-- centinela-ai-blobs ([A-Za-z0-9_-]+) -->/
+    /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-costs [0-9:.+-]+ -->\r?\n)?(?:<!-- centinela-ai-base [a-f0-9]{16} -->\r?\n)?(?:<!-- centinela-ai-stack [0-9,]+ -->\r?\n)?<!-- centinela-ai-blobs ([A-Za-z0-9_-]+) -->/
   );
   if (!match) return null;
   try {
@@ -548,7 +565,7 @@ export function readAiFindings(body = '') {
   const match = String(body ?? '')
     .slice(0, MAX_HEADER_CHARS)
     .match(
-      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-costs [0-9:.+-]+ -->\r?\n)?(?:<!-- centinela-ai-stack [0-9,]+ -->\r?\n)?(?:<!-- centinela-ai-blobs [A-Za-z0-9_-]+ -->\r?\n)?<!-- centinela-ai-findings ([A-Za-z0-9_-]+) -->/
+      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-costs [0-9:.+-]+ -->\r?\n)?(?:<!-- centinela-ai-base [a-f0-9]{16} -->\r?\n)?(?:<!-- centinela-ai-stack [0-9,]+ -->\r?\n)?(?:<!-- centinela-ai-blobs [A-Za-z0-9_-]+ -->\r?\n)?<!-- centinela-ai-findings ([A-Za-z0-9_-]+) -->/
     );
   if (!match) return [];
   try {
@@ -566,7 +583,7 @@ export function readAiStack(body = '') {
   const match = String(body ?? '')
     .slice(0, MAX_HEADER_CHARS)
     .match(
-      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-costs [0-9:.+-]+ -->\r?\n)?(?:<!-- centinela-ai-blobs [A-Za-z0-9_-]+ -->\r?\n)?(?:<!-- centinela-ai-findings [A-Za-z0-9_-]+ -->\r?\n)?<!-- centinela-ai-stack ([0-9,]+) -->/
+      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-costs [0-9:.+-]+ -->\r?\n)?(?:<!-- centinela-ai-base [a-f0-9]{16} -->\r?\n)?(?:<!-- centinela-ai-blobs [A-Za-z0-9_-]+ -->\r?\n)?(?:<!-- centinela-ai-findings [A-Za-z0-9_-]+ -->\r?\n)?<!-- centinela-ai-stack ([0-9,]+) -->/
     );
   if (!match) return [];
   const numbers = match[1]
@@ -2010,6 +2027,7 @@ const inlineCode = value =>
 
 export function renderAiComment({
   head,
+  baseRef = null,
   language,
   model,
   outcome,
@@ -2040,6 +2058,8 @@ export function renderAiComment({
       `${AI_COSTS_MARKER}${cost.month}:${cost.usd.toFixed(6)}${cost.partial ? '+' : ''} -->`
     );
   }
+  const baseKey = serializeBaseRef(baseRef);
+  if (baseKey) headerLines.push(`${AI_BASE_MARKER}${baseKey} -->`);
   const stackIds = [
     ...new Set((stackedParents ?? []).filter(n => Number.isInteger(n) && n > 0)),
   ].sort((a, b) => a - b);
