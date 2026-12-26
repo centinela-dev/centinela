@@ -559,11 +559,11 @@ export function readAiFindings(body = '') {
   }
 }
 
-/** Reads automated AI review epoch-ms timestamps anchored directly beneath Centinela's top AI marker. */
+/** Reads automated AI review epoch-ms timestamps anchored directly beneath Centinela's top marker. */
 export function readAiRunTimestamps(body = '') {
   const header = String(body ?? '').slice(0, 1000);
   const match = header.match(
-    /^<!-- centinela-ai [^\n]*-->\r?\n<!-- centinela-ai-runs ([0-9,]*) -->/
+    /^(?:<!-- centinela-ai [^\n]*-->|<!-- centinela key=[a-f0-9]+(?: [a-z]+=[a-f0-9,]*)* -->)\r?\n<!-- centinela-ai-runs ([0-9,]*) -->/
   );
   if (!match || !match[1]) return [];
   return match[1]
@@ -619,12 +619,12 @@ function utcMonthKey(now = Date.now()) {
   return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
-/** Reads the spend recorded in Centinela's AI comment header, or null. `partial` marks unpriced calls. */
+/** Reads the spend recorded in Centinela's comment header, or null. `partial` marks unpriced calls. */
 export function readAiCost(body = '') {
   const match = String(body ?? '')
     .slice(0, MAX_HEADER_CHARS)
     .match(
-      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?<!-- centinela-ai-costs (\d{4}-(?:0[1-9]|1[0-2])):(\d+(?:\.\d+)?)(\+)? -->/
+      /^(?:<!-- centinela-ai [^\n]*-->|<!-- centinela key=[a-f0-9]+(?: [a-z]+=[a-f0-9,]*)* -->)\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?<!-- centinela-ai-costs (\d{4}-(?:0[1-9]|1[0-2])):(\d+(?:\.\d+)?)(\+)? -->/
     );
   return match ? { month: match[1], usd: Number(match[2]), partial: Boolean(match[3]) } : null;
 }
@@ -641,7 +641,7 @@ export function addAiCost(previous, { now = Date.now(), usd } = {}) {
   };
 }
 
-/** Sums this UTC month's spend across Centinela's AI comments, or null when part of it is unknown. */
+/** Sums this UTC month's spend across Centinela's comments, or null when part of it is unknown. */
 export function sumMonthlyCostUsd({ comments = [], botLogin = null, now = Date.now() } = {}) {
   const month = utcMonthKey(now);
   let total = 0;
@@ -651,7 +651,7 @@ export function sumMonthlyCostUsd({ comments = [], botLogin = null, now = Date.n
       comment?.user?.type !== 'Bot' ||
       (botLogin && comment.user.login !== botLogin) ||
       typeof comment.body !== 'string' ||
-      !comment.body.startsWith(AI_MARKER)
+      (!comment.body.startsWith(AI_MARKER) && !readMarker(comment.body))
     ) {
       continue;
     }
@@ -1725,7 +1725,7 @@ export function isAiReviewPending(comments = [], opts = {}) {
 export function patchAiLedger(body = '', { runTimestamps = null, cost = null } = {}) {
   const text = String(body ?? '');
   const match = text.match(
-    /^(<!-- centinela-ai [^\n]*-->)(\r?\n)(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-costs [0-9:.+-]+ -->\r?\n)?/
+    /^(<!-- centinela-ai [^\n]*-->|<!-- centinela key=[a-f0-9]+(?: [a-z]+=[a-f0-9,]*)* -->)(\r?\n)(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-costs [0-9:.+-]+ -->\r?\n)?/
   );
   if (!match) return text;
   const runs = runTimestamps === null ? readAiRunTimestamps(text) : runTimestamps;

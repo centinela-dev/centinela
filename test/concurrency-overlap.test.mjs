@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import {
+  isTriageQueueEvent,
+  main,
   ownComment,
   runAiReview,
   runBackfill,
@@ -722,6 +726,7 @@ function makeStatefulRepo({
   comments = [],
   files = [{ filename: 'src/app.js', status: 'modified', additions: 10, deletions: 2, sha: '1111222233334444', patch: '@@ -1,2 +1,4 @@\n+const x = 1;' }],
   botLogin = 'centinela[bot]',
+  prAuthor = { login: 'contrib', association: 'FIRST_TIME_CONTRIBUTOR' },
   hooks = {},
 } = {}) {
   const state = {
@@ -749,8 +754,8 @@ function makeStatefulRepo({
         draft: false,
         title: 'feat: add helper',
         body: '## Summary\nAdds helper\n## Test plan\nRun tests',
-        user: { login: 'contrib' },
-        author_association: 'FIRST_TIME_CONTRIBUTOR',
+        user: { login: prAuthor.login },
+        author_association: prAuthor.association,
         labels: state.prLabels.map(name => ({ name })),
         head: { sha: state.headSha, ref: 'feat/x', repo: { full_name: 'contrib/repo' } },
         base: { sha: 'base0000base0000', ref: 'main', repo: { full_name: 'owner/repo' } },
@@ -856,6 +861,7 @@ function makeStatefulRepo({
       state.statuses.push({ sha, state: statusState, description });
     },
     createReview: async (_n, review) => {
+      if (hooks.createReview) await hooks.createReview(state, review);
       state.reviewsPosted.push(review);
       return { data: { id: 1 } };
     },
@@ -1653,4 +1659,536 @@ test('triagePullRequest respects concurrent /centinela pause and skips auto AI r
   assert.equal(getCalls(), 0, 'must skip auto AI review when centinela: paused was added concurrently');
   const summary = ownComment(state.comments, 'centinela[bot]');
   assert.equal(ai.readAiPending(summary.body), null);
+});
+
+test('main() passes triageQueue: false for centinela: triage label on a PR and honors active src=triage lease', async () => {
+  const now = Date.now();
+  const head = 'f1110000f1110001';
+  const dir = mkdtempSync(path.join(tmpdir(), 'centinela-pr-triage-label-'));
+  const eventFile = path.join(dir, 'event.json');
+  const pr = {
+    number: 7,
+    state: 'open',
+    draft: false,
+    title: 'feat: add helper',
+    body: '## Summary\nAdds helper\n## Test plan\nRun tests',
+    user: { login: 'contrib', type: 'User' },
+    author_association: 'FIRST_TIME_CONTRIBUTOR',
+    labels: [{ name: 'centinela: triage' }],
+    head: { sha: head, ref: 'feat/x', repo: { full_name: 'contrib/repo' } },
+    base: { sha: 'base0000base0000', ref: 'main', repo: { full_name: 'owner/repo' } },
+  };
+  writeFileSync(
+    eventFile,
+    JSON.stringify({
+      action: 'labeled',
+      label: { name: 'centinela: triage' },
+      pull_request: pr,
+      repository: { default_branch: 'main' },
+    })
+  );
+
+  const cfgJson = JSON.stringify({
+    pullRequest: { sections: [], requireConventionalTitle: false },
+    ai: { provider: 'anthropic', agentic: false, autoReview: 'tiered', inline: false },
+  });
+  const seedSummary = ai.withAiPending(
+    '<!-- centinela key=0000000000000000 seen= -->\nExisting summary',
+    head,
+    now,
+    { src: 'triage', run: 'active-triage-1' }
+  );
+  const comments = [{ id: 11, user: { type: 'Bot', login: 'centinela[bot]' }, body: seedSummary }];
+  let llmCalls = 0;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = (init.method ?? 'GET').toUpperCase();
+    if (u.hostname === 'api.anthropic.com') {
+      llmCalls++;
+      return Response.json({
+        model: 'claude-sonnet-4-6',
+        stop_reason: 'end_turn',
+        content: [{ type: 'text', text: JSON.stringify({ summary: 'Duplicate', findings: [] }) }],
+        usage: { input_tokens: 100, output_tokens: 50 },
+      });
+    }
+    if (u.pathname.endsWith('/contents/.github/centinela.json')) {
+      return new Response(cfgJson, { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.pathname.includes('/contents/src/app.js')) {
+      return new Response('const x = 1;\n', { status: 200 });
+    }
+    if (u.pathname === '/repos/owner/repo/pulls/7' && method === 'GET') return Response.json(pr);
+    if (u.pathname === '/repos/owner/repo/issues/7/comments' && method === 'GET') return Response.json(comments);
+    if (u.pathname === '/repos/owner/repo/issues/comments/11' && method === 'PATCH') {
+      const { body } = JSON.parse(init.body);
+      comments[0] = { ...comments[0], body };
+      return Response.json(comments[0]);
+    }
+    if (u.pathname === '/repos/owner/repo/pulls/7/files') {
+      return Response.json([
+        {
+          filename: 'src/app.js',
+          status: 'modified',
+          additions: 10,
+          deletions: 2,
+          sha: '1111222233334444',
+          patch: '@@ -1,2 +1,4 @@\n+const x = 1;',
+        },
+      ]);
+    }
+    if (u.pathname === '/repos/owner/repo/pulls/7/commits') {
+      return Response.json([
+        {
+          sha: head,
+          author: { login: 'contrib' },
+          committer: { login: 'contrib' },
+          commit: { message: 'feat: add helper', verification: { verified: true } },
+        },
+      ]);
+    }
+    if (u.pathname === '/repos/owner/repo/pulls/7/reviews') return Response.json([]);
+    if (u.pathname === '/repos/owner/repo/pulls/7/comments') return Response.json([]);
+    if (u.pathname === '/repos/owner/repo/commits/' + head) {
+      return Response.json({ commit: { tree: { sha: 'tree1234' } } });
+    }
+    if (u.pathname === '/repos/owner/repo') return Response.json({ default_branch: 'main', private: false });
+    if (u.pathname.includes('/git/trees/')) return Response.json({ tree: [{ path: 'src/app.js', type: 'blob' }] });
+    if (method !== 'GET') return Response.json({});
+    return Response.json({ message: 'Not Found' }, { status: 404 });
+  };
+
+  const logs = [];
+  try {
+    await main(
+      [],
+      {
+        GITHUB_EVENT_NAME: 'pull_request_target',
+        GITHUB_EVENT_PATH: eventFile,
+        GITHUB_REPOSITORY: 'owner/repo',
+        GITHUB_TOKEN: 'ghs_test',
+        GITHUB_RUN_ID: 'cmd-triage-label-1',
+        CENTINELA_BOT_LOGIN: 'centinela[bot]',
+        ANTHROPIC_API_KEY: 'sk-ant-test',
+      },
+      msg => logs.push(msg)
+    );
+  } finally {
+    globalThis.fetch = realFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  assert.equal(
+    isTriageQueueEvent({ action: 'labeled', eventLabel: 'centinela: triage' }, baseConfig()),
+    false,
+    'centinela: triage label must not be treated as triageQueue'
+  );
+  assert.equal(
+    isTriageQueueEvent({ action: 'labeled', eventLabel: 'centinela: ai-review' }, baseConfig()),
+    false
+  );
+  assert.equal(
+    isTriageQueueEvent({ action: 'labeled', eventLabel: 'triage' }, baseConfig()),
+    true
+  );
+  assert.equal(llmCalls, 0, 'centinela: triage on PR runs in -cmd- queue and must not launch duplicate LLM call');
+  const lease = ai.readAiPending(comments[0].body);
+  assert.equal(lease?.src, 'triage', 'active src=triage lease must remain intact');
+  assert.equal(lease?.run, 'active-triage-1');
+  assert.ok(
+    logs.some(m => m.includes('auto AI review skipped')),
+    'should log that auto AI review was skipped due to active lease'
+  );
+});
+
+test('stale-head handoff aborts before LLM when head moves during setStatus or pullFiles', async () => {
+  const now = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const head1 = 'f2220000f2220001';
+  const head2 = 'f2220000f2220002';
+  const config = baseConfig();
+
+  // Case A: head moves to H2 during setStatus on /centinela recheck while an active H2 lease exists
+  {
+    const { state, client } = makeStatefulRepo({
+      headSha: head1,
+      hooks: {
+        setStatus: async st => {
+          st.headSha = head2;
+          const summary = ownComment(st.comments, 'centinela[bot]');
+          if (summary) {
+            summary.body = ai.withAiPending(summary.body, head2, now + 500, {
+              src: 'triage',
+              run: 'h2-active',
+            });
+          }
+        },
+      },
+    });
+    const { model, getCalls } = makeFakeModel();
+
+    await triagePullRequest({
+      client,
+      config,
+      number: 7,
+      dryRun: false,
+      force: false,
+      recheck: true,
+      triageQueue: false,
+      repo: 'owner/repo',
+      version: 'v1',
+      botLogin: 'centinela[bot]',
+      model,
+      runId: 'recheck-h1',
+      clock: () => now,
+      log: () => {},
+    });
+
+    assert.equal(getCalls(), 0, 'must abort stale-head handoff when head moved during setStatus');
+    const summary = ownComment(state.comments, 'centinela[bot]');
+    assert.equal(ai.readAiPending(summary.body)?.head, head2, 'active H2 lease must not be clobbered');
+    assert.equal(ai.readAiPending(summary.body)?.run, 'h2-active');
+  }
+
+  // Case B: head moves to H2 during pullFiles inside executeAiReview when pendingClaimed is true
+  {
+    let pullFilesCalls = 0;
+    const { state, client } = makeStatefulRepo({
+      headSha: head1,
+      hooks: {
+        pullFiles: async st => {
+          pullFilesCalls++;
+          // Call 1 is triagePullRequest; call 2 is inside executeAiReview with pendingClaimed: true
+          if (pullFilesCalls === 2) st.headSha = head2;
+        },
+      },
+    });
+    const { model, getCalls } = makeFakeModel();
+
+    await triagePullRequest({
+      client,
+      config,
+      number: 7,
+      dryRun: false,
+      force: false,
+      triageQueue: true,
+      repo: 'owner/repo',
+      version: 'v1',
+      botLogin: 'centinela[bot]',
+      model,
+      runId: 'triage-h1',
+      clock: () => now,
+      log: () => {},
+    });
+
+    assert.equal(getCalls(), 0, 'must run preClaimPr head-moved check even when pendingClaimed is true');
+    const summary = ownComment(state.comments, 'centinela[bot]');
+    assert.equal(ai.readAiPending(summary.body), null, 'stale H1 lease must be cleared in finally');
+  }
+});
+
+test('skipped or paused triageQueue replacement clears dead src=triage lease so subsequent labeled AI review runs', async () => {
+  const now = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const head = 'f3330000f3330001';
+  const config = baseConfig({ mode: 'external' });
+
+  // Maintainer PR without opt-in label exits early at shouldSkip
+  const deadLeaseBody = ai.withAiPending(
+    '<!-- centinela key=abc123 seen= -->\nSummary',
+    head,
+    now - 10_000,
+    { src: 'triage', run: 'dead-triage-1' }
+  );
+  const { state, client } = makeStatefulRepo({
+    headSha: head,
+    prAuthor: { login: 'maint', association: 'OWNER' },
+    prLabels: [],
+    comments: [{ id: 21, user: { type: 'Bot', login: 'centinela[bot]' }, body: deadLeaseBody }],
+  });
+  const { model, getCalls } = makeFakeModel();
+
+  await triagePullRequest({
+    client,
+    config,
+    number: 7,
+    dryRun: false,
+    force: false,
+    action: 'unlabeled',
+    eventLabel: 'triage',
+    triageQueue: true,
+    repo: 'owner/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    model,
+    runId: 'skip-replacement',
+    clock: () => now,
+    log: () => {},
+  });
+
+  assert.equal(ai.readAiPending(state.comments[0].body), null, 'dead src=triage lease must be cleared on early skip');
+
+  await runLabeledAiReview({
+    client,
+    config,
+    number: 7,
+    dryRun: false,
+    repo: 'owner/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    model,
+    runId: 'manual-label-1',
+    clock: () => now + 1000,
+    log: () => {},
+  });
+
+  assert.equal(getCalls(), 1, 'runLabeledAiReview must execute once dead src=triage lease is cleared');
+
+  // Verify paused triageQueue run also clears dead src=triage lease, but preserves active src=cmd lease
+  const cmdLeaseBody = ai.withAiPending(
+    '<!-- centinela key=abc123 seen= -->\nSummary',
+    head,
+    now - 5_000,
+    { src: 'cmd', run: 'active-cmd-1' }
+  );
+  const { state: pausedState, client: pausedClient } = makeStatefulRepo({
+    headSha: head,
+    prLabels: ['centinela: paused'],
+    comments: [
+      { id: 22, user: { type: 'Bot', login: 'centinela[bot]' }, body: deadLeaseBody },
+    ],
+  });
+  await triagePullRequest({
+    client: pausedClient,
+    config,
+    number: 7,
+    dryRun: false,
+    force: false,
+    triageQueue: true,
+    repo: 'owner/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    model,
+    runId: 'paused-replacement',
+    clock: () => now,
+    log: () => {},
+  });
+  assert.equal(ai.readAiPending(pausedState.comments[0].body), null, 'dead src=triage lease cleared on paused return');
+
+  const { state: cmdState, client: cmdClient } = makeStatefulRepo({
+    headSha: head,
+    prAuthor: { login: 'maint', association: 'OWNER' },
+    comments: [{ id: 23, user: { type: 'Bot', login: 'centinela[bot]' }, body: cmdLeaseBody }],
+  });
+  await triagePullRequest({
+    client: cmdClient,
+    config,
+    number: 7,
+    dryRun: false,
+    force: false,
+    triageQueue: true,
+    repo: 'owner/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    model,
+    runId: 'skip-keeps-cmd',
+    clock: () => now,
+    log: () => {},
+  });
+  assert.equal(ai.readAiPending(cmdState.comments[0].body)?.src, 'cmd', 'skipped triageQueue run must never clear src=cmd lease');
+});
+
+test('first-review stale-head skip persists monthly spend and quota onto summary comment without double-counting later', async () => {
+  const now = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const head1 = 'f4440000f4440001';
+  const head2 = 'f4440000f4440002';
+  const config = baseConfig();
+  const seedSummary = '<!-- centinela key=0000000000000000 seen= -->\nExisting triage summary';
+  const { state, client } = makeStatefulRepo({
+    headSha: head1,
+    comments: [{ id: 31, user: { type: 'Bot', login: 'centinela[bot]' }, body: seedSummary }],
+  });
+  const { model } = makeFakeModel({
+    summary: 'Stale H1 review',
+    onComplete: async () => {
+      state.headSha = head2;
+    },
+  });
+
+  await runAiReview({
+    options: {
+      client,
+      config,
+      number: 7,
+      dryRun: false,
+      repo: 'owner/repo',
+      version: 'v1',
+      botLogin: 'centinela[bot]',
+      runId: 'first-stale-1',
+      clock: () => now,
+      log: () => {},
+    },
+    model,
+    automatic: true,
+  });
+
+  const aiCommentsAfterSkip = state.comments.filter(c => c.body.startsWith(ai.AI_MARKER));
+  assert.equal(aiCommentsAfterSkip.length, 0, 'must not post a brand-new stale AI comment');
+
+  const spendAfterSkip = ai.sumMonthlyCostUsd({
+    comments: state.comments,
+    botLogin: 'centinela[bot]',
+    now,
+  });
+  assert.ok(spendAfterSkip > 0, `sumMonthlyCostUsd must include paid skipped review cost, got ${spendAfterSkip}`);
+  assert.deepEqual(ai.readAiRunTimestamps(state.comments[0].body), [now]);
+
+  // Next triage on H2 updates summary comment and publishes the first AI comment: spend must sum cleanly without loss or double-count
+  const { model: model2 } = makeFakeModel({ summary: 'Fresh H2 review' });
+  await triagePullRequest({
+    client,
+    config,
+    number: 7,
+    dryRun: false,
+    force: false,
+    triageQueue: true,
+    repo: 'owner/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    model: model2,
+    runId: 'h2-triage-1',
+    clock: () => now + 5000,
+    log: () => {},
+  });
+
+  const aiCommentsAfterH2 = state.comments.filter(c => c.body.startsWith(ai.AI_MARKER));
+  assert.equal(aiCommentsAfterH2.length, 1);
+  const spendAfterH2 = ai.sumMonthlyCostUsd({
+    comments: state.comments,
+    botLogin: 'centinela[bot]',
+    now: now + 5000,
+  });
+  assert.equal(
+    spendAfterH2,
+    Number((spendAfterSkip * 2).toFixed(6)),
+    'monthly spend must equal H1 skipped cost + H2 published cost with no loss or double-counting'
+  );
+});
+
+test('post-inline publish re-fetches comments on unchanged head so concurrent ledger cost/timestamps are preserved', async () => {
+  const now = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const head = 'f5550000f5550001';
+  const config = baseConfig({ ai: { inline: true, profile: 'assertive' } });
+  const concurrentBody = ai.renderAiComment({
+    head,
+    language: 'en',
+    model: 'claude-sonnet-4-6',
+    outcome: { result: { summary: 'Concurrent H1 review', findings: [] } },
+    files: ['src/app.js'],
+    runTimestamps: [now + 1000],
+    cost: { month: '2026-12', usd: 0.02, partial: false },
+  });
+
+  const { state, client } = makeStatefulRepo({
+    headSha: head,
+    hooks: {
+      createReview: async st => {
+        // Another run publishes a paid H1 AI comment while createReview is in flight (head unchanged)
+        st.comments.push({
+          id: 55,
+          user: { type: 'Bot', login: 'centinela[bot]' },
+          body: concurrentBody,
+        });
+      },
+    },
+  });
+  const { model } = makeFakeModel({
+    summary: 'Inline H1 review',
+    findings: [
+      {
+        severity: 'maintainer',
+        category: 'correctness',
+        file: 'src/app.js',
+        line: 1,
+        title: 'Unused constant',
+        detail: 'x is never used',
+      },
+    ],
+  });
+
+  await runAiReview({
+    options: {
+      client,
+      config,
+      number: 7,
+      dryRun: false,
+      repo: 'owner/repo',
+      version: 'v1',
+      botLogin: 'centinela[bot]',
+      runId: 'inline-race-1',
+      clock: () => now + 2000,
+      log: () => {},
+    },
+    again: true,
+    model,
+    automatic: true,
+  });
+
+  assert.equal(state.reviewsPosted.length, 1, 'inline review should have been posted');
+  const aiComments = state.comments.filter(c => c.body.startsWith(ai.AI_MARKER));
+  assert.equal(aiComments.length, 1, 'must update concurrent AI comment in place instead of duplicating');
+  assert.deepEqual(
+    ai.readAiRunTimestamps(aiComments[0].body),
+    [now + 1000, now + 2000],
+    'concurrent run timestamp must survive post-inline publish'
+  );
+  assert.ok(
+    ai.readAiCost(aiComments[0].body).usd > 0.02,
+    `concurrent run cost must survive post-inline publish, got ${ai.readAiCost(aiComments[0].body)?.usd}`
+  );
+});
+
+test('transient comments() failure in triagePullRequest falls back to initial comments so active src=cmd lease is honored', async () => {
+  const now = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const head = 'f6660000f6660001';
+  const config = baseConfig();
+  const cmdLeaseBody = ai.withAiPending(
+    '<!-- centinela key=0000000000000000 seen= -->\nExisting summary',
+    head,
+    now - 5000,
+    { src: 'cmd', run: 'active-cmd-lease' }
+  );
+
+  let commentsCalls = 0;
+  const { state, client } = makeStatefulRepo({
+    headSha: head,
+    comments: [{ id: 61, user: { type: 'Bot', login: 'centinela[bot]' }, body: cmdLeaseBody }],
+    hooks: {
+      comments: async () => {
+        commentsCalls++;
+        if (commentsCalls === 2) throw new Error('GitHub API 503');
+      },
+    },
+  });
+  const { model, getCalls } = makeFakeModel();
+
+  await triagePullRequest({
+    client,
+    config,
+    number: 7,
+    dryRun: false,
+    force: false,
+    triageQueue: true,
+    repo: 'owner/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    model,
+    runId: 'transient-fetch-1',
+    clock: () => now,
+    log: () => {},
+  });
+
+  assert.equal(getCalls(), 0, 'must fall back to initial comments and honor active src=cmd lease');
+  const summary = ownComment(state.comments, 'centinela[bot]');
+  assert.equal(ai.readAiPending(summary.body)?.src, 'cmd', 'active src=cmd lease must stay preserved');
+  assert.equal(ai.readAiPending(summary.body)?.run, 'active-cmd-lease');
 });

@@ -538,6 +538,22 @@ async function clearPendingMarker(client, number, commentId, expected) {
   await client.updateComment(commentId, stripAiPending(current.body)).catch(() => null);
 }
 
+/** Clears dead `src=triage` pending leases when a triage-queue replacement exits early. */
+async function clearStaleTriageLease(client, number, botLogin) {
+  if (typeof client.comments !== 'function' || typeof client.updateComment !== 'function') return;
+  const comments = await client.comments(number).catch(() => null);
+  if (!Array.isArray(comments)) return;
+  for (const comment of comments) {
+    if (comment?.user?.type !== 'Bot') continue;
+    if (botLogin && comment.user.login !== botLogin) continue;
+    if (typeof comment.body !== 'string') continue;
+    if (!comment.body.startsWith(AI_MARKER) && !readMarker(comment.body)) continue;
+    const pending = readAiPending(comment.body);
+    if (!pending || pending.src !== 'triage') continue;
+    await client.updateComment(comment.id, stripAiPending(comment.body)).catch(() => null);
+  }
+}
+
 /**
  * The head SHA a maintainer approval covers, or null. Applying the label approves the head
  * the event carried; later runs keep it only while the PR still points at that head. A new
@@ -663,7 +679,10 @@ export async function triagePullRequest({
   const runToken = makeRunId(runId, startedAt);
   const pr = await client.pull(number);
   const labels = pr.labels.map(label => label.name);
-  if (pr.state !== 'open' && !force) return log(`#${number} is ${pr.state}; nothing to do`);
+  if (pr.state !== 'open' && !force) {
+    if (isTriageQueue && !dryRun) await clearStaleTriageLease(client, number, botLogin);
+    return log(`#${number} is ${pr.state}; nothing to do`);
+  }
   const isForkPr = Boolean(
     pr.base?.repo?.full_name &&
       (!pr.head?.repo?.full_name ||
@@ -674,9 +693,13 @@ export async function triagePullRequest({
   }
   const pausedLabel = config.labels?.paused?.name;
   if (pausedLabel && labels.includes(pausedLabel) && !force && !recheck) {
+    if (isTriageQueue && !dryRun) await clearStaleTriageLease(client, number, botLogin);
     return log(`#${number} paused by maintainer (${pausedLabel})`);
   }
-  if (pr.draft && !force) return log(`#${number} skipped: draft`);
+  if (pr.draft && !force) {
+    if (isTriageQueue && !dryRun) await clearStaleTriageLease(client, number, botLogin);
+    return log(`#${number} skipped: draft`);
+  }
   const lowerAuthor = String(pr.user?.login ?? '').toLowerCase();
   const isAutomation = (config.skipAuthors ?? []).some(
     a => String(a).toLowerCase() === lowerAuthor
@@ -686,6 +709,7 @@ export async function triagePullRequest({
       await client
         .setStatus(pr.head.sha, 'success', 'Skipped: automation author')
         .catch(error => log(`could not set the skipped status: ${error.message}`));
+      if (isTriageQueue) await clearStaleTriageLease(client, number, botLogin);
     }
     return log(`#${number} skipped: automation author`);
   }
@@ -716,6 +740,7 @@ export async function triagePullRequest({
         )
         .catch(error => log(`could not set the skipped status: ${error.message}`));
     }
+    if (isTriageQueue && !dryRun) await clearStaleTriageLease(client, number, botLogin);
     return log(`#${number} skipped: ${skip}`);
   }
 
@@ -996,7 +1021,7 @@ export async function triagePullRequest({
     const now = clock();
     quota = checkAutoReviewQuota({
       reviews: prReviews,
-      runTimestamps: readAiRunTimestamps(previousAi?.body),
+      runTimestamps: [...readAiRunTimestamps(existing?.body), ...readAiRunTimestamps(previousAi?.body)],
       botLogin,
       now,
       config: effective,
@@ -1089,12 +1114,13 @@ export async function triagePullRequest({
       !(config.labels?.paused?.name && currentLabels.includes(config.labels.paused.name))
   );
   const freshComments = await client.comments(number).catch(() => null);
+  const effectiveComments = freshComments ?? comments;
   const targetComment = (freshComments ? ownComment(freshComments, botLogin) : null) ?? existing;
-  if (willAutoAi && freshComments) {
-    const freshAi = findAiComment(freshComments, botLogin);
+  if (willAutoAi) {
+    const freshAi = findAiComment(effectiveComments, botLogin);
     if (
       readAiHead(freshAi?.body) === pr.head.sha ||
-      isAiReviewPending(freshComments, {
+      isAiReviewPending(effectiveComments, {
         head: pr.head.sha,
         botLogin,
         now: clock(),
@@ -1107,6 +1133,14 @@ export async function triagePullRequest({
   }
   let pendingLease = null;
   let summaryBody = body;
+  const preservedRuns = readAiRunTimestamps(targetComment?.body);
+  const preservedCost = readAiCost(targetComment?.body);
+  if (preservedRuns.length || preservedCost) {
+    summaryBody = patchAiLedger(summaryBody, {
+      runTimestamps: preservedRuns,
+      cost: preservedCost,
+    });
+  }
   if (willAutoAi && typeof client.updateComment === 'function') {
     pendingLease = {
       head: pr.head.sha,
@@ -1114,7 +1148,7 @@ export async function triagePullRequest({
       src: isTriageQueue ? 'triage' : 'cmd',
       run: runToken,
     };
-    summaryBody = withAiPending(body, pendingLease.head, pendingLease.at, pendingLease);
+    summaryBody = withAiPending(summaryBody, pendingLease.head, pendingLease.at, pendingLease);
   } else {
     const existingPending = readAiPending(targetComment?.body);
     if (
@@ -1124,7 +1158,12 @@ export async function triagePullRequest({
         ignoreTriage: isTriageQueue,
       })
     ) {
-      summaryBody = withAiPending(body, existingPending.head, existingPending.at, existingPending);
+      summaryBody = withAiPending(
+        summaryBody,
+        existingPending.head,
+        existingPending.at,
+        existingPending
+      );
     }
   }
   const savedSummary = await client.upsertComment(number, targetComment, summaryBody);
@@ -1696,6 +1735,12 @@ async function executeAiReview(
   const startedAt = clock();
   const pr = await client.pull(number);
   if (pr.state !== 'open' && !options.force) return log(`#${number} is ${pr.state}; no AI review`);
+  if (lease.expected?.head && pr.head.sha !== lease.expected.head) {
+    log(
+      `#${number} moved to ${pr.head.sha} before AI review started; skipping stale review for ${lease.expected.head}`
+    );
+    return true;
+  }
   const prLabels = (pr.labels ?? []).map(label => (typeof label === 'string' ? label : label.name));
   const pausedLabel = config.labels?.paused?.name;
   if (automatic && pausedLabel && prLabels.includes(pausedLabel) && !options.force) {
@@ -1873,47 +1918,49 @@ async function executeAiReview(
     );
   }
 
-  if (!dryRun && !pendingClaimed && !prompt.tooLarge && typeof client.updateComment === 'function') {
+  if (!dryRun && !prompt.tooLarge) {
     const preClaimPr = await client.pull(number).catch(() => null);
     if (preClaimPr?.head?.sha && preClaimPr.head.sha !== pr.head.sha) {
       log(`#${number} moved to ${preClaimPr.head.sha} before AI review started; skipping`);
       return true;
     }
-    const preClaimComments = await client.comments(number).catch(() => null);
-    if (preClaimComments) {
-      const preClaimAi = findAiComment(preClaimComments, botLogin);
-      if (!again && !full && preClaimAi && readAiHead(preClaimAi.body) === pr.head.sha) {
-        log(`#${number} already has an AI review for ${pr.head.sha}`);
-        return true;
+    if (!pendingClaimed && typeof client.updateComment === 'function') {
+      const preClaimComments = await client.comments(number).catch(() => null);
+      if (preClaimComments) {
+        const preClaimAi = findAiComment(preClaimComments, botLogin);
+        if (!again && !full && preClaimAi && readAiHead(preClaimAi.body) === pr.head.sha) {
+          log(`#${number} already has an AI review for ${pr.head.sha}`);
+          return true;
+        }
+        if (!ignorePending && isAiReviewPending(preClaimComments, { head: pr.head.sha, botLogin, now: clock() })) {
+          log(`#${number} AI review already in progress for ${pr.head.sha}; skipping`);
+          return true;
+        }
       }
-      if (!ignorePending && isAiReviewPending(preClaimComments, { head: pr.head.sha, botLogin, now: clock() })) {
-        log(`#${number} AI review already in progress for ${pr.head.sha}; skipping`);
-        return true;
-      }
-    }
-    const claimTarget =
-      (preClaimComments
-        ? (findAiComment(preClaimComments, botLogin) ?? ownComment(preClaimComments, botLogin))
-        : null) ??
-      existing ??
-      ownComment(comments, botLogin);
-    if (claimTarget?.id) {
-      const localLease = {
-        head: pr.head.sha,
-        at: Math.floor(clock()),
-        src: pendingSrc,
-        run: makeRunId(options.runId, startedAt),
-      };
-      const patchedClaim = await client
-        .updateComment(
-          claimTarget.id,
-          withAiPending(claimTarget.body, localLease.head, localLease.at, localLease)
-        )
-        .catch(() => null);
-      if (patchedClaim && patchedClaim.data !== null) {
-        lease.claimId = claimTarget.id;
-        lease.expected = localLease;
-        lease.onAiComment = Boolean(claimTarget.body?.startsWith(AI_MARKER));
+      const claimTarget =
+        (preClaimComments
+          ? (findAiComment(preClaimComments, botLogin) ?? ownComment(preClaimComments, botLogin))
+          : null) ??
+        existing ??
+        ownComment(comments, botLogin);
+      if (claimTarget?.id) {
+        const localLease = {
+          head: pr.head.sha,
+          at: Math.floor(clock()),
+          src: pendingSrc,
+          run: makeRunId(options.runId, startedAt),
+        };
+        const patchedClaim = await client
+          .updateComment(
+            claimTarget.id,
+            withAiPending(claimTarget.body, localLease.head, localLease.at, localLease)
+          )
+          .catch(() => null);
+        if (patchedClaim && patchedClaim.data !== null) {
+          lease.claimId = claimTarget.id;
+          lease.expected = localLease;
+          lease.onAiComment = Boolean(claimTarget.body?.startsWith(AI_MARKER));
+        }
       }
     }
   }
@@ -2003,6 +2050,7 @@ async function executeAiReview(
 
   const profile = config.ai?.profile ?? 'chill';
   let latestExisting = existing;
+  let latestComments = comments;
   let skipPublish = false;
   let effectiveReviewComments = rawReviewComments;
   if (!dryRun) {
@@ -2010,6 +2058,7 @@ async function executeAiReview(
       client.pull(number).catch(() => null),
       client.comments(number).catch(() => null),
     ]);
+    if (freshComments) latestComments = freshComments;
     latestExisting = (freshComments ? findAiComment(freshComments, botLogin) : null) ?? existing;
     const headMoved = Boolean(currentPr?.head?.sha && currentPr.head.sha !== pr.head.sha);
     const alreadyPublished = Boolean(
@@ -2076,13 +2125,26 @@ async function executeAiReview(
         }
       }
       inline = [...postedLine, ...postedFile];
-      if (inline.length) {
-        const afterInlinePr = await client.pull(number).catch(() => null);
+      if (lineInline.length || fileInline.length) {
+        const [afterInlinePr, afterComments] = await Promise.all([
+          client.pull(number).catch(() => null),
+          client.comments(number).catch(() => null),
+        ]);
+        if (afterComments) {
+          latestComments = afterComments;
+          latestExisting = findAiComment(afterComments, botLogin) ?? latestExisting;
+        }
         if (afterInlinePr?.head?.sha && afterInlinePr.head.sha !== pr.head.sha) {
           skipPublish = true;
           log(`#${number} moved to ${afterInlinePr.head.sha} during inline review; skipping stale publish for ${pr.head.sha}`);
-          const afterComments = await client.comments(number).catch(() => null);
-          if (afterComments) latestExisting = findAiComment(afterComments, botLogin) ?? latestExisting;
+        } else if (
+          !again &&
+          !full &&
+          latestExisting &&
+          readAiHead(latestExisting.body) === pr.head.sha
+        ) {
+          skipPublish = true;
+          log(`#${number} AI review for ${pr.head.sha} was already published by another run; skipping duplicate publish`);
         }
       }
     }
@@ -2151,13 +2213,31 @@ async function executeAiReview(
     lease.published = true;
     lease.publishedCommentId = savedAi?.data?.id ?? savedAi?.id ?? latestExisting?.id ?? null;
   } else if (
-    latestExisting?.id &&
     typeof client.updateComment === 'function' &&
     (modelCalls.length > 0 || (automatic && (outcome.result || outcome.error)))
   ) {
-    await client
-      .updateComment(latestExisting.id, patchAiLedger(latestExisting.body, { runTimestamps, cost }))
-      .catch(() => null);
+    if (latestExisting?.id) {
+      await client
+        .updateComment(latestExisting.id, patchAiLedger(latestExisting.body, { runTimestamps, cost }))
+        .catch(() => null);
+    } else {
+      const summaryTarget = ownComment(latestComments, botLogin);
+      if (summaryTarget?.id) {
+        const summaryRuns =
+          automatic && (outcome.result || outcome.error)
+            ? [...readAiRunTimestamps(summaryTarget.body), finishedAt]
+            : readAiRunTimestamps(summaryTarget.body);
+        const summaryCost = modelCalls.length
+          ? addAiCost(readAiCost(summaryTarget.body), { now: finishedAt, usd: runCostUsd })
+          : readAiCost(summaryTarget.body);
+        await client
+          .updateComment(
+            summaryTarget.id,
+            patchAiLedger(summaryTarget.body, { runTimestamps: summaryRuns, cost: summaryCost })
+          )
+          .catch(() => null);
+      }
+    }
   }
   const authorIsMaintainer =
     typeof options.authorIsMaintainer === 'boolean' || !options.onRunComplete
@@ -2657,6 +2737,29 @@ export async function runLifecycle({ client, config, dryRun, botLogin, log, now 
   return actions;
 }
 
+const CMD_REQUEST_LABELS = new Set([
+  'centinela: ai-review',
+  'centinela: triage',
+  'centinela: learn',
+]);
+
+/** True only when the workflow puts this event in the cancel-in-progress `centinela-<N>` triage queue. */
+export function isTriageQueueEvent(target, config = null) {
+  if (!target?.action || target.command || target.conversation) return false;
+  if (target.action === 'labeled') {
+    const label = target.eventLabel;
+    const configured = config?.labels
+      ? [
+          config.labels.aiReview?.name,
+          config.labels.aiTriage?.name,
+          config.labels.learn?.name,
+        ]
+      : [];
+    if (CMD_REQUEST_LABELS.has(label) || configured.includes(label)) return false;
+  }
+  return true;
+}
+
 /** Label events matter only for opt-in, approval, bug and action-request labels. */
 export function relevantEvent(target, config) {
   if (target.action !== 'labeled' && target.action !== 'unlabeled') return true;
@@ -2792,7 +2895,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
       runLearn({ options, openPr: !target.dryRun, env })
     );
   return target.kind === 'pr'
-    ? triagePullRequest({ ...options, env, triageQueue: Boolean(target.action) })
+    ? triagePullRequest({ ...options, env, triageQueue: isTriageQueueEvent(target, config) })
     : triageIssue({ ...options, env, labelEvent: target });
 }
 
