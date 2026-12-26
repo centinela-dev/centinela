@@ -3165,6 +3165,36 @@ test('workflow-secrets-inherit covers multiline, block scalars, flow maps, escap
       ['on: push', 'jobs:', '  c:', '    name: Run', '      [deploy', '    uses: ./.github/workflows/r.yml', '    secrets: inherit'].join('\n'),
       7,
     ],
+    [
+      'top-level dedented next-line plain continuation with leading single quote',
+      ['name:', '    Deploy', "  'quoted", 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', '    secrets: inherit'].join('\n'),
+      7,
+    ],
+    [
+      'job-level dedented next-line plain continuation with leading double quote',
+      ['on: push', 'jobs:', '  c:', '    name:', '        Run', '      "deploy', '    uses: ./.github/workflows/r.yml', '    secrets: inherit'].join('\n'),
+      8,
+    ],
+    [
+      'bare sequence item dedented next-line plain continuation',
+      ['on:', '  w:', '    -', '        Deploy', "      'quoted", 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', '    secrets: inherit'].join('\n'),
+      9,
+    ],
+    [
+      'indented root flow map after document marker',
+      ['---', '  { on: push, jobs: { c: { uses: ./.github/workflows/r.yml, secrets: inherit } } }'].join('\n'),
+      2,
+    ],
+    [
+      'standalone anchor line before job flow map',
+      ['on: push', 'jobs:', '  c:', '    &a', '    { uses: ./.github/workflows/r.yml, secrets: inherit }'].join('\n'),
+      5,
+    ],
+    [
+      'standalone anchor line before jobs flow map',
+      ['on: push', 'jobs:', '  &a', '  { c: { uses: ./.github/workflows/r.yml, secrets: inherit } }'].join('\n'),
+      4,
+    ],
   ];
   for (const [label, content, expectedLine] of positives) {
     assert.deepEqual(check(content), [`workflow-secrets-inherit:suggestion:${expectedLine}`], label);
@@ -3275,10 +3305,80 @@ test('workflow-secrets-inherit covers multiline, block scalars, flow maps, escap
       'single-quoted trailing whitespace preserved',
       ['on: push', 'jobs:', '  c:', '    uses: ./.github/workflows/r.yml', "    secrets: 'inherit  '"].join('\n'),
     ],
+    [
+      'nested sequence before quoted sibling containing fake jobs block',
+      [
+        'on:',
+        '  w:',
+        '    - - a',
+        '      - "b',
+        'jobs:',
+        '  fake:',
+        '    uses: ./r.yml',
+        '    secrets: inherit',
+        '"',
+        'jobs:',
+        '  real:',
+        '    runs-on: u',
+        '    timeout-minutes: 5',
+      ].join('\n'),
+    ],
+    [
+      'nested sequence inside job before quoted sibling containing fake secrets: inherit',
+      [
+        'on: push',
+        'jobs:',
+        '  docs:',
+        '    runs-on: u',
+        '    timeout-minutes: 5',
+        '    steps:',
+        '      - with:',
+        '          matrix:',
+        '            - - a',
+        '              - "b',
+        '    secrets: inherit',
+        '"',
+      ].join('\n'),
+    ],
+    [
+      'empty mapping value followed by next-line quoted scalar containing fake secrets: inherit',
+      [
+        'on: push',
+        'jobs:',
+        '  docs:',
+        '    runs-on: u',
+        '    timeout-minutes: 5',
+        '    name:',
+        '      "multi',
+        '    secrets: inherit',
+        '    "',
+      ].join('\n'),
+    ],
+    [
+      'indented flow map under root block key is not treated as root flow map',
+      [
+        'on:',
+        '  { jobs: { fake: { uses: ./r.yml, secrets: inherit } } }',
+        'jobs:',
+        '  real:',
+        '    runs-on: u',
+        '    timeout-minutes: 5',
+      ].join('\n'),
+    ],
   ];
   for (const [label, content] of negatives) {
     assert.deepEqual(check(content), [], label);
   }
+
+  // Nested sequence with quoted sibling exposes only the real job after the closing quote.
+  const nestedSeqJobs = jobs(
+    'on:\n  w:\n    - - a\n      - "b\njobs:\n  fake:\n    uses: ./r.yml\n    secrets: inherit\n"\njobs:\n  real:\n    runs-on: u\n    timeout-minutes: 5\n'
+  );
+  assert.deepEqual(
+    nestedSeqJobs.map(j => j.name),
+    ['real'],
+    'nested sequence returns only real job'
+  );
 
   // Adversarial O(N) stress inputs must finish well under their budgets.
   const stressInputs = [
@@ -3298,6 +3398,11 @@ test('workflow-secrets-inherit covers multiline, block scalars, flow maps, escap
     [
       '160k-line single-quoted trailing-ws fold',
       `jobs:\n  c:\n    uses: ./r.yml\n    secrets: '${'a \n'.repeat(160_000)}'\n`,
+      400,
+    ],
+    [
+      '50k empty keys with comments and blanks',
+      `${Array.from({ length: 50_000 }, (_, i) => `k${i}:\n  # c\n`).join('\n')}jobs:\n  c:\n    uses: ./r.yml\n    secrets: inherit\n`,
       400,
     ],
   ];

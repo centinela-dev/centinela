@@ -390,17 +390,7 @@ function readQuotedScalar(lines, startLine, startPos, collect) {
   return { value: null, endLine: lines.length - 1 };
 }
 
-/** Advances past a multiline YAML value (block scalar, quoted scalar, flow collection, or plain scalar). */
-function consumeYamlValue(lines, startLine, parentCol, valueStart) {
-  const line = lines[startLine];
-  const vPos = skipYamlProperties(line, valueStart);
-  if (vPos >= line.length || line[vPos] === '#') return startLine;
-  const ch = line[vPos];
-  if (BLOCK_SCALAR.test(line.slice(vPos))) {
-    return scanBlockScalar(lines, startLine, parentCol, line.slice(vPos), false).endLine;
-  }
-  if (ch === '"' || ch === "'") return readQuotedScalar(lines, startLine, vPos, false).endLine;
-  if (ch === '{' || ch === '[') return scanFlowCollection(lines, startLine, vPos).endLine;
+function consumePlainContinuation(lines, startLine, parentCol) {
   let endLine = startLine;
   for (let j = startLine + 1; j < lines.length; j++) {
     const trimmed = lines[j].trim();
@@ -410,6 +400,51 @@ function consumeYamlValue(lines, startLine, parentCol, valueStart) {
     endLine = j;
   }
   return endLine;
+}
+
+/** Advances past a multiline YAML value (block scalar, quoted scalar, flow collection, or plain scalar). */
+function consumeYamlValue(lines, startLine, parentCol, valueStart) {
+  const line = lines[startLine];
+  const vPos = skipYamlProperties(line, valueStart);
+  if (vPos >= line.length || line[vPos] === '#') {
+    for (let j = startLine + 1; j < lines.length; j++) {
+      const next = lines[j];
+      const trimmed = next.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const nextCol = indent(next);
+      if (nextCol <= parentCol) return j - 1;
+      if (
+        (next[nextCol] === '-' || next[nextCol] === '?') &&
+        (nextCol + 1 === next.length || isWs(next[nextCol + 1]))
+      ) {
+        return j - 1;
+      }
+      if (parseBlockMappingEntry(next, nextCol)) return j - 1;
+      const nextPos = skipYamlProperties(next, nextCol);
+      if (nextPos >= next.length || next[nextPos] === '#') continue;
+      const ch = next[nextPos];
+      if (
+        ch === '{' ||
+        ch === '[' ||
+        ch === '"' ||
+        ch === "'" ||
+        ch === '|' ||
+        ch === '>' ||
+        (ch === ':' && (nextPos + 1 === next.length || isWs(next[nextPos + 1])))
+      ) {
+        return j - 1;
+      }
+      return consumePlainContinuation(lines, j, parentCol);
+    }
+    return lines.length - 1;
+  }
+  const ch = line[vPos];
+  if (BLOCK_SCALAR.test(line.slice(vPos))) {
+    return scanBlockScalar(lines, startLine, parentCol, line.slice(vPos), false).endLine;
+  }
+  if (ch === '"' || ch === "'") return readQuotedScalar(lines, startLine, vPos, false).endLine;
+  if (ch === '{' || ch === '[') return scanFlowCollection(lines, startLine, vPos).endLine;
+  return consumePlainContinuation(lines, startLine, parentCol);
 }
 
 /** Reads a scalar value for `uses:` or `secrets:` (inline, multiline plain/quoted, or block scalar). */
@@ -693,6 +728,7 @@ export function jobs(content) {
   const lines = content.split(/\r?\n/);
   const result = [];
   let inJobs = false;
+  let sawRootKey = false;
   let current = null;
   let jobIndent = null;
   let childIndent = null;
@@ -705,23 +741,30 @@ export function jobs(content) {
 
     if (!inJobs) {
       if (col === 0 && (trimmed === '...' || /^\.\.\.[ \t]/.test(line))) continue;
+      if (!sawRootKey && col === 0 && line[0] === '%') continue;
       let startCol = col;
       if (col === 0 && (trimmed === '---' || /^---[ \t]/.test(line))) {
         startCol = skipWs(line, 3);
         if (startCol >= line.length || line[startCol] === '#') continue;
       }
-      if (col === 0) {
+      if (!sawRootKey) {
         const rootPos = skipYamlProperties(line, startCol);
-        if (rootPos < line.length && line[rootPos] === '{') {
+        if (rootPos >= line.length || line[rootPos] === '#') continue;
+        if (line[rootPos] === '{') {
           const span = scanFlowCollection(lines, i, rootPos);
           parseFlowMapEntries(lines, { startLine: i, startPos: rootPos, ...span }, (key, _val, _kl, _vl, nestedMap) => {
             if (key === 'jobs' && nestedMap) parseFlowJobsMap(lines, nestedMap, result);
           });
           break;
         }
+        sawRootKey = true;
       }
       let p = startCol;
-      while (line[p] === '-' && (p + 1 === line.length || isWs(line[p + 1]))) p = skipWs(line, p + 1);
+      let lastDashCol = -1;
+      while (line[p] === '-' && (p + 1 === line.length || isWs(line[p + 1]))) {
+        lastDashCol = p;
+        p = skipWs(line, p + 1);
+      }
       const entry = parseBlockMappingEntry(line, p);
       if (col === 0 && entry && entry.key === 'jobs') {
         const vPos = skipYamlProperties(line, entry.valueStart);
@@ -739,21 +782,24 @@ export function jobs(content) {
       }
       i = entry
         ? consumeYamlValue(lines, i, p, entry.valueStart)
-        : consumeYamlValue(lines, i, p === col && col > 0 ? col - 1 : col, p);
+        : consumeYamlValue(lines, i, lastDashCol >= 0 ? lastDashCol : col > 0 ? col - 1 : 0, p);
       continue;
     }
 
     if (col === 0) break;
-    jobIndent ??= col;
-    if (col < jobIndent) break;
-
-    if (col === jobIndent) {
+    if (jobIndent === null) {
       const vPos = skipYamlProperties(line, col);
-      if (!result.length && vPos < line.length && line[vPos] === '{') {
+      if (vPos >= line.length || line[vPos] === '#') continue;
+      if (line[vPos] === '{') {
         const span = scanFlowCollection(lines, i, vPos);
         parseFlowJobsMap(lines, { startLine: i, startPos: vPos, ...span }, result);
         break;
       }
+      jobIndent = col;
+    }
+    if (col < jobIndent) break;
+
+    if (col === jobIndent) {
       const entry = parseBlockMappingEntry(line, col);
       if (!entry) {
         i = consumeYamlValue(lines, i, col, col);
@@ -776,17 +822,19 @@ export function jobs(content) {
     }
 
     if (!current) continue;
-    const isFirstChild = childIndent === null;
-    childIndent ??= col;
-    if (col === childIndent) {
+    if (childIndent === null) {
       const vPos = skipYamlProperties(line, col);
-      if (isFirstChild && vPos < line.length && line[vPos] === '{') {
+      if (vPos >= line.length || line[vPos] === '#') continue;
+      if (line[vPos] === '{') {
         const span = scanFlowCollection(lines, i, vPos);
         applyFlowJobBody(lines, { startLine: i, startPos: vPos, ...span }, current);
         i = span.endLine;
         current = null;
         continue;
       }
+      childIndent = col;
+    }
+    if (col === childIndent) {
       const entry = parseBlockMappingEntry(line, col);
       if (!entry) {
         i = consumeYamlValue(lines, i, col, col);
@@ -810,11 +858,15 @@ export function jobs(content) {
     }
 
     let p = col;
-    while (line[p] === '-' && (p + 1 === line.length || isWs(line[p + 1]))) p = skipWs(line, p + 1);
+    let lastDashCol = -1;
+    while (line[p] === '-' && (p + 1 === line.length || isWs(line[p + 1]))) {
+      lastDashCol = p;
+      p = skipWs(line, p + 1);
+    }
     const entry = parseBlockMappingEntry(line, p);
     i = entry
       ? consumeYamlValue(lines, i, p, entry.valueStart)
-      : consumeYamlValue(lines, i, p === col && col > 0 ? col - 1 : col, p);
+      : consumeYamlValue(lines, i, lastDashCol >= 0 ? lastDashCol : col > 0 ? col - 1 : 0, p);
   }
   return result;
 }
