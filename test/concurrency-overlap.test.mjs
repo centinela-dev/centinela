@@ -922,6 +922,22 @@ function baseConfig(overrides = {}) {
   });
 }
 
+const TEST_ENV = Object.freeze({ GITHUB_EVENT_NAME: 'pull_request_target' });
+
+function awaitBeforeExit(signalPromise, runnerPromise, label) {
+  return Promise.race([
+    signalPromise,
+    runnerPromise.then(
+      () => {
+        throw new Error(`${label} exited before signaling`);
+      },
+      err => {
+        throw err;
+      }
+    ),
+  ]);
+}
+
 // --- Concurrent overlap runtime tests ---
 
 test('overlapping triagePullRequest and /centinela recheck on a fresh PR leaves 1 summary comment and syncs fresh labels', async () => {
@@ -947,6 +963,7 @@ test('overlapping triagePullRequest and /centinela recheck on a fresh PR leaves 
     repo: 'owner/repo',
     version: 'v1',
     botLogin: 'centinela[bot]',
+    env: TEST_ENV,
     log: m => logs.push(m),
   };
 
@@ -957,6 +974,7 @@ test('overlapping triagePullRequest and /centinela recheck on a fresh PR leaves 
     command: { name: 'recheck', login: 'maint', association: 'OWNER', commentId: 1, language: 'en' },
     options: opts,
     kind: 'pr',
+    env: TEST_ENV,
   });
   await p2;
   gate.resolve();
@@ -1005,6 +1023,7 @@ test('overlapping triageIssue runs on a fresh issue leave 1 summary comment, 1 A
     version: 'v1',
     botLogin: 'centinela[bot]',
     model,
+    env: TEST_ENV,
     log: () => {},
   };
 
@@ -1076,6 +1095,7 @@ test('existing-summary /centinela recheck loading before pending stamp preserves
     version: 'v1',
     botLogin: 'centinela[bot]',
     model,
+    env: TEST_ENV,
     clock: () => now,
     log: () => {},
   };
@@ -1086,7 +1106,7 @@ test('existing-summary /centinela recheck loading before pending stamp preserves
 
   // Triage run starts, stamps pending lease on #10, and enters auto AI review (waiting in LLM)
   const triageRun = triagePullRequest({ ...opts, triageQueue: true, runId: 'triage1' });
-  await llmStarted.promise;
+  await awaitBeforeExit(llmStarted.promise, triageRun, 'triageRun');
 
   // Release recheck so it publishes AFTER triage stamped the pending marker on #10
   recheckPause.resolve();
@@ -1100,6 +1120,7 @@ test('existing-summary /centinela recheck loading before pending stamp preserves
     command: { name: 'review', again: false, full: false, login: 'maint', association: 'OWNER', commentId: 2, language: 'en' },
     options: { ...opts, runId: 'cmd1' },
     kind: 'pr',
+    env: TEST_ENV,
   });
 
   // Finish triage's auto AI review
@@ -1157,6 +1178,7 @@ test('runAiReview pre-claim re-fetch preserves newer comment body and aborts if 
         clock: () => now,
         log: () => {},
       },
+      env: TEST_ENV,
       model,
     });
     assert.equal(getCalls(), 1);
@@ -1190,6 +1212,7 @@ test('runAiReview pre-claim re-fetch preserves newer comment body and aborts if 
         clock: () => now,
         log: () => {},
       },
+      env: TEST_ENV,
       model,
     });
     assert.equal(getCalls(), 0, 'should abort before LLM when head moved');
@@ -1227,6 +1250,7 @@ test('runAiReview pre-claim re-fetch preserves newer comment body and aborts if 
         clock: () => now + 1000,
         log: () => {},
       },
+      env: TEST_ENV,
       model,
     });
     assert.equal(getCalls(), 0, 'should abort before LLM when another run claimed lease');
@@ -1251,6 +1275,7 @@ test('replacement triageQueue run supersedes a dead src=triage lease even when r
     botLogin: 'centinela[bot]',
     triageQueue: true,
     runId: 'dead-run',
+    env: TEST_ENV,
     clock: () => now,
     log: () => {},
   });
@@ -1273,6 +1298,7 @@ test('replacement triageQueue run supersedes a dead src=triage lease even when r
     model,
     triageQueue: true,
     runId: 'replacement-run',
+    env: TEST_ENV,
     clock: () => now + 2000,
     log: () => {},
   });
@@ -1308,11 +1334,12 @@ test('runBackfill (triageQueue: false) tags src=cmd and respects active src=tria
       version: 'v1',
       botLogin: 'centinela[bot]',
       model,
+      env: TEST_ENV,
       clock: () => now,
       log: () => {},
     };
     const triageRun = triagePullRequest({ ...opts, triageQueue: true, runId: 't1' });
-    await llmStarted.promise;
+    await awaitBeforeExit(llmStarted.promise, triageRun, 'triageRun');
     await triagePullRequest({ ...opts, triageQueue: false, recheck: true, runId: 'bf1' });
     llmRelease.resolve();
     await triageRun;
@@ -1343,11 +1370,12 @@ test('runBackfill (triageQueue: false) tags src=cmd and respects active src=tria
       version: 'v1',
       botLogin: 'centinela[bot]',
       model,
+      env: TEST_ENV,
       clock: () => now,
       log: () => {},
     };
     const bfRun = runBackfill({ ...opts, runId: 'bf2' });
-    await llmStarted.promise;
+    await awaitBeforeExit(llmStarted.promise, bfRun, 'bfRun');
     assert.equal(stampedSrc, 'cmd', 'runBackfill must tag its lease src=cmd');
 
     await triagePullRequest({ ...opts, triageQueue: true, force: true, runId: 't2' });
@@ -1382,12 +1410,13 @@ test('centinela: ai-review label skips while active, but repeats once completed'
     version: 'v1',
     botLogin: 'centinela[bot]',
     model,
+    env: TEST_ENV,
     clock: () => now,
     log: () => {},
   };
 
   const triageRun = triagePullRequest({ ...opts, triageQueue: true, runId: 't1' });
-  await llmStarted.promise;
+  await awaitBeforeExit(llmStarted.promise, triageRun, 'triageRun');
 
   // Arriving while auto AI review is active: must skip duplicate LLM call
   await runLabeledAiReview({ ...opts, runId: 'lbl1' });
@@ -1430,6 +1459,7 @@ test('manual review honors active lease by default and bypasses it with --again 
     version: 'v1',
     botLogin: 'centinela[bot]',
     model,
+    env: TEST_ENV,
     clock: () => now + 1000,
     log: () => {},
   };
@@ -1439,6 +1469,7 @@ test('manual review honors active lease by default and bypasses it with --again 
     command: { manual: true, name: 'review', again: false, full: false },
     options: opts,
     kind: 'pr',
+    env: TEST_ENV,
   });
   assert.equal(getCalls(), 0, 'plain manual review must honor active lease');
 
@@ -1447,6 +1478,7 @@ test('manual review honors active lease by default and bypasses it with --again 
     command: { manual: true, name: 'review', again: true, full: false },
     options: opts,
     kind: 'pr',
+    env: TEST_ENV,
   });
   assert.equal(getCalls(), 1, 'manual review --again must bypass active lease');
 
@@ -1459,6 +1491,7 @@ test('manual review honors active lease by default and bypasses it with --again 
     command: { manual: true, name: 'review', again: false, full: true },
     options: opts,
     kind: 'pr',
+    env: TEST_ENV,
   });
   assert.equal(getCalls(), 2, 'manual review --full must bypass active lease');
 });
@@ -1513,6 +1546,7 @@ test('push during /centinela review skips stale publish, keeps newer summary, an
       onRunComplete: ev => reported.push(ev),
       log: () => {},
     },
+    env: TEST_ENV,
     model,
     automatic: false,
   });
@@ -1570,6 +1604,7 @@ test('overlapping publishes merge latestExisting ledger and duplicate publish sk
       onRunComplete: ev => reported.push(ev),
       log: () => {},
     },
+    env: TEST_ENV,
     model,
     automatic: true,
   });
@@ -1610,6 +1645,7 @@ test('error in setStatus after stamping pending marker clears the marker in fina
       model,
       triageQueue: true,
       runId: 'err1',
+      env: TEST_ENV,
       clock: () => now,
       log: () => {},
     }),
@@ -1652,6 +1688,7 @@ test('triagePullRequest respects concurrent /centinela pause and skips auto AI r
     model,
     triageQueue: true,
     runId: 'pause1',
+    env: TEST_ENV,
     clock: () => now,
     log: () => {},
   });
@@ -1840,6 +1877,7 @@ test('stale-head handoff aborts before LLM when head moves during setStatus or p
       botLogin: 'centinela[bot]',
       model,
       runId: 'recheck-h1',
+      env: TEST_ENV,
       clock: () => now,
       log: () => {},
     });
@@ -1877,6 +1915,7 @@ test('stale-head handoff aborts before LLM when head moves during setStatus or p
       botLogin: 'centinela[bot]',
       model,
       runId: 'triage-h1',
+      env: TEST_ENV,
       clock: () => now,
       log: () => {},
     });
@@ -1921,6 +1960,7 @@ test('skipped or paused triageQueue replacement clears dead src=triage lease so 
     botLogin: 'centinela[bot]',
     model,
     runId: 'skip-replacement',
+    env: TEST_ENV,
     clock: () => now,
     log: () => {},
   });
@@ -1937,6 +1977,7 @@ test('skipped or paused triageQueue replacement clears dead src=triage lease so 
     botLogin: 'centinela[bot]',
     model,
     runId: 'manual-label-1',
+    env: TEST_ENV,
     clock: () => now + 1000,
     log: () => {},
   });
@@ -1969,6 +2010,7 @@ test('skipped or paused triageQueue replacement clears dead src=triage lease so 
     botLogin: 'centinela[bot]',
     model,
     runId: 'paused-replacement',
+    env: TEST_ENV,
     clock: () => now,
     log: () => {},
   });
@@ -1991,6 +2033,7 @@ test('skipped or paused triageQueue replacement clears dead src=triage lease so 
     botLogin: 'centinela[bot]',
     model,
     runId: 'skip-keeps-cmd',
+    env: TEST_ENV,
     clock: () => now,
     log: () => {},
   });
@@ -2027,6 +2070,7 @@ test('first-review stale-head skip persists monthly spend and quota onto summary
       clock: () => now,
       log: () => {},
     },
+    env: TEST_ENV,
     model,
     automatic: true,
   });
@@ -2056,6 +2100,7 @@ test('first-review stale-head skip persists monthly spend and quota onto summary
     botLogin: 'centinela[bot]',
     model: model2,
     runId: 'h2-triage-1',
+    env: TEST_ENV,
     clock: () => now + 5000,
     log: () => {},
   });
@@ -2129,6 +2174,7 @@ test('post-inline publish re-fetches comments on unchanged head so concurrent le
       log: () => {},
     },
     again: true,
+    env: TEST_ENV,
     model,
     automatic: true,
   });
@@ -2183,6 +2229,7 @@ test('transient comments() failure in triagePullRequest falls back to initial co
     botLogin: 'centinela[bot]',
     model,
     runId: 'transient-fetch-1',
+    env: TEST_ENV,
     clock: () => now,
     log: () => {},
   });
@@ -2264,6 +2311,7 @@ test('stale-head skip does not overwrite newer summary or active lease when post
       clock: () => now,
       log: () => {},
     },
+    env: TEST_ENV,
     model,
     automatic: true,
   });
