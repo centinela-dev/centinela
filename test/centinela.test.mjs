@@ -1297,6 +1297,12 @@ test('workflow-unpinned-action flags actions/* and github/*, rejects bypasses, a
     `      - uses: "actions/checkout@${sha}"`,
     `      - { uses: actions/checkout@${sha} }`,
     `      - { uses: 'actions/checkout@${sha}', with: {} }`,
+    `      - {uses: actions/checkout@${sha},with: {fetch-depth: 0}}`,
+    `      - {uses: 'actions/checkout@${sha}',with: {}}`,
+    `      - {uses: 'actions/checkout@${sha}' # v7.0.1`,
+    '      }',
+    `      - { name: "x, uses: evil/action@main", uses: actions/checkout@${sha} }`,
+    `      - { with: { uses: evil/action@main }, uses: actions/checkout@${sha} }`,
     `      - uses: actions/checkout@${sha} # v7.0.1`,
     '      - uses: centinela-dev/centinela@v1',
     '      - uses: ./.github/actions/local',
@@ -1420,6 +1426,135 @@ test('workflow-unpinned-action flags actions/* and github/*, rejects bypasses, a
     assert.match(esBody, /action externa/i);
     assert.doesNotMatch(esBody, /de terceros/i);
   }
+});
+
+test('workflow-unpinned-action resists job named run:, flow bypasses, and alternate YAML uses forms', async () => {
+  const { checkWorkflows, runLines } = await import('../src/lib/workflows.mjs');
+  const sha = '0123456789abcdef0123456789abcdef01234567';
+
+  // Job named `run:` must not mask its steps as shell scripts, while real `run:` steps inside still count.
+  const runJobWf = [
+    'on: push',
+    'jobs:',
+    '  run:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - uses: evil/action@main',
+    '      - run: echo "${{ github.event.issue.title }}"',
+    '      - run:',
+    '          echo "${{ github.event.issue.body }}"',
+    '      - run: |',
+    '          uses: actions/checkout@v6',
+  ].join('\n');
+  assert.deepEqual([...runLines(runJobWf)].sort((a, b) => a - b), [8, 10, 12]);
+  const runJobLines = runJobWf.split('\n');
+  const runJobFindings = checkWorkflows({
+    owner: 'acme',
+    files: [
+      {
+        filename: '.github/workflows/run-job.yml',
+        status: 'added',
+        patch: `@@ -0,0 +1,${runJobLines.length} @@\n${runJobLines.map(l => `+${l}`).join('\n')}`,
+      },
+    ],
+    workflows: [{ file: '.github/workflows/run-job.yml', content: runJobWf }],
+  });
+  assert.deepEqual(
+    runJobFindings.map(f => `${f.id}:${f.line}`).sort(),
+    ['workflow-injection:10', 'workflow-injection:8', 'workflow-unpinned-action:7']
+  );
+
+  // Flow-map comment/field overrides, flow sequences, quoted keys, spaced colons, quoted delimiter inside flow, and multiline scalars.
+  const yamlFormsWf = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    `      - { uses: evil/action@main } # , uses: actions/checkout@${sha}`,
+    '      - { uses: evil/action@main, name: "x, uses: acme/ok@v1" }',
+    `      - {uses: 'actions/checkout@${sha},',with: {}}`,
+    `      - {uses: 'actions/checkout@${sha}'extra,with: {}}`,
+    `      - { if: \${{ true }}, uses: evil/action@main }`,
+    '      - "uses": actions/checkout@v6',
+    "      - 'uses': actions/checkout@v6",
+    '      - uses : actions/checkout@v6',
+    '      - { "uses" : actions/checkout@v6 }',
+    '      - uses:',
+    '          actions/checkout@v6',
+    '      - uses: >-',
+    '          github/codeql-action/init@v3',
+    '      - uses:',
+    `          'actions/checkout@${sha}'`,
+    '  b:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    `    steps: [{ uses: actions/checkout@${sha} }, { uses: actions/checkout@v6 }]`,
+    '  env: { runs-on: ubuntu-latest, timeout-minutes: 5, steps: [{ uses: evil/action@v1 }] }',
+  ].join('\n');
+  const yamlLines = yamlFormsWf.split('\n');
+  const yamlFindings = checkWorkflows({
+    owner: 'acme',
+    files: [
+      {
+        filename: '.github/workflows/forms.yml',
+        status: 'added',
+        patch: `@@ -0,0 +1,${yamlLines.length} @@\n${yamlLines.map(l => `+${l}`).join('\n')}`,
+      },
+    ],
+    workflows: [{ file: '.github/workflows/forms.yml', content: yamlFormsWf }],
+  });
+  assert.deepEqual(
+    yamlFindings.map(f => `${f.id}:${f.line}`),
+    [7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 25, 26].map(n => `workflow-unpinned-action:${n}`)
+  );
+
+  // Editing only the value line of an existing multiline `uses:` still flags the change.
+  const mlEditWf = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - uses:',
+    '          actions/checkout@v6',
+  ].join('\n');
+  const mlEditFindings = checkWorkflows({
+    owner: 'acme',
+    files: [
+      {
+        filename: '.github/workflows/ml.yml',
+        status: 'modified',
+        patch: `@@ -7,2 +7,2 @@\n       - uses:\n-          actions/checkout@${sha}\n+          actions/checkout@v6`,
+      },
+    ],
+    workflows: [{ file: '.github/workflows/ml.yml', content: mlEditWf }],
+  });
+  assert.deepEqual(
+    mlEditFindings.map(f => `${f.id}:${f.line}`),
+    ['workflow-unpinned-action:8']
+  );
+
+  // Pathological long flow-style line completes linearly without ReDoS.
+  const longLine = `      - { ${'a: 1, '.repeat(2000)}uses: actions/checkout@v6 }`;
+  const longWf = `on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n${longLine}`;
+  const t0 = performance.now();
+  const longFindings = checkWorkflows({
+    owner: 'acme',
+    files: [
+      {
+        filename: '.github/workflows/long.yml',
+        status: 'added',
+        patch: `@@ -0,0 +1,7 @@\n${longWf.split('\n').map(l => `+${l}`).join('\n')}`,
+      },
+    ],
+    workflows: [{ file: '.github/workflows/long.yml', content: longWf }],
+  });
+  assert.equal(longFindings.length, 1);
+  assert.ok(performance.now() - t0 < 500, 'flow-map scanning should stay linear on large lines');
 });
 
 test('createClient sends GitHub REST API 2026-03-10 and commitPulls degrades cleanly', async () => {

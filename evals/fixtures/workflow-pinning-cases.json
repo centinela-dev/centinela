@@ -106,5 +106,59 @@
       "mustFind": [],
       "mustNotFind": ["workflow-unpinned-action", "workflow-timeout"]
     }
+  },
+  {
+    "id": "workflow-job-named-run-and-flow-sequence-unpinned",
+    "kind": "pr",
+    "number": 5,
+    "repo": "acme/service",
+    "title": "ci(run): add job named run with flow sequence step",
+    "body": "## What\nAdds run job.\n## Why\nRun build steps.\n## How to test\n1. Push commit.",
+    "files": [
+      {
+        "filename": ".github/workflows/run.yml",
+        "status": "added",
+        "additions": 6,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,6 @@\n+on: push\n+jobs:\n+  run:\n+    runs-on: ubuntu-latest\n+    timeout-minutes: 5\n+    steps: [{ uses: evil/action@main }]\n"
+      }
+    ],
+    "workflows": [
+      {
+        "file": ".github/workflows/run.yml",
+        "content": "on: push\njobs:\n  run:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps: [{ uses: evil/action@main }]"
+      }
+    ],
+    "expect": {
+      "mustFind": ["workflow-unpinned-action"],
+      "mustNotFind": ["workflow-timeout"]
+    }
+  },
+  {
+    "id": "workflow-compact-flow-map-sha-pinned-clean",
+    "kind": "pr",
+    "number": 6,
+    "repo": "acme/service",
+    "title": "ci(test): add compact flow-style pinned steps",
+    "body": "## What\nAdds compact flow steps.\n## Why\nKeep workflow terse.\n## How to test\n1. Push commit.",
+    "files": [
+      {
+        "filename": ".github/workflows/compact.yml",
+        "status": "added",
+        "additions": 8,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,8 @@\n+on: push\n+jobs:\n+  test:\n+    runs-on: ubuntu-latest\n+    timeout-minutes: 5\n+    steps:\n+      - {uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1,with: {fetch-depth: 0}}\n+      - {uses: 'actions/setup-node@3d3c42e5aac5ba805825da76410c181273ba90b1',with: {}}\n"
+      }
+    ],
+    "workflows": [
+      {
+        "file": ".github/workflows/compact.yml",
+        "content": "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - {uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1,with: {fetch-depth: 0}}\n      - {uses: 'actions/setup-node@3d3c42e5aac5ba805825da76410c181273ba90b1',with: {}}"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["workflow-unpinned-action", "workflow-timeout"]
+    }
   }
 ]
