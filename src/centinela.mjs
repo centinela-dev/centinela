@@ -22,7 +22,7 @@ import { findContributing, loadTemplateSections } from './lib/template.mjs';
 import { isWorkflow } from './lib/workflows.mjs';
 import { renderComment, resolveUiLanguage } from './lib/render.mjs';
 import { cloudReporter } from './lib/cloud.mjs';
-import { buildRunEvent, summarizeUsage } from './lib/run-event.mjs';
+import { actionsRunId, buildRunEvent, summarizeUsage } from './lib/run-event.mjs';
 import {
   MAINTAINER_ASSOCIATIONS,
   canRun,
@@ -124,14 +124,122 @@ export async function welcomeFor({ association, config, paths }) {
 }
 export const CONFIG_PATH = '.github/centinela.json';
 
-/** Hands a published run to the caller's reporter; a failing reporter never fails the review. */
-async function reportRun({ onRunComplete, log }, input) {
-  if (!onRunComplete) return;
-  try {
-    await onRunComplete(buildRunEvent(input));
-  } catch (error) {
-    log(`run event not reported: ${error?.message ?? String(error)}`);
+export class RunAbortedError extends Error {
+  constructor(message = 'run aborted') {
+    super(message);
+    this.name = 'RunAbortedError';
+    this.code = 'CENTINELA_ABORTED';
   }
+}
+
+/** Coordinates cancellation gating and flushing completed paid calls before exit. */
+export function createRunFlusher() {
+  const pending = new Set();
+  const inFlight = new Set();
+  let stopping = false;
+  let flushingPromise = null;
+
+  return {
+    get stopping() {
+      return stopping;
+    },
+    assertNotStopping() {
+      if (stopping) throw new RunAbortedError();
+    },
+    register(fn) {
+      pending.add(fn);
+      return () => pending.delete(fn);
+    },
+    track(promise) {
+      const tracked = Promise.resolve(promise);
+      inFlight.add(tracked);
+      const clear = () => inFlight.delete(tracked);
+      tracked.then(clear, clear);
+      return tracked;
+    },
+    flush(timeoutMs = 4_000) {
+      stopping = true;
+      flushingPromise ??= (async () => {
+        const tasks = [...pending].map(fn => Promise.resolve().then(() => fn()));
+        const all = Promise.allSettled([...inFlight, ...tasks]);
+        let timer;
+        try {
+          await Promise.race([
+            all,
+            new Promise(resolve => {
+              timer = setTimeout(resolve, timeoutMs);
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+      })();
+      return flushingPromise;
+    },
+  };
+}
+
+/** Keeps SIGINT/SIGTERM listeners attached while flushing completed paid calls once before exit. */
+export function installSignalHandlers(
+  flusher,
+  { proc = process, timeoutMs = 4_000, log = console.log } = {}
+) {
+  let exiting = false;
+  const handle = (signal, code) => {
+    if (exiting) return;
+    exiting = true;
+    log(`centinela: received ${signal}; flushing completed run events before exit`);
+    flusher.flush(timeoutMs).finally(() => proc.exit(code));
+  };
+  const onSigint = () => handle('SIGINT', 130);
+  const onSigterm = () => handle('SIGTERM', 143);
+  proc.on('SIGINT', onSigint);
+  proc.on('SIGTERM', onSigterm);
+  return () => {
+    proc.off('SIGINT', onSigint);
+    proc.off('SIGTERM', onSigterm);
+  };
+}
+
+/** Tracks one paid phase so completed model calls flush as `aborted` once if it stops early. */
+function createPaidPhase({ flusher, onRunComplete, log, dryRun, buildAborted }) {
+  const calls = [];
+  let emitPromise = null;
+  const publish = input => {
+    if (dryRun || !onRunComplete) return Promise.resolve();
+    if (emitPromise) return emitPromise;
+    emitPromise = reportRun({ onRunComplete, log, flusher }, input);
+    return emitPromise;
+  };
+  const flushAborted = () => {
+    if (emitPromise) return emitPromise;
+    if (dryRun || !onRunComplete || summarizeUsage(calls) === null) return Promise.resolve();
+    emitPromise = reportRun({ onRunComplete, log, flusher }, buildAborted(calls));
+    return emitPromise;
+  };
+  const unregister = flusher?.register(flushAborted) ?? null;
+  return {
+    calls,
+    publish,
+    flushAborted,
+    close() {
+      unregister?.();
+      return flushAborted();
+    },
+  };
+}
+
+/** Hands a published or aborted run to the caller's reporter; a failing reporter never fails the review. */
+async function reportRun({ onRunComplete, log, flusher = null }, input) {
+  if (!onRunComplete) return;
+  const run = (async () => {
+    try {
+      await onRunComplete(buildRunEvent(input));
+    } catch (error) {
+      log(`run event not reported: ${error?.message ?? String(error)}`);
+    }
+  })();
+  return flusher ? flusher.track(run) : run;
 }
 
 /** The fields every run event shares: who authored the contribution and how the repo is configured. */
@@ -599,6 +707,7 @@ export async function triagePullRequest({
   defaultBranch = null,
   engineVersion = null,
   clock = Date.now,
+  flusher = null,
 }) {
   const startedAt = clock();
   const pr = await client.pull(number);
@@ -819,223 +928,258 @@ export async function triagePullRequest({
   // Verify Centinela's own open review threads against the new head and auto-resolve fixed ones.
   let threadProgress = null;
   let sharedAiModel = model;
-  const triageCalls = [];
-  if (client.reviewThreads) {
-    const threads = await client.reviewThreads(number).catch(() => []);
-    const { ownOpen, otherOpen } = partitionOpenThreads(threads, botLogin);
-    let resolvedNow = [];
-    let remainingOwn = ownOpen;
-    const previousBlobs = readAiBlobs(previousAi?.body);
-    let changedDeltaPaths = null;
-    if (previousBlobs) {
-      const currentPaths = new Set(files.map(f => f.filename));
-      const deltaFiles = selectIncrementalFiles({ files, previousBlobs, config: effective }).targetFiles;
-      const revertedPaths = Object.keys(previousBlobs).filter(p => !currentPaths.has(p));
-      const renamedFrom = deltaFiles.map(f => f.previous_filename).filter(Boolean);
-      changedDeltaPaths = [...deltaFiles.map(f => f.filename), ...revertedPaths, ...renamedFrom];
-    }
-    // A maintainer thread whose last reply is Centinela's "looks addressed" note waits on a human.
-    const awaiting = new Set(ownOpen.filter(t => isAwaitingMaintainer(t, botLogin)).map(t => t.id));
-    remainingOwn = ownOpen.map(t => (awaiting.has(t.id) ? { ...t, pendingMaintainer: true } : t));
-    const candidateThreads = filterThreadsForDelta({
-      threads: ownOpen.filter(t => !awaiting.has(t.id)),
-      changedPaths: changedDeltaPaths,
-      bodyChanged: action === 'edited',
-    });
-    if (candidateThreads.length && (sharedAiModel || aiConfigured(env, effective))) {
-      sharedAiModel ??= await createModel(env, fetch, effective);
-      const check = await verifyOpenThreads({
-        model: sharedAiModel,
-        pr,
-        threads: candidateThreads,
-        files,
-        fileAt,
-        language,
-        config: effective,
-      }).catch(error => {
-        log(`thread verification failed: ${error.message}`);
-        return { resolved: [], stillOpen: candidateThreads, usage: null };
-      });
-      if (check.error) log(`thread verification: ${check.error}`);
-      if (check.calls?.length) triageCalls.push(...check.calls);
-      if (check.usage?.input) {
-        log(
-          `#${number} thread verification usage: ${check.usage.input} input, ${check.usage.output} output tokens`
-        );
-      }
-      const checkedIds = new Set(candidateThreads.map(t => t.id));
-      remainingOwn = [...remainingOwn.filter(t => !checkedIds.has(t.id)), ...check.stillOpen];
-      if (check.resolved.length && !dryRun) {
-        const shortSha = pr.head.sha.slice(0, 7);
-        for (const t of check.resolved) {
-          const alreadyReplied = t.replies?.some(
-            r =>
-              r.body?.includes(`\`${shortSha}\``) &&
-              /^(Addressed in|Resuelto en|Looks addressed in|Parece resuelto en) `/i.test(r.body)
-          );
-          // Maintainer-severity findings need a human to confirm; an LLM verdict only proposes it.
-          const needsMaintainer = t.severity === 'maintainer';
-          if (t.rootCommentId && client.replyToReviewComment && !alreadyReplied) {
-            await client
-              .replyToReviewComment(
-                number,
-                t.rootCommentId,
-                renderThreadResolvedReply({
-                  sha: pr.head.sha,
-                  reason: t.reason,
-                  language,
-                  pendingMaintainer: needsMaintainer,
-                })
-              )
-              .catch(() => null);
-          }
-          if (needsMaintainer) {
-            remainingOwn = [...remainingOwn, { ...t, pendingMaintainer: true }];
-          } else if (client.resolveReviewThread) {
-            const ok = await client
-              .resolveReviewThread(t.id)
-              .catch(error => {
-                log(`resolveReviewThread(${t.id}) failed: ${error.message}`);
-                return false;
-              });
-            if (ok) resolvedNow.push(t);
-            else remainingOwn = [...remainingOwn, t];
-          }
-        }
-      } else {
-        resolvedNow = check.resolved.filter(t => t.severity !== 'maintainer');
-        remainingOwn = [
-          ...remainingOwn,
-          ...check.resolved
-            .filter(t => t.severity === 'maintainer')
-            .map(t => ({ ...t, pendingMaintainer: true })),
-        ];
-      }
-    }
-    if (resolvedNow.length || remainingOwn.length || otherOpen.length) {
-      threadProgress = {
-        sha: pr.head.sha.slice(0, 7),
-        resolvedNow,
-        ownOpen: remainingOwn,
-        otherOpen,
-      };
-    }
-  }
-
-  const size = sizeOf(files, config);
-  const tier = selectReviewTier({ files, sizeLabel: size.label, config: effective });
-  const { incremental, targetFiles } = selectIncrementalFiles({
-    files,
-    previousBlobs: effective.ai?.incremental === false ? null : readAiBlobs(previousAi?.body),
-    config: effective,
-  });
-  const alreadyReviewed =
-    readAiHead(previousAi?.body) === pr.head.sha || (incremental && !targetFiles.length);
-  const willConsiderAutoAi =
-    tier !== 'off' && !alreadyReviewed && !result.blocking && (sharedAiModel || aiConfigured(env, effective));
+  let tier = 'off';
+  let willConsiderAutoAi = false;
   let quota = null;
-  let aiBudgetNotice = null;
-  if (willConsiderAutoAi) {
-    const now = clock();
-    quota = checkAutoReviewQuota({
-      reviews: prReviews,
-      runTimestamps: readAiRunTimestamps(previousAi?.body),
-      botLogin,
-      now,
+  const triagePhase = createPaidPhase({
+    flusher,
+    onRunComplete,
+    log,
+    dryRun,
+    buildAborted: calls => ({
+      ...runContext({
+        item: pr,
+        config: effective,
+        version,
+        engineVersion,
+        repositoryIds,
+        defaultBranch,
+        maintainer: authorIsMaintainer,
+      }),
+      phase: 'triage',
+      kind: 'pr',
+      headSha: pr.head.sha,
+      language,
+      outcome: 'aborted',
+      runId: actionsRunId(env, 'triage'),
+      usage: calls,
+      startedAt,
+      endedAt: Math.max(startedAt, clock()),
+    }),
+  });
+  try {
+    if (client.reviewThreads) {
+      const threads = await client.reviewThreads(number).catch(() => []);
+      const { ownOpen, otherOpen } = partitionOpenThreads(threads, botLogin);
+      let resolvedNow = [];
+      let remainingOwn = ownOpen;
+      const previousBlobs = readAiBlobs(previousAi?.body);
+      let changedDeltaPaths = null;
+      if (previousBlobs) {
+        const currentPaths = new Set(files.map(f => f.filename));
+        const deltaFiles = selectIncrementalFiles({ files, previousBlobs, config: effective }).targetFiles;
+        const revertedPaths = Object.keys(previousBlobs).filter(p => !currentPaths.has(p));
+        const renamedFrom = deltaFiles.map(f => f.previous_filename).filter(Boolean);
+        changedDeltaPaths = [...deltaFiles.map(f => f.filename), ...revertedPaths, ...renamedFrom];
+      }
+      // A maintainer thread whose last reply is Centinela's "looks addressed" note waits on a human.
+      const awaiting = new Set(ownOpen.filter(t => isAwaitingMaintainer(t, botLogin)).map(t => t.id));
+      remainingOwn = ownOpen.map(t => (awaiting.has(t.id) ? { ...t, pendingMaintainer: true } : t));
+      const candidateThreads = filterThreadsForDelta({
+        threads: ownOpen.filter(t => !awaiting.has(t.id)),
+        changedPaths: changedDeltaPaths,
+        bodyChanged: action === 'edited',
+      });
+      if (candidateThreads.length && (sharedAiModel || aiConfigured(env, effective))) {
+        flusher?.assertNotStopping();
+        sharedAiModel ??= await createModel(env, fetch, effective);
+        const check = await verifyOpenThreads({
+          model: sharedAiModel,
+          pr,
+          threads: candidateThreads,
+          files,
+          fileAt,
+          language,
+          config: effective,
+          beforeCall: () => flusher?.assertNotStopping(),
+          onCall: call => triagePhase.calls.push(call),
+        }).catch(error => {
+          if (error instanceof RunAbortedError) throw error;
+          log(`thread verification failed: ${error.message}`);
+          return { resolved: [], stillOpen: candidateThreads, usage: null };
+        });
+        if (check.error) log(`thread verification: ${check.error}`);
+        if (check.usage?.input) {
+          log(
+            `#${number} thread verification usage: ${check.usage.input} input, ${check.usage.output} output tokens`
+          );
+        }
+        const checkedIds = new Set(candidateThreads.map(t => t.id));
+        remainingOwn = [...remainingOwn.filter(t => !checkedIds.has(t.id)), ...check.stillOpen];
+        if (check.resolved.length && !dryRun) {
+          const shortSha = pr.head.sha.slice(0, 7);
+          for (const t of check.resolved) {
+            flusher?.assertNotStopping();
+            const alreadyReplied = t.replies?.some(
+              r =>
+                r.body?.includes(`\`${shortSha}\``) &&
+                /^(Addressed in|Resuelto en|Looks addressed in|Parece resuelto en) `/i.test(r.body)
+            );
+            // Maintainer-severity findings need a human to confirm; an LLM verdict only proposes it.
+            const needsMaintainer = t.severity === 'maintainer';
+            if (t.rootCommentId && client.replyToReviewComment && !alreadyReplied) {
+              await client
+                .replyToReviewComment(
+                  number,
+                  t.rootCommentId,
+                  renderThreadResolvedReply({
+                    sha: pr.head.sha,
+                    reason: t.reason,
+                    language,
+                    pendingMaintainer: needsMaintainer,
+                  })
+                )
+                .catch(() => null);
+            }
+            if (needsMaintainer) {
+              remainingOwn = [...remainingOwn, { ...t, pendingMaintainer: true }];
+            } else if (client.resolveReviewThread) {
+              flusher?.assertNotStopping();
+              const ok = await client
+                .resolveReviewThread(t.id)
+                .catch(error => {
+                  log(`resolveReviewThread(${t.id}) failed: ${error.message}`);
+                  return false;
+                });
+              if (ok) resolvedNow.push(t);
+              else remainingOwn = [...remainingOwn, t];
+            }
+          }
+        } else {
+          resolvedNow = check.resolved.filter(t => t.severity !== 'maintainer');
+          remainingOwn = [
+            ...remainingOwn,
+            ...check.resolved
+              .filter(t => t.severity === 'maintainer')
+              .map(t => ({ ...t, pendingMaintainer: true })),
+          ];
+        }
+      }
+      if (resolvedNow.length || remainingOwn.length || otherOpen.length) {
+        threadProgress = {
+          sha: pr.head.sha.slice(0, 7),
+          resolvedNow,
+          ownOpen: remainingOwn,
+          otherOpen,
+        };
+      }
+    }
+
+    const size = sizeOf(files, config);
+    tier = selectReviewTier({ files, sizeLabel: size.label, config: effective });
+    const { incremental, targetFiles } = selectIncrementalFiles({
+      files,
+      previousBlobs: effective.ai?.incremental === false ? null : readAiBlobs(previousAi?.body),
       config: effective,
     });
-    if (quota.allowed) {
-      aiBudgetNotice = await checkMonthlyAiBudget({
-        client,
-        config: effective,
-        tier,
-        provider: sharedAiModel?.provider ?? resolveProvider(env, effective),
+    const alreadyReviewed =
+      readAiHead(previousAi?.body) === pr.head.sha || (incremental && !targetFiles.length);
+    willConsiderAutoAi =
+      tier !== 'off' && !alreadyReviewed && !result.blocking && (sharedAiModel || aiConfigured(env, effective));
+    let aiBudgetNotice = null;
+    if (willConsiderAutoAi) {
+      const now = clock();
+      quota = checkAutoReviewQuota({
+        reviews: prReviews,
+        runTimestamps: readAiRunTimestamps(previousAi?.body),
         botLogin,
         now,
-        log: message => log(`#${number} ${message}`),
+        config: effective,
       });
-      if (aiBudgetNotice) quota = { ...quota, allowed: false, reason: aiBudgetNotice.reason };
+      if (quota.allowed) {
+        aiBudgetNotice = await checkMonthlyAiBudget({
+          client,
+          config: effective,
+          tier,
+          provider: sharedAiModel?.provider ?? resolveProvider(env, effective),
+          botLogin,
+          now,
+          log: message => log(`#${number} ${message}`),
+        });
+        if (aiBudgetNotice) quota = { ...quota, allowed: false, reason: aiBudgetNotice.reason };
+      }
     }
-  }
 
-  const walkthrough = buildWalkthrough({ files, config: effective, language });
-  const body = renderComment({
-    kind: 'pr',
-    repo,
-    config,
-    stack: stack.packs,
-    author: pr.user.login,
-    findings,
-    language,
-    key,
-    rulesVersion: version,
-    approved,
-    approvedSha,
-    tree: approved ? tree : null,
-    seen: compared.seen,
-    resolved: compared.resolved,
-    threadProgress,
-    welcome,
-    walkthrough,
-    aiBudgetNotice,
-  });
-  const description =
-    result.state === 'success'
-      ? approved
-        ? 'Approved by a maintainer'
-        : 'Automated checks passed'
-      : `${findings.filter(f => f.severity !== 'suggestion').length} item(s) to resolve before review`;
+    const walkthrough = buildWalkthrough({ files, config: effective, language });
+    const body = renderComment({
+      kind: 'pr',
+      repo,
+      config,
+      stack: stack.packs,
+      author: pr.user.login,
+      findings,
+      language,
+      key,
+      rulesVersion: version,
+      approved,
+      approvedSha,
+      tree: approved ? tree : null,
+      seen: compared.seen,
+      resolved: compared.resolved,
+      threadProgress,
+      welcome,
+      walkthrough,
+      aiBudgetNotice,
+    });
+    const description =
+      result.state === 'success'
+        ? approved
+          ? 'Approved by a maintainer'
+          : 'Automated checks passed'
+        : `${findings.filter(f => f.severity !== 'suggestion').length} item(s) to resolve before review`;
 
-  if (dryRun) {
-    log(
-      `size/${size.label} (${size.lines} lines) · status ${result.state}: ${description}\n\n${body}`
+    if (dryRun) {
+      log(
+        `size/${size.label} (${size.lines} lines) · status ${result.state}: ${description}\n\n${body}`
+      );
+      return { findings, result };
+    }
+
+    const { labels: names } = config;
+    const sizeLabels = Object.keys(names.size).map(label => `size/${label}`);
+    const hasCiFailure = findings.some(f => f.id === 'ci-failure');
+    // Only maintainer-severity threads the author still has to fix keep waiting-on-author.
+    const hasOpenMaintainerThreads = Boolean(
+      threadProgress?.ownOpen?.some(t => t.severity === 'maintainer' && !t.pendingMaintainer)
     );
-    return { findings, result };
-  }
-
-  const { labels: names } = config;
-  const sizeLabels = Object.keys(names.size).map(label => `size/${label}`);
-  const hasCiFailure = findings.some(f => f.id === 'ci-failure');
-  // Only maintainer-severity threads the author still has to fix keep waiting-on-author.
-  const hasOpenMaintainerThreads = Boolean(
-    threadProgress?.ownOpen?.some(t => t.severity === 'maintainer' && !t.pendingMaintainer)
-  );
-  const wanted = new Set([`size/${size.label}`]);
-  if (result.blocking || (!approved && hasOpenMaintainerThreads)) {
-    wanted.add(names.waitingOnAuthor.name);
-  }
-  if (result.maintainer) wanted.add(names.needsMaintainer.name);
-  if (
-    result.state === 'success' &&
-    !hasCiFailure &&
-    (approved || !hasOpenMaintainerThreads) &&
-    names.readyForMaintainer
-  ) {
-    wanted.add(names.readyForMaintainer.name);
-  }
-  for (const label of wanted) {
-    const definition = label.startsWith('size/')
-      ? { name: label, color: names.size[label.slice(5)].color }
-      : Object.values(names).find(entry => entry?.name === label);
-    if (definition) await client.ensureLabel(definition);
-  }
-  // A push during the review gets its own run; never bind these results to a newer head.
-  const current = await client.pull(number);
-  if (current.head.sha !== pr.head.sha)
-    return log(`#${number} moved to a new head; leaving it to the next run`);
-  await client.upsertComment(number, existing, body);
-  const managed = [
-    ...sizeLabels,
-    names.waitingOnAuthor.name,
-    names.needsMaintainer.name,
-    ...(names.readyForMaintainer ? [names.readyForMaintainer.name] : []),
-  ];
-  await syncLabels(client, number, labels, wanted, managed);
-  await client.setStatus(pr.head.sha, result.state, description);
-  log(`#${number} reviewed: ${result.state} (${findings.length} findings)`);
-  await reportRun(
-    { onRunComplete, log },
-    {
+    const wanted = new Set([`size/${size.label}`]);
+    if (result.blocking || (!approved && hasOpenMaintainerThreads)) {
+      wanted.add(names.waitingOnAuthor.name);
+    }
+    if (result.maintainer) wanted.add(names.needsMaintainer.name);
+    if (
+      result.state === 'success' &&
+      !hasCiFailure &&
+      (approved || !hasOpenMaintainerThreads) &&
+      names.readyForMaintainer
+    ) {
+      wanted.add(names.readyForMaintainer.name);
+    }
+    for (const label of wanted) {
+      flusher?.assertNotStopping();
+      const definition = label.startsWith('size/')
+        ? { name: label, color: names.size[label.slice(5)].color }
+        : Object.values(names).find(entry => entry?.name === label);
+      if (definition) await client.ensureLabel(definition);
+    }
+    // A push during the review gets its own run; never bind these results to a newer head.
+    const current = await client.pull(number);
+    if (current.head.sha !== pr.head.sha)
+      return log(`#${number} moved to a new head; leaving it to the next run`);
+    flusher?.assertNotStopping();
+    await client.upsertComment(number, existing, body);
+    const managed = [
+      ...sizeLabels,
+      names.waitingOnAuthor.name,
+      names.needsMaintainer.name,
+      ...(names.readyForMaintainer ? [names.readyForMaintainer.name] : []),
+    ];
+    flusher?.assertNotStopping();
+    await syncLabels(client, number, labels, wanted, managed);
+    flusher?.assertNotStopping();
+    await client.setStatus(pr.head.sha, result.state, description);
+    log(`#${number} reviewed: ${result.state} (${findings.length} findings)`);
+    await triagePhase.publish({
       ...runContext({
         item: pr,
         config: effective,
@@ -1059,14 +1203,17 @@ export async function triagePullRequest({
       findings,
       resolved: compared.resolved,
       size,
-      usage: triageCalls,
+      runId: actionsRunId(env, 'triage'),
+      usage: triagePhase.calls,
       startedAt,
       endedAt: Math.max(startedAt, clock()),
-    }
-  );
+    });
+  } finally {
+    await triagePhase.close();
+  }
 
   // Cost-tiered automatic AI review for ready external PRs when credentials are configured.
-  if (willConsiderAutoAi && quota) {
+  if (willConsiderAutoAi && quota && !flusher?.stopping) {
     if (!quota.allowed) {
       log(
         `#${number} auto AI review paused (${quota.reason}: ${quota.inLastHour}/hr, ${quota.total} total); comment /centinela review when ready`
@@ -1089,12 +1236,16 @@ export async function triagePullRequest({
           engineVersion,
           authorIsMaintainer,
           clock,
+          flusher,
         },
         tier,
         env,
         model: sharedAiModel,
         automatic: true,
-      }).catch(error => log(`auto AI review (${tier}) failed: ${error.message}`));
+      }).catch(error => {
+        if (error instanceof RunAbortedError) return;
+        log(`auto AI review (${tier}) failed: ${error.message}`);
+      });
     }
   }
   return { findings, result };
@@ -1122,6 +1273,7 @@ export async function triageIssue({
   defaultBranch = null,
   engineVersion = null,
   clock = Date.now,
+  flusher = null,
 }) {
   const startedAt = clock();
   const issue = await client.issue(number);
@@ -1198,8 +1350,15 @@ export async function triageIssue({
       const needsInfo = config.labels.needsInfo;
       const wanted = new Set(findings.some(f => f.severity === 'blocking') ? [needsInfo.name] : []);
       const labelsChanged = (wanted.size > 0) !== labels.includes(needsInfo.name);
-      if (wanted.size) await client.ensureLabel(needsInfo);
-      if (findings.length || existing) await client.upsertComment(number, existing, body);
+      if (wanted.size) {
+        flusher?.assertNotStopping();
+        await client.ensureLabel(needsInfo);
+      }
+      if (findings.length || existing) {
+        flusher?.assertNotStopping();
+        await client.upsertComment(number, existing, body);
+      }
+      flusher?.assertNotStopping();
       await syncLabels(client, number, labels, wanted, [needsInfo.name]);
       log(`#${number} reviewed (${findings.length} findings)`);
       const needsOptIn = Boolean(
@@ -1209,7 +1368,7 @@ export async function triageIssue({
         reportClean && (!labelEvent || reportsCleanIssue(labelEvent, config, needsOptIn));
       if (reportsClean || findings.length || existing || labelsChanged) {
         await reportRun(
-          { onRunComplete, log },
+          { onRunComplete, log, flusher },
           {
             ...issueContext,
             phase: 'triage',
@@ -1219,6 +1378,7 @@ export async function triageIssue({
             status: wanted.size ? ['needs-info'] : [],
             findings,
             resolved: compared.resolved,
+            runId: actionsRunId(env, 'triage'),
             startedAt,
             endedAt: Math.max(startedAt, clock()),
           }
@@ -1232,7 +1392,7 @@ export async function triageIssue({
   // Semantic AI issue triage: auto-labeling, duplicate/already-fixed detection and direction.
   const shouldRunAi =
     (runAi || config.issues?.aiTriage !== false) && (model || aiConfigured(env, config));
-  if (shouldRunAi) {
+  if (shouldRunAi && !flusher?.stopping) {
     const aiStartedAt = clock();
     const existingAi =
       comments.findLast(
@@ -1259,85 +1419,113 @@ export async function triageIssue({
       config,
     });
     const language = resolveUiLanguage({ title: issue.title, body: issue.body ?? '', config });
-    const aiModel = model ?? (await createModel(env, fetch, config));
-    const outcome = await triageIssueWithAi({
-      model: aiModel,
-      client,
-      issue,
-      rules,
-      learnings: learned.learnings,
-      tracked: stack.paths,
-      ref: baseRef,
-      language,
-      config,
+    const aiPhase = createPaidPhase({
+      flusher,
+      onRunComplete,
+      log,
+      dryRun,
+      buildAborted: calls => ({
+        ...issueContext,
+        phase: 'ai-triage',
+        kind: 'issue',
+        language,
+        outcome: 'aborted',
+        runId: actionsRunId(env, 'ai-triage'),
+        usage: calls,
+        startedAt: aiStartedAt,
+        endedAt: Math.max(aiStartedAt, clock()),
+      }),
     });
-    if (outcome.usage) {
-      log(`#${number} AI triage usage: ${outcome.usage.input} input, ${outcome.usage.output} output tokens`);
-    }
-    const reportAiTriage = (result, status = []) =>
-      reportRun(
-        { onRunComplete, log },
-        {
+    try {
+      flusher?.assertNotStopping();
+      const aiModel = model ?? (await createModel(env, fetch, config));
+      flusher?.assertNotStopping();
+      const outcome = await triageIssueWithAi({
+        model: aiModel,
+        client,
+        issue,
+        rules,
+        learnings: learned.learnings,
+        tracked: stack.paths,
+        ref: baseRef,
+        language,
+        config,
+      });
+      if (outcome.usage) {
+        aiPhase.calls.push({ model: outcome.model, usage: outcome.usage, provider: aiModel?.provider });
+        log(`#${number} AI triage usage: ${outcome.usage.input} input, ${outcome.usage.output} output tokens`);
+      }
+      const reportAiTriage = (result, status = []) =>
+        aiPhase.publish({
           ...issueContext,
           phase: 'ai-triage',
           kind: 'issue',
           language,
           outcome: result,
           status,
-          usage: [{ model: outcome.model, usage: outcome.usage, provider: aiModel?.provider }],
+          runId: actionsRunId(env, 'ai-triage'),
+          usage: aiPhase.calls,
           startedAt: aiStartedAt,
           endedAt: Math.max(aiStartedAt, clock()),
-        }
-      );
-    if (outcome.error) {
-      log(`#${number} AI triage failed: ${outcome.error}${outcome.stopReason ? ` (${outcome.stopReason})` : ''}${outcome.preview ? ` · ${outcome.preview}` : ''}`);
-      // A failed call publishes nothing but was still paid for.
-      if (!dryRun) await reportAiTriage(outcome.error);
-    }
-    if (outcome.result) {
-      // Never auto-close on model output alone: confirm through the API that the PR is actually merged.
-      let shouldClose = false;
-      if (
-        outcome.result.fixedByPr &&
-        outcome.result.closeIfFixed &&
-        config.issues?.autoCloseFixed !== false &&
-        client.pull
-      ) {
-        const fixingPr = await client.pull(outcome.result.fixedByPr).catch(() => null);
-        shouldClose = Boolean(fixingPr?.merged || fixingPr?.merged_at);
+        });
+      if (outcome.error) {
+        log(`#${number} AI triage failed: ${outcome.error}${outcome.stopReason ? ` (${outcome.stopReason})` : ''}${outcome.preview ? ` · ${outcome.preview}` : ''}`);
+        // A failed call publishes nothing but was still paid for.
+        await reportAiTriage(outcome.error);
       }
-      const commentBody = renderIssueAiComment({
-        issue,
-        result: outcome.result,
-        closed: shouldClose,
-        language,
-        formality: config.language?.formality,
-      });
-      if (dryRun) {
-        log(commentBody);
-        if (shouldClose) log(`#${number} would close as completed (fixed by #${outcome.result.fixedByPr})`);
-      } else {
-        await client.upsertComment(number, existingAi, commentBody);
-        if (config.issues?.autoLabel !== false && outcome.result.labels?.length) {
-          const toAdd = outcome.result.labels.filter(l => !labels.includes(l));
-          for (const name of toAdd) {
-            await client.ensureLabel({ name, color: name.startsWith('area:') ? '5319e7' : 'ededed' });
+      if (outcome.result) {
+        // Never auto-close on model output alone: confirm through the API that the PR is actually merged.
+        let shouldClose = false;
+        if (
+          outcome.result.fixedByPr &&
+          outcome.result.closeIfFixed &&
+          config.issues?.autoCloseFixed !== false &&
+          client.pull
+        ) {
+          const fixingPr = await client.pull(outcome.result.fixedByPr).catch(() => null);
+          shouldClose = Boolean(fixingPr?.merged || fixingPr?.merged_at);
+        }
+        const commentBody = renderIssueAiComment({
+          issue,
+          result: outcome.result,
+          closed: shouldClose,
+          language,
+          formality: config.language?.formality,
+        });
+        if (dryRun) {
+          log(commentBody);
+          if (shouldClose) log(`#${number} would close as completed (fixed by #${outcome.result.fixedByPr})`);
+        } else {
+          flusher?.assertNotStopping();
+          await client.upsertComment(number, existingAi, commentBody);
+          if (config.issues?.autoLabel !== false && outcome.result.labels?.length) {
+            const toAdd = outcome.result.labels.filter(l => !labels.includes(l));
+            for (const name of toAdd) {
+              flusher?.assertNotStopping();
+              await client.ensureLabel({ name, color: name.startsWith('area:') ? '5319e7' : 'ededed' });
+            }
+            if (toAdd.length) {
+              flusher?.assertNotStopping();
+              await client.addLabels(number, toAdd);
+            }
           }
-          if (toAdd.length) await client.addLabels(number, toAdd);
+          if (shouldClose && client.close) {
+            flusher?.assertNotStopping();
+            await client.close(number, false, 'completed');
+            log(`#${number} closed as completed (fixed by merged PR #${outcome.result.fixedByPr})`);
+          }
+          const aiStatus =
+            config.issues?.autoLabel !== false && outcome.result.labels?.includes('needs-info')
+              ? ['needs-info']
+              : [];
+          await reportAiTriage('ok', aiStatus);
         }
-        if (shouldClose && client.close) {
-          await client.close(number, false, 'completed');
-          log(`#${number} closed as completed (fixed by merged PR #${outcome.result.fixedByPr})`);
-        }
-        const aiStatus =
-          config.issues?.autoLabel !== false && outcome.result.labels?.includes('needs-info')
-            ? ['needs-info']
-            : [];
-        await reportAiTriage('ok', aiStatus);
+        return { findings, ai: outcome.result, closed: shouldClose };
       }
-      return { findings, ai: outcome.result, closed: shouldClose };
+      if (runAi) return null;
+    } finally {
+      await aiPhase.close();
     }
-    if (runAi) return null;
   }
   return { findings };
 }
@@ -1372,8 +1560,10 @@ export async function runCommand({ command, options, kind, env = process.env }) 
         config,
       })));
   if (!allowed) return log(`${command.login} may not run Centinela commands here`);
-  const react = content =>
-    dryRun ? log(`react ${content}`) : client.react(command.commentId, content);
+  const react = content => {
+    if (options.flusher?.stopping) return;
+    return dryRun ? log(`react ${content}`) : client.react(command.commentId, content);
+  };
   if (!knownCommand(command.name) || command.name === 'help') {
     await react(knownCommand(command.name) ? 'eyes' : 'confused');
     return dryRun
@@ -1528,7 +1718,7 @@ export async function runAiReview({
   model = null,
   automatic = false,
 }) {
-  const { client, config, number, dryRun, botLogin, log, clock = Date.now } = options;
+  const { client, config, number, dryRun, botLogin, log, clock = Date.now, flusher = null } = options;
   const startedAt = clock();
   const pr = await client.pull(number);
   if (pr.state !== 'open' && !options.force) return log(`#${number} is ${pr.state}; no AI review`);
@@ -1635,12 +1825,55 @@ export async function runAiReview({
   let effectiveTier = tier;
   let effectiveAgentic = config.ai?.agentic !== false;
   const modeTag = delta.incremental ? 'incremental' : 'full';
-  const modelCalls = [];
-  const logUsage = (phase, model, usage) => {
+  log(
+    `#${number} AI review (${effectiveTier}/${modeTag}) prompt: ~${prompt.tokens} tokens, ${prompt.files.length} files, ${prompt.fullFiles} in full, ${prompt.relatedFiles} related, ${selectedLearnings.length} learnings${rules.length ? `, rules from ${rules.map(r => r.file).join(', ')}` : ''}`
+  );
+  if (dryRun && !model) return { prompt };
+  if (!prompt.tooLarge && !activeModel) {
+    log('no AI provider is configured; set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, GITHUB_MODELS_TOKEN or Anthropic WIF variables');
+    return false;
+  }
+
+  const authorIsMaintainer =
+    typeof options.authorIsMaintainer === 'boolean' || !options.onRunComplete || dryRun
+      ? options.authorIsMaintainer === true
+      : await isVerifiedMaintainer({
+          client,
+          login: pr.user?.login,
+          association: pr.author_association,
+          config,
+        });
+  const aiPhase = createPaidPhase({
+    flusher,
+    onRunComplete: options.onRunComplete,
+    log,
+    dryRun,
+    buildAborted: calls => ({
+      ...runContext({
+        item: pr,
+        config,
+        version: options.version,
+        engineVersion: options.engineVersion,
+        repositoryIds: options.repositoryIds,
+        defaultBranch: options.defaultBranch,
+        maintainer: authorIsMaintainer,
+      }),
+      phase: 'ai-review',
+      kind: 'pr',
+      headSha: pr.head.sha,
+      language,
+      outcome: 'aborted',
+      runId: actionsRunId(env, 'ai-review'),
+      usage: calls,
+      startedAt,
+      endedAt: Math.max(startedAt, clock()),
+    }),
+  });
+  const logUsage = (phase, usedModel, usage) => {
     if (!usage || !(usage.input || usage.output || usage.cacheRead || usage.cacheWrite)) return;
-    modelCalls.push({ model, usage, provider: activeModel?.provider });
-    const line = `usage (${phase}, ${model}, ${effectiveTier}/${modeTag}): ${formatUsageTelemetry({
-      model,
+    aiPhase.calls.push({ model: usedModel, usage, provider: activeModel?.provider });
+    const line = `usage (${phase}, ${usedModel}, ${effectiveTier}/${modeTag}): ${formatUsageTelemetry({
+      model: usedModel,
       usage,
       provider: activeModel?.provider,
     })}`;
@@ -1653,273 +1886,258 @@ export async function runAiReview({
       }
     }
   };
-  log(
-    `#${number} AI review (${effectiveTier}/${modeTag}) prompt: ~${prompt.tokens} tokens, ${prompt.files.length} files, ${prompt.fullFiles} in full, ${prompt.relatedFiles} related, ${selectedLearnings.length} learnings${rules.length ? `, rules from ${rules.map(r => r.file).join(', ')}` : ''}`
-  );
-  if (dryRun && !model) return { prompt };
-  if (!prompt.tooLarge && !activeModel) {
-    log('no AI provider is configured; set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, GITHUB_MODELS_TOKEN or Anthropic WIF variables');
-    return false;
-  }
 
-  const verifyPromptLimit = async current => {
-    if (!current.tooLarge || !activeModel) return current;
-    const exact = await countPromptTokens({
-      model: activeModel,
-      prompt: current,
+  try {
+    const verifyPromptLimit = async current => {
+      if (!current.tooLarge || !activeModel) return current;
+      const exact = await countPromptTokens({
+        model: activeModel,
+        prompt: current,
+        config,
+        tier: effectiveTier,
+      }).catch(error => {
+        log(`#${number} token count fell back to estimate: ${error.message}`);
+        return null;
+      });
+      if (exact === null) return current;
+      const tooLarge = exact > effectiveMaxTokens;
+      log(`#${number} AI review (${effectiveTier}) exact tokens: ${exact} (limit ${effectiveMaxTokens})`);
+      return { ...current, tokens: exact, tooLarge };
+    };
+
+    prompt = await verifyPromptLimit(prompt);
+
+    const capResult = applyReviewCostCap({
+      promptTokens: prompt.tokens,
       config,
-      tier: effectiveTier,
-    }).catch(error => {
-      log(`#${number} token count fell back to estimate: ${error.message}`);
-      return null;
-    });
-    if (exact === null) return current;
-    const tooLarge = exact > effectiveMaxTokens;
-    log(`#${number} AI review (${effectiveTier}) exact tokens: ${exact} (limit ${effectiveMaxTokens})`);
-    return { ...current, tokens: exact, tooLarge };
-  };
-
-  prompt = await verifyPromptLimit(prompt);
-
-  const capResult = applyReviewCostCap({
-    promptTokens: prompt.tokens,
-    config,
-    provider: activeModel?.provider,
-    tier: effectiveTier,
-    agentic: effectiveAgentic,
-    maxInputTokens: effectiveMaxTokens,
-  });
-  if (capResult.downgraded) {
-    effectiveTier = capResult.tier;
-    effectiveAgentic = capResult.agentic;
-    log(
-      `#${number} AI review downgraded for per-review budget ($${capResult.capUsd}): ${tier} -> ${effectiveTier}, agentic=${effectiveAgentic} (est. $${capResult.initialEstimateUsd?.toFixed(4)} -> $${capResult.finalEstimateUsd?.toFixed(4)})`
-    );
-  }
-  if (capResult.stillOverCap) {
-    log(
-      `#${number} AI review worst-case estimate ($${capResult.finalEstimateUsd?.toFixed(4)}) still exceeds ai.maxCostUsdPerReview ($${capResult.capUsd})`
-    );
-  } else if (config.ai?.maxCostUsdPerReview != null && capResult.initialEstimateUsd === null) {
-    log(
-      `#${number} AI review per-review budget skipped: unknown model pricing for worst-case estimate`
-    );
-  }
-
-  // Phase 1: Agentic read-only exploration for cross-package callers, policies and contracts.
-  let exploredSummary = '';
-  if (!prompt.tooLarge && activeModel && effectiveAgentic) {
-    const explored = await exploreContext({
-      model: activeModel,
-      prompt,
-      client,
-      pr,
-      tracked,
-      config,
-      tier: effectiveTier,
-    });
-    const exploreModel = resolveModelForProvider(config.ai.fastModel || config.ai.model, {
       provider: activeModel?.provider,
-      tier: 'fast',
+      tier: effectiveTier,
+      agentic: effectiveAgentic,
+      maxInputTokens: effectiveMaxTokens,
     });
-    for (const usage of explored.usages) logUsage('explore', exploreModel, usage);
-    if (explored.context) {
-      exploredSummary = explored.context;
-      log(`agentic exploration: ${explored.steps} tool call(s)`);
-      prompt = await verifyPromptLimit(
-        buildPrompt({
-          pr,
-          files: reviewFiles,
-          unchangedFiles,
-          rules,
-          learnings: selectedLearnings,
-          glossary: learned.glossary?.[language] ?? [],
-          existingReviews,
-          ciFailures,
-          linkedIssues,
-          exploredContext: explored.context,
-          contents,
-          related,
-          stack: stack.packs,
-          language,
-          maxInputTokens: effectiveMaxTokens,
-          config,
-        })
+    if (capResult.downgraded) {
+      effectiveTier = capResult.tier;
+      effectiveAgentic = capResult.agentic;
+      log(
+        `#${number} AI review downgraded for per-review budget ($${capResult.capUsd}): ${tier} -> ${effectiveTier}, agentic=${effectiveAgentic} (est. $${capResult.initialEstimateUsd?.toFixed(4)} -> $${capResult.finalEstimateUsd?.toFixed(4)})`
       );
     }
-  }
+    if (capResult.stillOverCap) {
+      log(
+        `#${number} AI review worst-case estimate ($${capResult.finalEstimateUsd?.toFixed(4)}) still exceeds ai.maxCostUsdPerReview ($${capResult.capUsd})`
+      );
+    } else if (config.ai?.maxCostUsdPerReview != null && capResult.initialEstimateUsd === null) {
+      log(
+        `#${number} AI review per-review budget skipped: unknown model pricing for worst-case estimate`
+      );
+    }
 
-  const outcome = prompt.tooLarge
-    ? { tooLarge: true }
-    : await askClaude({ model: activeModel, prompt, config, tier: effectiveTier });
-  const reviewModel =
-    outcome.model ??
-    resolveModelForProvider(
-      effectiveTier === 'fast' ? (config.ai.fastModel || config.ai.model) : config.ai.model,
-      { provider: activeModel?.provider, tier: effectiveTier }
-    );
-  logUsage('review', reviewModel, outcome.usage);
-
-  // Phase 2: Critic / verifier removes false positives and duplicates before posting.
-  if (outcome.result?.findings?.length && activeModel) {
-    const verified = await verifyFindings({
-      model: activeModel,
-      prompt,
-      findings: validFindings(outcome.result, prompt.files),
-      files: reviewFiles,
-      contents,
-      existingReviews,
-      rules,
-      exploredContext: exploredSummary,
-      config,
-    }).catch(error => {
-      // The review is already paid for: keep it and its cost.
-      log(`verifier failed, keeping every finding: ${error.message}`);
-      return { findings: validFindings(outcome.result, prompt.files), dropped: 0, usage: null };
-    });
-    if (verified.dropped > 0) log(`verifier filtered ${verified.dropped} low-signal finding(s)`);
-    logUsage(
-      'verify',
-      resolveModelForProvider(config.ai.verifierModel || config.ai.fastModel || config.ai.model, {
-        provider: activeModel?.provider,
-        tier: 'fast',
-      }),
-      verified.usage
-    );
-    outcome.result = { ...outcome.result, findings: verified.findings };
-  }
-
-  const profile = config.ai?.profile ?? 'chill';
-  // Line-level findings go out in one batch review; file-level fallbacks use the standalone PR comment API.
-  let inline = [];
-  if (outcome.result) {
-    const plan = planInline({
-      findings: validFindings(outcome.result, prompt.files),
-      files: reviewFiles,
-      posted: dryRun ? new Set() : postedFingerprints(rawReviewComments, botLogin),
-      enabled: config.ai.inline,
-      profile,
-    });
-    const lines = plan.lines;
-    const lineInline = plan.inline.filter(f => !f._fileLevel);
-    const fileInline = plan.inline.filter(f => f._fileLevel);
-    const postedLine = [...lineInline];
-    const postedFile = [];
-    if (dryRun) {
-      inline = [...lineInline, ...fileInline];
-    } else {
-      if (lineInline.length) {
-        const ok = await client
-          .createReview(number, {
-            commit_id: pr.head.sha,
-            event: 'COMMENT',
-            body: automatic
-              ? reviewBody(lineInline.length, language)
-              : `${reviewBody(lineInline.length, language)}\n\n${AI_MANUAL_MARKER}`,
-            comments: lineInline.map(f => reviewComment(f, lines.get(f.file), language)),
+    // Phase 1: Agentic read-only exploration for cross-package callers, policies and contracts.
+    let exploredSummary = '';
+    if (!prompt.tooLarge && activeModel && effectiveAgentic) {
+      flusher?.assertNotStopping();
+      const explored = await exploreContext({
+        model: activeModel,
+        prompt,
+        client,
+        pr,
+        tracked,
+        config,
+        tier: effectiveTier,
+        beforeCall: () => flusher?.assertNotStopping(),
+        onUsage: (usedModel, usage) => logUsage('explore', usedModel, usage),
+      });
+      if (explored.context) {
+        exploredSummary = explored.context;
+        log(`agentic exploration: ${explored.steps} tool call(s)`);
+        prompt = await verifyPromptLimit(
+          buildPrompt({
+            pr,
+            files: reviewFiles,
+            unchangedFiles,
+            rules,
+            learnings: selectedLearnings,
+            glossary: learned.glossary?.[language] ?? [],
+            existingReviews,
+            ciFailures,
+            linkedIssues,
+            exploredContext: explored.context,
+            contents,
+            related,
+            stack: stack.packs,
+            language,
+            maxInputTokens: effectiveMaxTokens,
+            config,
           })
-          .then(() => true)
-          .catch(error => {
-            log(`inline review failed, keeping line findings in the summary: ${error.message}`);
-            return false;
-          });
-        if (!ok) postedLine.length = 0;
+        );
       }
-      if (fileInline.length && typeof client.createReviewComment === 'function') {
-        for (const f of fileInline) {
+    }
+
+    if (!prompt.tooLarge) flusher?.assertNotStopping();
+    const outcome = prompt.tooLarge
+      ? { tooLarge: true }
+      : await askClaude({ model: activeModel, prompt, config, tier: effectiveTier });
+    const reviewModel =
+      outcome.model ??
+      resolveModelForProvider(
+        effectiveTier === 'fast' ? (config.ai.fastModel || config.ai.model) : config.ai.model,
+        { provider: activeModel?.provider, tier: effectiveTier }
+      );
+    logUsage('review', reviewModel, outcome.usage);
+
+    // Phase 2: Critic / verifier removes false positives and duplicates before posting.
+    if (outcome.result?.findings?.length && activeModel) {
+      flusher?.assertNotStopping();
+      const verified = await verifyFindings({
+        model: activeModel,
+        prompt,
+        findings: validFindings(outcome.result, prompt.files),
+        files: reviewFiles,
+        contents,
+        existingReviews,
+        rules,
+        exploredContext: exploredSummary,
+        config,
+      }).catch(error => {
+        // The review is already paid for: keep it and its cost.
+        log(`verifier failed, keeping every finding: ${error.message}`);
+        return { findings: validFindings(outcome.result, prompt.files), dropped: 0, usage: null };
+      });
+      if (verified.dropped > 0) log(`verifier filtered ${verified.dropped} low-signal finding(s)`);
+      logUsage(
+        'verify',
+        resolveModelForProvider(config.ai.verifierModel || config.ai.fastModel || config.ai.model, {
+          provider: activeModel?.provider,
+          tier: 'fast',
+        }),
+        verified.usage
+      );
+      outcome.result = { ...outcome.result, findings: verified.findings };
+    }
+
+    const profile = config.ai?.profile ?? 'chill';
+    // Line-level findings go out in one batch review; file-level fallbacks use the standalone PR comment API.
+    let inline = [];
+    if (outcome.result) {
+      const plan = planInline({
+        findings: validFindings(outcome.result, prompt.files),
+        files: reviewFiles,
+        posted: dryRun ? new Set() : postedFingerprints(rawReviewComments, botLogin),
+        enabled: config.ai.inline,
+        profile,
+      });
+      const lines = plan.lines;
+      const lineInline = plan.inline.filter(f => !f._fileLevel);
+      const fileInline = plan.inline.filter(f => f._fileLevel);
+      const postedLine = [...lineInline];
+      const postedFile = [];
+      if (dryRun) {
+        inline = [...lineInline, ...fileInline];
+      } else {
+        if (lineInline.length) {
+          flusher?.assertNotStopping();
           const ok = await client
-            .createReviewComment(number, {
+            .createReview(number, {
               commit_id: pr.head.sha,
-              ...reviewComment(f, null, language),
+              event: 'COMMENT',
+              body: automatic
+                ? reviewBody(lineInline.length, language)
+                : `${reviewBody(lineInline.length, language)}\n\n${AI_MANUAL_MARKER}`,
+              comments: lineInline.map(f => reviewComment(f, lines.get(f.file), language)),
             })
             .then(() => true)
             .catch(error => {
-              log(`file-level review comment failed (${f.file}), keeping in summary: ${error.message}`);
+              log(`inline review failed, keeping line findings in the summary: ${error.message}`);
               return false;
             });
-          if (ok) postedFile.push(f);
+          if (!ok) postedLine.length = 0;
         }
+        if (fileInline.length && typeof client.createReviewComment === 'function') {
+          for (const f of fileInline) {
+            flusher?.assertNotStopping();
+            const ok = await client
+              .createReviewComment(number, {
+                commit_id: pr.head.sha,
+                ...reviewComment(f, null, language),
+              })
+              .then(() => true)
+              .catch(error => {
+                log(`file-level review comment failed (${f.file}), keeping in summary: ${error.message}`);
+                return false;
+              });
+            if (ok) postedFile.push(f);
+          }
+        }
+        inline = [...postedLine, ...postedFile];
       }
-      inline = [...postedLine, ...postedFile];
     }
-  }
-  const blobs = outcome.result
-    ? serializeBlobMap(files, {
-        includedFiles: prompt.files,
-        previousBlobs: delta.incremental ? previousBlobs : null,
-      })
-    : null;
-  // Refused, truncated and unreadable outcomes are still paid calls, so they count toward the quota.
-  const finishedAt = clock();
-  const runTimestamps = automatic && (outcome.result || outcome.error)
-    ? [...readAiRunTimestamps(existing?.body), finishedAt]
-    : readAiRunTimestamps(existing?.body);
-  const runCostUsd = summarizeUsage(modelCalls)?.usd ?? null;
-  if (modelCalls.length > 0 && runCostUsd === null) {
-    log(`#${number} AI review cost unknown (model price not listed); this month's recorded spend is now partial`);
-  }
-  const previousCost = readAiCost(existing?.body);
-  const cost = modelCalls.length
-    ? addAiCost(previousCost, { now: finishedAt, usd: runCostUsd })
-    : previousCost;
-  // An incremental summary keeps earlier findings on files whose blob did not change.
-  const carried =
-    delta.incremental && outcome.result
-      ? validFindings({ findings: readAiFindings(existing?.body) }, unchangedFiles.map(f => f.filename))
-      : [];
-  const posted = dryRun ? new Set() : postedFingerprints(rawReviewComments, botLogin);
-  const shown = outcome.result ? [...validFindings(outcome.result, prompt.files), ...carried] : [];
-  // Fail closed: missing head/base repo metadata (e.g. deleted fork) is treated as an untrusted fork.
-  const isForkPr =
-    !pr.head?.repo?.full_name ||
-    !pr.base?.repo?.full_name ||
-    pr.head.repo.full_name.toLowerCase() !== pr.base.repo.full_name.toLowerCase();
-  const agentPromptMode = config.ai?.agentPrompt ?? 'auto';
-  const showAgentPrompt =
-    agentPromptMode === 'always' ||
-    (agentPromptMode === 'auto' && config.mode === 'team' && !isForkPr);
-  const body = renderAiComment({
-    head: pr.head.sha,
-    language,
-    formality: config.language?.formality,
-    profile,
-    linkedIssues,
-    showAgentPrompt,
-    model: outcome.model ?? reviewModel,
-    outcome: carried.length ? { ...outcome, result: { ...outcome.result, findings: shown } } : outcome,
-    files: [...prompt.files, ...new Set(carried.map(f => f.file))],
-    blobs,
-    runTimestamps,
-    tokens: prompt.tokens,
-    inline: [...inline, ...carried.filter(f => posted.has(findingFingerprint(f)))],
-    findingsMarker: serializeFindings(shown),
-    cost,
-    costUsd: runCostUsd,
-    showCost: config.ai?.showCost === true,
-  });
-  if (dryRun) {
-    log(body);
-    for (const f of inline) log(`inline ${f.file}:${f.line}\n${inlineComment(f, language)}`);
-    return { prompt, outcome, inline };
-  }
-  await client.upsertComment(number, existing, body);
-  const authorIsMaintainer =
-    typeof options.authorIsMaintainer === 'boolean' || !options.onRunComplete
-      ? options.authorIsMaintainer === true
-      : await isVerifiedMaintainer({
-          client,
-          login: pr.user?.login,
-          association: pr.author_association,
-          config,
-        });
-  // Same rule as deterministic findings: new or resolved relative to the previous summary.
-  const previousAi = new Set(
-    outcome.result ? readAiFindings(existing?.body).map(findingFingerprint) : []
-  );
-  const shownAi = new Set(shown.map(findingFingerprint));
-  await reportRun(
-    { onRunComplete: options.onRunComplete, log },
-    {
+    const blobs = outcome.result
+      ? serializeBlobMap(files, {
+          includedFiles: prompt.files,
+          previousBlobs: delta.incremental ? previousBlobs : null,
+        })
+      : null;
+    // Refused, truncated and unreadable outcomes are still paid calls, so they count toward the quota.
+    const finishedAt = clock();
+    const runTimestamps = automatic && (outcome.result || outcome.error)
+      ? [...readAiRunTimestamps(existing?.body), finishedAt]
+      : readAiRunTimestamps(existing?.body);
+    const runCostUsd = summarizeUsage(aiPhase.calls)?.usd ?? null;
+    if (aiPhase.calls.length > 0 && runCostUsd === null) {
+      log(`#${number} AI review cost unknown (model price not listed); this month's recorded spend is now partial`);
+    }
+    const previousCost = readAiCost(existing?.body);
+    const cost = aiPhase.calls.length
+      ? addAiCost(previousCost, { now: finishedAt, usd: runCostUsd })
+      : previousCost;
+    // An incremental summary keeps earlier findings on files whose blob did not change.
+    const carried =
+      delta.incremental && outcome.result
+        ? validFindings({ findings: readAiFindings(existing?.body) }, unchangedFiles.map(f => f.filename))
+        : [];
+    const posted = dryRun ? new Set() : postedFingerprints(rawReviewComments, botLogin);
+    const shown = outcome.result ? [...validFindings(outcome.result, prompt.files), ...carried] : [];
+    // Fail closed: missing head/base repo metadata (e.g. deleted fork) is treated as an untrusted fork.
+    const isForkPr =
+      !pr.head?.repo?.full_name ||
+      !pr.base?.repo?.full_name ||
+      pr.head.repo.full_name.toLowerCase() !== pr.base.repo.full_name.toLowerCase();
+    const agentPromptMode = config.ai?.agentPrompt ?? 'auto';
+    const showAgentPrompt =
+      agentPromptMode === 'always' ||
+      (agentPromptMode === 'auto' && config.mode === 'team' && !isForkPr);
+    const body = renderAiComment({
+      head: pr.head.sha,
+      language,
+      formality: config.language?.formality,
+      profile,
+      linkedIssues,
+      showAgentPrompt,
+      model: outcome.model ?? reviewModel,
+      outcome: carried.length ? { ...outcome, result: { ...outcome.result, findings: shown } } : outcome,
+      files: [...prompt.files, ...new Set(carried.map(f => f.file))],
+      blobs,
+      runTimestamps,
+      tokens: prompt.tokens,
+      inline: [...inline, ...carried.filter(f => posted.has(findingFingerprint(f)))],
+      findingsMarker: serializeFindings(shown),
+      cost,
+      costUsd: runCostUsd,
+      showCost: config.ai?.showCost === true,
+    });
+    if (dryRun) {
+      log(body);
+      for (const f of inline) log(`inline ${f.file}:${f.line}\n${inlineComment(f, language)}`);
+      return { prompt, outcome, inline };
+    }
+    flusher?.assertNotStopping();
+    await client.upsertComment(number, existing, body);
+    // Same rule as deterministic findings: new or resolved relative to the previous summary.
+    const previousAi = new Set(
+      outcome.result ? readAiFindings(existing?.body).map(findingFingerprint) : []
+    );
+    const shownAi = new Set(shown.map(findingFingerprint));
+    await aiPhase.publish({
       ...runContext({
         item: pr,
         config,
@@ -1941,12 +2159,15 @@ export async function runAiReview({
         isNew: !previousAi.has(findingFingerprint(f)),
       })),
       resolved: [...previousAi].filter(fp => !shownAi.has(fp)).length,
-      usage: modelCalls,
+      runId: actionsRunId(env, 'ai-review'),
+      usage: aiPhase.calls,
       startedAt,
       endedAt: Math.max(startedAt, clock()),
-    }
-  );
-  return { prompt, outcome, inline };
+    });
+    return { prompt, outcome, inline };
+  } finally {
+    await aiPhase.close();
+  }
 }
 
 /**
@@ -2309,7 +2530,7 @@ export async function runBackfill(options, { limit = 10, scan = 50 } = {}) {
   const { client, config, botLogin, log } = options;
   let reviewed = 0;
   for (const item of (await client.openItems()).slice(0, scan)) {
-    if (reviewed >= limit) break;
+    if (options.flusher?.stopping || reviewed >= limit) break;
     const author = item.user?.login;
     const itemLabels = (item.labels ?? []).map(l => (typeof l === 'string' ? l : l.name));
     if (item.draft === true) continue;
@@ -2335,9 +2556,11 @@ export async function runBackfill(options, { limit = 10, scan = 50 } = {}) {
     if (ownComment(await client.comments(item.number), botLogin)) continue;
     const triage = item.pull_request ? triagePullRequest : triageIssue;
     // A clean issue keeps no marker, so every pass sees it as new: reporting it would repeat daily.
-    await triage({ ...options, number: item.number, action: null, reportClean: false }).catch(error =>
-      log(`#${item.number} backfill failed: ${error.message}`)
-    );
+    await triage({ ...options, number: item.number, action: null, reportClean: false }).catch(error => {
+      if (error instanceof RunAbortedError) return;
+      log(`#${item.number} backfill failed: ${error.message}`);
+    });
+    if (options.flusher?.stopping) break;
     reviewed++;
   }
   log(`backfill: ${reviewed} item(s) reviewed for the first time`);
@@ -2431,7 +2654,7 @@ export async function runLabeledAction(options, labelName, fn) {
     log(`labeled action (${labelName}) failed: ${error.message}`);
     return false;
   } finally {
-    if (!dryRun) await client.removeLabel(number, labelName);
+    if (!dryRun && !options.flusher?.stopping) await client.removeLabel(number, labelName);
   }
 }
 
@@ -2441,7 +2664,12 @@ export async function runLabeledAiReview(options) {
   );
 }
 
-export async function main(argv = process.argv.slice(2), env = process.env, log = console.log) {
+export async function main(
+  argv = process.argv.slice(2),
+  env = process.env,
+  log = console.log,
+  { flusher = createRunFlusher() } = {}
+) {
   const target = parseTarget(argv, env);
   const repo = env.GITHUB_REPOSITORY;
   const token = env.GITHUB_TOKEN ?? env.GH_TOKEN;
@@ -2488,6 +2716,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     force: target.force,
     ref: target.ref,
     repo,
+    env,
+    flusher,
     log: writeSummary,
     onRunComplete: combineReporters([runEventSink(env), cloudReporter(env)]),
     repositoryIds: { id: env.GITHUB_REPOSITORY_ID, ownerId: env.GITHUB_REPOSITORY_OWNER_ID },
@@ -2499,8 +2729,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
   }
   if (target.kind === 'lifecycle') {
     await runLifecycle({ client, config, dryRun: target.dryRun, botLogin, log: writeSummary });
-    await runBackfill(options);
-    if (config.learnings?.weeklyPr && new Date().getUTCDay() === 1) {
+    if (!flusher.stopping) await runBackfill(options);
+    if (!flusher.stopping && config.learnings?.weeklyPr && new Date().getUTCDay() === 1) {
       await runLearn({ options, openPr: !target.dryRun, env }).catch(error =>
         writeSummary(`weekly learning pass failed: ${error.message}`)
       );
@@ -2533,8 +2763,18 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().catch(error => {
-    console.error(error.message);
-    process.exit(1);
-  });
+  const flusher = createRunFlusher();
+  const cleanup = installSignalHandlers(flusher);
+  main(undefined, undefined, undefined, { flusher })
+    .catch(async error => {
+      if (flusher.stopping) {
+        await flusher.flush();
+        return;
+      }
+      console.error(error.message);
+      process.exit(1);
+    })
+    .finally(() => {
+      if (!flusher.stopping) cleanup();
+    });
 }

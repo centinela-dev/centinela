@@ -169,6 +169,7 @@ Centinela usa módulos nativos de Node.js y el SDK oficial de Claude, que solo s
 
 Defina el input `run-events-file` (o `CENTINELA_RUN_EVENTS_FILE`) con una ruta y Centinela agrega una línea JSON cada vez que una ejecución publica un resultado: los chequeos determinísticos, la revisión con IA o el triage de issues con IA.
 Un triage de issues con IA cuya llamada al modelo falla no publica nada, pero igual reporta su resultado y su costo.
+Una ejecución que se detiene antes de terminar de publicar (fallo, cancelación o un nuevo commit en el pull request) después de completar una llamada al modelo reporta un evento `aborted` cuyo campo `usage` suma solo las llamadas completadas (un límite inferior; una llamada en curso cancelada a mitad no se cuenta).
 Un issue que pasa los chequeos también se reporta, aunque Centinela no deje un comentario en él; la revisión diaria de pendientes omite esos casos.
 Las ejecuciones en seco y las contribuciones omitidas no reportan nada.
 
@@ -178,7 +179,7 @@ Las ejecuciones en seco y las contribuciones omitidas no reportan nada.
     run-events-file: ${{ runner.temp }}/centinela-events.jsonl
 ```
 
-Con el workflow reusable, pase una ruta relativa al workspace; el archivo se sube como el artefacto `centinela-run-events`.
+Con el workflow reusable, pase una ruta relativa al workspace; el archivo se sube como el artefacto `centinela-run-events`, también en ejecuciones canceladas (`always()`, limitado con `timeout-minutes: 1`).
 
 ```yaml
 jobs:
@@ -193,7 +194,8 @@ jobs:
 
 Pase solo los secretos que use: `CENTINELA_APP_PRIVATE_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` o `GEMINI_API_KEY`. Evite `secrets: inherit`, pensado para entregar todos los secretos del repositorio.
 
-Cada línea sigue [`schema/run-event.schema.json`](./schema/run-event.schema.json): números de repositorio y de pull request, resultado, conteos por grupo, ids de reglas, una huella acotada al repositorio por hallazgo, las etiquetas que Centinela aplicó, versión del motor, si la configuración salió de la rama principal, tokens y costo estimado.
+Cada línea sigue [`schema/run-event.schema.json`](./schema/run-event.schema.json): números de repositorio y de pull request, resultado, conteos por grupo, ids de reglas, una huella acotada al repositorio por hallazgo, las etiquetas que Centinela aplicó, versión del motor, si la configuración salió de la rama principal, un `runId` opcional por fase de ejecución (`GITHUB_RUN_ID:GITHUB_RUN_ATTEMPT:phase` en GitHub Actions, `null` fuera de Actions), tokens y costo estimado.
+Quienes deduplican por `runId` deben usar la clave `(repository, kind, number, runId)` solo cuando tanto `repository` como `runId` no sean nulos, y mantener la deduplicación por cuerpo idéntico en el resto de casos.
 Nunca incluye código, texto de comentarios, rutas de archivos ni logins, así que puede subir el archivo como artefacto o alimentar un tablero sin exponer la contribución.
 Defina el input `cloud-url` (el workflow reusable también lo recibe en `with:`), o la variable de repositorio u organización `CENTINELA_CLOUD_URL` que leen [examples/centinela.yml](./examples/centinela.yml), el workflow reusable y un workflow de `centinela init`, para enviar los mismos eventos a un servidor de Centinela Cloud.
 Si el servidor no responde o no está disponible, Centinela lo intenta hasta tres veces antes de registrar el fallo.

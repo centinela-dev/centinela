@@ -250,6 +250,7 @@ Centinela uses Node.js built-ins plus the official Claude SDK, which is installe
 
 Set the `run-events-file` input (or `CENTINELA_RUN_EVENTS_FILE`) to a path and Centinela appends one JSON line each time a run publishes a result: the deterministic checks, the AI review or the AI issue triage.
 An AI issue triage whose model call fails publishes nothing, but still reports its outcome and cost.
+A run that stops before it finishes publishing (failure, cancellation, or a newer pull request head) after completing a model call reports an `aborted` event whose `usage` totals completed calls only (a lower bound; an in-flight call cancelled mid-request is not counted).
 An issue that passes the checks reports too, even though Centinela leaves no comment on it; the daily backfill skips those.
 Dry runs and skipped contributions report nothing.
 
@@ -259,7 +260,7 @@ Dry runs and skipped contributions report nothing.
     run-events-file: ${{ runner.temp }}/centinela-events.jsonl
 ```
 
-With the reusable workflow, pass a path relative to the workspace; the file is uploaded as the `centinela-run-events` artifact.
+With the reusable workflow, pass a path relative to the workspace; the file is uploaded as the `centinela-run-events` artifact, including on cancelled runs (`always()`, bounded by `timeout-minutes: 1`).
 
 ```yaml
 jobs:
@@ -274,7 +275,8 @@ jobs:
 
 Pass only the secrets you use: `CENTINELA_APP_PRIVATE_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY`. Avoid `secrets: inherit`, which is meant to hand over every secret in the repository.
 
-Each line follows [`schema/run-event.schema.json`](./schema/run-event.schema.json): repository and pull request numbers, outcome, counts per group, rule ids, a repository-scoped fingerprint per finding, the labels Centinela set, engine version, whether the config came from the default branch, tokens and estimated cost.
+Each line follows [`schema/run-event.schema.json`](./schema/run-event.schema.json): repository and pull request numbers, outcome, counts per group, rule ids, a repository-scoped fingerprint per finding, the labels Centinela set, engine version, whether the config came from the default branch, an optional workflow-run phase `runId` (`GITHUB_RUN_ID:GITHUB_RUN_ATTEMPT:phase` in GitHub Actions, `null` outside Actions), tokens and estimated cost.
+Consumers deduplicating by `runId` should key on `(repository, kind, number, runId)` only when both `repository` and `runId` are non-null, and keep identical-body deduplication otherwise.
 It never carries code, comment text, file paths or logins, so you can upload the file as an artifact or feed a dashboard without exposing the contribution.
 Set the `cloud-url` input (the reusable workflow takes it under `with:` too), or the repository or organization variable `CENTINELA_CLOUD_URL` that [examples/centinela.yml](./examples/centinela.yml), the reusable workflow and a workflow from `centinela init` read, to send the same events to a Centinela Cloud server.
 When the server does not answer or is unavailable, Centinela tries up to three times before it logs the failure.

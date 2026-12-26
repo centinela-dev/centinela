@@ -1,18 +1,25 @@
 import { strict as assert } from 'node:assert';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { parseConfig } from '../src/lib/config.mjs';
+import { verifyOpenThreads } from '../src/lib/conversation.mjs';
 import { sha256 } from '../src/lib/core.mjs';
-import { buildRunEvent, RUN_EVENT_SCHEMA, summarizeUsage } from '../src/lib/run-event.mjs';
+import { actionsRunId, buildRunEvent, RUN_EVENT_SCHEMA, summarizeUsage } from '../src/lib/run-event.mjs';
 import {
   configOnDefaultBranch,
+  createRunFlusher,
   engineVersion,
+  installSignalHandlers,
   main,
   runAiReview,
   runBackfill,
+  runCommand,
   runEventSink,
+  runLabeledAction,
   triageIssue,
   triagePullRequest,
 } from '../src/centinela.mjs';
@@ -140,10 +147,10 @@ test('a run event carries counts and rule ids but no prose, paths or logins', ()
   }
   // The schema names exactly the fields the builder emits, so neither can drift alone.
   assert.deepEqual(Object.keys(event).sort(), Object.keys(schema.properties).sort());
-  // Optional, so events from engines that do not send it stay valid.
+  // Optional, so events from engines that do not send them stay valid.
   assert.deepEqual(
     Object.keys(schema.properties).filter(key => !schema.required.includes(key)),
-    ['defaultBranch']
+    ['defaultBranch', 'runId']
   );
 });
 
@@ -607,6 +614,9 @@ test('action.yml preserves workflow-level CENTINELA_RUN_EVENTS_FILE when input i
   assert.ok(!/^\s*CENTINELA_RUN_EVENTS_FILE:\s*\$\{\{\s*inputs\.run-events-file\s*\}\}/m.test(yml));
   assert.match(yml, /CENTINELA_RUN_EVENTS_FILE_INPUT:\s*\$\{\{\s*inputs\.run-events-file\s*\}\}/);
   assert.match(yml, /if \[ -n "\$CENTINELA_RUN_EVENTS_FILE_INPUT" \]; then export CENTINELA_RUN_EVENTS_FILE="\$CENTINELA_RUN_EVENTS_FILE_INPUT"; fi/);
+  assert.match(yml, /^ {8}exec node "\$GITHUB_ACTION_PATH\/src\/centinela\.mjs"$/m);
+  assert.match(yml, /run-events-file:\n {4}description:[^\n]*aborted/i);
+  assert.match(yml, /cloud-url:\n {4}description:[^\n]*aborted/i);
 });
 
 test('the reusable workflow passes run-events-file to every Centinela step and uploads it', () => {
@@ -633,7 +643,8 @@ test('the reusable workflow passes run-events-file to every Centinela step and u
     assert.ok(uploadIdx > centinelaIdx, 'upload step runs after the Centinela step in the same job');
     assert.match(steps[centinelaIdx], /run-events-file: \$\{\{ inputs\.run-events-file \}\}/);
     const upload = steps[uploadIdx];
-    assert.match(upload, /if: \$\{\{ !cancelled\(\) && inputs\.run-events-file != '' \}\}/);
+    assert.match(upload, /if: \$\{\{ always\(\) && inputs\.run-events-file != '' \}\}/);
+    assert.match(upload, /timeout-minutes: 1/);
     assert.match(upload, /continue-on-error: true/);
     assert.match(upload, /name: centinela-run-events/);
     assert.match(upload, /path: \$\{\{ inputs\.run-events-file \}\}/);
@@ -705,7 +716,7 @@ test('skipped PRs emit no events, backwards clocks clamp to 0, and thread verifi
   };
   await triagePullRequest({
     client,
-    config: { ...config, ai: { ...config.ai, autoReview: { enabled: false } } },
+    config: { ...config, ai: { ...config.ai, autoReview: 'off' } },
     number: 9,
     dryRun: false,
     force: false,
@@ -1134,5 +1145,1220 @@ test('a failed ai-triage call still reports its outcome and what it cost', async
     assert.equal(aiTriage.outcome, outcome);
     assert.equal(aiTriage.usage.input, 300);
     assert.equal(aiTriage.usage.models.length, 1);
+  }
+});
+
+test('aborted outcome and runId validate against the schema and sanitize invalid runId values', () => {
+  const event = buildRunEvent({
+    ...base,
+    outcome: 'aborted',
+    state: null,
+    runId: '12345:2:ai-review',
+    usage: [{ model: 'claude-haiku-5-5', provider: 'anthropic', usage: { input: 200, output: 30 } }],
+  });
+  assert.deepEqual(violations(schema, event), []);
+  assert.equal(event.outcome, 'aborted');
+  assert.equal(event.runId, '12345:2:ai-review');
+  assert.deepEqual(Object.keys(event).sort(), Object.keys(schema.properties).sort());
+
+  for (const bad of ['', '1 2', '12\n34', 'a'.repeat(81), { toString: () => '1:1:triage' }, 123]) {
+    const sanitized = buildRunEvent({ ...base, runId: bad });
+    assert.equal(sanitized.runId, null, `expected invalid runId ${JSON.stringify(bad)} to degrade to null`);
+    assert.deepEqual(violations(schema, sanitized), []);
+  }
+});
+
+test('runAiReview emits aborted events for paid calls on failure and never on unpaid failures or duplicates', async () => {
+  const reviewReply = {
+    model: 'claude-opus-5-5',
+    stop_reason: 'end_turn',
+    usage: { input_tokens: 400, output_tokens: 60 },
+    content: [{ type: 'text', text: JSON.stringify({ summary: 'Clean.', findings: [] }) }],
+  };
+  const makeClient = (extra = {}) => {
+    const client = fakeClient({ pr: pullRequest() });
+    client.reviewComments = async () => [];
+    client.createReview = async () => {};
+    return Object.assign(client, extra);
+  };
+
+  // 1. askClaude throws after exploreContext completed a paid call
+  {
+    const events = [];
+    const model = {
+      provider: 'anthropic',
+      messages: {
+        create: async () => ({
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 180, output_tokens: 25 },
+          content: [{ type: 'text', text: 'Explored.' }],
+        }),
+      },
+      beta: {
+        messages: {
+          stream: () => ({
+            finalMessage: async () => {
+              throw new Error('upstream 500');
+            },
+          }),
+        },
+      },
+    };
+    await assert.rejects(
+      runAiReview({
+        options: {
+          client: makeClient(),
+          config: { ...config, ai: { ...config.ai, agentic: true, maxToolSteps: 2 } },
+          number: 9,
+          dryRun: false,
+          repo: 'o/r',
+          version: 'v1',
+          botLogin: null,
+          log: () => {},
+          onRunComplete: event => events.push(event),
+        },
+        model,
+        env: { GITHUB_RUN_ID: '501', GITHUB_RUN_ATTEMPT: '1' },
+      }),
+      /upstream 500/
+    );
+    assert.equal(events.length, 1);
+    assert.deepEqual(violations(schema, events[0]), []);
+    assert.equal(events[0].phase, 'ai-review');
+    assert.equal(events[0].outcome, 'aborted');
+    assert.equal(events[0].state, null);
+    assert.deepEqual(events[0].findings, []);
+    assert.equal(events[0].runId, '501:1:ai-review');
+    assert.equal(events[0].usage.input, 180);
+    assert.equal(events[0].usage.output, 25);
+  }
+
+  // 2. exploreContext step 2 throws after step 1 completed a paid call
+  {
+    const events = [];
+    let step = 0;
+    const model = {
+      provider: 'anthropic',
+      messages: {
+        create: async () => {
+          step++;
+          if (step === 1) {
+            return {
+              stop_reason: 'tool_use',
+              usage: { input_tokens: 210, output_tokens: 40 },
+              content: [{ type: 'tool_use', id: 'tu_1', name: 'list_files', input: {} }],
+            };
+          }
+          throw new Error('step 2 timeout');
+        },
+      },
+    };
+    await assert.rejects(
+      runAiReview({
+        options: {
+          client: makeClient(),
+          config: { ...config, ai: { ...config.ai, agentic: true, maxToolSteps: 3 } },
+          number: 9,
+          dryRun: false,
+          repo: 'o/r',
+          version: 'v1',
+          botLogin: null,
+          log: () => {},
+          onRunComplete: event => events.push(event),
+        },
+        model,
+        env: { GITHUB_RUN_ID: '502' },
+      }),
+      /step 2 timeout/
+    );
+    assert.equal(events.length, 1);
+    assert.deepEqual(violations(schema, events[0]), []);
+    assert.equal(events[0].outcome, 'aborted');
+    assert.equal(events[0].runId, '502:1:ai-review');
+    assert.equal(events[0].usage.input, 210);
+  }
+
+  // 3. upsertComment throws after askClaude succeeded + verified maintainer preserved
+  {
+    const events = [];
+    let permissionCalls = 0;
+    const client = makeClient({
+      collaboratorPermission: async () => {
+        permissionCalls++;
+        return 'write';
+      },
+      upsertComment: async () => {
+        throw new Error('github 502');
+      },
+    });
+    const model = {
+      provider: 'anthropic',
+      beta: { messages: { stream: () => ({ finalMessage: async () => reviewReply }) } },
+    };
+    await assert.rejects(
+      runAiReview({
+        options: {
+          client,
+          config: { ...config, ai: { ...config.ai, agentic: false } },
+          number: 9,
+          dryRun: false,
+          repo: 'o/r',
+          version: 'v1',
+          botLogin: null,
+          log: () => {},
+          onRunComplete: event => events.push(event),
+        },
+        model,
+        env: { GITHUB_RUN_ID: '503', GITHUB_RUN_ATTEMPT: '2' },
+      }),
+      /github 502/
+    );
+    assert.equal(events.length, 1);
+    assert.deepEqual(violations(schema, events[0]), []);
+    assert.equal(events[0].outcome, 'aborted');
+    assert.equal(events[0].runId, '503:2:ai-review');
+    assert.equal(events[0].author.maintainer, true);
+    assert.equal(permissionCalls, 1);
+    assert.equal(events[0].usage.input, 400);
+  }
+
+  // 4. Exception before any model call emits 0 events
+  {
+    const events = [];
+    const model = {
+      provider: 'anthropic',
+      beta: {
+        messages: {
+          stream: () => ({
+            finalMessage: async () => {
+              throw new Error('bad key');
+            },
+          }),
+        },
+      },
+    };
+    await assert.rejects(
+      runAiReview({
+        options: {
+          client: makeClient(),
+          config: { ...config, ai: { ...config.ai, agentic: false } },
+          number: 9,
+          dryRun: false,
+          repo: 'o/r',
+          version: 'v1',
+          botLogin: null,
+          log: () => {},
+          onRunComplete: event => events.push(event),
+        },
+        model,
+        env: {},
+      }),
+      /bad key/
+    );
+    assert.equal(events.length, 0);
+  }
+
+  // 5. Published runAiReview emits exactly 1 event
+  {
+    const events = [];
+    const model = {
+      provider: 'anthropic',
+      beta: { messages: { stream: () => ({ finalMessage: async () => reviewReply }) } },
+    };
+    await runAiReview({
+      options: {
+        client: makeClient(),
+        config: { ...config, ai: { ...config.ai, agentic: false } },
+        number: 9,
+        dryRun: false,
+        repo: 'o/r',
+        version: 'v1',
+        botLogin: null,
+        log: () => {},
+        onRunComplete: event => events.push(event),
+      },
+      model,
+      env: { GITHUB_RUN_ID: '504' },
+    });
+    assert.equal(events.length, 1);
+    assert.equal(events[0].outcome, 'ok');
+    assert.equal(events[0].runId, '504:1:ai-review');
+  }
+});
+
+test('triagePullRequest reports aborted paid calls on moved head or publish error, isolates auto-AI, and verifyOpenThreads tolerates malformed JSON', async () => {
+  process.env.TYPOS_BIN = '/nonexistent/typos';
+  const makeThread = () => ({
+    id: 'T1',
+    isResolved: false,
+    isOutdated: false,
+    path: 'docs/a.md',
+    line: 1,
+    comments: {
+      nodes: [
+        {
+          id: 101,
+          author: { login: 'centinela', __typename: 'Bot' },
+          body: '<!-- centinela-ai-finding fp=abcdef123456 sev=suggestion -->\nFix typo',
+        },
+      ],
+    },
+  });
+  const threadModel = {
+    provider: 'anthropic',
+    messages: {
+      create: async () => ({
+        model: 'claude-sonnet-5-5',
+        usage: { input_tokens: 300, output_tokens: 40 },
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              decisions: [{ threadId: 'T1', status: 'addressed', reason: 'Fixed.' }],
+            }),
+          },
+        ],
+      }),
+    },
+  };
+
+  // 1. verifyOpenThreads records paid call via onCall even on "null" or non-array decisions
+  for (const rawText of ['null', JSON.stringify({ decisions: 'none' })]) {
+    const seen = [];
+    const res = await verifyOpenThreads({
+      model: {
+        provider: 'anthropic',
+        messages: {
+          create: async () => ({
+            model: 'claude-haiku-5-5',
+            usage: { input_tokens: 120, output_tokens: 15 },
+            content: [{ type: 'text', text: rawText }],
+          }),
+        },
+      },
+      pr: pullRequest(),
+      threads: [{ id: 'T1', path: 'docs/a.md', line: 1, isOutdated: false, body: 'b', replies: [] }],
+      files: [file('docs/a.md')],
+      config,
+      onCall: call => seen.push(call),
+    });
+    assert.equal(res.error, undefined);
+    assert.equal(res.stillOpen.length, 1);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].usage.input, 120);
+  }
+
+  // 2. Moved head after verifyOpenThreads paid call -> 1 aborted triage event
+  {
+    const events = [];
+    let pullCount = 0;
+    const pr = pullRequest();
+    const client = fakeClient({ pr });
+    client.pull = async () =>
+      ++pullCount === 1 ? pr : { ...pr, head: { sha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' } };
+    client.reviewThreads = async () => [makeThread()];
+    client.replyToReviewComment = async () => {};
+    client.resolveReviewThread = async () => true;
+    await triagePullRequest({
+      client,
+      config,
+      number: 9,
+      dryRun: false,
+      force: false,
+      repo: 'o/r',
+      version: 'v1',
+      env: { GITHUB_RUN_ID: '601' },
+      model: threadModel,
+      log: () => {},
+      onRunComplete: event => events.push(event),
+    });
+    assert.equal(events.length, 1);
+    assert.deepEqual(violations(schema, events[0]), []);
+    assert.equal(events[0].phase, 'triage');
+    assert.equal(events[0].outcome, 'aborted');
+    assert.equal(events[0].runId, '601:1:triage');
+    assert.equal(events[0].usage.input, 300);
+  }
+
+  // 3. Moved head with no model calls -> 0 events
+  {
+    const events = [];
+    let pullCount = 0;
+    const pr = pullRequest();
+    const client = fakeClient({ pr });
+    client.pull = async () =>
+      ++pullCount === 1 ? pr : { ...pr, head: { sha: 'cccccccccccccccccccccccccccccccccccccccc' } };
+    await triagePullRequest({
+      client,
+      config,
+      number: 9,
+      dryRun: false,
+      force: false,
+      repo: 'o/r',
+      version: 'v1',
+      env: { GITHUB_RUN_ID: '601' },
+      log: () => {},
+      onRunComplete: event => events.push(event),
+    });
+    assert.equal(events.length, 0);
+  }
+
+  // 4. Exception in setStatus after verifyOpenThreads paid call -> 1 aborted triage event
+  {
+    const events = [];
+    const client = fakeClient({ pr: pullRequest() });
+    client.reviewThreads = async () => [makeThread()];
+    client.replyToReviewComment = async () => {};
+    client.resolveReviewThread = async () => true;
+    client.setStatus = async () => {
+      throw new Error('status 503');
+    };
+    await assert.rejects(
+      triagePullRequest({
+        client,
+        config,
+        number: 9,
+        dryRun: false,
+        force: false,
+        repo: 'o/r',
+        version: 'v1',
+        env: { GITHUB_RUN_ID: '602' },
+        model: threadModel,
+        log: () => {},
+        onRunComplete: event => events.push(event),
+      }),
+      /status 503/
+    );
+    assert.equal(events.length, 1);
+    assert.equal(events[0].phase, 'triage');
+    assert.equal(events[0].outcome, 'aborted');
+    assert.equal(events[0].usage.input, 300);
+  }
+
+  // 5. Published triage with thread verification + auto runAiReview failing after exploration
+  {
+    const events = [];
+    const client = fakeClient({ pr: pullRequest() });
+    client.reviewThreads = async () => [makeThread()];
+    client.replyToReviewComment = async () => {};
+    client.resolveReviewThread = async () => true;
+    client.reviewComments = async () => [];
+    let createCalls = 0;
+    const sharedModel = {
+      provider: 'anthropic',
+      messages: {
+        create: async () => {
+          createCalls++;
+          if (createCalls === 1) {
+            return {
+              model: 'claude-sonnet-5-5',
+              usage: { input_tokens: 300, output_tokens: 40 },
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    decisions: [{ threadId: 'T1', status: 'addressed', reason: 'Fixed.' }],
+                  }),
+                },
+              ],
+            };
+          }
+          return {
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 150, output_tokens: 20 },
+            content: [{ type: 'text', text: 'Context found.' }],
+          };
+        },
+      },
+      beta: {
+        messages: {
+          stream: () => ({
+            finalMessage: async () => {
+              throw new Error('auto review exploded');
+            },
+          }),
+        },
+      },
+    };
+    await triagePullRequest({
+      client,
+      config: { ...config, ai: { ...config.ai, agentic: true, maxToolSteps: 1, autoReview: 'tiered' } },
+      number: 9,
+      dryRun: false,
+      force: false,
+      repo: 'o/r',
+      version: 'v1',
+      env: { GITHUB_RUN_ID: '603', GITHUB_RUN_ATTEMPT: '1' },
+      model: sharedModel,
+      log: () => {},
+      onRunComplete: event => events.push(event),
+    });
+    assert.equal(events.length, 2);
+    assert.equal(events[0].phase, 'triage');
+    assert.equal(events[0].outcome, 'ok');
+    assert.equal(events[0].runId, '603:1:triage');
+    assert.equal(events[0].usage.input, 300);
+    assert.equal(events[1].phase, 'ai-review');
+    assert.equal(events[1].outcome, 'aborted');
+    assert.equal(events[1].runId, '603:1:ai-review');
+    assert.equal(events[1].usage.input, 150);
+  }
+});
+
+test('triageIssue reports aborted ai-triage on publish error and respects dryRun on failed ai-triage', async () => {
+  const issue = {
+    number: 33,
+    state: 'open',
+    title: 'Crash on export',
+    body: '## Problem\n\nExporting crashes immediately.\n',
+    user: { login: 'mkato', type: 'User' },
+    author_association: 'NONE',
+    labels: [],
+  };
+
+  // 1. upsertComment throws during ai-triage publish -> 1 aborted ai-triage event
+  {
+    const events = [];
+    const client = fakeClient({ issue });
+    client.searchIssues = async () => [];
+    client.recentMergedPrs = async () => [];
+    const baseUpsert = client.upsertComment;
+    client.upsertComment = async (num, existing, body) => {
+      if (body.includes('centinela-issue-ai')) throw new Error('comment write failed');
+      return baseUpsert(num, existing, body);
+    };
+    const model = {
+      provider: 'anthropic',
+      messages: {
+        create: async () => ({
+          model: 'claude-haiku-5-5',
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 250, output_tokens: 45 },
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                category: 'bug',
+                labels: ['bug'],
+                summary: 'Export crash.',
+                nextStep: 'Share logs.',
+              }),
+            },
+          ],
+        }),
+      },
+    };
+    await assert.rejects(
+      triageIssue({
+        client,
+        config: { ...config, issues: { ...config.issues, aiTriage: true } },
+        number: 33,
+        dryRun: false,
+        force: false,
+        repo: 'o/r',
+        version: 'v1',
+        env: { GITHUB_RUN_ID: '701' },
+        model,
+        log: () => {},
+        onRunComplete: event => events.push(event),
+      }),
+      /comment write failed/
+    );
+    const aiEvents = events.filter(e => e.phase === 'ai-triage');
+    assert.equal(aiEvents.length, 1);
+    assert.deepEqual(violations(schema, aiEvents[0]), []);
+    assert.equal(aiEvents[0].outcome, 'aborted');
+    assert.equal(aiEvents[0].runId, '701:1:ai-triage');
+    assert.equal(aiEvents[0].usage.input, 250);
+  }
+
+  // 2. dryRun: true with failed ai-triage emits 0 events
+  {
+    const events = [];
+    const client = fakeClient({ issue });
+    client.searchIssues = async () => [];
+    client.recentMergedPrs = async () => [];
+    const model = {
+      provider: 'anthropic',
+      messages: {
+        create: async () => ({
+          stop_reason: 'max_tokens',
+          usage: { input_tokens: 300, output_tokens: 20 },
+          content: [],
+        }),
+      },
+    };
+    await triageIssue({
+      client,
+      config: { ...config, issues: { ...config.issues, aiTriage: true } },
+      number: 33,
+      dryRun: true,
+      force: false,
+      repo: 'o/r',
+      version: 'v1',
+      env: { GITHUB_RUN_ID: '702' },
+      model,
+      log: () => {},
+      onRunComplete: event => events.push(event),
+    });
+    assert.equal(events.length, 0);
+  }
+});
+
+test('main propagates injected env to runBackfill and runLabeledAiReview without leaking process.env', async () => {
+  process.env.TYPOS_BIN = '/nonexistent/typos';
+  const dir = mkdtempSync(path.join(tmpdir(), 'centinela-env-prop-'));
+  const prevRunId = process.env.GITHUB_RUN_ID;
+  process.env.GITHUB_RUN_ID = '999999';
+  const realFetch = globalThis.fetch;
+  try {
+    // 1. Two-item runBackfill through main() uses injected GITHUB_RUN_ID
+    const backfillRunsFile = path.join(dir, 'backfill.jsonl');
+    const issue1 = {
+      number: 11,
+      state: 'open',
+      title: 'Missing repro 1',
+      body: 'Broken.',
+      user: { login: 'u1', type: 'User' },
+      author_association: 'NONE',
+      labels: [{ name: 'bug' }],
+    };
+    const issue2 = {
+      number: 12,
+      state: 'open',
+      title: 'Missing repro 2',
+      body: 'Broken too.',
+      user: { login: 'u2', type: 'User' },
+      author_association: 'NONE',
+      labels: [{ name: 'bug' }],
+    };
+    globalThis.fetch = async (url, { method = 'GET' } = {}) => {
+      const parsed = new URL(url);
+      const { pathname } = parsed;
+      if (method !== 'GET') return Response.json({});
+      if (pathname === '/repos/o/r') return Response.json({ default_branch: 'main' });
+      if (pathname === '/repos/o/r/issues') {
+        return Response.json(parsed.searchParams.has('labels') ? [] : [issue1, issue2]);
+      }
+      if (pathname === '/repos/o/r/issues/11') return Response.json(issue1);
+      if (pathname === '/repos/o/r/issues/12') return Response.json(issue2);
+      if (pathname.endsWith('/comments')) return Response.json([]);
+      if (pathname.includes('/git/trees/')) return Response.json({ tree: [] });
+      return Response.json({ message: 'Not Found' }, { status: 404 });
+    };
+    await main(
+      ['--lifecycle'],
+      {
+        GITHUB_REPOSITORY: 'o/r',
+        GITHUB_REPOSITORY_ID: '4242',
+        GITHUB_REPOSITORY_OWNER_ID: '99',
+        GITHUB_TOKEN: 'ghs_test',
+        GITHUB_RUN_ID: '801',
+        GITHUB_RUN_ATTEMPT: '2',
+        CENTINELA_RUN_EVENTS_FILE: backfillRunsFile,
+      },
+      () => {}
+    );
+    const backfillEvents = readFileSync(backfillRunsFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map(line => JSON.parse(line));
+    assert.equal(backfillEvents.length, 2);
+    assert.deepEqual(
+      backfillEvents.map(e => [e.number, e.runId]),
+      [
+        [11, '801:2:triage'],
+        [12, '801:2:triage'],
+      ]
+    );
+
+    // 2. runLabeledAiReview through main() uses injected GITHUB_RUN_ID
+    const labeledRunsFile = path.join(dir, 'labeled.jsonl');
+    const eventFile = path.join(dir, 'labeled-event.json');
+    const pr = {
+      ...pullRequest(),
+      number: 21,
+      base: { ref: 'main', sha: 'b1', repo: { full_name: 'o/r', id: 4242, owner: { id: 99 } } },
+      head: { sha: 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2', repo: { full_name: 'o/r' } },
+    };
+    writeFileSync(
+      eventFile,
+      JSON.stringify({
+        action: 'labeled',
+        label: { name: 'centinela: ai-review' },
+        pull_request: pr,
+        repository: { default_branch: 'main' },
+      })
+    );
+    globalThis.fetch = async (url, { method = 'GET' } = {}) => {
+      const parsed = new URL(url);
+      if (parsed.hostname === 'api.openai.com') {
+        return Response.json({
+          model: 'gpt-4o-mini',
+          usage: { prompt_tokens: 100, completion_tokens: 20 },
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: { content: JSON.stringify({ summary: 'Looks good.', findings: [] }) },
+            },
+          ],
+        });
+      }
+      if (method !== 'GET') return Response.json({});
+      if (parsed.pathname === '/repos/o/r') return Response.json({ default_branch: 'main' });
+      if (parsed.pathname === '/repos/o/r/pulls/21') return Response.json(pr);
+      if (parsed.pathname === '/repos/o/r/pulls/21/files') return Response.json([file('docs/a.md')]);
+      if (parsed.pathname.endsWith('/comments')) return Response.json([]);
+      if (parsed.pathname.endsWith('/check-runs')) return Response.json({ check_runs: [] });
+      if (parsed.pathname.includes('/git/trees/')) return Response.json({ tree: [] });
+      if (parsed.pathname.includes('/collaborators/')) return Response.json({ permission: 'read' });
+      return Response.json({ message: 'Not Found' }, { status: 404 });
+    };
+    await main(
+      [],
+      {
+        GITHUB_EVENT_NAME: 'pull_request_target',
+        GITHUB_EVENT_PATH: eventFile,
+        GITHUB_REF: 'refs/heads/main',
+        GITHUB_REPOSITORY: 'o/r',
+        GITHUB_REPOSITORY_ID: '4242',
+        GITHUB_REPOSITORY_OWNER_ID: '99',
+        GITHUB_TOKEN: 'ghs_test',
+        GITHUB_RUN_ID: '802',
+        GITHUB_RUN_ATTEMPT: '3',
+        OPENAI_API_KEY: 'sk-test',
+        CENTINELA_RUN_EVENTS_FILE: labeledRunsFile,
+      },
+      () => {}
+    );
+    const labeledEvents = readFileSync(labeledRunsFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map(line => JSON.parse(line));
+    assert.equal(labeledEvents.length, 1);
+    assert.equal(labeledEvents[0].phase, 'ai-review');
+    assert.equal(labeledEvents[0].runId, '802:3:ai-review');
+  } finally {
+    globalThis.fetch = realFetch;
+    if (prevRunId === undefined) delete process.env.GITHUB_RUN_ID;
+    else process.env.GITHUB_RUN_ID = prevRunId;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('subprocess SIGINT flushes completed paid calls before exiting with 130 even on repeat SIGINT', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'centinela-sigint-'));
+  const eventFile = path.join(dir, 'event.json');
+  const runsFile = path.join(dir, 'runs.jsonl');
+  const readyFile = path.join(dir, 'step1-done');
+  const cloudFile = path.join(dir, 'cloud-done');
+  const stubFile = path.join(dir, 'fetch-stub.mjs');
+  const pr = {
+    ...pullRequest(),
+    number: 55,
+    base: { ref: 'main', sha: 'b1', repo: { full_name: 'o/r', id: 4242, owner: { id: 99 } } },
+    head: { sha: 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2', repo: { full_name: 'o/r' } },
+  };
+  writeFileSync(
+    eventFile,
+    JSON.stringify({
+      action: 'labeled',
+      label: { name: 'centinela: ai-review' },
+      pull_request: pr,
+      repository: { default_branch: 'main' },
+    })
+  );
+  writeFileSync(
+    stubFile,
+    `
+import { writeFileSync } from 'node:fs';
+const pr = ${JSON.stringify(pr)};
+const readyFile = ${JSON.stringify(readyFile)};
+const cloudFile = ${JSON.stringify(cloudFile)};
+let aiCalls = 0;
+globalThis.fetch = async (url, { method = 'GET', body } = {}) => {
+  const parsed = new URL(url);
+  if (parsed.hostname === 'oidc.local') {
+    return Response.json({ value: 'oidc-jwt-token' });
+  }
+  if (parsed.hostname === 'cloud.local') {
+    writeFileSync(cloudFile + '.started', '1');
+    await new Promise(resolve => setTimeout(resolve, 250));
+    writeFileSync(cloudFile, String(body ?? ''));
+    return new Response(null, { status: 204 });
+  }
+  if (parsed.hostname === 'api.openai.com') {
+    aiCalls++;
+    if (aiCalls === 1) {
+      return Response.json({
+        model: 'gpt-4o-mini',
+        usage: { prompt_tokens: 175, completion_tokens: 35 },
+        choices: [
+          {
+            finish_reason: 'tool_calls',
+            message: {
+              content: null,
+              tool_calls: [{ id: 'tc_1', type: 'function', function: { name: 'list_files', arguments: '{}' } }],
+            },
+          },
+        ],
+      });
+    }
+    writeFileSync(readyFile, '1');
+    await new Promise(resolve => setTimeout(resolve, 30_000));
+    return Response.json({ choices: [] });
+  }
+  if (method !== 'GET') return Response.json({});
+  if (parsed.pathname === '/repos/o/r') return Response.json({ default_branch: 'main' });
+  if (parsed.pathname === '/repos/o/r/pulls/55') return Response.json(pr);
+  if (parsed.pathname === '/repos/o/r/pulls/55/files') {
+    return Response.json([{ filename: 'docs/a.md', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1,0 +1,1 @@\\n+hi' }]);
+  }
+  if (parsed.pathname.endsWith('/comments')) return Response.json([]);
+  if (parsed.pathname.endsWith('/check-runs')) return Response.json({ check_runs: [] });
+  if (parsed.pathname.includes('/git/trees/')) return Response.json({ tree: [] });
+  if (parsed.pathname.includes('/collaborators/')) return Response.json({ permission: 'read' });
+  return Response.json({ message: 'Not Found' }, { status: 404 });
+};
+`
+  );
+
+  try {
+    const child = spawn(
+      process.execPath,
+      ['--import', stubFile, path.resolve(new URL('../src/centinela.mjs', import.meta.url).pathname)],
+      {
+        env: {
+          PATH: process.env.PATH ?? '',
+          GITHUB_EVENT_NAME: 'pull_request_target',
+          GITHUB_EVENT_PATH: eventFile,
+          GITHUB_REF: 'refs/heads/main',
+          GITHUB_REPOSITORY: 'o/r',
+          GITHUB_REPOSITORY_ID: '4242',
+          GITHUB_REPOSITORY_OWNER_ID: '99',
+          GITHUB_TOKEN: 'ghs_test',
+          GITHUB_RUN_ID: '909',
+          GITHUB_RUN_ATTEMPT: '2',
+          OPENAI_API_KEY: 'sk-test',
+          CENTINELA_RUN_EVENTS_FILE: runsFile,
+          CENTINELA_CLOUD_URL: 'https://cloud.local',
+          ACTIONS_ID_TOKEN_REQUEST_URL: 'https://oidc.local/token',
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'req-tok',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }
+    );
+    let stderr = '';
+    child.stderr.on('data', chunk => {
+      stderr += chunk;
+    });
+    let exited = false;
+    const exitPromise = new Promise(resolve =>
+      child.once('exit', (code, signal) => {
+        exited = true;
+        resolve({ code, signal });
+      })
+    );
+
+    const waitUntil = async (predicate, limitMs = 10_000) => {
+      const start = Date.now();
+      while (!predicate()) {
+        if (exited) throw new Error(`child exited early; stderr=${stderr}`);
+        if (Date.now() - start > limitMs) throw new Error(`timed out waiting; stderr=${stderr}`);
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+    };
+
+    await waitUntil(() => existsSync(readyFile));
+    child.kill('SIGINT');
+    await waitUntil(() => existsSync(cloudFile + '.started'));
+    // Second SIGINT while cloud delivery is in flight must not abort the flush.
+    child.kill('SIGINT');
+
+    const { code, signal } = await exitPromise;
+    assert.equal(signal, null, `expected clean exit, got signal ${signal}; stderr=${stderr}`);
+    assert.equal(code, 130, `expected exit 130, got ${code}; stderr=${stderr}`);
+
+    const lines = readFileSync(runsFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map(line => JSON.parse(line));
+    assert.equal(lines.length, 1);
+    assert.deepEqual(violations(schema, lines[0]), []);
+    assert.equal(lines[0].phase, 'ai-review');
+    assert.equal(lines[0].outcome, 'aborted');
+    assert.equal(lines[0].runId, '909:2:ai-review');
+    assert.equal(lines[0].usage.input, 175);
+
+    const cloudBody = JSON.parse(readFileSync(cloudFile, 'utf8'));
+    assert.equal(cloudBody.outcome, 'aborted');
+    assert.equal(cloudBody.runId, '909:2:ai-review');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('actionsRunId builds valid workflow-run phase ids and rejects malformed inputs', () => {
+  assert.equal(
+    actionsRunId({ GITHUB_RUN_ID: '12345', GITHUB_RUN_ATTEMPT: '2' }, 'ai-review'),
+    '12345:2:ai-review'
+  );
+  assert.equal(actionsRunId({ GITHUB_RUN_ID: '12345' }, 'triage'), '12345:1:triage');
+  assert.equal(
+    actionsRunId({ GITHUB_RUN_ID: ' 987 ', GITHUB_RUN_ATTEMPT: ' 3 ' }, 'ai-triage'),
+    '987:3:ai-triage'
+  );
+  assert.equal(actionsRunId({ GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '   ' }, 'triage'), '123:1:triage');
+
+  for (const [env, phase] of [
+    [{}, 'triage'],
+    [{ GITHUB_RUN_ID: '0' }, 'triage'],
+    [{ GITHUB_RUN_ID: '00' }, 'triage'],
+    [{ GITHUB_RUN_ID: '-1' }, 'triage'],
+    [{ GITHUB_RUN_ID: 'abc' }, 'triage'],
+    [{ GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '0' }, 'triage'],
+    [{ GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '00' }, 'triage'],
+    [{ GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '-2' }, 'triage'],
+    [{ GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: 'x' }, 'triage'],
+    [{ GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: 2 }, 'triage'],
+    [{ GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1' }, 'deploy'],
+    [{ GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1' }, null],
+    [{ GITHUB_RUN_ID: '1'.repeat(80), GITHUB_RUN_ATTEMPT: '1' }, 'ai-review'],
+  ]) {
+    assert.equal(actionsRunId(env, phase), null, `expected null for ${JSON.stringify([env, phase])}`);
+  }
+});
+
+test('createRunFlusher and installSignalHandlers flush once, bound hangs, isolate sync throws, and keep listeners across repeat signals', async () => {
+  // 1. SIGTERM exits once with 143 even if SIGINT follows, sync throws do not block sibling flushes
+  {
+    const flusher = createRunFlusher();
+    const proc = new EventEmitter();
+    const exits = [];
+    proc.exit = code => exits.push(code);
+    let flushes = 0;
+    flusher.register(() => {
+      throw new Error('sync boom');
+    });
+    flusher.register(async () => {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      flushes++;
+    });
+    const cleanup = installSignalHandlers(flusher, { proc, timeoutMs: 500, log: () => {} });
+    proc.emit('SIGTERM');
+    proc.emit('SIGINT');
+    assert.equal(flusher.stopping, true);
+    assert.equal(proc.listenerCount('SIGINT'), 1);
+    assert.equal(proc.listenerCount('SIGTERM'), 1);
+    await flusher.flush();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(flushes, 1);
+    assert.deepEqual(exits, [143]);
+    cleanup();
+    assert.equal(proc.listenerCount('SIGINT'), 0);
+    assert.equal(proc.listenerCount('SIGTERM'), 0);
+  }
+
+  // 2. SIGINT exits once with 130 even if SIGTERM arrives, and hanging reporters are bounded by timeoutMs
+  {
+    const flusher = createRunFlusher();
+    const proc = new EventEmitter();
+    const exits = [];
+    proc.exit = code => exits.push(code);
+    flusher.register(() => new Promise(() => {}));
+    const cleanup = installSignalHandlers(flusher, { proc, timeoutMs: 40, log: () => {} });
+    const start = Date.now();
+    proc.emit('SIGINT');
+    proc.emit('SIGTERM');
+    await flusher.flush(40);
+    const elapsed = Date.now() - start;
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.ok(elapsed < 400, `flush took ${elapsed}ms`);
+    assert.deepEqual(exits, [130]);
+    cleanup();
+  }
+
+  // 3. Settled tracked promises (including rejections) settle cleanly without unhandledRejection
+  {
+    const flusher = createRunFlusher();
+    const ok = flusher.track(Promise.resolve('done'));
+    assert.equal(await ok, 'done');
+    const bad = flusher.track(Promise.reject(new Error('expected')));
+    await assert.rejects(bad, /expected/);
+    await flusher.flush(50);
+  }
+});
+
+test('cancellation gates stop exploreContext step 2, auto AI review, runBackfill item 2, runCommand react, runLabeledAction removeLabel, and in-process main flush', async () => {
+  process.env.TYPOS_BIN = '/nonexistent/typos';
+
+  // 1. Flush between exploration steps 1 and 2 stops before step 2 and emits 1 aborted event
+  {
+    const flusher = createRunFlusher();
+    const events = [];
+    let calls = 0;
+    const client = fakeClient({ pr: pullRequest() });
+    client.reviewComments = async () => [];
+    client.fileAt = async filePath => {
+      if (filePath === 'src/other.js') {
+        await flusher.flush();
+        return 'export const x = 1;';
+      }
+      return null;
+    };
+    const model = {
+      provider: 'anthropic',
+      messages: {
+        create: async () => {
+          calls++;
+          return {
+            stop_reason: 'tool_use',
+            usage: { input_tokens: 190, output_tokens: 30 },
+            content: [{ type: 'tool_use', id: 'tu_1', name: 'read_file', input: { path: 'src/other.js' } }],
+          };
+        },
+      },
+    };
+    await assert.rejects(
+      runAiReview({
+        options: {
+          client,
+          config: { ...config, ai: { ...config.ai, agentic: true, maxToolSteps: 3 } },
+          number: 9,
+          dryRun: false,
+          repo: 'o/r',
+          version: 'v1',
+          botLogin: null,
+          log: () => {},
+          flusher,
+          onRunComplete: event => events.push(event),
+        },
+        model,
+        env: { GITHUB_RUN_ID: '910' },
+      }),
+      err => err.code === 'CENTINELA_ABORTED'
+    );
+    assert.equal(calls, 1, 'step 2 must not run after flusher stops');
+    assert.equal(events.length, 1);
+    assert.equal(events[0].outcome, 'aborted');
+    assert.equal(events[0].usage.input, 190);
+  }
+
+  // 2. Signal arriving during triagePullRequest reportRun prevents auto runAiReview from calling a model
+  {
+    const flusher = createRunFlusher();
+    const events = [];
+    let aiCalls = 0;
+    const client = fakeClient({ pr: pullRequest() });
+    client.reviewComments = async () => [];
+    const model = {
+      provider: 'anthropic',
+      messages: {
+        create: async () => {
+          aiCalls++;
+          return { stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 5 }, content: [] };
+        },
+      },
+      beta: {
+        messages: {
+          stream: () => {
+            aiCalls++;
+            throw new Error('auto AI must not start');
+          },
+        },
+      },
+    };
+    await triagePullRequest({
+      client,
+      config: { ...config, ai: { ...config.ai, autoReview: 'tiered', agentic: false } },
+      number: 9,
+      dryRun: false,
+      force: false,
+      repo: 'o/r',
+      version: 'v1',
+      env: { GITHUB_RUN_ID: '911' },
+      model,
+      log: () => {},
+      flusher,
+      onRunComplete: async event => {
+        events.push(event);
+        void flusher.flush();
+      },
+    });
+    assert.equal(aiCalls, 0);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].phase, 'triage');
+    assert.equal(events[0].outcome, 'ok');
+  }
+
+  // 3. Flush after item 1 in runBackfill stops before item 2
+  {
+    const flusher = createRunFlusher();
+    const events = [];
+    const makeIssue = number => ({
+      number,
+      state: 'open',
+      title: `Broken ${number}`,
+      body: 'Broken.',
+      user: { login: `u${number}`, type: 'User' },
+      author_association: 'NONE',
+      labels: [{ name: config.issues.bugLabel }],
+    });
+    const issues = new Map([
+      [101, makeIssue(101)],
+      [102, makeIssue(102)],
+    ]);
+    const client = fakeClient({ issue: issues.get(101) });
+    client.openItems = async () => [issues.get(101), issues.get(102)];
+    client.issue = async n => issues.get(n);
+    const count = await runBackfill({
+      client,
+      config: { ...config, issues: { ...config.issues, aiTriage: false } },
+      dryRun: false,
+      force: false,
+      repo: 'o/r',
+      version: 'v1',
+      botLogin: 'centinela[bot]',
+      env: { GITHUB_RUN_ID: '912' },
+      log: () => {},
+      flusher,
+      onRunComplete: async event => {
+        events.push(event);
+        await flusher.flush();
+      },
+    });
+    assert.equal(count, 0);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].number, 101);
+  }
+
+  // 4. runCommand skips react and runLabeledAction skips removeLabel when flusher.stopping is true
+  {
+    const flusher = createRunFlusher();
+    const reacted = [];
+    const removed = [];
+    const client = fakeClient({ pr: pullRequest() });
+    client.collaboratorPermission = async () => 'write';
+    client.comment = async () => {};
+    client.react = async (id, emoji) => reacted.push([id, emoji]);
+    client.removeLabel = async (n, name) => removed.push([n, name]);
+    await flusher.flush();
+    await runCommand({
+      command: { name: 'help', commentId: 7, login: 'maint', association: 'OWNER', language: 'en' },
+      options: { client, config, number: 9, dryRun: false, log: () => {}, flusher },
+      kind: 'pr',
+      env: {},
+    });
+    assert.deepEqual(reacted, []);
+    await runLabeledAction(
+      { client, config, number: 9, dryRun: false, log: () => {}, flusher },
+      'centinela: ai-review',
+      async () => false
+    );
+    assert.deepEqual(removed, []);
+  }
+
+  // 5. In-process main(argv, env, log, { flusher }) writes aborted JSONL with runId on flush
+  {
+    const dir = mkdtempSync(path.join(tmpdir(), 'centinela-main-flush-'));
+    const eventFile = path.join(dir, 'event.json');
+    const runsFile = path.join(dir, 'runs.jsonl');
+    const pr = {
+      ...pullRequest(),
+      number: 77,
+      base: { ref: 'main', sha: 'b1', repo: { full_name: 'o/r', id: 4242, owner: { id: 99 } } },
+      head: { sha: 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2', repo: { full_name: 'o/r' } },
+    };
+    writeFileSync(
+      eventFile,
+      JSON.stringify({
+        action: 'labeled',
+        label: { name: 'centinela: ai-review' },
+        pull_request: pr,
+        repository: { default_branch: 'main' },
+      })
+    );
+    const flusher = createRunFlusher();
+    const realFetch = globalThis.fetch;
+    let aiStep = 0;
+    let releaseStep2;
+    let markStep2Started;
+    const step2Started = new Promise(resolve => {
+      markStep2Started = resolve;
+    });
+    const step2Gate = new Promise(resolve => {
+      releaseStep2 = resolve;
+    });
+    globalThis.fetch = async (url, { method = 'GET' } = {}) => {
+      const parsed = new URL(url);
+      if (parsed.hostname === 'api.openai.com') {
+        aiStep++;
+        if (aiStep === 1) {
+          return Response.json({
+            model: 'gpt-4o-mini',
+            usage: { prompt_tokens: 140, completion_tokens: 22 },
+            choices: [
+              {
+                finish_reason: 'tool_calls',
+                message: {
+                  content: null,
+                  tool_calls: [{ id: 'tc_1', type: 'function', function: { name: 'list_files', arguments: '{}' } }],
+                },
+              },
+            ],
+          });
+        }
+        markStep2Started();
+        await step2Gate;
+        throw new Error('aborted fetch');
+      }
+      if (method !== 'GET') return Response.json({});
+      if (parsed.pathname === '/repos/o/r') return Response.json({ default_branch: 'main' });
+      if (parsed.pathname === '/repos/o/r/pulls/77') return Response.json(pr);
+      if (parsed.pathname === '/repos/o/r/pulls/77/files') return Response.json([file('docs/a.md')]);
+      if (parsed.pathname.endsWith('/comments')) return Response.json([]);
+      if (parsed.pathname.endsWith('/check-runs')) return Response.json({ check_runs: [] });
+      if (parsed.pathname.includes('/git/trees/')) return Response.json({ tree: [] });
+      if (parsed.pathname.includes('/collaborators/')) return Response.json({ permission: 'read' });
+      return Response.json({ message: 'Not Found' }, { status: 404 });
+    };
+    try {
+      const runPromise = main(
+        [],
+        {
+          GITHUB_EVENT_NAME: 'pull_request_target',
+          GITHUB_EVENT_PATH: eventFile,
+          GITHUB_REF: 'refs/heads/main',
+          GITHUB_REPOSITORY: 'o/r',
+          GITHUB_REPOSITORY_ID: '4242',
+          GITHUB_REPOSITORY_OWNER_ID: '99',
+          GITHUB_TOKEN: 'ghs_test',
+          GITHUB_RUN_ID: '913',
+          GITHUB_RUN_ATTEMPT: '1',
+          OPENAI_API_KEY: 'sk-test',
+          CENTINELA_RUN_EVENTS_FILE: runsFile,
+        },
+        () => {},
+        { flusher }
+      );
+      await step2Started;
+      await flusher.flush();
+      releaseStep2();
+      await runPromise;
+
+      const lines = readFileSync(runsFile, 'utf8')
+        .trim()
+        .split('\n')
+        .map(line => JSON.parse(line));
+      assert.equal(lines.length, 1);
+      assert.deepEqual(violations(schema, lines[0]), []);
+      assert.equal(lines[0].phase, 'ai-review');
+      assert.equal(lines[0].outcome, 'aborted');
+      assert.equal(lines[0].runId, '913:1:ai-review');
+      assert.equal(lines[0].usage.input, 140);
+    } finally {
+      globalThis.fetch = realFetch;
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });

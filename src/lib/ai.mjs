@@ -1050,7 +1050,17 @@ export async function createModel(env = process.env, fetchImpl = fetch, config =
  * Phase 1 of an agentic review: lets a fast model call read-only GitHub API tools to inspect
  * callers, sibling modules, IPC policies or sync contracts not in the diff.
  */
-export async function exploreContext({ model, prompt, client, pr, tracked = [], config, tier = 'deep' }) {
+export async function exploreContext({
+  model,
+  prompt,
+  client,
+  pr,
+  tracked = [],
+  config,
+  tier = 'deep',
+  onUsage = null,
+  beforeCall = null,
+}) {
   if (
     config.ai?.agentic === false ||
     model?.capabilities?.supportsTools === false ||
@@ -1089,6 +1099,7 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
   let summary = '';
 
   for (let i = 0; i < maxSteps; i++) {
+    beforeCall?.();
     const response = await model.messages.create({
       model: exploreModel,
       max_tokens: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
@@ -1096,12 +1107,14 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
       tools: AGENTIC_TOOLS,
       messages,
     });
-    usages.push({
+    const stepUsage = {
       input: response.usage?.input_tokens ?? 0,
       output: response.usage?.output_tokens ?? 0,
       cacheRead: response.usage?.cache_read_input_tokens ?? 0,
       cacheWrite: response.usage?.cache_creation_input_tokens ?? 0,
-    });
+    };
+    usages.push(stepUsage);
+    onUsage?.(exploreModel, stepUsage);
     const toolUses = (response.content ?? []).filter(b => b.type === 'tool_use');
     const textBlock = (response.content ?? []).find(b => b.type === 'text');
     if (textBlock?.text) summary = textBlock.text;

@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Aborted run reporting and `runId` (`schema/run-event.schema.json`, `src/lib/run-event.mjs`, `src/lib/ai.mjs`, `src/lib/conversation.mjs`, `src/centinela.mjs`, `action.yml`, `.github/workflows/reusable-centinela.yml`):** runs that stop before finishing publishing (failure, cancellation, or a newer PR head) after completing at least one paid model call now flush an `aborted` run event with the completed calls' token usage and cost. Events now carry an optional `runId` (`GITHUB_RUN_ID:GITHUB_RUN_ATTEMPT:phase` in GitHub Actions, `null` outside Actions). `action.yml` uses `exec node` so `SIGINT`/`SIGTERM` reach the process directly, `src/centinela.mjs` flushes completed paid calls and halts new model calls and GitHub writes on signal, and the reusable workflow uploads `centinela-run-events` with `always()` and `timeout-minutes: 1`.
+
 ## [1.16.2] - 2026-12-25
 
 ### Security

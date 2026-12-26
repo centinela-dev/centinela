@@ -5,7 +5,14 @@ import { estimateCostUsd } from './providers.mjs';
 export const RUN_EVENT_SCHEMA = 1;
 export const RUN_EVENT_PHASES = ['triage', 'ai-review', 'ai-triage'];
 export const RUN_EVENT_KINDS = ['pr', 'issue'];
-export const RUN_EVENT_OUTCOMES = ['ok', 'too-large', 'refusal', 'truncated', 'unreadable'];
+export const RUN_EVENT_OUTCOMES = [
+  'ok',
+  'too-large',
+  'refusal',
+  'truncated',
+  'unreadable',
+  'aborted',
+];
 export const RUN_EVENT_SEVERITIES = ['blocking', 'maintainer', 'suggestion'];
 export const RUN_EVENT_STATUSES = [
   'waiting-on-author',
@@ -17,6 +24,8 @@ const MAX_FINDINGS = 200;
 const MAX_ID = 80;
 const SHA_RE = /^[a-f0-9]{7,64}$/;
 const FINGERPRINT_RE = /^[a-f0-9]{8,64}$/;
+const RUN_ID_RE = /^[A-Za-z0-9._:-]{1,80}$/;
+const POSITIVE_INT_STR_RE = /^[1-9]\d*$/;
 
 const positiveInt = value => (Number.isSafeInteger(value) && value > 0 ? value : null);
 const count = value => (Number.isSafeInteger(value) && value > 0 ? value : 0);
@@ -93,8 +102,26 @@ function findingRecord(finding, repo) {
   };
 }
 
+/** Workflow-run phase id (`<runId>:<attempt>:<phase>`) in GitHub Actions, or null elsewhere. */
+export function actionsRunId(env = {}, phase) {
+  if (!RUN_EVENT_PHASES.includes(phase)) return null;
+  const id = typeof env?.GITHUB_RUN_ID === 'string' ? env.GITHUB_RUN_ID.trim() : '';
+  if (!POSITIVE_INT_STR_RE.test(id)) return null;
+  let attempt = '1';
+  if (env?.GITHUB_RUN_ATTEMPT != null) {
+    if (typeof env.GITHUB_RUN_ATTEMPT !== 'string') return null;
+    const trimmed = env.GITHUB_RUN_ATTEMPT.trim();
+    if (trimmed) {
+      if (!POSITIVE_INT_STR_RE.test(trimmed)) return null;
+      attempt = trimmed;
+    }
+  }
+  const candidate = `${id}:${attempt}:${phase}`;
+  return RUN_ID_RE.test(candidate) ? candidate : null;
+}
+
 /**
- * Builds the event a reporter receives when a run publishes its result or a paid call fails.
+ * Builds the event a reporter receives when a run publishes its result or stops after a paid call.
  * `findings` are the published ones; an AI finding carries its own `fingerprint`.
  */
 export function buildRunEvent({
@@ -104,6 +131,7 @@ export function buildRunEvent({
   headSha = null,
   repository = null,
   defaultBranch = null,
+  runId = null,
   engine = {},
   author = {},
   language = null,
@@ -156,6 +184,7 @@ export function buildRunEvent({
     number,
     headSha: typeof headSha === 'string' && SHA_RE.test(headSha) ? headSha : null,
     defaultBranch: typeof defaultBranch === 'boolean' ? defaultBranch : null,
+    runId: typeof runId === 'string' && RUN_ID_RE.test(runId) ? runId : null,
     engine: { version: shortText(safeEngine.version), rules: shortText(safeEngine.rules) },
     author: {
       firstTime: isFirstTimer(safeAuthor.association),
