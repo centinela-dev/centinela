@@ -114,7 +114,7 @@ import {
   suggestCustomRulesFromMarkdown,
 } from '../src/cli-init.mjs';
 import { checkConfigFile, runCli } from '../src/cli.mjs';
-import { diagnoseRepo, formatDoctorReport, runDoctorCli } from '../src/cli-doctor.mjs';
+import { diagnoseRepo, formatDoctorReport, REUSABLE_WORKFLOW_SECRETS, runDoctorCli } from '../src/cli-doctor.mjs';
 import { createGitLocalSource, parseUnifiedDiff, reviewLocalRepo, runReviewCli, unquoteGitPath } from '../src/cli-review.mjs';
 import {
   applyTeamRelaxation,
@@ -2303,6 +2303,7 @@ test('callers of the reusable workflows pass secrets by name, and only declared 
   const block = reusable.match(/^ {4}secrets:\n((?: {6,}.*\n)+)/m)?.[1] ?? '';
   const declared = [...block.matchAll(/^ {6}(\w+):$/gm)].map(match => match[1]).sort();
   assert.ok(declared.length > 0);
+  assert.deepEqual([...REUSABLE_WORKFLOW_SECRETS].sort(), declared);
 
   // GitHub rejects the run when a caller names a secret the reusable workflow does not declare.
   const { workflow } = scaffoldForRepo({ dir: '.', mode: 'external', provider: 'anthropic' });
@@ -3615,7 +3616,7 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
     );
     await writeFile(
       path.join(tmpDir, '.github/workflows/centinela.yml'),
-      'on:\n  pull_request:\njobs:\n  centinela:\n    permissions:\n      id-token: write\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n    with:\n      ast-grep: \'true\'\n'
+      'on:\n  pull_request:\njobs:\n  centinela:\n    permissions:\n      id-token: write\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n    with:\n      ast-grep: \'true\'\n    secrets:\n      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}\n'
     );
     const fakeSecret = 'test-fake-token-never-echo-9999';
     const healthy = diagnoseRepo({
@@ -3781,8 +3782,10 @@ test('centinela doctor accepts write-all and flow-style id-token permissions', a
   try {
     await (await import('node:fs/promises')).mkdir(path.join(dir, '.github/workflows'), { recursive: true });
     const workflows = {
-      'write-all': 'on: [pull_request]\njobs:\n  centinela:\n    permissions: write-all\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n',
-      flow: 'on: [pull_request]\njobs:\n  centinela:\n    permissions: {id-token: write, contents: read}\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n',
+      'write-all':
+        'on: [pull_request]\njobs:\n  centinela:\n    permissions: write-all\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n    secrets:\n      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}\n',
+      flow:
+        'on: [pull_request]\njobs:\n  centinela:\n    permissions: {id-token: write, contents: read}\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n    secrets:\n      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}\n',
       missing: 'on: [pull_request]\njobs:\n  centinela:\n    permissions: {contents: read}\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n',
     };
     const statusFor = async yml => {
