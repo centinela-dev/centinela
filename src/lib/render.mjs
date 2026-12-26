@@ -453,6 +453,7 @@ const TEXT_ES_TU = {
   thanksIssue: author => `¡Gracias por abrir este issue, @${author}!`,
   welcome: link =>
     `¡Te damos la bienvenida y gracias por tu primera contribución aquí!${link ? ` La [guía de contribución](${link}) explica cómo trabajamos.` : ''}`,
+  stackedOn: number => `Apilada sobre #${number}. Revisa esa primero.`,
   footer: pr =>
     `${pr ? 'Al subir un commit nuevo o editar la descripción, los chequeos se ejecutan de nuevo.' : 'Al editar el issue, los chequeos se ejecutan de nuevo.'} Si algo aquí parece incorrecto, responde abajo y un mantenedor lo revisará.`,
 };
@@ -474,6 +475,7 @@ const TEXT = {
       `Automatic AI review paused: monthly spend could not be verified against the ${formatUsd(limit)} cap. Maintainers can still run \`/centinela review\`.`,
     welcome: link =>
       `Welcome, and thanks for your first contribution here!${link ? ` The [contributing guide](${link}) explains how we work.` : ''}`,
+    stackedOn: number => `Stacked on #${number}. Review that one first.`,
     resolved: count =>
       `${count === 1 ? 'One item' : `${count} items`} from the last review ${count === 1 ? 'is' : 'are'} resolved.`,
     threadsHeading: 'Review threads',
@@ -503,6 +505,7 @@ const TEXT = {
       `Revisión automática con IA en pausa: no se pudo verificar el gasto mensual frente al límite de ${formatUsd(limit)}. Un mantenedor puede ejecutar \`/centinela review\`.`,
     welcome: link =>
       `¡Le damos la bienvenida y gracias por su primera contribución aquí!${link ? ` La [guía de contribución](${link}) explica cómo trabajamos.` : ''}`,
+    stackedOn: number => `Apilada sobre #${number}. Revise esa primero.`,
     resolved: count =>
       `${count === 1 ? 'Un punto' : `${count} puntos`} de la revisión anterior ${count === 1 ? 'quedó resuelto' : 'quedaron resueltos'}.`,
     threadsHeading: 'Hilos de revisión',
@@ -572,6 +575,7 @@ export function renderComment({
   resolved = 0,
   threadProgress = null,
   welcome = null,
+  stackedOn = null,
   walkthrough = null,
   stack = [],
   aiBudgetNotice = null,
@@ -604,6 +608,9 @@ export function renderComment({
       key: 'welcome',
       text: text.welcome(link && (/^https?:\/\//.test(link) ? link : url(link))),
     });
+  }
+  if (pr && Number.isInteger(stackedOn?.number)) {
+    sections.push({ key: 'stacked', text: `> ${text.stackedOn(stackedOn.number)}` });
   }
   if (resolved) sections.push({ key: 'resolved', text: text.resolved(resolved) });
   if (!findings.length) sections.push({ key: 'clean', text: pr ? text.clean : text.cleanIssue });

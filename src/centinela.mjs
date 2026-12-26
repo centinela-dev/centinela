@@ -16,7 +16,7 @@ import {
 } from './lib/core.mjs';
 import { dependencyChanges, findAstGrepFindings, findTypos, localeGaps } from './lib/enrich.mjs';
 import { createClient } from './lib/github.mjs';
-import { collectHygiene } from './lib/hygiene.mjs';
+import { collectHygiene, detectStackedParent } from './lib/hygiene.mjs';
 import { applyStack, detectStack } from './lib/packs.mjs';
 import { findContributing, loadTemplateSections } from './lib/template.mjs';
 import { isWorkflowOrAction } from './lib/workflows.mjs';
@@ -47,11 +47,13 @@ import {
   createModel,
   estimateMaxReviewCostUsd,
   exploreContext,
+  findAiComment,
   formatUsageTelemetry,
   inlineComment,
   loadFileContents,
   loadRelatedFiles,
   loadProjectRules,
+  loadStackedParentContext,
   planInline,
   postedFingerprints,
   findingFingerprint,
@@ -60,11 +62,13 @@ import {
   readAiFindings,
   readAiHead,
   readAiRunTimestamps,
+  readAiStack,
   renderAiComment,
   reviewBody,
   reviewComment,
   selectIncrementalFiles,
   selectReviewTier,
+  selectStackedFiles,
   serializeBlobMap,
   serializeFindings,
   sumMonthlyCostUsd,
@@ -661,13 +665,7 @@ export async function triagePullRequest({
 
   const comments = await client.comments(number);
   const existing = ownComment(comments, botLogin);
-  const previousAi =
-    comments.findLast(
-      c =>
-        c.user?.type === 'Bot' &&
-        (!botLogin || c.user.login === botLogin) &&
-        c.body?.startsWith(AI_MARKER)
-    ) ?? null;
+  const previousAi = findAiComment(comments, botLogin);
   const previous = parseMarker(existing?.body);
   const prReviews = client.reviews ? await client.reviews(number).catch(() => []) : [];
   let approvedSha =
@@ -692,6 +690,7 @@ export async function triagePullRequest({
     rulesVersion: version,
     kind: 'pr',
     headSha: pr.head.sha,
+    baseRef: pr.base?.ref ?? '',
     title: pr.title,
     body: pr.body,
     labels: [
@@ -762,6 +761,7 @@ export async function triagePullRequest({
       commits: mappedCommits,
       basePaths: stack.paths,
       config: effective,
+      repo,
     }),
     loadMultiProjectLearnings({
       client,
@@ -929,8 +929,13 @@ export async function triagePullRequest({
     previousBlobs: effective.ai?.incremental === false ? null : readAiBlobs(previousAi?.body),
     config: effective,
   });
+  const previousStack = readAiStack(previousAi?.body);
+  const currentAncestors = new Set((hygiene.stack?.ancestors ?? []).map(a => a.number));
+  const stackDropped =
+    hygiene.openPullsOk && previousStack.some(n => !currentAncestors.has(n));
   const alreadyReviewed =
-    readAiHead(previousAi?.body) === pr.head.sha || (incremental && !targetFiles.length);
+    !stackDropped &&
+    (readAiHead(previousAi?.body) === pr.head.sha || (incremental && !targetFiles.length));
   const willConsiderAutoAi =
     tier !== 'off' && !alreadyReviewed && !result.blocking && (sharedAiModel || aiConfigured(env, effective));
   let quota = null;
@@ -976,6 +981,7 @@ export async function triagePullRequest({
     resolved: compared.resolved,
     threadProgress,
     welcome,
+    stackedOn: hygiene.stack,
     walkthrough,
     aiBudgetNotice,
   });
@@ -1094,6 +1100,8 @@ export async function triagePullRequest({
         env,
         model: sharedAiModel,
         automatic: true,
+        stackedOn: hygiene.stack,
+        stackLookupOk: hygiene.openPullsOk,
       }).catch(error => log(`auto AI review (${tier}) failed: ${error.message}`));
     }
   }
@@ -1527,6 +1535,8 @@ export async function runAiReview({
   env = process.env,
   model = null,
   automatic = false,
+  stackedOn = undefined,
+  stackLookupOk = undefined,
 }) {
   const { client, config, number, dryRun, botLogin, log, clock = Date.now } = options;
   const startedAt = clock();
@@ -1538,16 +1548,49 @@ export async function runAiReview({
     return log(`#${number} paused by maintainer (${pausedLabel}); skipping auto AI review`);
   }
   const language = resolveUiLanguage({ title: pr.title, body: pr.body ?? '', config });
-  const existing =
-    (await client.comments(number)).findLast(
-      c =>
-        c.user?.type === 'Bot' &&
-        (!botLogin || c.user.login === botLogin) &&
-        c.body?.startsWith(AI_MARKER)
-    ) ?? null;
+  const existing = findAiComment(await client.comments(number), botLogin);
+  const previousStack = readAiStack(existing?.body);
+  let resolvedStack = stackedOn;
+  let resolvedStackLookupOk = stackLookupOk;
+  const ensureStack = async () => {
+    if (resolvedStack !== undefined) return;
+    if (!client.openPulls || !client.pullCommits) {
+      resolvedStack = null;
+      resolvedStackLookupOk = false;
+      return;
+    }
+    try {
+      const [openPulls, rawCommits] = await Promise.all([
+        client.openPulls(30),
+        client.pullCommits(number),
+      ]);
+      const mappedCommits = (rawCommits ?? []).map(c => ({
+        sha: c.sha,
+        message: c.commit?.message ?? c.message ?? '',
+      }));
+      resolvedStack = detectStackedParent({
+        pr,
+        commits: mappedCommits,
+        openPulls: Array.isArray(openPulls) ? openPulls : [],
+        repo: options.repo ?? null,
+      });
+      resolvedStackLookupOk = true;
+    } catch (error) {
+      log(`#${number} stacked parent detection failed: ${error.message}`);
+      resolvedStack = null;
+      resolvedStackLookupOk = false;
+    }
+  };
+
   if (existing && readAiHead(existing.body) === pr.head.sha && !again && !full) {
-    log(`#${number} already has an AI review for ${pr.head.sha}`);
-    return true;
+    if (previousStack.length > 0) await ensureStack();
+    const currentAncestors = new Set((resolvedStack?.ancestors ?? []).map(a => a.number));
+    const dropped =
+      resolvedStackLookupOk === true && previousStack.some(n => !currentAncestors.has(n));
+    if (!dropped) {
+      log(`#${number} already has an AI review for ${pr.head.sha}`);
+      return true;
+    }
   }
   const [files, rules, stack, rawReviewComments, rawCheckRuns, linkedIssues] = await Promise.all([
     client.pullFiles(number),
@@ -1557,292 +1600,391 @@ export async function runAiReview({
     client.reviewComments ? client.reviewComments(number).catch(() => []) : [],
     client.checkRuns ? client.checkRuns(pr.head.sha).catch(() => []) : [],
     loadLinkedIssues({ client, pr, repo: options.repo, limit: 3 }),
+    !full && resolvedStack === undefined ? ensureStack() : null,
   ]);
+
+  const currentAncestors = new Set((resolvedStack?.ancestors ?? []).map(a => a.number));
+  const stackDropped =
+    resolvedStackLookupOk === true && previousStack.some(n => !currentAncestors.has(n));
+  const parentContext =
+    !full && resolvedStack
+      ? await loadStackedParentContext({
+          client,
+          pr,
+          stack: resolvedStack,
+          botLogin,
+          log,
+        })
+      : null;
+  const parentBlobs = parentContext?.parentBlobs ?? null;
+  const parentOpenFps = parentContext?.parentOpenFps ?? new Set();
+  const parentOpenFpOwners = parentContext?.parentOpenFpOwners ?? new Map();
 
   const previousBlobs =
     !full && !again && config.ai?.incremental !== false ? readAiBlobs(existing?.body) : null;
   const delta = selectIncrementalFiles({ files, previousBlobs, config });
-  if (delta.incremental && delta.targetFiles.length === 0) {
+  const stacked = parentBlobs
+    ? selectStackedFiles({ files: delta.targetFiles, parentBlobs, config })
+    : { targetFiles: delta.targetFiles, parentFiles: [] };
+  const reviewableRemaining = stacked.targetFiles;
+  const parentReviewedFiles = stacked.parentFiles;
+  const parentOmittedSet = new Set(parentReviewedFiles.map(f => f.filename));
+  const unchangedFiles = delta.incremental ? delta.unchangedFiles : [];
+  const reviewFiles = delta.incremental
+    ? reviewableRemaining
+    : files.filter(f => !parentOmittedSet.has(f.filename));
+
+  const parentReviewed = (() => {
+    if (!parentReviewedFiles.length) return [];
+    const byNum = new Map();
+    for (const f of parentReviewedFiles) {
+      const num = f.parentNumber ?? resolvedStack?.number;
+      if (!Number.isInteger(num)) continue;
+      const list = byNum.get(num) ?? [];
+      list.push(f);
+      byNum.set(num, list);
+    }
+    const order = (resolvedStack?.ancestors ?? []).map(a => a.number);
+    const orderedNums = [
+      ...order.filter(n => byNum.has(n)),
+      ...[...byNum.keys()].filter(n => !order.includes(n)),
+    ];
+    return orderedNums.map(parentNumber => ({ number: parentNumber, files: byNum.get(parentNumber) }));
+  })();
+
+  if (
+    delta.incremental &&
+    reviewableRemaining.length === 0 &&
+    parentReviewedFiles.length === 0 &&
+    !stackDropped
+  ) {
     log(`#${number} no reviewable file blobs changed since last AI review; skipping`);
     return true;
   }
-  const reviewFiles = delta.incremental ? delta.targetFiles : files;
-  const unchangedFiles = delta.incremental ? delta.unchangedFiles : [];
 
-  const learned = await loadMultiProjectLearnings({
-    client,
-    ref: pr.base.ref ?? pr.base.sha,
-    stacks: stack.packs,
-    paths: stack.paths,
-    config,
-  });
-  const selectedLearnings = selectLearningsForFiles({
-    learnings: learned.learnings,
-    suppressions: learned.suppressions,
-    files: reviewFiles,
-  });
-  const existingReviews = rawReviewComments
-    .filter(c => !(c.user?.type === 'Bot' && (!botLogin || c.user.login === botLogin)))
-    .map(c => ({ user: c.user?.login, path: c.path, line: c.line, body: c.body }));
-  const ciFailures = rawCheckRuns
-    .filter(
-      r =>
-        r.status === 'completed' &&
-        ['failure', 'timed_out'].includes(r.conclusion) &&
-        !String(r.name ?? '')
-          .toLowerCase()
-          .includes((config.statusContext ?? 'centinela').toLowerCase())
-    )
-    .map(r => ({ name: r.name, conclusion: r.conclusion, summary: r.output?.title ?? null }));
-
-  const activeModel = model ?? (!dryRun && aiConfigured(env, config) ? await createModel(env, fetch, config) : null);
-  const providerMaxTokens = activeModel?.capabilities?.maxInputTokens ?? null;
-  const effectiveMaxTokens = Math.min(config.ai.maxInputTokens, providerMaxTokens ?? config.ai.maxInputTokens);
-
-  const contents = await loadFileContents({
-    client,
-    files: reviewFiles,
-    head: pr.head.sha,
-    config,
-    budget: Math.min(config.ai.maxFileTokens, Math.floor(effectiveMaxTokens * 0.5)) * 2.3,
-  });
-  const tracked = stack.paths?.length ? stack.paths : await client.tree(pr.base.sha);
-  const related = await loadRelatedFiles({
-    client,
-    contents,
-    files: reviewFiles,
-    tracked,
-    head: pr.head.sha,
-    config,
-  });
-  let prompt = buildPrompt({
-    pr,
-    files: reviewFiles,
-    unchangedFiles,
-    rules,
-    learnings: selectedLearnings,
-    glossary: learned.glossary?.[language] ?? [],
-    existingReviews,
-    ciFailures,
-    linkedIssues,
-    contents,
-    related,
-    stack: stack.packs,
-    language,
-    maxInputTokens: effectiveMaxTokens,
-    config,
-  });
-  let effectiveTier = tier;
-  let effectiveAgentic = config.ai?.agentic !== false;
-  const modeTag = delta.incremental ? 'incremental' : 'full';
+  const skipLlm =
+    reviewableRemaining.length === 0 && (parentReviewedFiles.length > 0 || stackDropped);
   const modelCalls = [];
-  const logUsage = (phase, model, usage) => {
-    if (!usage || !(usage.input || usage.output || usage.cacheRead || usage.cacheWrite)) return;
-    modelCalls.push({ model, usage, provider: activeModel?.provider });
-    const line = `usage (${phase}, ${model}, ${effectiveTier}/${modeTag}): ${formatUsageTelemetry({
-      model,
-      usage,
-      provider: activeModel?.provider,
-    })}`;
-    log(line);
-    if (!dryRun && env.GITHUB_STEP_SUMMARY) {
-      try {
-        appendFileSync(env.GITHUB_STEP_SUMMARY, `- PR #${number} ${line}\n`);
-      } catch {
-        // Step summary is best-effort.
-      }
-    }
-  };
-  log(
-    `#${number} AI review (${effectiveTier}/${modeTag}) prompt: ~${prompt.tokens} tokens, ${prompt.files.length} files, ${prompt.fullFiles} in full, ${prompt.relatedFiles} related, ${selectedLearnings.length} learnings${rules.length ? `, rules from ${rules.map(r => r.file).join(', ')}` : ''}`
-  );
-  if (dryRun && !model) return { prompt };
-  if (!prompt.tooLarge && !activeModel) {
-    log('no AI provider is configured; set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, GITHUB_MODELS_TOKEN or Anthropic WIF variables');
-    return false;
-  }
+  let prompt;
+  let outcome;
+  let reviewModel;
+  let inline = [];
 
-  const verifyPromptLimit = async current => {
-    if (!current.tooLarge || !activeModel) return current;
-    const exact = await countPromptTokens({
-      model: activeModel,
-      prompt: current,
-      config,
-      tier: effectiveTier,
-    }).catch(error => {
-      log(`#${number} token count fell back to estimate: ${error.message}`);
-      return null;
-    });
-    if (exact === null) return current;
-    const tooLarge = exact > effectiveMaxTokens;
-    log(`#${number} AI review (${effectiveTier}) exact tokens: ${exact} (limit ${effectiveMaxTokens})`);
-    return { ...current, tokens: exact, tooLarge };
-  };
-
-  prompt = await verifyPromptLimit(prompt);
-
-  const capResult = applyReviewCostCap({
-    promptTokens: prompt.tokens,
-    config,
-    provider: activeModel?.provider,
-    tier: effectiveTier,
-    agentic: effectiveAgentic,
-    maxInputTokens: effectiveMaxTokens,
-  });
-  if (capResult.downgraded) {
-    effectiveTier = capResult.tier;
-    effectiveAgentic = capResult.agentic;
-    log(
-      `#${number} AI review downgraded for per-review budget ($${capResult.capUsd}): ${tier} -> ${effectiveTier}, agentic=${effectiveAgentic} (est. $${capResult.initialEstimateUsd?.toFixed(4)} -> $${capResult.finalEstimateUsd?.toFixed(4)})`
+  if (skipLlm) {
+    prompt = { files: [], tokens: 0, tooLarge: false };
+    reviewModel = resolveModelForProvider(
+      tier === 'fast' ? (config.ai.fastModel || config.ai.model) : config.ai.model,
+      { provider: model?.provider ?? resolveProvider(env, config), tier }
     );
-  }
-  if (capResult.stillOverCap) {
-    log(
-      `#${number} AI review worst-case estimate ($${capResult.finalEstimateUsd?.toFixed(4)}) still exceeds ai.maxCostUsdPerReview ($${capResult.capUsd})`
-    );
-  } else if (config.ai?.maxCostUsdPerReview != null && capResult.initialEstimateUsd === null) {
-    log(
-      `#${number} AI review per-review budget skipped: unknown model pricing for worst-case estimate`
-    );
-  }
-
-  // Phase 1: Agentic read-only exploration for cross-package callers, policies and contracts.
-  let exploredSummary = '';
-  if (!prompt.tooLarge && activeModel && effectiveAgentic) {
-    const explored = await exploreContext({
-      model: activeModel,
-      prompt,
+    outcome = {
+      result: { summary: '', findings: [], linkedIssues: [] },
+      model: reviewModel,
+    };
+  } else {
+    const learned = await loadMultiProjectLearnings({
       client,
-      pr,
-      tracked,
+      ref: pr.base.ref ?? pr.base.sha,
+      stacks: stack.packs,
+      paths: stack.paths,
       config,
-      tier: effectiveTier,
     });
-    const exploreModel = resolveModelForProvider(config.ai.fastModel || config.ai.model, {
+    const selectedLearnings = selectLearningsForFiles({
+      learnings: learned.learnings,
+      suppressions: learned.suppressions,
+      files: reviewFiles,
+    });
+    const existingReviews = rawReviewComments
+      .filter(c => !(c.user?.type === 'Bot' && (!botLogin || c.user.login === botLogin)))
+      .map(c => ({ user: c.user?.login, path: c.path, line: c.line, body: c.body }));
+    const ciFailures = rawCheckRuns
+      .filter(
+        r =>
+          r.status === 'completed' &&
+          ['failure', 'timed_out'].includes(r.conclusion) &&
+          !String(r.name ?? '')
+            .toLowerCase()
+            .includes((config.statusContext ?? 'centinela').toLowerCase())
+      )
+      .map(r => ({ name: r.name, conclusion: r.conclusion, summary: r.output?.title ?? null }));
+
+    const activeModel =
+      model ?? (!dryRun && aiConfigured(env, config) ? await createModel(env, fetch, config) : null);
+    const providerMaxTokens = activeModel?.capabilities?.maxInputTokens ?? null;
+    const effectiveMaxTokens = Math.min(
+      config.ai.maxInputTokens,
+      providerMaxTokens ?? config.ai.maxInputTokens
+    );
+
+    const contents = await loadFileContents({
+      client,
+      files: reviewFiles,
+      head: pr.head.sha,
+      config,
+      budget: Math.min(config.ai.maxFileTokens, Math.floor(effectiveMaxTokens * 0.5)) * 2.3,
+    });
+    const baseTracked = stack.paths?.length ? stack.paths : await client.tree(pr.base.sha);
+    const parentAddedPaths = parentReviewedFiles
+      .filter(f => f.status !== 'removed')
+      .map(f => f.filename);
+    const tracked = parentAddedPaths.length
+      ? [...new Set([...baseTracked, ...parentAddedPaths])]
+      : baseTracked;
+    const related = await loadRelatedFiles({
+      client,
+      contents,
+      files: reviewFiles,
+      tracked,
+      head: pr.head.sha,
+      config,
+    });
+    prompt = buildPrompt({
+      pr,
+      files: reviewFiles,
+      unchangedFiles,
+      parentReviewed,
+      rules,
+      learnings: selectedLearnings,
+      glossary: learned.glossary?.[language] ?? [],
+      existingReviews,
+      ciFailures,
+      linkedIssues,
+      contents,
+      related,
+      stack: stack.packs,
+      language,
+      maxInputTokens: effectiveMaxTokens,
+      config,
+    });
+    let effectiveTier = tier;
+    let effectiveAgentic = config.ai?.agentic !== false;
+    const isStacked = parentReviewedFiles.length > 0;
+    const modeTag =
+      isStacked && delta.incremental
+        ? 'stacked+incremental'
+        : isStacked
+          ? 'stacked'
+          : delta.incremental
+            ? 'incremental'
+            : 'full';
+    const logUsage = (phase, usedModel, usage) => {
+      if (!usage || !(usage.input || usage.output || usage.cacheRead || usage.cacheWrite)) return;
+      modelCalls.push({ model: usedModel, usage, provider: activeModel?.provider });
+      const line = `usage (${phase}, ${usedModel}, ${effectiveTier}/${modeTag}): ${formatUsageTelemetry({
+        model: usedModel,
+        usage,
+        provider: activeModel?.provider,
+      })}`;
+      log(line);
+      if (!dryRun && env.GITHUB_STEP_SUMMARY) {
+        try {
+          appendFileSync(env.GITHUB_STEP_SUMMARY, `- PR #${number} ${line}\n`);
+        } catch {
+          // Step summary is best-effort.
+        }
+      }
+    };
+    log(
+      `#${number} AI review (${effectiveTier}/${modeTag}) prompt: ~${prompt.tokens} tokens, ${prompt.files.length} files, ${prompt.fullFiles} in full, ${prompt.relatedFiles} related, ${selectedLearnings.length} learnings${rules.length ? `, rules from ${rules.map(r => r.file).join(', ')}` : ''}`
+    );
+    if (dryRun && !model) return { prompt };
+    if (!prompt.tooLarge && !activeModel) {
+      log(
+        'no AI provider is configured; set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, GITHUB_MODELS_TOKEN or Anthropic WIF variables'
+      );
+      return false;
+    }
+
+    const verifyPromptLimit = async current => {
+      if (!current.tooLarge || !activeModel) return current;
+      const exact = await countPromptTokens({
+        model: activeModel,
+        prompt: current,
+        config,
+        tier: effectiveTier,
+      }).catch(error => {
+        log(`#${number} token count fell back to estimate: ${error.message}`);
+        return null;
+      });
+      if (exact === null) return current;
+      const tooLarge = exact > effectiveMaxTokens;
+      log(
+        `#${number} AI review (${effectiveTier}) exact tokens: ${exact} (limit ${effectiveMaxTokens})`
+      );
+      return { ...current, tokens: exact, tooLarge };
+    };
+
+    prompt = await verifyPromptLimit(prompt);
+
+    const capResult = applyReviewCostCap({
+      promptTokens: prompt.tokens,
+      config,
       provider: activeModel?.provider,
-      tier: 'fast',
+      tier: effectiveTier,
+      agentic: effectiveAgentic,
+      maxInputTokens: effectiveMaxTokens,
     });
-    for (const usage of explored.usages) logUsage('explore', exploreModel, usage);
-    if (explored.context) {
-      exploredSummary = explored.context;
-      log(`agentic exploration: ${explored.steps} tool call(s)`);
-      prompt = await verifyPromptLimit(
-        buildPrompt({
-          pr,
-          files: reviewFiles,
-          unchangedFiles,
-          rules,
-          learnings: selectedLearnings,
-          glossary: learned.glossary?.[language] ?? [],
-          existingReviews,
-          ciFailures,
-          linkedIssues,
-          exploredContext: explored.context,
-          contents,
-          related,
-          stack: stack.packs,
-          language,
-          maxInputTokens: effectiveMaxTokens,
-          config,
-        })
+    if (capResult.downgraded) {
+      effectiveTier = capResult.tier;
+      effectiveAgentic = capResult.agentic;
+      log(
+        `#${number} AI review downgraded for per-review budget ($${capResult.capUsd}): ${tier} -> ${effectiveTier}, agentic=${effectiveAgentic} (est. $${capResult.initialEstimateUsd?.toFixed(4)} -> $${capResult.finalEstimateUsd?.toFixed(4)})`
       );
     }
-  }
+    if (capResult.stillOverCap) {
+      log(
+        `#${number} AI review worst-case estimate ($${capResult.finalEstimateUsd?.toFixed(4)}) still exceeds ai.maxCostUsdPerReview ($${capResult.capUsd})`
+      );
+    } else if (config.ai?.maxCostUsdPerReview != null && capResult.initialEstimateUsd === null) {
+      log(
+        `#${number} AI review per-review budget skipped: unknown model pricing for worst-case estimate`
+      );
+    }
 
-  const outcome = prompt.tooLarge
-    ? { tooLarge: true }
-    : await askClaude({ model: activeModel, prompt, config, tier: effectiveTier });
-  const reviewModel =
-    outcome.model ??
-    resolveModelForProvider(
-      effectiveTier === 'fast' ? (config.ai.fastModel || config.ai.model) : config.ai.model,
-      { provider: activeModel?.provider, tier: effectiveTier }
-    );
-  logUsage('review', reviewModel, outcome.usage);
-
-  // Phase 2: Critic / verifier removes false positives and duplicates before posting.
-  if (outcome.result?.findings?.length && activeModel) {
-    const verified = await verifyFindings({
-      model: activeModel,
-      prompt,
-      findings: validFindings(outcome.result, prompt.files),
-      files: reviewFiles,
-      contents,
-      existingReviews,
-      rules,
-      exploredContext: exploredSummary,
-      config,
-    }).catch(error => {
-      // The review is already paid for: keep it and its cost.
-      log(`verifier failed, keeping every finding: ${error.message}`);
-      return { findings: validFindings(outcome.result, prompt.files), dropped: 0, usage: null };
-    });
-    if (verified.dropped > 0) log(`verifier filtered ${verified.dropped} low-signal finding(s)`);
-    logUsage(
-      'verify',
-      resolveModelForProvider(config.ai.verifierModel || config.ai.fastModel || config.ai.model, {
+    // Phase 1: Agentic read-only exploration for cross-package callers, policies and contracts.
+    let exploredSummary = '';
+    if (!prompt.tooLarge && activeModel && effectiveAgentic) {
+      const explored = await exploreContext({
+        model: activeModel,
+        prompt,
+        client,
+        pr,
+        tracked,
+        config,
+        tier: effectiveTier,
+      });
+      const exploreModel = resolveModelForProvider(config.ai.fastModel || config.ai.model, {
         provider: activeModel?.provider,
         tier: 'fast',
-      }),
-      verified.usage
-    );
-    outcome.result = { ...outcome.result, findings: verified.findings };
-  }
-
-  const profile = config.ai?.profile ?? 'chill';
-  // Line-level findings go out in one batch review; file-level fallbacks use the standalone PR comment API.
-  let inline = [];
-  if (outcome.result) {
-    const plan = planInline({
-      findings: validFindings(outcome.result, prompt.files),
-      files: reviewFiles,
-      posted: dryRun ? new Set() : postedFingerprints(rawReviewComments, botLogin),
-      enabled: config.ai.inline,
-      profile,
-    });
-    const lines = plan.lines;
-    const lineInline = plan.inline.filter(f => !f._fileLevel);
-    const fileInline = plan.inline.filter(f => f._fileLevel);
-    const postedLine = [...lineInline];
-    const postedFile = [];
-    if (dryRun) {
-      inline = [...lineInline, ...fileInline];
-    } else {
-      if (lineInline.length) {
-        const ok = await client
-          .createReview(number, {
-            commit_id: pr.head.sha,
-            event: 'COMMENT',
-            body: automatic
-              ? reviewBody(lineInline.length, language)
-              : `${reviewBody(lineInline.length, language)}\n\n${AI_MANUAL_MARKER}`,
-            comments: lineInline.map(f => reviewComment(f, lines.get(f.file), language)),
+      });
+      for (const usage of explored.usages) logUsage('explore', exploreModel, usage);
+      if (explored.context) {
+        exploredSummary = explored.context;
+        log(`agentic exploration: ${explored.steps} tool call(s)`);
+        prompt = await verifyPromptLimit(
+          buildPrompt({
+            pr,
+            files: reviewFiles,
+            unchangedFiles,
+            parentReviewed,
+            rules,
+            learnings: selectedLearnings,
+            glossary: learned.glossary?.[language] ?? [],
+            existingReviews,
+            ciFailures,
+            linkedIssues,
+            exploredContext: explored.context,
+            contents,
+            related,
+            stack: stack.packs,
+            language,
+            maxInputTokens: effectiveMaxTokens,
+            config,
           })
-          .then(() => true)
-          .catch(error => {
-            log(`inline review failed, keeping line findings in the summary: ${error.message}`);
-            return false;
-          });
-        if (!ok) postedLine.length = 0;
+        );
       }
-      if (fileInline.length && typeof client.createReviewComment === 'function') {
-        for (const f of fileInline) {
+    }
+
+    outcome = prompt.tooLarge
+      ? { tooLarge: true }
+      : await askClaude({ model: activeModel, prompt, config, tier: effectiveTier });
+    reviewModel =
+      outcome.model ??
+      resolveModelForProvider(
+        effectiveTier === 'fast' ? (config.ai.fastModel || config.ai.model) : config.ai.model,
+        { provider: activeModel?.provider, tier: effectiveTier }
+      );
+    logUsage('review', reviewModel, outcome.usage);
+
+    // Phase 2: Critic / verifier removes false positives and duplicates before posting.
+    if (outcome.result?.findings?.length && activeModel) {
+      const verified = await verifyFindings({
+        model: activeModel,
+        prompt,
+        findings: validFindings(outcome.result, prompt.files),
+        files: reviewFiles,
+        contents,
+        existingReviews,
+        rules,
+        exploredContext: exploredSummary,
+        config,
+      }).catch(error => {
+        // The review is already paid for: keep it and its cost.
+        log(`verifier failed, keeping every finding: ${error.message}`);
+        return { findings: validFindings(outcome.result, prompt.files), dropped: 0, usage: null };
+      });
+      if (verified.dropped > 0) log(`verifier filtered ${verified.dropped} low-signal finding(s)`);
+      logUsage(
+        'verify',
+        resolveModelForProvider(config.ai.verifierModel || config.ai.fastModel || config.ai.model, {
+          provider: activeModel?.provider,
+          tier: 'fast',
+        }),
+        verified.usage
+      );
+      outcome.result = { ...outcome.result, findings: verified.findings };
+    }
+
+    const profile = config.ai?.profile ?? 'chill';
+    // Line-level findings go out in one batch review; file-level fallbacks use the standalone PR comment API.
+    if (outcome.result) {
+      const freshForInline = validFindings(outcome.result, prompt.files).filter(
+        f => !parentOpenFps.has(findingFingerprint(f))
+      );
+      const plan = planInline({
+        findings: freshForInline,
+        files: reviewFiles,
+        posted: dryRun ? new Set() : postedFingerprints(rawReviewComments, botLogin),
+        enabled: config.ai.inline,
+        profile,
+      });
+      const lines = plan.lines;
+      const lineInline = plan.inline.filter(f => !f._fileLevel);
+      const fileInline = plan.inline.filter(f => f._fileLevel);
+      const postedLine = [...lineInline];
+      const postedFile = [];
+      if (dryRun) {
+        inline = [...lineInline, ...fileInline];
+      } else {
+        if (lineInline.length) {
           const ok = await client
-            .createReviewComment(number, {
+            .createReview(number, {
               commit_id: pr.head.sha,
-              ...reviewComment(f, null, language),
+              event: 'COMMENT',
+              body: automatic
+                ? reviewBody(lineInline.length, language)
+                : `${reviewBody(lineInline.length, language)}\n\n${AI_MANUAL_MARKER}`,
+              comments: lineInline.map(f => reviewComment(f, lines.get(f.file), language)),
             })
             .then(() => true)
             .catch(error => {
-              log(`file-level review comment failed (${f.file}), keeping in summary: ${error.message}`);
+              log(`inline review failed, keeping line findings in the summary: ${error.message}`);
               return false;
             });
-          if (ok) postedFile.push(f);
+          if (!ok) postedLine.length = 0;
         }
+        if (fileInline.length && typeof client.createReviewComment === 'function') {
+          for (const f of fileInline) {
+            const ok = await client
+              .createReviewComment(number, {
+                commit_id: pr.head.sha,
+                ...reviewComment(f, null, language),
+              })
+              .then(() => true)
+              .catch(error => {
+                log(
+                  `file-level review comment failed (${f.file}), keeping in summary: ${error.message}`
+                );
+                return false;
+              });
+            if (ok) postedFile.push(f);
+          }
+        }
+        inline = [...postedLine, ...postedFile];
       }
-      inline = [...postedLine, ...postedFile];
     }
   }
+
+  const profile = config.ai?.profile ?? 'chill';
   const blobs = outcome.result
     ? serializeBlobMap(files, {
         includedFiles: prompt.files,
@@ -1851,12 +1993,15 @@ export async function runAiReview({
     : null;
   // Refused, truncated and unreadable outcomes are still paid calls, so they count toward the quota.
   const finishedAt = clock();
-  const runTimestamps = automatic && (outcome.result || outcome.error)
-    ? [...readAiRunTimestamps(existing?.body), finishedAt]
-    : readAiRunTimestamps(existing?.body);
+  const runTimestamps =
+    automatic && !skipLlm && (outcome.result || outcome.error)
+      ? [...readAiRunTimestamps(existing?.body), finishedAt]
+      : readAiRunTimestamps(existing?.body);
   const runCostUsd = summarizeUsage(modelCalls)?.usd ?? null;
   if (modelCalls.length > 0 && runCostUsd === null) {
-    log(`#${number} AI review cost unknown (model price not listed); this month's recorded spend is now partial`);
+    log(
+      `#${number} AI review cost unknown (model price not listed); this month's recorded spend is now partial`
+    );
   }
   const previousCost = readAiCost(existing?.body);
   const cost = modelCalls.length
@@ -1865,10 +2010,28 @@ export async function runAiReview({
   // An incremental summary keeps earlier findings on files whose blob did not change.
   const carried =
     delta.incremental && outcome.result
-      ? validFindings({ findings: readAiFindings(existing?.body) }, unchangedFiles.map(f => f.filename))
+      ? validFindings(
+          { findings: readAiFindings(existing?.body) },
+          unchangedFiles.map(f => f.filename)
+        ).map(({ suppressed: _suppressed, ...rest }) => rest)
       : [];
   const posted = dryRun ? new Set() : postedFingerprints(rawReviewComments, botLogin);
-  const shown = outcome.result ? [...validFindings(outcome.result, prompt.files), ...carried] : [];
+  const freshFindings = outcome.result ? validFindings(outcome.result, prompt.files) : [];
+  const allOwnFindings = outcome.result ? [...freshFindings, ...carried] : [];
+  const visibleFindings = allOwnFindings.filter(f => !parentOpenFps.has(findingFingerprint(f)));
+  const persistedFindings = allOwnFindings.map(f =>
+    parentOpenFps.has(findingFingerprint(f)) ? { ...f, suppressed: true } : f
+  );
+  const stackedParentSet = new Set(parentReviewed.map(group => group.number));
+  for (const f of allOwnFindings) {
+    const fp = findingFingerprint(f);
+    if (parentOpenFps.has(fp)) {
+      const owner = parentOpenFpOwners.get(fp);
+      if (Number.isInteger(owner)) stackedParentSet.add(owner);
+    }
+  }
+  const stackedParents = [...stackedParentSet].sort((a, b) => a - b);
+
   // Fail closed: missing head/base repo metadata (e.g. deleted fork) is treated as an untrusted fork.
   const isForkPr =
     !pr.head?.repo?.full_name ||
@@ -1886,13 +2049,26 @@ export async function runAiReview({
     linkedIssues,
     showAgentPrompt,
     model: outcome.model ?? reviewModel,
-    outcome: carried.length ? { ...outcome, result: { ...outcome.result, findings: shown } } : outcome,
-    files: [...prompt.files, ...new Set(carried.map(f => f.file))],
+    outcome: outcome.result
+      ? { ...outcome, result: { ...outcome.result, findings: visibleFindings } }
+      : outcome,
+    files: [...prompt.files, ...new Set(visibleFindings.map(f => f.file))],
     blobs,
     runTimestamps,
     tokens: prompt.tokens,
-    inline: [...inline, ...carried.filter(f => posted.has(findingFingerprint(f)))],
-    findingsMarker: serializeFindings(shown),
+    inline: [
+      ...inline,
+      ...carried.filter(
+        f => !parentOpenFps.has(findingFingerprint(f)) && posted.has(findingFingerprint(f))
+      ),
+    ],
+    findingsMarker: serializeFindings(persistedFindings),
+    parentReviewed,
+    parentOnly:
+      reviewableRemaining.length === 0 &&
+      parentReviewedFiles.length > 0 &&
+      visibleFindings.length === 0,
+    stackedParents,
     cost,
     costUsd: runCostUsd,
     showCost: config.ai?.showCost === true,
@@ -1916,7 +2092,7 @@ export async function runAiReview({
   const previousAi = new Set(
     outcome.result ? readAiFindings(existing?.body).map(findingFingerprint) : []
   );
-  const shownAi = new Set(shown.map(findingFingerprint));
+  const allOwnAi = new Set(allOwnFindings.map(findingFingerprint));
   await reportRun(
     { onRunComplete: options.onRunComplete, log },
     {
@@ -1934,13 +2110,13 @@ export async function runAiReview({
       headSha: pr.head.sha,
       language,
       outcome: outcome.tooLarge ? 'too-large' : (outcome.error ?? 'ok'),
-      findings: shown.map(f => ({
+      findings: visibleFindings.map(f => ({
         id: `ai/${f.category}`,
         severity: f.severity,
         fingerprint: findingFingerprint(f),
         isNew: !previousAi.has(findingFingerprint(f)),
       })),
-      resolved: [...previousAi].filter(fp => !shownAi.has(fp)).length,
+      resolved: [...previousAi].filter(fp => !allOwnAi.has(fp)).length,
       usage: modelCalls,
       startedAt,
       endedAt: Math.max(startedAt, clock()),

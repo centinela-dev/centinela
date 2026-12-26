@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Stacked pull requests (`src/lib/hygiene.mjs`, `src/lib/render.mjs`, `src/lib/ai.mjs`, `src/lib/core.mjs`, `src/centinela.mjs`):** Centinela now recognizes pull requests stacked on another open PR (either targeting the parent's same-repo branch or carrying the parent's head commit). Triage replaces the `pr-overlap` warning for stack ancestors with a `Stacked on #N. Review that one first.` notice while keeping all deterministic checks on the full diff; AI review omits reviewable files unchanged from an already-reviewed parent (listing them under `Reviewed in parent #N (unchanged)`), skips findings still open on the parent without losing them if the parent closes, and re-evaluates automatically if a parent drops out of the stack or the base branch changes.
+
 ### Fixed
 - **Pull request checkouts started by a comment (`src/lib/workflows.mjs`, `src/lib/render.mjs`):** `workflow-pr-target-checkout` now covers `issue_comment` workflows, which run with the base repository's token and secrets. Fetching `refs/pull/N`, `pull/N/head` or `gh pr checkout` blocks, and a `ref` computed in an earlier step needs a maintainer. Before, only `pull_request_target` and `workflow_run` were checked.
 - **Actions in the workflow checks (`src/lib/workflows.mjs`, `src/centinela.mjs`, `src/cli-review.mjs`):** changed `action.yml` files get the script injection, pull request checkout and pinning checks. Before, moving a step from a workflow to a composite action hid it from them.
