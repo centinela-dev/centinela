@@ -12,6 +12,7 @@ import {
   main,
   runAiReview,
   runBackfill,
+  runConversation,
   runEventSink,
   triageIssue,
   triagePullRequest,
@@ -1135,4 +1136,269 @@ test('a failed ai-triage call still reports its outcome and what it cost', async
     assert.equal(aiTriage.usage.input, 300);
     assert.equal(aiTriage.usage.models.length, 1);
   }
+});
+
+test('buildRunEvent and runConversation emit schema-valid phase=conversation events for PR, issue, and failed calls', async () => {
+  const direct = buildRunEvent({
+    ...base,
+    phase: 'conversation',
+    kind: 'pr',
+    state: null,
+    status: [],
+    findings: [],
+    usage: [{ model: 'claude-sonnet-5-5', provider: 'anthropic', usage: { input: 500, output: 100 } }],
+  });
+  assert.deepEqual(violations(schema, direct), []);
+  assert.equal(direct.phase, 'conversation');
+  assert.equal(direct.usage.usd, 0.002);
+
+  const bot = { type: 'Bot', login: 'github-actions[bot]' };
+  const makeClient = ({ pr = null, issue = null, permission = 'read' } = {}) => {
+    let permCalls = 0;
+    return {
+      get permCalls() {
+        return permCalls;
+      },
+      pull: async () => pr,
+      issue: async () => issue,
+      comments: async () => [],
+      reviewComments: async () => [
+        {
+          id: 50,
+          user: bot,
+          path: 'src/a.js',
+          line: 4,
+          body: 'Fix null.\n\n<!-- centinela-ai-finding fp=deadbeef1234 sev=suggestion -->',
+        },
+      ],
+      repository: async () => ({ default_branch: 'main', private: false }),
+      collaboratorPermission: async () => {
+        permCalls++;
+        return permission;
+      },
+      fileAt: async () => null,
+      tree: async () => [],
+      replyToReviewComment: async () => {},
+      comment: async () => {},
+      resolveReviewThreadForComment: async () => true,
+    };
+  };
+
+  // 1. PR review thread reply by author: reuses author maintainer check, carries headSha + usage + usd.
+  const prEvents = [];
+  const prClient = makeClient({
+    pr: {
+      number: 42,
+      title: 'feat(core): demo',
+      user: { login: 'author', type: 'User' },
+      author_association: 'CONTRIBUTOR',
+      head: { sha: '9f3c2a1d4be7d10a41d0e75c1e9b0000aaaabbbb' },
+      base: { ref: 'main', sha: '2222222222222222222222222222222222222222', repo: { id: 1001, owner: { id: 77 } } },
+    },
+  });
+  await runConversation({
+    options: {
+      client: prClient,
+      config,
+      number: 42,
+      dryRun: false,
+      botLogin: 'github-actions[bot]',
+      version: 'v1',
+      engineVersion: '1.16.2',
+      repositoryIds: { id: 1001, ownerId: 77 },
+      defaultBranch: true,
+      log: () => {},
+      onRunComplete: e => prEvents.push(e),
+      clock: () => 5_000,
+    },
+    conversation: {
+      isReviewComment: true,
+      inReplyToId: 50,
+      language: 'en',
+      comment: { id: 51, user: { login: 'author', type: 'User' }, author_association: 'CONTRIBUTOR', body: 'Why?' },
+    },
+    env: {},
+    model: {
+      provider: 'anthropic',
+      messages: {
+        create: async () => ({
+          model: 'claude-sonnet-5-5',
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: '{"reply":"Explained.","outcome":"clarified","learningCandidate":""}' }],
+          usage: { input_tokens: 1_000, output_tokens: 200 },
+        }),
+      },
+    },
+  });
+  assert.equal(prEvents.length, 1);
+  assert.deepEqual(violations(schema, prEvents[0]), []);
+  assert.equal(prEvents[0].phase, 'conversation');
+  assert.equal(prEvents[0].kind, 'pr');
+  assert.equal(prEvents[0].headSha, '9f3c2a1d4be7d10a41d0e75c1e9b0000aaaabbbb');
+  assert.equal(prEvents[0].outcome, 'ok');
+  assert.equal(prEvents[0].usage.usd, 0.004);
+  assert.equal(prEvents[0].author.maintainer, false);
+
+  // 2. Issue @centinela mention by maintainer on an outside contributor's issue: kind=issue, headSha=null.
+  const issueEvents = [];
+  const issueClient = makeClient({
+    issue: {
+      number: 18,
+      title: 'Bug report',
+      user: { login: 'reporter', type: 'User' },
+      author_association: 'NONE',
+    },
+    permission: 'read',
+  });
+  await runConversation({
+    options: {
+      client: issueClient,
+      config,
+      number: 18,
+      dryRun: false,
+      botLogin: 'github-actions[bot]',
+      version: 'v1',
+      engineVersion: '1.16.2',
+      repositoryIds: { id: 1001, ownerId: 77 },
+      defaultBranch: true,
+      log: () => {},
+      onRunComplete: e => issueEvents.push(e),
+      clock: () => 6_000,
+    },
+    conversation: {
+      isReviewComment: false,
+      inReplyToId: null,
+      language: 'es',
+      comment: { id: 60, user: { login: 'maint', type: 'User' }, author_association: 'OWNER', body: '@centinela explica esto' },
+    },
+    env: {},
+    model: {
+      provider: 'anthropic',
+      messages: {
+        create: async () => ({
+          model: 'claude-sonnet-5-5',
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: '{"reply":"Claro.","outcome":"clarified","learningCandidate":""}' }],
+          usage: { input_tokens: 400, output_tokens: 100 },
+        }),
+      },
+    },
+  });
+  assert.equal(issueEvents.length, 1);
+  assert.deepEqual(violations(schema, issueEvents[0]), []);
+  assert.equal(issueEvents[0].phase, 'conversation');
+  assert.equal(issueEvents[0].kind, 'issue');
+  assert.equal(issueEvents[0].headSha, null);
+  assert.equal(issueEvents[0].language, 'es');
+  assert.equal(issueEvents[0].author.maintainer, false);
+
+  // 3. PR issue_comment @centinela mention: kind=pr, headSha=null; without onRunComplete skips extra permission lookup.
+  const prIssueCommentClient = makeClient({
+    issue: {
+      number: 42,
+      title: 'feat(core): demo',
+      user: { login: 'reporter', type: 'User' },
+      author_association: 'NONE',
+      pull_request: { url: 'https://api.github.com/repos/o/r/pulls/42' },
+    },
+  });
+  await runConversation({
+    options: {
+      client: prIssueCommentClient,
+      config,
+      number: 42,
+      dryRun: false,
+      botLogin: 'github-actions[bot]',
+      log: () => {},
+    },
+    conversation: {
+      isReviewComment: false,
+      inReplyToId: null,
+      language: 'en',
+      comment: { id: 61, user: { login: 'maint', type: 'User' }, author_association: 'OWNER', body: '@centinela help' },
+    },
+    env: {},
+    model: {
+      provider: 'anthropic',
+      messages: {
+        create: async () => ({
+          model: 'claude-sonnet-5-5',
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: '{"reply":"Done.","outcome":"clarified","learningCandidate":""}' }],
+        }),
+      },
+    },
+  });
+  assert.equal(prIssueCommentClient.permCalls, 0);
+
+  // 4. Failed calls (truncated, refusal, unreadable) emit conversation run event even without usage; dryRun emits nothing.
+  for (const [reply, expectedOutcome] of [
+    [{ stop_reason: 'max_tokens', content: [] }, 'truncated'],
+    [{ stop_reason: 'refusal', content: [] }, 'refusal'],
+    [{ stop_reason: 'end_turn', content: [{ type: 'text', text: 'bad json' }] }, 'unreadable'],
+  ]) {
+    const failEvents = [];
+    await runConversation({
+      options: {
+        client: makeClient({
+          issue: { number: 19, title: 'T', user: { login: 'reporter', type: 'User' }, author_association: 'NONE', pull_request: {} },
+        }),
+        config,
+        number: 19,
+        dryRun: false,
+        botLogin: 'github-actions[bot]',
+        version: 'v1',
+        repositoryIds: { id: 1001, ownerId: 77 },
+        log: () => {},
+        onRunComplete: e => failEvents.push(e),
+      },
+      conversation: {
+        isReviewComment: false,
+        inReplyToId: null,
+        language: 'en',
+        comment: { id: 62, user: { login: 'maint', type: 'User' }, author_association: 'OWNER', body: '@centinela hi' },
+      },
+      env: {},
+      model: { provider: 'anthropic', messages: { create: async () => reply } },
+    });
+    assert.equal(failEvents.length, 1);
+    assert.deepEqual(violations(schema, failEvents[0]), []);
+    assert.equal(failEvents[0].phase, 'conversation');
+    assert.equal(failEvents[0].kind, 'pr');
+    assert.equal(failEvents[0].outcome, expectedOutcome);
+    assert.equal(failEvents[0].usage, null);
+  }
+
+  const dryEvents = [];
+  await runConversation({
+    options: {
+      client: makeClient({
+        issue: { number: 19, title: 'T', user: { login: 'reporter', type: 'User' }, author_association: 'NONE' },
+      }),
+      config,
+      number: 19,
+      dryRun: true,
+      botLogin: 'github-actions[bot]',
+      log: () => {},
+      onRunComplete: e => dryEvents.push(e),
+    },
+    conversation: {
+      isReviewComment: false,
+      inReplyToId: null,
+      language: 'en',
+      comment: { id: 63, user: { login: 'maint', type: 'User' }, author_association: 'OWNER', body: '@centinela hi' },
+    },
+    env: {},
+    model: {
+      provider: 'anthropic',
+      messages: {
+        create: async () => ({
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: '{"reply":"Hi.","outcome":"clarified","learningCandidate":""}' }],
+          usage: { input_tokens: 100, output_tokens: 20 },
+        }),
+      },
+    },
+  });
+  assert.equal(dryEvents.length, 0);
 });

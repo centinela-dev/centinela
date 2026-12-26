@@ -31,8 +31,8 @@
   "properties": {
     "schema": { "const": 1 },
     "phase": {
-      "enum": ["triage", "ai-review", "ai-triage"],
-      "description": "What ran: the deterministic checks, the AI pull request review or the AI issue triage."
+      "enum": ["triage", "ai-review", "ai-triage", "conversation"],
+      "description": "What ran: the deterministic checks, the AI pull request review, the AI issue triage or a conversation reply."
     },
     "kind": { "enum": ["pr", "issue"] },
     "at": { "type": "string", "format": "date-time", "description": "When the run finished, in UTC." },

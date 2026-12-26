@@ -4,6 +4,12 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **USD spending caps across all AI paths (`src/centinela.mjs`, `src/lib/ai.mjs`, `src/lib/issues.mjs`, `src/lib/conversation.mjs`, `src/lib/render.mjs`):** `ai.maxCostUsdPerMonth` now enforces the monthly cap across AI issue triage, non-maintainer conversation replies, thread verification (`verifyOpenThreads`), automatic PR AI reviews, and automatic weekly learning (`runLearn`), summing recorded `AI_COSTS_MARKER` spend across both repository issue comments and PR review comments and sharing in-run spend state across PR phases and `runBackfill`. `ai.maxCostUsdPerReview` also downgrades expensive `issues.aiModel` and `conversation.model` calls (including thread verification) to `ai.fastModel` when cheaper. Failed billed conversation replies post a short localized fallback carrying `REPLY_MARKER`, `AI_COSTS_MARKER`, and `FEEDBACK_MARKER`, and failed edits or head-moved PRs patch only the cost line on the latest comment.
+
+### Added
+- **Conversation run events (`src/lib/run-event.mjs`, `schema/run-event.schema.json`, `src/centinela.mjs`):** added `phase: "conversation"` to `RUN_EVENT_PHASES` and `schema/run-event.schema.json`, and wired `runConversation` to emit schema-valid run events (including token usage, estimated USD cost, and `truncated` / `refusal` / `unreadable` failures). **Rollout note:** deploy `centinela-cloud` with the updated `run-event.schema.json` before tagging the next Core release and moving `v1`.
+
 ## [1.16.2] - 2026-12-25
 
 ### Security

@@ -61,6 +61,7 @@ import {
   readAiHead,
   readAiRunTimestamps,
   renderAiComment,
+  replaceAiCostMarker,
   reviewBody,
   reviewComment,
   selectIncrementalFiles,
@@ -108,6 +109,7 @@ import {
 import { lastActivity, lifecycleAction, lifecycleComment, reminderAt } from './lib/lifecycle.mjs';
 import {
   AI_PROVIDERS,
+  estimateCostUsd,
   invalidProviderSetting,
   resolveModelForProvider,
   resolveProvider,
@@ -553,29 +555,127 @@ async function syncLabels(client, number, current, wanted, managed) {
 
 const MONTHLY_COMMENTS_LIMIT = 3000;
 
-/** Why the monthly USD cap pauses automatic review, or null. Spend it cannot verify also pauses. */
-async function checkMonthlyAiBudget({ client, config, tier, provider, botLogin, now, log }) {
+/** Reads this UTC month's recorded AI spend across issue and PR review comments, failing closed. */
+async function readMonthlyAiSpend({ client, botLogin, now }) {
+  const date = new Date(now);
+  const monthStart = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)).toISOString();
+  try {
+    const comments = await client.repoIssueComments(monthStart, MONTHLY_COMMENTS_LIMIT);
+    if (comments.length >= MONTHLY_COMMENTS_LIMIT) {
+      return { ok: false, why: 'too many comments to read' };
+    }
+    if (typeof client.repoReviewComments !== 'function') {
+      return { ok: false, why: 'review comments reader unavailable' };
+    }
+    const reviewComments = await client.repoReviewComments(monthStart, MONTHLY_COMMENTS_LIMIT);
+    if (reviewComments.length >= MONTHLY_COMMENTS_LIMIT) {
+      return { ok: false, why: 'too many review comments to read' };
+    }
+    const spentUsd = sumMonthlyCostUsd({ comments, reviewComments, botLogin, now });
+    if (spentUsd === null) {
+      return { ok: false, why: 'a call this month used a model with no listed price' };
+    }
+    return { ok: true, spentUsd };
+  } catch (error) {
+    return { ok: false, why: error.message };
+  }
+}
+
+/** Folds newly incurred spend into a shared in-memory `spendState` so later checks in the same run see it. */
+function recordMonthlySpend(spendState, usageSummary) {
+  if (!spendState?.spend?.ok || usageSummary === null) return;
+  if (typeof usageSummary.usd === 'number' && Number.isFinite(usageSummary.usd) && usageSummary.usd >= 0) {
+    spendState.spend = {
+      ok: true,
+      spentUsd: Number((spendState.spend.spentUsd + usageSummary.usd).toFixed(6)),
+    };
+  } else {
+    spendState.spend = { ok: false, why: 'a call this month used a model with no listed price' };
+  }
+}
+
+/** Re-reads issue comments and updates only the target bot comment's cost marker line in place. */
+async function patchCommentCost({ client, number, matcher, usageSummary, now, log }) {
+  if (!usageSummary || !client.comments || !client.updateComment) return;
+  let latestComments;
+  try {
+    latestComments = await client.comments(number);
+  } catch (error) {
+    log(`#${number} could not re-read comments to record AI spend: ${error.message}`);
+    return;
+  }
+  const target = matcher(latestComments);
+  if (!target?.body) return;
+  const nextCost = addAiCost(readAiCost(target.body), { now, usd: usageSummary.usd });
+  const patched = replaceAiCostMarker(target.body, nextCost);
+  if (patched === target.body) return;
+  try {
+    const result = await client.updateComment(target.id, patched);
+    if (result && result.data === null) {
+      log(`#${number} skipped persisting AI spend on comment (${result.status ?? 'not editable'})`);
+    }
+  } catch (error) {
+    log(`#${number} could not persist AI spend on comment: ${error.message}`);
+  }
+}
+
+function mergeMonthlyCost(body, { now, usd, hasSpend }) {
+  const raw = readAiCost(body);
+  const existingCost = raw?.month === new Date(now).toISOString().slice(0, 7) ? raw : null;
+  return hasSpend ? addAiCost(existingCost, { now, usd }) : existingCost;
+}
+
+/** Re-reads comments right before writing so concurrent cost patches are not clobbered. */
+async function refreshCommentForCost({ client, number, existing, matcher, now, usd, hasSpend }) {
+  let target = existing;
+  if (client.comments) {
+    try {
+      const fresh = await client.comments(number);
+      target = matcher(fresh) ?? existing;
+    } catch {
+      // Fall back to the pre-LLM snapshot when the refresh fails.
+    }
+  }
+  return { target, cost: mergeMonthlyCost(target?.body, { now, usd, hasSpend }) };
+}
+
+/** Why the monthly USD cap pauses automatic AI, or null. Spend it cannot verify also pauses. */
+async function checkMonthlyAiBudget({
+  client,
+  config,
+  tier = null,
+  models = null,
+  provider,
+  botLogin,
+  now,
+  log,
+  scope = 'auto AI',
+  spendState = null,
+}) {
   const limitUsd = config.ai?.maxCostUsdPerMonth ?? null;
   if (limitUsd === null) return null;
   const unknown = why => {
-    log(`monthly AI spend unknown (${why}); pausing auto AI review`);
+    log(`monthly AI spend unknown (${why}); pausing ${scope}`);
     return { reason: 'monthly-budget-unknown', spentUsd: null, limitUsd };
   };
   // A model without a known price would never move the recorded spend.
-  if (estimateMaxReviewCostUsd({ promptTokens: 0, config, provider, tier }) === null) {
+  if (Array.isArray(models) && models.length) {
+    if (
+      models.some(
+        m => estimateCostUsd({ model: m, provider, usage: { input: 1, output: 1 } })?.usd === null
+      )
+    ) {
+      return unknown('model price not listed');
+    }
+  } else if (estimateMaxReviewCostUsd({ promptTokens: 0, config, provider, tier }) === null) {
     return unknown('model price not listed');
   }
-  const date = new Date(now);
-  const monthStart = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1));
-  try {
-    const comments = await client.repoIssueComments(monthStart.toISOString(), MONTHLY_COMMENTS_LIMIT);
-    if (comments.length >= MONTHLY_COMMENTS_LIMIT) return unknown('too many comments to read');
-    const spentUsd = sumMonthlyCostUsd({ comments, botLogin, now });
-    if (spentUsd === null) return unknown('a review this month used a model with no listed price');
-    return spentUsd >= limitUsd ? { reason: 'monthly-budget', spentUsd, limitUsd } : null;
-  } catch (error) {
-    return unknown(error.message);
-  }
+  const spend = spendState?.spend ?? (await readMonthlyAiSpend({ client, botLogin, now }));
+  if (spendState && !spendState.spend) spendState.spend = spend;
+  if (!spend.ok) return unknown(spend.why);
+  return spend.spentUsd >= limitUsd
+    ? { reason: 'monthly-budget', spentUsd: spend.spentUsd, limitUsd }
+    : null;
 }
 
 export async function triagePullRequest({
@@ -599,6 +699,7 @@ export async function triagePullRequest({
   defaultBranch = null,
   engineVersion = null,
   clock = Date.now,
+  spendState = { spend: null },
 }) {
   const startedAt = clock();
   const pr = await client.pull(number);
@@ -666,7 +767,7 @@ export async function triagePullRequest({
       c =>
         c.user?.type === 'Bot' &&
         (!botLogin || c.user.login === botLogin) &&
-        c.body?.startsWith(AI_MARKER)
+        c.body?.startsWith(`${AI_MARKER} `)
     ) ?? null;
   const previous = parseMarker(existing?.body);
   const prReviews = client.reviews ? await client.reviews(number).catch(() => []) : [];
@@ -843,73 +944,95 @@ export async function triagePullRequest({
       bodyChanged: action === 'edited',
     });
     if (candidateThreads.length && (sharedAiModel || aiConfigured(env, effective))) {
-      sharedAiModel ??= await createModel(env, fetch, effective);
-      const check = await verifyOpenThreads({
-        model: sharedAiModel,
-        pr,
-        threads: candidateThreads,
-        files,
-        fileAt,
-        language,
+      const verifyProvider = sharedAiModel?.provider ?? resolveProvider(env, effective);
+      const conversationModel = resolveModelForProvider(
+        effective.conversation?.model || effective.ai?.fastModel || effective.ai?.model,
+        effective.conversation?.model
+          ? { provider: verifyProvider }
+          : { provider: verifyProvider, tier: 'fast' }
+      );
+      const verifyBudget = await checkMonthlyAiBudget({
+        client,
         config: effective,
-      }).catch(error => {
-        log(`thread verification failed: ${error.message}`);
-        return { resolved: [], stillOpen: candidateThreads, usage: null };
+        models: [conversationModel],
+        provider: verifyProvider,
+        botLogin,
+        now: clock(),
+        log: message => log(`#${number} ${message}`),
+        scope: 'thread verification',
+        spendState,
       });
-      if (check.error) log(`thread verification: ${check.error}`);
-      if (check.calls?.length) triageCalls.push(...check.calls);
-      if (check.usage?.input) {
-        log(
-          `#${number} thread verification usage: ${check.usage.input} input, ${check.usage.output} output tokens`
-        );
-      }
-      const checkedIds = new Set(candidateThreads.map(t => t.id));
-      remainingOwn = [...remainingOwn.filter(t => !checkedIds.has(t.id)), ...check.stillOpen];
-      if (check.resolved.length && !dryRun) {
-        const shortSha = pr.head.sha.slice(0, 7);
-        for (const t of check.resolved) {
-          const alreadyReplied = t.replies?.some(
-            r =>
-              r.body?.includes(`\`${shortSha}\``) &&
-              /^(Addressed in|Resuelto en|Looks addressed in|Parece resuelto en) `/i.test(r.body)
-          );
-          // Maintainer-severity findings need a human to confirm; an LLM verdict only proposes it.
-          const needsMaintainer = t.severity === 'maintainer';
-          if (t.rootCommentId && client.replyToReviewComment && !alreadyReplied) {
-            await client
-              .replyToReviewComment(
-                number,
-                t.rootCommentId,
-                renderThreadResolvedReply({
-                  sha: pr.head.sha,
-                  reason: t.reason,
-                  language,
-                  pendingMaintainer: needsMaintainer,
-                })
-              )
-              .catch(() => null);
-          }
-          if (needsMaintainer) {
-            remainingOwn = [...remainingOwn, { ...t, pendingMaintainer: true }];
-          } else if (client.resolveReviewThread) {
-            const ok = await client
-              .resolveReviewThread(t.id)
-              .catch(error => {
-                log(`resolveReviewThread(${t.id}) failed: ${error.message}`);
-                return false;
-              });
-            if (ok) resolvedNow.push(t);
-            else remainingOwn = [...remainingOwn, t];
-          }
-        }
+      if (verifyBudget) {
+        log(`#${number} thread verification paused (${verifyBudget.reason})`);
       } else {
-        resolvedNow = check.resolved.filter(t => t.severity !== 'maintainer');
-        remainingOwn = [
-          ...remainingOwn,
-          ...check.resolved
-            .filter(t => t.severity === 'maintainer')
-            .map(t => ({ ...t, pendingMaintainer: true })),
-        ];
+        sharedAiModel ??= await createModel(env, fetch, effective);
+        const check = await verifyOpenThreads({
+          model: sharedAiModel,
+          pr,
+          threads: candidateThreads,
+          files,
+          fileAt,
+          language,
+          config: effective,
+        }).catch(error => {
+          log(`thread verification failed: ${error.message}`);
+          return { resolved: [], stillOpen: candidateThreads, usage: null };
+        });
+        if (check.error) log(`thread verification: ${check.error}`);
+        if (check.calls?.length) triageCalls.push(...check.calls);
+        if (check.usage?.input) {
+          log(
+            `#${number} thread verification usage: ${check.usage.input} input, ${check.usage.output} output tokens`
+          );
+        }
+        const checkedIds = new Set(candidateThreads.map(t => t.id));
+        remainingOwn = [...remainingOwn.filter(t => !checkedIds.has(t.id)), ...check.stillOpen];
+        if (check.resolved.length && !dryRun) {
+          const shortSha = pr.head.sha.slice(0, 7);
+          for (const t of check.resolved) {
+            const alreadyReplied = t.replies?.some(
+              r =>
+                r.body?.includes(`\`${shortSha}\``) &&
+                /^(Addressed in|Resuelto en|Looks addressed in|Parece resuelto en) `/i.test(r.body)
+            );
+            // Maintainer-severity findings need a human to confirm; an LLM verdict only proposes it.
+            const needsMaintainer = t.severity === 'maintainer';
+            if (t.rootCommentId && client.replyToReviewComment && !alreadyReplied) {
+              await client
+                .replyToReviewComment(
+                  number,
+                  t.rootCommentId,
+                  renderThreadResolvedReply({
+                    sha: pr.head.sha,
+                    reason: t.reason,
+                    language,
+                    pendingMaintainer: needsMaintainer,
+                  })
+                )
+                .catch(() => null);
+            }
+            if (needsMaintainer) {
+              remainingOwn = [...remainingOwn, { ...t, pendingMaintainer: true }];
+            } else if (client.resolveReviewThread) {
+              const ok = await client
+                .resolveReviewThread(t.id)
+                .catch(error => {
+                  log(`resolveReviewThread(${t.id}) failed: ${error.message}`);
+                  return false;
+                });
+              if (ok) resolvedNow.push(t);
+              else remainingOwn = [...remainingOwn, t];
+            }
+          }
+        } else {
+          resolvedNow = check.resolved.filter(t => t.severity !== 'maintainer');
+          remainingOwn = [
+            ...remainingOwn,
+            ...check.resolved
+              .filter(t => t.severity === 'maintainer')
+              .map(t => ({ ...t, pendingMaintainer: true })),
+          ];
+        }
       }
     }
     if (resolvedNow.length || remainingOwn.length || otherOpen.length) {
@@ -920,6 +1043,14 @@ export async function triagePullRequest({
         otherOpen,
       };
     }
+  }
+
+  const triageUsage = triageCalls.length ? summarizeUsage(triageCalls) : null;
+  recordMonthlySpend(spendState, triageUsage);
+  if (triageUsage && triageUsage.usd === null) {
+    log(
+      `#${number} thread verification cost unknown (model price not listed); this month's recorded spend is now partial`
+    );
   }
 
   const size = sizeOf(files, config);
@@ -953,10 +1084,18 @@ export async function triagePullRequest({
         botLogin,
         now,
         log: message => log(`#${number} ${message}`),
+        scope: 'auto AI review',
+        spendState,
       });
       if (aiBudgetNotice) quota = { ...quota, allowed: false, reason: aiBudgetNotice.reason };
     }
   }
+
+  const triageCost = mergeMonthlyCost(existing?.body, {
+    now: clock(),
+    usd: triageUsage?.usd,
+    hasSpend: triageUsage !== null,
+  });
 
   const walkthrough = buildWalkthrough({ files, config: effective, language });
   const body = renderComment({
@@ -978,6 +1117,7 @@ export async function triagePullRequest({
     welcome,
     walkthrough,
     aiBudgetNotice,
+    cost: triageCost,
   });
   const description =
     result.state === 'success'
@@ -1021,9 +1161,30 @@ export async function triagePullRequest({
   }
   // A push during the review gets its own run; never bind these results to a newer head.
   const current = await client.pull(number);
-  if (current.head.sha !== pr.head.sha)
+  if (current.head.sha !== pr.head.sha) {
+    if (triageUsage !== null) {
+      await patchCommentCost({
+        client,
+        number,
+        matcher: latest => ownComment(latest, botLogin),
+        usageSummary: triageUsage,
+        now: clock(),
+        log,
+      });
+    }
     return log(`#${number} moved to a new head; leaving it to the next run`);
-  await client.upsertComment(number, existing, body);
+  }
+  const { target: latestExisting, cost: mergedTriageCost } = await refreshCommentForCost({
+    client,
+    number,
+    existing,
+    matcher: latest => ownComment(latest, botLogin),
+    now: clock(),
+    usd: triageUsage?.usd,
+    hasSpend: triageUsage !== null,
+  });
+  const finalBody = mergedTriageCost ? replaceAiCostMarker(body, mergedTriageCost) : body;
+  await client.upsertComment(number, latestExisting, finalBody);
   const managed = [
     ...sizeLabels,
     names.waitingOnAuthor.name,
@@ -1094,6 +1255,7 @@ export async function triagePullRequest({
         env,
         model: sharedAiModel,
         automatic: true,
+        spendState,
       }).catch(error => log(`auto AI review (${tier}) failed: ${error.message}`));
     }
   }
@@ -1122,6 +1284,7 @@ export async function triageIssue({
   defaultBranch = null,
   engineVersion = null,
   clock = Date.now,
+  spendState = null,
 }) {
   const startedAt = clock();
   const issue = await client.issue(number);
@@ -1239,10 +1402,34 @@ export async function triageIssue({
         c =>
           c.user?.type === 'Bot' &&
           (!botLogin || c.user.login === botLogin) &&
-          c.body?.startsWith(ISSUE_AI_MARKER)
+          c.body?.startsWith(`${ISSUE_AI_MARKER} `)
       ) ?? null;
     if (existingAi && readIssueAiKey(existingAi.body) === issueAiKey(issue) && !runAi && !force) {
       return { findings };
+    }
+    if (!runAi) {
+      const issueProvider = model?.provider ?? resolveProvider(env, config);
+      const issueModel = resolveModelForProvider(
+        config.issues?.aiModel || config.ai?.fastModel || config.ai?.model,
+        config.issues?.aiModel
+          ? { provider: issueProvider }
+          : { provider: issueProvider, tier: 'fast' }
+      );
+      const issueBudget = await checkMonthlyAiBudget({
+        client,
+        config,
+        models: [issueModel],
+        provider: issueProvider,
+        botLogin,
+        now: clock(),
+        log: message => log(`#${number} ${message}`),
+        scope: 'auto AI issue triage',
+        spendState,
+      });
+      if (issueBudget) {
+        log(`#${number} auto AI issue triage paused (${issueBudget.reason})`);
+        return { findings };
+      }
     }
     const baseRef = ref ?? (await client.repository().catch(() => ({ default_branch: 'main' }))).default_branch;
     const [rules, stack] = await Promise.all([
@@ -1274,6 +1461,14 @@ export async function triageIssue({
     if (outcome.usage) {
       log(`#${number} AI triage usage: ${outcome.usage.input} input, ${outcome.usage.output} output tokens`);
     }
+    const usageCalls = [{ model: outcome.model, usage: outcome.usage, provider: aiModel?.provider }];
+    const usageSummary = summarizeUsage(usageCalls);
+    recordMonthlySpend(spendState, usageSummary);
+    if (usageSummary && usageSummary.usd === null) {
+      log(
+        `#${number} AI triage cost unknown (model price not listed); this month's recorded spend is now partial`
+      );
+    }
     const reportAiTriage = (result, status = []) =>
       reportRun(
         { onRunComplete, log },
@@ -1284,15 +1479,33 @@ export async function triageIssue({
           language,
           outcome: result,
           status,
-          usage: [{ model: outcome.model, usage: outcome.usage, provider: aiModel?.provider }],
+          usage: usageCalls,
           startedAt: aiStartedAt,
           endedAt: Math.max(aiStartedAt, clock()),
         }
       );
     if (outcome.error) {
       log(`#${number} AI triage failed: ${outcome.error}${outcome.stopReason ? ` (${outcome.stopReason})` : ''}${outcome.preview ? ` · ${outcome.preview}` : ''}`);
-      // A failed call publishes nothing but was still paid for.
-      if (!dryRun) await reportAiTriage(outcome.error);
+      // A failed call publishes nothing on a first run, but still records spend when an AI comment exists.
+      if (!dryRun) {
+        await reportAiTriage(outcome.error);
+        if (existingAi && usageSummary !== null) {
+          await patchCommentCost({
+            client,
+            number,
+            matcher: latest =>
+              latest.findLast(
+                c =>
+                  c.user?.type === 'Bot' &&
+                  (!botLogin || c.user.login === botLogin) &&
+                  c.body?.startsWith(`${ISSUE_AI_MARKER} `)
+              ) ?? null,
+            usageSummary,
+            now: clock(),
+            log,
+          });
+        }
+      }
     }
     if (outcome.result) {
       // Never auto-close on model output alone: confirm through the API that the PR is actually merged.
@@ -1306,18 +1519,45 @@ export async function triageIssue({
         const fixingPr = await client.pull(outcome.result.fixedByPr).catch(() => null);
         shouldClose = Boolean(fixingPr?.merged || fixingPr?.merged_at);
       }
+      const costNow = clock();
+      const issueAiMatcher = latest =>
+        latest.findLast(
+          c =>
+            c.user?.type === 'Bot' &&
+            (!botLogin || c.user.login === botLogin) &&
+            c.body?.startsWith(`${ISSUE_AI_MARKER} `)
+        ) ?? null;
+      const { target: targetAi, cost } = dryRun
+        ? {
+            target: existingAi,
+            cost: mergeMonthlyCost(existingAi?.body, {
+              now: costNow,
+              usd: usageSummary?.usd,
+              hasSpend: usageSummary !== null,
+            }),
+          }
+        : await refreshCommentForCost({
+            client,
+            number,
+            existing: existingAi,
+            matcher: issueAiMatcher,
+            now: costNow,
+            usd: usageSummary?.usd,
+            hasSpend: usageSummary !== null,
+          });
       const commentBody = renderIssueAiComment({
         issue,
         result: outcome.result,
         closed: shouldClose,
         language,
         formality: config.language?.formality,
+        cost,
       });
       if (dryRun) {
         log(commentBody);
         if (shouldClose) log(`#${number} would close as completed (fixed by #${outcome.result.fixedByPr})`);
       } else {
-        await client.upsertComment(number, existingAi, commentBody);
+        await client.upsertComment(number, targetAi, commentBody);
         if (config.issues?.autoLabel !== false && outcome.result.labels?.length) {
           const toAdd = outcome.result.labels.filter(l => !labels.includes(l));
           for (const name of toAdd) {
@@ -1527,6 +1767,7 @@ export async function runAiReview({
   env = process.env,
   model = null,
   automatic = false,
+  spendState = null,
 }) {
   const { client, config, number, dryRun, botLogin, log, clock = Date.now } = options;
   const startedAt = clock();
@@ -1543,7 +1784,7 @@ export async function runAiReview({
       c =>
         c.user?.type === 'Bot' &&
         (!botLogin || c.user.login === botLogin) &&
-        c.body?.startsWith(AI_MARKER)
+        c.body?.startsWith(`${AI_MARKER} `)
     ) ?? null;
   if (existing && readAiHead(existing.body) === pr.head.sha && !again && !full) {
     log(`#${number} already has an AI review for ${pr.head.sha}`);
@@ -1854,14 +2095,37 @@ export async function runAiReview({
   const runTimestamps = automatic && (outcome.result || outcome.error)
     ? [...readAiRunTimestamps(existing?.body), finishedAt]
     : readAiRunTimestamps(existing?.body);
-  const runCostUsd = summarizeUsage(modelCalls)?.usd ?? null;
+  const reviewUsage = summarizeUsage(modelCalls);
+  recordMonthlySpend(spendState, reviewUsage);
+  const runCostUsd = reviewUsage?.usd ?? null;
   if (modelCalls.length > 0 && runCostUsd === null) {
     log(`#${number} AI review cost unknown (model price not listed); this month's recorded spend is now partial`);
   }
-  const previousCost = readAiCost(existing?.body);
-  const cost = modelCalls.length
-    ? addAiCost(previousCost, { now: finishedAt, usd: runCostUsd })
-    : previousCost;
+  const aiReviewMatcher = latest =>
+    latest.findLast(
+      c =>
+        c.user?.type === 'Bot' &&
+        (!botLogin || c.user.login === botLogin) &&
+        c.body?.startsWith(`${AI_MARKER} `)
+    ) ?? null;
+  const { target: targetExisting, cost } = dryRun
+    ? {
+        target: existing,
+        cost: mergeMonthlyCost(existing?.body, {
+          now: finishedAt,
+          usd: runCostUsd,
+          hasSpend: modelCalls.length > 0,
+        }),
+      }
+    : await refreshCommentForCost({
+        client,
+        number,
+        existing,
+        matcher: aiReviewMatcher,
+        now: finishedAt,
+        usd: runCostUsd,
+        hasSpend: modelCalls.length > 0,
+      });
   // An incremental summary keeps earlier findings on files whose blob did not change.
   const carried =
     delta.incremental && outcome.result
@@ -1902,7 +2166,7 @@ export async function runAiReview({
     for (const f of inline) log(`inline ${f.file}:${f.line}\n${inlineComment(f, language)}`);
     return { prompt, outcome, inline };
   }
-  await client.upsertComment(number, existing, body);
+  await client.upsertComment(number, targetExisting, body);
   const authorIsMaintainer =
     typeof options.authorIsMaintainer === 'boolean' || !options.onRunComplete
       ? options.authorIsMaintainer === true
@@ -1959,7 +2223,8 @@ export async function runConversation({
   env = process.env,
   model = null,
 }) {
-  const { client, config, number, dryRun, botLogin, log } = options;
+  const { client, config, number, dryRun, botLogin, log, clock = Date.now } = options;
+  const startedAt = clock();
   if (config.conversation?.enabled === false) return log('conversation replies are off');
   const comment = conversation?.comment;
   if (!comment || comment.user?.type === 'Bot') return log('ignoring bot comment');
@@ -2020,6 +2285,28 @@ export async function runConversation({
       return log(`author reply cap (${maxReplies}) reached on #${number}`);
     }
   }
+  if (!maintainer) {
+    const convProvider = model?.provider ?? resolveProvider(env, config);
+    const conversationModel = resolveModelForProvider(
+      config.conversation?.model || config.ai?.fastModel || config.ai?.model,
+      config.conversation?.model
+        ? { provider: convProvider }
+        : { provider: convProvider, tier: 'fast' }
+    );
+    const convBudget = await checkMonthlyAiBudget({
+      client,
+      config,
+      models: [conversationModel],
+      provider: convProvider,
+      botLogin,
+      now: clock(),
+      log: message => log(`#${number} ${message}`),
+      scope: 'conversation reply',
+    });
+    if (convBudget) {
+      return log(`#${number} conversation reply paused (${convBudget.reason})`);
+    }
+  }
 
   const rootComment = conversation.isReviewComment
     ? threadRootComment(existingReviewComments, parentComment)
@@ -2049,7 +2336,85 @@ export async function runConversation({
     language: conversation.language,
     config,
   });
-  if (!response.result) return log('could not generate thread reply');
+  const usageCalls = [
+    { model: response.model, usage: response.usage, provider: activeModel?.provider },
+  ];
+  const usageSummary = summarizeUsage(usageCalls);
+  if (usageSummary && usageSummary.usd === null) {
+    log(
+      `#${number} conversation cost unknown (model price not listed); this month's recorded spend is now partial`
+    );
+  }
+  const cost =
+    usageSummary !== null ? addAiCost(null, { now: clock(), usd: usageSummary.usd }) : null;
+  const reportConversation = async resultOutcome => {
+    if (!options.onRunComplete) return;
+    const itemAuthorIsMaintainer = isAuthor
+      ? maintainer
+      : await isVerifiedMaintainer({
+          client,
+          login: item.user?.login,
+          association: item.author_association,
+          config,
+        });
+    await reportRun(
+      { onRunComplete: options.onRunComplete, log },
+      {
+        ...runContext({
+          item,
+          config,
+          version: options.version,
+          engineVersion: options.engineVersion,
+          repositoryIds: options.repositoryIds,
+          defaultBranch: options.defaultBranch,
+          maintainer: itemAuthorIsMaintainer,
+        }),
+        phase: 'conversation',
+        kind: conversation.isReviewComment || Boolean(item.pull_request) ? 'pr' : 'issue',
+        headSha: item.head?.sha ?? null,
+        language: conversation.language ?? null,
+        outcome: resultOutcome,
+        usage: usageCalls,
+        startedAt,
+        endedAt: Math.max(startedAt, clock()),
+      }
+    );
+  };
+  if (!response.result) {
+    log(
+      `could not generate thread reply${response.error ? `: ${response.error}` : ''}${response.stopReason ? ` (${response.stopReason})` : ''}`
+    );
+    if (!dryRun) {
+      await reportConversation(response.error ?? 'unreadable');
+      if (usageSummary !== null) {
+        const replyLang =
+          config.language?.output === 'en' || config.language?.output === 'es'
+            ? config.language.output
+            : conversation.language === 'es'
+              ? 'es'
+              : 'en';
+        const fallbackText =
+          replyLang === 'es'
+            ? 'No se pudo generar una respuesta completa en este intento. Un mantenedor puede dar seguimiento directamente en este hilo.'
+            : 'Could not generate a complete reply this time. A maintainer can follow up directly in this thread.';
+        const fallbackReply = renderThreadReply({
+          result: { reply: fallbackText, outcome: 'acknowledged' },
+          parentFp: response.parentFp ?? null,
+          cost,
+        });
+        if (conversation.isReviewComment && client.replyToReviewComment) {
+          await client.replyToReviewComment(
+            number,
+            rootComment?.id ?? parentComment?.id ?? comment.id,
+            fallbackReply
+          );
+        } else {
+          await client.comment(number, fallbackReply);
+        }
+      }
+    }
+    return;
+  }
   // Never let a non-maintainer conversationally auto-resolve a maintainer-severity thread.
   const ownRoot =
     rootComment?.user?.type === 'Bot' &&
@@ -2074,7 +2439,7 @@ export async function runConversation({
           },
         }
       : response;
-  const reply = renderThreadReply(effectiveResponse);
+  const reply = renderThreadReply({ ...effectiveResponse, cost });
   if (dryRun) {
     log(reply);
     return effectiveResponse;
@@ -2093,6 +2458,7 @@ export async function runConversation({
   } else {
     await client.comment(number, reply);
   }
+  await reportConversation('ok');
   return effectiveResponse;
 }
 
@@ -2108,8 +2474,11 @@ export async function runLearn({
   now = Date.now(),
   env = process.env,
   model = null,
+  automatic = false,
+  spendState = null,
 }) {
   const { client, config, dryRun, botLogin, repo, log } = options;
+  const sharedSpend = spendState ?? options.spendState ?? null;
   const uiLanguage =
     config.language?.output === 'en' || config.language?.output === 'es'
       ? config.language.output
@@ -2154,7 +2523,30 @@ export async function runLearn({
   let distilled = null;
   let regressionCandidates = null;
   const hasAiSignals = Boolean(signals.maintainerComments.length || signals.regressions?.length);
-  if (hasAiSignals && (model || aiConfigured(env, config))) {
+  let allowLearnAi = hasAiSignals && (model || aiConfigured(env, config));
+  if (allowLearnAi && automatic) {
+    const learnProvider = model?.provider ?? resolveProvider(env, config);
+    const fastModel = resolveModelForProvider(config.ai?.fastModel || config.ai?.model, {
+      provider: learnProvider,
+      tier: 'fast',
+    });
+    const learnBudget = await checkMonthlyAiBudget({
+      client,
+      config,
+      models: [fastModel],
+      provider: learnProvider,
+      botLogin,
+      now,
+      log,
+      scope: 'weekly learning',
+      spendState: sharedSpend,
+    });
+    if (learnBudget) {
+      log(`weekly learning AI distillation paused (${learnBudget.reason}); falling back to heuristic routing`);
+      allowLearnAi = false;
+    }
+  }
+  if (allowLearnAi) {
     const existingLearnings = [
       ...currentLocal.learnings,
       ...[...currentShared.values()].flatMap(doc => doc.learnings),
@@ -2305,8 +2697,9 @@ export async function runLearn({
  * Open items from outside contributors that Centinela never reviewed, such as those opened
  * before it was installed. A few per day keep the run short.
  */
-export async function runBackfill(options, { limit = 10, scan = 50 } = {}) {
+export async function runBackfill(options, { limit = 10, scan = 50, spendState = null } = {}) {
   const { client, config, botLogin, log } = options;
+  const sharedSpend = spendState ?? options.spendState ?? { spend: null };
   let reviewed = 0;
   for (const item of (await client.openItems()).slice(0, scan)) {
     if (reviewed >= limit) break;
@@ -2335,13 +2728,41 @@ export async function runBackfill(options, { limit = 10, scan = 50 } = {}) {
     if (ownComment(await client.comments(item.number), botLogin)) continue;
     const triage = item.pull_request ? triagePullRequest : triageIssue;
     // A clean issue keeps no marker, so every pass sees it as new: reporting it would repeat daily.
-    await triage({ ...options, number: item.number, action: null, reportClean: false }).catch(error =>
-      log(`#${item.number} backfill failed: ${error.message}`)
-    );
+    await triage({
+      ...options,
+      number: item.number,
+      action: null,
+      reportClean: false,
+      spendState: sharedSpend,
+    }).catch(error => log(`#${item.number} backfill failed: ${error.message}`));
     reviewed++;
   }
   log(`backfill: ${reviewed} item(s) reviewed for the first time`);
   return reviewed;
+}
+
+/** Runs reminders, backfill, and Monday weekly learning with one shared monthly spend state. */
+export async function runLifecyclePass({
+  options,
+  env = process.env,
+  now = options.clock ? options.clock() : Date.now(),
+  model = null,
+}) {
+  const { client, config, dryRun, botLogin, log } = options;
+  const spendState = { spend: null };
+  await runLifecycle({ client, config, dryRun, botLogin, log, now });
+  await runBackfill({ ...options, env, ...(model ? { model } : {}) }, { spendState });
+  if (config.learnings?.weeklyPr && new Date(now).getUTCDay() === 1) {
+    await runLearn({
+      options,
+      openPr: !dryRun,
+      automatic: true,
+      now,
+      env,
+      model,
+      spendState,
+    }).catch(error => log(`weekly learning pass failed: ${error.message}`));
+  }
 }
 
 /**
@@ -2498,14 +2919,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     return runLearn({ options, openPr: !target.dryRun, env });
   }
   if (target.kind === 'lifecycle') {
-    await runLifecycle({ client, config, dryRun: target.dryRun, botLogin, log: writeSummary });
-    await runBackfill(options);
-    if (config.learnings?.weeklyPr && new Date().getUTCDay() === 1) {
-      await runLearn({ options, openPr: !target.dryRun, env }).catch(error =>
-        writeSummary(`weekly learning pass failed: ${error.message}`)
-      );
-    }
-    return;
+    return runLifecyclePass({ options, env });
   }
   if (target.command) return runCommand({ command: target.command, options, kind: target.kind, env });
   if (target.conversation) return runConversation({ options, conversation: target.conversation, env });

@@ -3,7 +3,7 @@ import { isFirstTimer, sha256 } from './core.mjs';
 import { estimateCostUsd } from './providers.mjs';
 
 export const RUN_EVENT_SCHEMA = 1;
-export const RUN_EVENT_PHASES = ['triage', 'ai-review', 'ai-triage'];
+export const RUN_EVENT_PHASES = ['triage', 'ai-review', 'ai-triage', 'conversation'];
 export const RUN_EVENT_KINDS = ['pr', 'issue'];
 export const RUN_EVENT_OUTCOMES = ['ok', 'too-large', 'refusal', 'truncated', 'unreadable'];
 export const RUN_EVENT_SEVERITIES = ['blocking', 'maintainer', 'suggestion'];

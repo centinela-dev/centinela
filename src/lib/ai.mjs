@@ -15,6 +15,7 @@ export const AI_RUNS_MARKER = '<!-- centinela-ai-runs ';
 export const AI_FINDINGS_MARKER = '<!-- centinela-ai-findings ';
 export const AI_COSTS_MARKER = '<!-- centinela-ai-costs ';
 export const AI_MANUAL_MARKER = '<!-- centinela-ai-manual -->';
+export const REPLY_MARKER = '<!-- centinela-reply -->';
 const FAST_MAX_OUTPUT_TOKENS = 16_000;
 const DEEP_MAX_OUTPUT_TOKENS = 64_000;
 const EXPLORE_STEP_MAX_OUTPUT_TOKENS = 2_048;
@@ -615,12 +616,38 @@ function utcMonthKey(now = Date.now()) {
   return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
-/** Reads the spend recorded in Centinela's AI comment header, or null. `partial` marks unpriced calls. */
+const RECOGNIZED_COST_HEADER_RE =
+  /^(<!-- (?:centinela(?:-ai|-issue-ai)? [^\r\n]*|centinela-reply )-->)(?:(\r?\n)(<!-- centinela-ai-runs [0-9,]* -->))?/;
+const COST_LINE_RE =
+  /^(\r?\n)<!-- centinela-ai-costs (\d{4}-(?:0[1-9]|1[0-2])):(\d+(?:\.\d+)?)(\+)? -->/;
+
+/** Formats the hidden monthly spend marker line for a Centinela comment header. */
+export const formatAiCostMarker = cost =>
+  `${AI_COSTS_MARKER}${cost.month}:${cost.usd.toFixed(6)}${cost.partial ? '+' : ''} -->`;
+
+/** Inserts or updates `AI_COSTS_MARKER` in a recognized Centinela comment header without altering the body. */
+export function replaceAiCostMarker(body = '', cost = null) {
+  if (!cost || typeof body !== 'string') return body;
+  const match = body.slice(0, MAX_HEADER_CHARS).match(RECOGNIZED_COST_HEADER_RE);
+  if (!match) return body;
+  const prefix = match[0];
+  const rest = body.slice(prefix.length);
+  const costLine = formatAiCostMarker(cost);
+  if (COST_LINE_RE.test(rest)) {
+    return prefix + rest.replace(COST_LINE_RE, `$1${costLine}`);
+  }
+  const eol = match[2] ?? (body.includes('\r\n') ? '\r\n' : '\n');
+  if (!rest.length) return `${prefix}${eol}${costLine}`;
+  if (/^\r?\n/.test(rest)) return `${prefix}${eol}${costLine}${rest}`;
+  return body;
+}
+
+/** Reads the spend recorded in Centinela's comment header, or null. `partial` marks unpriced calls. */
 export function readAiCost(body = '') {
   const match = String(body ?? '')
     .slice(0, MAX_HEADER_CHARS)
     .match(
-      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?<!-- centinela-ai-costs (\d{4}-(?:0[1-9]|1[0-2])):(\d+(?:\.\d+)?)(\+)? -->/
+      /^<!-- (?:centinela(?:-ai|-issue-ai)? [^\r\n]*|centinela-reply )-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?<!-- centinela-ai-costs (\d{4}-(?:0[1-9]|1[0-2])):(\d+(?:\.\d+)?)(\+)? -->/
     );
   return match ? { month: match[1], usd: Number(match[2]), partial: Boolean(match[3]) } : null;
 }
@@ -637,24 +664,37 @@ export function addAiCost(previous, { now = Date.now(), usd } = {}) {
   };
 }
 
-/** Sums this UTC month's spend across Centinela's AI comments, or null when part of it is unknown. */
-export function sumMonthlyCostUsd({ comments = [], botLogin = null, now = Date.now() } = {}) {
+const isCentinelaCostBody = body =>
+  typeof body === 'string' &&
+  (body.startsWith(`${AI_MARKER} `) ||
+    body.startsWith('<!-- centinela-issue-ai ') ||
+    body.startsWith('<!-- centinela ') ||
+    body.startsWith(REPLY_MARKER));
+
+/** Sums this UTC month's spend across Centinela's issue and PR review comments, or null when partial. */
+export function sumMonthlyCostUsd({
+  comments = [],
+  reviewComments = [],
+  botLogin = null,
+  now = Date.now(),
+} = {}) {
   const month = utcMonthKey(now);
   let total = 0;
-  // Paging can return a comment twice when others change meanwhile.
-  for (const comment of new Map(comments.map(c => [c?.id ?? c, c])).values()) {
-    if (
-      comment?.user?.type !== 'Bot' ||
-      (botLogin && comment.user.login !== botLogin) ||
-      typeof comment.body !== 'string' ||
-      !comment.body.startsWith(AI_MARKER)
-    ) {
-      continue;
+  // Issue comments and PR review comments live in separate GitHub ID spaces, so deduplicate separately.
+  for (const list of [comments, reviewComments]) {
+    for (const comment of new Map(list.map(c => [c?.id ?? c, c])).values()) {
+      if (
+        comment?.user?.type !== 'Bot' ||
+        (botLogin && comment.user.login !== botLogin) ||
+        !isCentinelaCostBody(comment.body)
+      ) {
+        continue;
+      }
+      const cost = readAiCost(comment.body);
+      if (cost?.month !== month) continue;
+      if (cost.partial) return null;
+      total += cost.usd;
     }
-    const cost = readAiCost(comment.body);
-    if (cost?.month !== month) continue;
-    if (cost.partial) return null;
-    total += cost.usd;
   }
   return Number(total.toFixed(6));
 }
@@ -787,6 +827,65 @@ export function applyReviewCostCap({
     capUsd,
     downgraded: choice.tier !== tier || choice.agentic !== agentic,
     stillOverCap: choice.finalEstimateUsd !== null && choice.finalEstimateUsd > capUsd,
+  };
+}
+
+/**
+ * Applies `ai.maxCostUsdPerReview` to a single-call path (issue triage, conversation, thread
+ * verification), downgrading to `fallbackModel` only when worst-case cost exceeds the cap and
+ * the fallback is known to cost less. Always returns the provider-resolved model name.
+ */
+export function applySingleCallCostCap({
+  model,
+  explicitModel = false,
+  fallbackModel,
+  promptChars = 0,
+  maxOutputTokens = 4_096,
+  config = {},
+  provider = null,
+} = {}) {
+  const initialResolved = resolveModelForProvider(
+    model,
+    explicitModel ? { provider } : { provider, tier: 'fast' }
+  );
+  const fallbackResolved = resolveModelForProvider(fallbackModel, { provider, tier: 'fast' });
+  const capUsd = config.ai?.maxCostUsdPerReview ?? null;
+  if (capUsd === null) {
+    return {
+      model: initialResolved,
+      downgraded: false,
+      initialEstimateUsd: null,
+      finalEstimateUsd: null,
+      capUsd: null,
+      stillOverCap: false,
+    };
+  }
+  const caps = provider ? providerCapabilities(provider) : null;
+  const input = Math.min(
+    Math.ceil(Math.max(0, promptChars) / CHARS_PER_TOKEN),
+    config.ai?.maxInputTokens ?? 180_000,
+    caps?.maxInputTokens ?? Infinity
+  );
+  const output = Math.min(Math.max(0, maxOutputTokens), caps?.maxOutputTokens ?? Infinity);
+  const usage = { input, output };
+  const initialRaw = estimateCostUsd({ model: initialResolved, provider, usage })?.usd ?? null;
+  const initialUsd = initialRaw === null ? null : Number(initialRaw.toFixed(6));
+  const fallbackRaw = estimateCostUsd({ model: fallbackResolved, provider, usage })?.usd ?? null;
+  const fallbackUsd = fallbackRaw === null ? null : Number(fallbackRaw.toFixed(6));
+  const shouldDowngrade =
+    initialUsd !== null &&
+    initialUsd > capUsd &&
+    fallbackUsd !== null &&
+    fallbackUsd < initialUsd;
+  const chosenResolved = shouldDowngrade ? fallbackResolved : initialResolved;
+  const finalEstimateUsd = shouldDowngrade ? fallbackUsd : initialUsd;
+  return {
+    model: chosenResolved,
+    downgraded: shouldDowngrade,
+    initialEstimateUsd: initialUsd,
+    finalEstimateUsd,
+    capUsd,
+    stillOverCap: finalEstimateUsd !== null && finalEstimateUsd > capUsd,
   };
 }
 
@@ -1687,9 +1786,7 @@ export function renderAiComment({
   if (recentRuns.length) headerLines.push(`${AI_RUNS_MARKER}${recentRuns.join(',')} -->`);
   // Before the markers that grow with the pull request, so truncation never drops the spend.
   if (cost) {
-    headerLines.push(
-      `${AI_COSTS_MARKER}${cost.month}:${cost.usd.toFixed(6)}${cost.partial ? '+' : ''} -->`
-    );
+    headerLines.push(formatAiCostMarker(cost));
   }
   if (blobs) headerLines.push(`${AI_BLOBS_MARKER}${blobs} -->`);
   if (findingsMarker) headerLines.push(`${AI_FINDINGS_MARKER}${findingsMarker} -->`);

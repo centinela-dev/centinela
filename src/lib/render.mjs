@@ -1,3 +1,4 @@
+import { formatAiCostMarker } from './ai.mjs';
 import { linkFor } from './config.mjs';
 import { detectLanguage, markerFor } from './core.mjs';
 import { packName } from './packs.mjs';
@@ -567,6 +568,7 @@ export function renderComment({
   walkthrough = null,
   stack = [],
   aiBudgetNotice = null,
+  cost = null,
 }) {
   const formality = config?.language?.formality === 'tu' ? 'tu' : 'usted';
   const text = language === 'es' && formality === 'tu' ? { ...TEXT.es, ...TEXT_ES_TU } : TEXT[language];
@@ -586,6 +588,7 @@ export function renderComment({
       key: 'header',
       text: [
         markerFor(key, { approved: approvedSha, tree, seen }),
+        ...(cost ? [formatAiCostMarker(cost)] : []),
         pr ? text.thanksPr(author) : text.thanksIssue(author),
       ].join('\n'),
     },
