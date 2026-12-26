@@ -291,7 +291,10 @@ export async function executeReadOnlyTool({ name, input = {}, client, pr, tracke
       if (entries.length) {
         return entries
           .slice(0, 50)
-          .map(e => `${e.type === 'dir' ? 'dir ' : 'file'} ${e.path}`)
+          .map(
+            e =>
+              `${e.type === 'dir' ? 'dir ' : !e.type || e.type === 'file' ? 'file' : e.type} ${e.path}`
+          )
           .join('\n');
       }
     }

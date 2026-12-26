@@ -1263,8 +1263,762 @@ test('workflow changes are checked for injection, privileged checkouts and timeo
     'workflow-pr-target-checkout:10',
     'workflow-timeout:5',
     'workflow-unpinned-action:11',
+    'workflow-unpinned-action:8',
     'workflow-write-all:3',
   ]);
+});
+
+test('workflow-unpinned-action flags actions/* and github/*, rejects bypasses, and respects scope', async () => {
+  const { checkWorkflows } = await import('../src/lib/workflows.mjs');
+  const sha = '3d3c42e5aac5ba805825da76410c181273ba90b1';
+  const upperSha = sha.toUpperCase();
+  const content = [
+    'on: push',
+    'jobs:',
+    '  build:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - uses: actions/checkout@v6',
+    '      - uses: actions/setup-node@v6',
+    '      - uses: github/codeql-action/init@v3',
+    '      - uses: thirdparty/action@main',
+    '      - { uses: evil/tool@v1 }',
+    '      - { name: step, uses: actions/checkout@v6 }',
+    `      - uses: actions/checkout@${sha}/evil`,
+    `      - uses: actions/checkout@${sha}#evil`,
+    '      - uses: actions/checkout@refs/heads/main',
+    `      - uses: actions/checkout@${sha},`,
+    `      - uses: actions/checkout@${sha}}`,
+    `      - uses: actions/checkout@${sha}'`,
+    `      - uses: actions/checkout@${sha}`,
+    `      - uses: actions/checkout@${upperSha}`,
+    `      - uses: 'actions/checkout@${sha}'`,
+    `      - uses: "actions/checkout@${sha}"`,
+    `      - { uses: actions/checkout@${sha} }`,
+    `      - { uses: 'actions/checkout@${sha}', with: {} }`,
+    `      - {uses: actions/checkout@${sha},with: {fetch-depth: 0}}`,
+    `      - {uses: 'actions/checkout@${sha}',with: {}}`,
+    `      - {uses: 'actions/checkout@${sha}' # v7.0.1`,
+    '      }',
+    `      - { name: "x, uses: evil/action@main", uses: actions/checkout@${sha} }`,
+    `      - { with: { uses: evil/action@main }, uses: actions/checkout@${sha} }`,
+    `      - uses: actions/checkout@${sha} # v7.0.1`,
+    '      - uses: centinela-dev/centinela@v1',
+    '      - uses: ./.github/actions/local',
+    '      - uses: ./.github/actions/@scope/build',
+    '      - uses: ../shared/action@v1',
+    '      - uses: docker://alpine:3.18',
+    '      # uses: actions/checkout@v6',
+    '      - name: uses: actions/checkout@v6',
+    '      - run: |',
+    '          cat <<EOF',
+    '          uses: actions/checkout@v6',
+    '          EOF',
+  ].join('\n');
+  const lines = content.split('\n');
+  const findings = checkWorkflows({
+    owner: 'Centinela-Dev',
+    files: [
+      {
+        filename: '.github/workflows/ci.yml',
+        status: 'added',
+        patch: `@@ -0,0 +1,${lines.length} @@\n${lines.map(l => `+${l}`).join('\n')}`,
+      },
+    ],
+    workflows: [{ file: '.github/workflows/ci.yml', content }],
+  });
+  assert.deepEqual(
+    findings.map(f => `${f.id}:${f.severity}:${f.line}`),
+    [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18].map(
+      n => `workflow-unpinned-action:suggestion:${n}`
+    )
+  );
+
+  // Newly adding pull_request_target or workflow_run scans pre-existing unpinned uses lines.
+  for (const trigger of ['  pull_request_target:', '  workflow_run:']) {
+    const baseWf = [
+      'on:',
+      trigger,
+      'jobs:',
+      '  test:',
+      '    runs-on: ubuntu-latest',
+      '    timeout-minutes: 5',
+      '    steps:',
+      '      - uses: actions/checkout@v6',
+    ].join('\n');
+    const res = checkWorkflows({
+      owner: 'centinela-dev',
+      files: [
+        {
+          filename: '.github/workflows/priv.yml',
+          status: 'modified',
+          patch: `@@ -1,1 +1,2 @@\n on:\n+${trigger}`,
+        },
+      ],
+      workflows: [{ file: '.github/workflows/priv.yml', content: baseWf }],
+    });
+    assert.deepEqual(
+      res.map(f => `${f.id}:${f.line}`),
+      ['workflow-unpinned-action:8'],
+      `adding ${trigger.trim()} scans pre-existing unpinned actions`
+    );
+  }
+
+  // Non-trigger references to pull_request_target or workflow_run do not trigger a full-file scan.
+  const nonTriggerCases = [
+    "      if: github.event.workflow_run.conclusion == 'success'",
+    '      with: { id: ${{ github.event.workflow_run.id }} }',
+    '      # pull_request_target is intentionally avoided here',
+  ];
+  for (const addedLine of nonTriggerCases) {
+    const wf = [
+      'on: push',
+      'jobs:',
+      '  test:',
+      '    runs-on: ubuntu-latest',
+      '    timeout-minutes: 5',
+      '    steps:',
+      '      - uses: actions/checkout@v6',
+      '      - name: Check',
+      addedLine,
+      '        run: echo ok',
+    ].join('\n');
+    const res = checkWorkflows({
+      owner: 'centinela-dev',
+      files: [
+        {
+          filename: '.github/workflows/ci.yml',
+          status: 'modified',
+          patch: `@@ -8,1 +8,2 @@\n       - name: Check\n+${addedLine}`,
+        },
+      ],
+      workflows: [{ file: '.github/workflows/ci.yml', content: wf }],
+    });
+    assert.deepEqual(res, [], `non-trigger line should not scan untouched uses: ${addedLine}`);
+  }
+
+  // Rendered EN and ES copy describes external actions rather than third-party actions.
+  const sample = [{ id: 'workflow-unpinned-action', severity: 'suggestion', file: '.github/workflows/ci.yml', line: 7, params: {} }];
+  const enBody = renderComment({
+    kind: 'pr',
+    repo: 'o/r',
+    config,
+    author: 'ana',
+    findings: sample,
+    language: 'en',
+    key: 'k',
+    rulesVersion: 'r',
+  });
+  assert.match(enBody, /external action/i);
+  assert.doesNotMatch(enBody, /third-party/i);
+  for (const formality of ['usted', 'tu']) {
+    const esBody = renderComment({
+      kind: 'pr',
+      repo: 'o/r',
+      config: resolveConfig({ language: { output: 'es', formality } }),
+      author: 'ana',
+      findings: sample,
+      language: 'es',
+      key: 'k',
+      rulesVersion: 'r',
+    });
+    assert.match(esBody, /action externa/i);
+    assert.doesNotMatch(esBody, /de terceros/i);
+  }
+});
+
+test('workflow-unpinned-action resists job named run:, flow bypasses, and alternate YAML uses forms', async () => {
+  const { checkWorkflows, runLines } = await import('../src/lib/workflows.mjs');
+  const sha = '0123456789abcdef0123456789abcdef01234567';
+
+  // Job named `run:` must not mask its steps as shell scripts, while real `run:` steps inside still count.
+  const runJobWf = [
+    'on: push',
+    'jobs:',
+    '  run:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - uses: evil/action@main',
+    '      - run: echo "${{ github.event.issue.title }}"',
+    '      - run:',
+    '          echo "${{ github.event.issue.body }}"',
+    '      - run: |',
+    '          uses: actions/checkout@v6',
+  ].join('\n');
+  assert.deepEqual([...runLines(runJobWf)].sort((a, b) => a - b), [8, 10, 12]);
+  const runJobLines = runJobWf.split('\n');
+  const runJobFindings = checkWorkflows({
+    owner: 'acme',
+    files: [
+      {
+        filename: '.github/workflows/run-job.yml',
+        status: 'added',
+        patch: `@@ -0,0 +1,${runJobLines.length} @@\n${runJobLines.map(l => `+${l}`).join('\n')}`,
+      },
+    ],
+    workflows: [{ file: '.github/workflows/run-job.yml', content: runJobWf }],
+  });
+  assert.deepEqual(
+    runJobFindings.map(f => `${f.id}:${f.line}`).sort(),
+    ['workflow-injection:10', 'workflow-injection:8', 'workflow-unpinned-action:7']
+  );
+
+  // Flow-map comment/field overrides, flow sequences, quoted keys, spaced colons, quoted delimiter inside flow, and multiline scalars.
+  const yamlFormsWf = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    `      - { uses: evil/action@main } # , uses: actions/checkout@${sha}`,
+    '      - { uses: evil/action@main, name: "x, uses: acme/ok@v1" }',
+    `      - {uses: 'actions/checkout@${sha},',with: {}}`,
+    `      - {uses: 'actions/checkout@${sha}'extra,with: {}}`,
+    `      - { if: \${{ true }}, uses: evil/action@main }`,
+    '      - "uses": actions/checkout@v6',
+    "      - 'uses': actions/checkout@v6",
+    '      - uses : actions/checkout@v6',
+    '      - { "uses" : actions/checkout@v6 }',
+    '      - uses:',
+    '          actions/checkout@v6',
+    '      - uses: >-',
+    '          github/codeql-action/init@v3',
+    '      - uses:',
+    `          'actions/checkout@${sha}'`,
+    '  b:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    `    steps: [{ uses: actions/checkout@${sha} }, { uses: actions/checkout@v6 }]`,
+    '  env: { runs-on: ubuntu-latest, timeout-minutes: 5, steps: [{ uses: evil/action@v1 }] }',
+  ].join('\n');
+  const yamlLines = yamlFormsWf.split('\n');
+  const yamlFindings = checkWorkflows({
+    owner: 'acme',
+    files: [
+      {
+        filename: '.github/workflows/forms.yml',
+        status: 'added',
+        patch: `@@ -0,0 +1,${yamlLines.length} @@\n${yamlLines.map(l => `+${l}`).join('\n')}`,
+      },
+    ],
+    workflows: [{ file: '.github/workflows/forms.yml', content: yamlFormsWf }],
+  });
+  assert.deepEqual(
+    yamlFindings.map(f => `${f.id}:${f.line}`),
+    [7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 25, 26].map(n => `workflow-unpinned-action:${n}`)
+  );
+
+  // Editing only the value line of an existing multiline `uses:` still flags the change.
+  const mlEditWf = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - uses:',
+    '          actions/checkout@v6',
+  ].join('\n');
+  const mlEditFindings = checkWorkflows({
+    owner: 'acme',
+    files: [
+      {
+        filename: '.github/workflows/ml.yml',
+        status: 'modified',
+        patch: `@@ -7,2 +7,2 @@\n       - uses:\n-          actions/checkout@${sha}\n+          actions/checkout@v6`,
+      },
+    ],
+    workflows: [{ file: '.github/workflows/ml.yml', content: mlEditWf }],
+  });
+  assert.deepEqual(
+    mlEditFindings.map(f => `${f.id}:${f.line}`),
+    ['workflow-unpinned-action:8']
+  );
+
+  // Pathological long flow-style line completes linearly without ReDoS.
+  const longLine = `      - { ${'a: 1, '.repeat(2000)}uses: actions/checkout@v6 }`;
+  const longWf = `on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n${longLine}`;
+  const t0 = performance.now();
+  const longFindings = checkWorkflows({
+    owner: 'acme',
+    files: [
+      {
+        filename: '.github/workflows/long.yml',
+        status: 'added',
+        patch: `@@ -0,0 +1,7 @@\n${longWf.split('\n').map(l => `+${l}`).join('\n')}`,
+      },
+    ],
+    workflows: [{ file: '.github/workflows/long.yml', content: longWf }],
+  });
+  assert.equal(longFindings.length, 1);
+  assert.ok(performance.now() - t0 < 500, 'flow-map scanning should stay linear on large lines');
+});
+
+test('workflow-unpinned-action handles multiline flow maps, comments, SKIP_FLOW_KEYS, YAML escapes, run anchors, and block ReDoS', async () => {
+  const { checkWorkflows, runLines } = await import('../src/lib/workflows.mjs');
+  const sha = '0123456789abcdef0123456789abcdef01234567';
+  const runCheck = (content, file = '.github/workflows/r2.yml') => {
+    const lines = content.split('\n');
+    return checkWorkflows({
+      owner: 'acme',
+      files: [
+        {
+          filename: file,
+          status: 'added',
+          patch: `@@ -0,0 +1,${lines.length} @@\n${lines.map(l => `+${l}`).join('\n')}`,
+        },
+      ],
+      workflows: [{ file, content }],
+    });
+  };
+
+  // 1. Block-scalar ReDoS: 40k spaces must finish linearly (< 50 ms).
+  const paddedBlock = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    `      - uses: a${' '.repeat(40000)}b`,
+    `      - uses: 'actions/checkout@${sha}'${' '.repeat(40000)}b`,
+  ].join('\n');
+  const t0 = performance.now();
+  const paddedFindings = runCheck(paddedBlock, '.github/workflows/redos.yml');
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 50, `block-scalar parsing took ${elapsed.toFixed(1)} ms (expected < 50 ms)`);
+  assert.deepEqual(
+    paddedFindings.map(f => `${f.id}:${f.line}`),
+    ['workflow-unpinned-action:8']
+  );
+
+  // 2. Flow comments after whitespace must not leak into subsequent flow tokens.
+  const flowCommentsWf = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    `      - { uses: actions/checkout@${sha} # , uses: actions/checkout@v4`,
+    '        }',
+    '      - { name: foo # , uses: evil/action@main',
+    '        }',
+    `      - { uses: 'actions/checkout@${sha}' # , uses: evil/action@main`,
+    '        }',
+    '      - { name: "bar" # , uses: evil/action@main',
+    '        }',
+  ].join('\n');
+  assert.deepEqual(runCheck(flowCommentsWf, '.github/workflows/comments.yml'), []);
+
+  // 3. Multiline flow maps: pinned forms produce no FPs; unpinned forms on continuation lines are caught.
+  const multilineFlowClean = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - {',
+    `          uses: actions/checkout@${sha},`,
+    '        }',
+    '      - {',
+    `          uses: 'actions/checkout@${sha}',`,
+    '        }',
+    '      - {',
+    '          name: build,',
+    `          uses: actions/checkout@${sha} }`,
+    '      - {',
+    '          uses:',
+    `            actions/checkout@${sha}`,
+    '        }',
+  ].join('\n');
+  assert.deepEqual(runCheck(multilineFlowClean, '.github/workflows/ml-flow-clean.yml'), []);
+
+  const multilineFlowDirty = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - { name: build,',
+    '          id: b, uses: evil/action@main }',
+    '      - { name: build,',
+    '          with: { a: 1 }, uses: evil/action@main }',
+    '      - {',
+    '          name: build,',
+    '          uses:',
+    '            evil/action@main,',
+    '        }',
+  ].join('\n');
+  assert.deepEqual(
+    runCheck(multilineFlowDirty, '.github/workflows/ml-flow-dirty.yml').map(
+      f => `${f.id}:${f.line}`
+    ),
+    ['workflow-unpinned-action:8', 'workflow-unpinned-action:10', 'workflow-unpinned-action:14']
+  );
+
+  // 4. SKIP_FLOW_KEYS: direct children of jobs: are never skipped; nested subtrees inside with:/env: stay skipped.
+  const reusableJobsWf = [
+    'on: push',
+    'jobs:',
+    '  env: { uses: evil/reusable/.github/workflows/ci.yml@main }',
+    '  with: { uses: evil/reusable/.github/workflows/ci.yml@main }',
+    '  strategy: { uses: evil/reusable/.github/workflows/ci.yml@main }',
+    '  normal:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    `      - uses: actions/checkout@${sha}`,
+    '        with: { steps: [{ uses: evil/action@main }] }',
+    `      - { uses: actions/checkout@${sha}, with: { steps: [{ uses: evil/action@main }] } }`,
+    `      - { uses: actions/checkout@${sha}, env: { steps: [{ uses: evil/action@main }] } }`,
+    `      - uses: actions/checkout@${sha}`,
+    '        with:',
+    '          steps: [{ uses: evil/action@main }]',
+  ].join('\n');
+  assert.deepEqual(
+    runCheck(reusableJobsWf, '.github/workflows/skip-keys.yml').map(f => `${f.id}:${f.line}`),
+    ['workflow-unpinned-action:3', 'workflow-unpinned-action:4', 'workflow-unpinned-action:5']
+  );
+
+  const flowJobsMapWf = [
+    'on: push',
+    'jobs: { env: { uses: evil/reusable/.github/workflows/ci.yml@main } }',
+  ].join('\n');
+  assert.deepEqual(
+    runCheck(flowJobsMapWf, '.github/workflows/flow-jobs.yml').map(f => `${f.id}:${f.line}`),
+    ['workflow-unpinned-action:2']
+  );
+
+  // 5. Double-quoted YAML escapes (\xNN, \uNNNN, \UNNNNNNNN) and multiline quoted scalars.
+  const escapesWf = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - uses: "evil/action\\x40main"',
+    '      - "us\\x65s": evil/action@main',
+    '      - uses: "evil/action\\u0040main"',
+    '      - uses: "evil/action\\U00000040main"',
+    '      - { "us\\x65s": "evil/action\\x40main" }',
+    '      - uses: "evil/action@\\',
+    ' main"',
+    '      - uses:',
+    '          "evil/action@\\',
+    '          main"',
+    '      - { uses: "evil/action@\\',
+    '          main" }',
+    `      - uses: "actions/checkout\\x40${sha}"`,
+    '      - uses: "actions/checkout@\\',
+    `          ${sha}"`,
+  ].join('\n');
+  assert.deepEqual(
+    runCheck(escapesWf, '.github/workflows/escapes.yml').map(f => `${f.id}:${f.line}`),
+    [7, 8, 9, 10, 11, 12, 15, 17].map(n => `workflow-unpinned-action:${n}`)
+  );
+
+  // 6. runLines must not treat a job named `run:` with anchors/tags as a shell script, while keeping anchored run scripts.
+  const anchoredRunJobWf = [
+    'on: push',
+    'jobs:',
+    '  run: &r',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - uses: evil/action@main',
+    '      - run: &s echo "${{ github.event.issue.title }}"',
+    '      - run: &b |',
+    '          uses: evil/action@main',
+    '          echo "${{ github.event.issue.body }}"',
+  ].join('\n');
+  assert.deepEqual([...runLines(anchoredRunJobWf)].sort((a, b) => a - b), [8, 10, 11]);
+  assert.deepEqual(
+    runCheck(anchoredRunJobWf, '.github/workflows/anchor-run.yml')
+      .map(f => `${f.id}:${f.line}`)
+      .sort(),
+    ['workflow-injection:11', 'workflow-injection:8', 'workflow-unpinned-action:7']
+  );
+
+  const taggedRunJobWf = [
+    'on: push',
+    'jobs:',
+    '  run: &r !custom # job anchor + tag',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - uses: evil/action@main',
+  ].join('\n');
+  assert.deepEqual([...runLines(taggedRunJobWf)], []);
+  assert.deepEqual(
+    runCheck(taggedRunJobWf, '.github/workflows/tag-run.yml').map(f => `${f.id}:${f.line}`),
+    ['workflow-unpinned-action:7']
+  );
+});
+
+test('workflow-unpinned-action resists non-run block/multiline scalars, next-line flow jobs, key node props, and complex/colon flow keys', async () => {
+  const { checkWorkflows } = await import('../src/lib/workflows.mjs');
+  const sha = '0123456789abcdef0123456789abcdef01234567';
+  const runCheck = (content, file = '.github/workflows/r3.yml') => {
+    const lines = content.split('\n');
+    return checkWorkflows({
+      owner: 'acme',
+      files: [
+        {
+          filename: file,
+          status: 'added',
+          patch: `@@ -0,0 +1,${lines.length} @@\n${lines.map(l => `+${l}`).join('\n')}`,
+        },
+      ],
+      workflows: [{ file, content }],
+    });
+  };
+
+  // 1. Non-run block scalars and multiline quoted/plain scalars must not poison flow state or trigger FPs.
+  const blockScalarBypassWf = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - name: |',
+    '          {',
+    '          uses: fake/action@main',
+    '        run: echo ok',
+    '      - description: &d !!str >2- # folded block scalar',
+    '          {',
+    '',
+    '          uses: fake2/action@main',
+    '        run: echo ok',
+    '      - name: "Step \\"still open\\"',
+    '          {',
+    '          uses: fake3/action@main',
+    '          title\\\\"',
+    '        run: echo ok',
+    "      - name: 'Step ''still open''",
+    '          {',
+    '          uses: fake4/action@main',
+    "          title'''",
+    '        run: echo ok',
+    '      - name:',
+    '          "Next line',
+    '          {',
+    '          title"',
+    '        run: echo ok',
+    '      - name: Plain continuation',
+    '          {',
+    '        uses: evil/action@main',
+    '      - uses: evil/after-scalars@main',
+  ].join('\n');
+  assert.deepEqual(
+    runCheck(blockScalarBypassWf, '.github/workflows/block-scalars.yml').map(
+      f => `${f.id}:${f.line}`
+    ),
+    ['workflow-unpinned-action:33', 'workflow-unpinned-action:34']
+  );
+
+  const blockScalarFpWf = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - name: |',
+    '          uses: fake/action@main',
+    '        run: echo ok',
+    '      - args:',
+    '          - |',
+    '            {',
+    '            uses: fake/action@main',
+    '          - "hello',
+    '            {',
+    '            uses: fake/action@main"',
+    `      - uses: actions/checkout@${sha}`,
+  ].join('\n');
+  assert.deepEqual(runCheck(blockScalarFpWf, '.github/workflows/block-scalar-fp.yml'), []);
+
+  // 2. Next-line flow mapping under `jobs:` must preserve isJobsMap so jobs named env/with/etc. are scanned.
+  const nextLineFlowJobsWf = [
+    'on: push',
+    'jobs:',
+    '  {',
+    '    env: { uses: evil/reusable/.github/workflows/ci.yml@main },',
+    '    with: { uses: evil/reusable/.github/workflows/ci.yml@main },',
+    '    strategy: { uses: evil/reusable/.github/workflows/ci.yml@main },',
+    '    inputs: { uses: evil/reusable/.github/workflows/ci.yml@main },',
+    '    outputs: { uses: evil/reusable/.github/workflows/ci.yml@main },',
+    '    secrets: { uses: evil/reusable/.github/workflows/ci.yml@main },',
+    '    normal: {',
+    '      runs-on: ubuntu-latest,',
+    '      steps: [',
+    `        { uses: actions/checkout@${sha}, with: { steps: [{ uses: fake/action@main }] } }`,
+    '      ]',
+    '    }',
+    '  }',
+  ].join('\n');
+  assert.deepEqual(
+    runCheck(nextLineFlowJobsWf, '.github/workflows/next-line-flow-jobs.yml').map(
+      f => `${f.id}:${f.line}`
+    ),
+    [4, 5, 6, 7, 8, 9].map(n => `workflow-unpinned-action:${n}`)
+  );
+
+  const anchoredNextLineFlowJobsWf = [
+    'on: push',
+    'jobs:',
+    '  # flow map with anchor',
+    '  &j {',
+    '    env: { uses: evil/reusable/.github/workflows/ci.yml@main }',
+    '  }',
+  ].join('\n');
+  assert.deepEqual(
+    runCheck(anchoredNextLineFlowJobsWf, '.github/workflows/anchored-flow-jobs.yml').map(
+      f => `${f.id}:${f.line}`
+    ),
+    ['workflow-unpinned-action:5']
+  );
+
+  // 3. Node properties (&anchor / !tag) and explicit ? keys on `uses` in block and flow mappings.
+  const keyPropsWf = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - !!str uses: evil/action@main',
+    '      - &k uses: evil/action@main',
+    '      - &k !!str uses: evil/action@main',
+    '      - !<tag:yaml.org,2002:str> uses: evil/action@main',
+    '      - !!str "uses": evil/action@main',
+    "      - &k 'uses': evil/action@main",
+    '      - { !!str uses: evil/action@main }',
+    '      - { &k uses: evil/action@main }',
+    '      - { &k !!str "uses": evil/action@main }',
+    '      - { ? uses: evil/action@main }',
+    '      - { ? !!str uses: evil/action@main }',
+    '      - ? uses',
+    '        : evil/action@main',
+    '      - ? !!str uses',
+    '        : evil/action@main',
+    `      - !!str uses: actions/checkout@${sha}`,
+    `      - { &p uses: actions/checkout@${sha} }`,
+  ].join('\n');
+  assert.deepEqual(
+    runCheck(keyPropsWf, '.github/workflows/key-props.yml').map(f => `${f.id}:${f.line}`),
+    [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 21].map(n => `workflow-unpinned-action:${n}`)
+  );
+
+  // 4. Complex flow keys and colons inside plain flow keys must not early-pop or false-positive.
+  const complexFlowKeysWf = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - { [a]: { x: 1 }, uses: evil/action@main }',
+    '      - { { a: 1 }: { x: 1 }, uses: evil/action@main }',
+    '      - { ? [a, b]: { x: 1 }, uses: evil/action@main }',
+    '      - { [a], uses: evil/action@main }',
+    '      - { { [a]: 1 }: { x: 1 }, uses: evil/action@main }',
+    '      - { [a]:{ x: 1 }, uses: evil/action@main }',
+    '      - { a:b: { c: 1 }, uses: evil/action@main }',
+    '      - { a:b:{ c: 1 }, uses: evil/action@main }',
+    '      - { uses:evil/action@main: true }',
+    `      - { uses:evil/action@main: true, uses: actions/checkout@${sha} }`,
+    `      - { uses: actions/checkout@${sha}, with:{ steps: [{ uses: fake/action@main }] } }`,
+  ].join('\n');
+  assert.deepEqual(
+    runCheck(complexFlowKeysWf, '.github/workflows/complex-flow-keys.yml').map(
+      f => `${f.id}:${f.line}`
+    ),
+    [7, 8, 9, 10, 11, 12, 13, 14].map(n => `workflow-unpinned-action:${n}`)
+  );
+
+  // Linear-time guard on adversarial unclosed tag/expr/colon patterns.
+  const pathologicalWf = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    `      - { ${'!< : 1, '.repeat(5000)}uses: evil/action@main }`,
+    `      - { x: ${'${{ '.repeat(5000)}end, uses: evil/action@main }`,
+  ].join('\n');
+  const t0 = performance.now();
+  const pathoFindings = runCheck(pathologicalWf, '.github/workflows/patho-r3.yml');
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 100, `pathological flow scan took ${elapsed.toFixed(1)} ms (expected < 100 ms)`);
+  assert.deepEqual(
+    pathoFindings.map(f => `${f.id}:${f.line}`),
+    ['workflow-unpinned-action:7', 'workflow-unpinned-action:8']
+  );
+});
+
+test('createClient sends GitHub REST API 2026-03-10 and commitPulls degrades cleanly', async () => {
+  const { GITHUB_API_VERSION } = await import('../src/lib/github.mjs');
+  assert.equal(GITHUB_API_VERSION, '2026-03-10');
+
+  const seen = [];
+  const client = createClient({
+    token: 't',
+    repo: 'o/r',
+    fetchImpl: async (url, init) => {
+      seen.push({ url, method: init.method, version: init.headers['x-github-api-version'] });
+      if (url.includes('/commits/deadbeef/pulls')) {
+        return new Response(JSON.stringify([{ number: 42, merged_at: '2026-12-01T00:00:00Z' }]), {
+          status: 200,
+        });
+      }
+      if (url.includes('/commits/s403/pulls')) return new Response('forbidden', { status: 403 });
+      if (url.includes('/commits/s404/pulls')) return new Response('not found', { status: 404 });
+      if (url.includes('/commits/s422/pulls')) return new Response('unprocessable', { status: 422 });
+      return new Response('{}', { status: 200 });
+    },
+  });
+
+  await client.repository();
+  const pulls = await client.commitPulls('deadbeef');
+  assert.deepEqual(pulls, [{ number: 42, merged_at: '2026-12-01T00:00:00Z' }]);
+  assert.deepEqual(await client.commitPulls('s403'), []);
+  assert.deepEqual(await client.commitPulls('s404'), []);
+  assert.deepEqual(await client.commitPulls('s422'), []);
+  assert.ok(seen.length >= 5);
+  for (const call of seen) {
+    assert.equal(call.version, '2026-03-10');
+  }
+  assert.equal(seen[1].url, 'https://api.github.com/repos/o/r/commits/deadbeef/pulls');
+  assert.equal(seen[1].method, 'GET');
+});
+
+test('reusable-centinela-execute pins claude-code-action consistently to one SHA with a version comment', () => {
+  const yml = readFileSync(
+    new URL('../.github/workflows/reusable-centinela-execute.yml', import.meta.url),
+    'utf8'
+  );
+  const matches = [
+    ...yml.matchAll(
+      /uses:\s*anthropics\/claude-code-action@([0-9a-f]{40})\s+#\s+(v\d+\.\d+\.\d+)\b/g
+    ),
+  ];
+  assert.equal(matches.length, 2, 'both jobs pin anthropics/claude-code-action with a 40-char SHA and version comment');
+  assert.equal(matches[0][1], matches[1][1], 'both jobs share the same pinned SHA');
+  assert.equal(matches[0][2], matches[1][2], 'both jobs share the same version comment');
+  assert.notEqual(
+    matches[0][1],
+    '4411a9e9b0283becf4b924f7bce360fd7756c78c',
+    'claude-code-action pin is updated beyond v1.0.290'
+  );
 });
 
 test('a pull request review uses the detected stack and fetches changed workflows', async () => {

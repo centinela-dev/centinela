@@ -1,4 +1,5 @@
 const API = 'https://api.github.com';
+export const GITHUB_API_VERSION = '2026-03-10';
 
 /**
  * Joins a thread's root comment with its latest replies, so reply checks still see Centinela's
@@ -22,7 +23,7 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
       headers: {
         authorization: `Bearer ${token}`,
         accept: accept ?? 'application/vnd.github+json',
-        'x-github-api-version': '2022-11-28',
+        'x-github-api-version': GITHUB_API_VERSION,
         'user-agent': 'centinela',
         ...(body ? { 'content-type': 'application/json' } : {}),
       },
@@ -169,6 +170,10 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
         r => (Array.isArray(r.data) ? r.data : [])
       );
     },
+    commitPulls: sha =>
+      request('GET', `/{repo}/commits/${encodeURIComponent(sha)}/pulls`, {
+        allow: [403, 404, 422],
+      }).then(r => (Array.isArray(r.data) ? r.data : [])),
     openPulls: (limit = 30) =>
       paginate('/{repo}/pulls?state=open&sort=updated&direction=desc', limit),
     closedPulls: (limit = 30) =>

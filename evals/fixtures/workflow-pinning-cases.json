@@ -1,0 +1,272 @@
+[
+  {
+    "id": "workflow-unpinned-actions-checkout-tag",
+    "kind": "pr",
+    "number": 1,
+    "repo": "acme/service",
+    "title": "ci(test): add unit test workflow",
+    "body": "## What\nAdds CI workflow.\n## Why\nRun tests on push.\n## How to test\n1. Push a commit.",
+    "files": [
+      {
+        "filename": ".github/workflows/ci.yml",
+        "status": "added",
+        "additions": 8,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,8 @@\n+on: push\n+jobs:\n+  test:\n+    runs-on: ubuntu-latest\n+    timeout-minutes: 5\n+    steps:\n+      - uses: actions/checkout@v6\n+      - run: npm test\n"
+      }
+    ],
+    "workflows": [
+      {
+        "file": ".github/workflows/ci.yml",
+        "content": "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - uses: actions/checkout@v6\n      - run: npm test"
+      }
+    ],
+    "expect": {
+      "mustFind": ["workflow-unpinned-action"],
+      "mustNotFind": ["workflow-timeout"]
+    }
+  },
+  {
+    "id": "workflow-unpinned-github-codeql-tag",
+    "kind": "pr",
+    "number": 2,
+    "repo": "acme/service",
+    "title": "ci(security): add codeql scan",
+    "body": "## What\nAdds CodeQL.\n## Why\nStatic analysis.\n## How to test\n1. Trigger workflow.",
+    "files": [
+      {
+        "filename": ".github/workflows/codeql.yml",
+        "status": "added",
+        "additions": 7,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,7 @@\n+on: push\n+jobs:\n+  analyze:\n+    runs-on: ubuntu-latest\n+    timeout-minutes: 10\n+    steps:\n+      - uses: github/codeql-action/init@v3\n"
+      }
+    ],
+    "workflows": [
+      {
+        "file": ".github/workflows/codeql.yml",
+        "content": "on: push\njobs:\n  analyze:\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    steps:\n      - uses: github/codeql-action/init@v3"
+      }
+    ],
+    "expect": {
+      "mustFind": ["workflow-unpinned-action"],
+      "mustNotFind": ["workflow-timeout"]
+    }
+  },
+  {
+    "id": "workflow-newly-privileged-flags-preexisting-unpinned-action",
+    "kind": "pr",
+    "number": 3,
+    "repo": "acme/service",
+    "title": "ci(triage): switch trigger to pull_request_target",
+    "body": "## What\nSwitches trigger.\n## Why\nNeeds write token.\n## How to test\n1. Open PR.",
+    "files": [
+      {
+        "filename": ".github/workflows/triage.yml",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1,
+        "patch": "@@ -1,2 +1,2 @@\n on:\n-  pull_request:\n+  pull_request_target:\n"
+      }
+    ],
+    "workflows": [
+      {
+        "file": ".github/workflows/triage.yml",
+        "content": "on:\n  pull_request_target:\njobs:\n  triage:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - uses: actions/checkout@v6"
+      }
+    ],
+    "expect": {
+      "mustFind": ["workflow-unpinned-action"],
+      "mustNotFind": ["workflow-pr-target-checkout"]
+    }
+  },
+  {
+    "id": "workflow-sha-pinned-and-same-owner-clean",
+    "kind": "pr",
+    "number": 4,
+    "repo": "acme/service",
+    "title": "ci(test): add pinned workflow",
+    "body": "## What\nAdds pinned CI.\n## Why\nSupply-chain hygiene.\n## How to test\n1. Push commit.",
+    "files": [
+      {
+        "filename": ".github/workflows/ci.yml",
+        "status": "added",
+        "additions": 8,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,8 @@\n+on: push\n+jobs:\n+  test:\n+    runs-on: ubuntu-latest\n+    timeout-minutes: 5\n+    steps:\n+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n+      - uses: acme/reusable@v1\n"
+      }
+    ],
+    "workflows": [
+      {
+        "file": ".github/workflows/ci.yml",
+        "content": "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n      - uses: acme/reusable@v1"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["workflow-unpinned-action", "workflow-timeout"]
+    }
+  },
+  {
+    "id": "workflow-job-named-run-and-flow-sequence-unpinned",
+    "kind": "pr",
+    "number": 5,
+    "repo": "acme/service",
+    "title": "ci(run): add job named run with flow sequence step",
+    "body": "## What\nAdds run job.\n## Why\nRun build steps.\n## How to test\n1. Push commit.",
+    "files": [
+      {
+        "filename": ".github/workflows/run.yml",
+        "status": "added",
+        "additions": 6,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,6 @@\n+on: push\n+jobs:\n+  run:\n+    runs-on: ubuntu-latest\n+    timeout-minutes: 5\n+    steps: [{ uses: evil/action@main }]\n"
+      }
+    ],
+    "workflows": [
+      {
+        "file": ".github/workflows/run.yml",
+        "content": "on: push\njobs:\n  run:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps: [{ uses: evil/action@main }]"
+      }
+    ],
+    "expect": {
+      "mustFind": ["workflow-unpinned-action"],
+      "mustNotFind": ["workflow-timeout"]
+    }
+  },
+  {
+    "id": "workflow-compact-flow-map-sha-pinned-clean",
+    "kind": "pr",
+    "number": 6,
+    "repo": "acme/service",
+    "title": "ci(test): add compact flow-style pinned steps",
+    "body": "## What\nAdds compact flow steps.\n## Why\nKeep workflow terse.\n## How to test\n1. Push commit.",
+    "files": [
+      {
+        "filename": ".github/workflows/compact.yml",
+        "status": "added",
+        "additions": 8,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,8 @@\n+on: push\n+jobs:\n+  test:\n+    runs-on: ubuntu-latest\n+    timeout-minutes: 5\n+    steps:\n+      - {uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1,with: {fetch-depth: 0}}\n+      - {uses: 'actions/setup-node@3d3c42e5aac5ba805825da76410c181273ba90b1',with: {}}\n"
+      }
+    ],
+    "workflows": [
+      {
+        "file": ".github/workflows/compact.yml",
+        "content": "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - {uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1,with: {fetch-depth: 0}}\n      - {uses: 'actions/setup-node@3d3c42e5aac5ba805825da76410c181273ba90b1',with: {}}"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["workflow-unpinned-action", "workflow-timeout"]
+    }
+  },
+  {
+    "id": "workflow-multiline-flow-comments-and-with-steps-clean",
+    "kind": "pr",
+    "number": 7,
+    "repo": "acme/service",
+    "title": "ci(test): multiline flow pinned step with comment and with.steps",
+    "body": "## What\nAdds multiline flow steps.\n## Why\nReadable flow syntax.\n## How to test\n1. Push commit.",
+    "files": [
+      {
+        "filename": ".github/workflows/ml-clean.yml",
+        "status": "added",
+        "additions": 12,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,12 @@\n+on: push\n+jobs:\n+  test:\n+    runs-on: ubuntu-latest\n+    timeout-minutes: 5\n+    steps:\n+      - {\n+          uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1, # , uses: actions/checkout@v4\n+          with: { steps: [{ uses: evil/action@main }] }\n+        }\n+      - { name: ok # , uses: evil/action@main\n+        }\n"
+      }
+    ],
+    "workflows": [
+      {
+        "file": ".github/workflows/ml-clean.yml",
+        "content": "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - {\n          uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1, # , uses: actions/checkout@v4\n          with: { steps: [{ uses: evil/action@main }] }\n        }\n      - { name: ok # , uses: evil/action@main\n        }"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["workflow-unpinned-action", "workflow-timeout"]
+    }
+  },
+  {
+    "id": "workflow-env-job-reusable-and-run-anchor-and-escaped-uses-unpinned",
+    "kind": "pr",
+    "number": 8,
+    "repo": "acme/service",
+    "title": "ci(test): catch reusable env job, anchored run job, and escaped uses",
+    "body": "## What\nAdds reusable and anchored jobs.\n## Why\nCI automation.\n## How to test\n1. Push commit.",
+    "files": [
+      {
+        "filename": ".github/workflows/edge-unpinned.yml",
+        "status": "added",
+        "additions": 10,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,10 @@\n+on: push\n+jobs:\n+  env: { uses: evil/reusable/.github/workflows/ci.yml@main }\n+  run: &r\n+    runs-on: ubuntu-latest\n+    timeout-minutes: 5\n+    steps:\n+      - uses: \"evil/action\\x40main\"\n+      - { name: b,\n+          id: b, uses: evil/other@main }\n"
+      }
+    ],
+    "workflows": [
+      {
+        "file": ".github/workflows/edge-unpinned.yml",
+        "content": "on: push\njobs:\n  env: { uses: evil/reusable/.github/workflows/ci.yml@main }\n  run: &r\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - uses: \"evil/action\\x40main\"\n      - { name: b,\n          id: b, uses: evil/other@main }"
+      }
+    ],
+    "expect": {
+      "mustFind": ["workflow-unpinned-action"],
+      "mustNotFind": ["workflow-timeout"]
+    }
+  },
+  {
+    "id": "workflow-non-run-block-scalar-and-colon-flow-key-clean",
+    "kind": "pr",
+    "number": 9,
+    "repo": "acme/service",
+    "title": "ci(test): non-run block scalar and colon-in-flow-key produce no false positives",
+    "body": "## What\nAdds step with block scalar description and colon flow key.\n## Why\nReadable workflow metadata.\n## How to test\n1. Push commit.",
+    "files": [
+      {
+        "filename": ".github/workflows/r3-clean.yml",
+        "status": "added",
+        "additions": 10,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,10 @@\n+on: push\n+jobs:\n+  test:\n+    runs-on: ubuntu-latest\n+    timeout-minutes: 5\n+    steps:\n+      - name: |\n+          uses: fake/action@main\n+        run: echo ok\n+      - { uses:evil/action@main: true, uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 }\n"
+      }
+    ],
+    "workflows": [
+      {
+        "file": ".github/workflows/r3-clean.yml",
+        "content": "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - name: |\n          uses: fake/action@main\n        run: echo ok\n      - { uses:evil/action@main: true, uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 }"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["workflow-unpinned-action", "workflow-timeout"]
+    }
+  },
+  {
+    "id": "workflow-block-scalar-next-line-jobs-key-props-and-complex-key-unpinned",
+    "kind": "pr",
+    "number": 10,
+    "repo": "acme/service",
+    "title": "ci(test): catch unpinned uses past block scalar brace, next-line flow jobs, key props, and complex flow keys",
+    "body": "## What\nAdds workflow with YAML edge cases.\n## Why\nCI automation.\n## How to test\n1. Push commit.",
+    "files": [
+      {
+        "filename": ".github/workflows/r3-unpinned.yml",
+        "status": "added",
+        "additions": 10,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,10 @@\n+on: push\n+jobs:\n+  {\n+    env: { uses: evil/reusable/.github/workflows/ci.yml@main },\n+    build: {\n+      runs-on: ubuntu-latest,\n+      timeout-minutes: 5,\n+      steps: [{ [a]: { x: 1 }, !!str uses: evil/action@main }]\n+    }\n+  }\n"
+      }
+    ],
+    "workflows": [
+      {
+        "file": ".github/workflows/r3-unpinned.yml",
+        "content": "on: push\njobs:\n  {\n    env: { uses: evil/reusable/.github/workflows/ci.yml@main },\n    build: {\n      runs-on: ubuntu-latest,\n      timeout-minutes: 5,\n      steps: [{ [a]: { x: 1 }, !!str uses: evil/action@main }]\n    }\n  }"
+      }
+    ],
+    "expect": {
+      "mustFind": ["workflow-unpinned-action"],
+      "mustNotFind": ["workflow-timeout"]
+    }
+  }
+]
