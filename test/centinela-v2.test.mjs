@@ -4767,6 +4767,59 @@ test('createAnthropicFetchModel sends anthropic-version 2026-10-21 for api.anthr
     fetchImpl: overrideFetch,
   }).messages.create({ model: 'claude-opus-5-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] });
   assert.deepEqual(overrideSeen, ['2026-10-21', '2023-06-01']);
+
+  // Whitespace-only or padded ANTHROPIC_BASE_URL / baseUrl trims and falls back to official API.
+  for (const baseUrl of ['   ', ' https://api.anthropic.com/v1/ ']) {
+    const reqs = [];
+    const padded = createFetchProvider({
+      provider: 'anthropic',
+      env: { ANTHROPIC_API_KEY: 'sk-test', ANTHROPIC_BASE_URL: baseUrl },
+      fetchImpl: async (url, init) => {
+        reqs.push({ url, version: init.headers['anthropic-version'] });
+        return { ok: true, json: async () => ({ content: [], usage: {} }) };
+      },
+    });
+    await padded.messages.create({ model: 'claude-opus-5-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] });
+    assert.deepEqual(
+      reqs,
+      [{ url: 'https://api.anthropic.com/v1/messages', version: '2026-10-21' }],
+      `padded baseUrl ${JSON.stringify(baseUrl)} normalizes to official API`
+    );
+  }
+
+  // Blank or null apiVersion falls back to the URL-derived version; padded values are trimmed.
+  const fallbackSeen = [];
+  const fallbackFetch = async (_url, init) => {
+    fallbackSeen.push(init.headers['anthropic-version']);
+    return { ok: true, json: async () => ({ content: [], usage: {} }) };
+  };
+  for (const apiVersion of ['', '   ', null]) {
+    await createAnthropicFetchModel({
+      apiKey: 'sk-test',
+      apiVersion,
+      fetchImpl: fallbackFetch,
+    }).messages.create({ model: 'claude-opus-5-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] });
+    await createAnthropicFetchModel({
+      apiKey: 'sk-test',
+      baseUrl: 'https://proxy.example.com/v1',
+      apiVersion,
+      fetchImpl: fallbackFetch,
+    }).messages.create({ model: 'claude-opus-5-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] });
+  }
+  await createAnthropicFetchModel({
+    apiKey: 'sk-test',
+    apiVersion: ' 2023-06-01 ',
+    fetchImpl: fallbackFetch,
+  }).messages.create({ model: 'claude-opus-5-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] });
+  assert.deepEqual(fallbackSeen, [
+    '2026-10-21',
+    '2023-06-01',
+    '2026-10-21',
+    '2023-06-01',
+    '2026-10-21',
+    '2023-06-01',
+    '2023-06-01',
+  ]);
 });
 
 test('@anthropic-ai/sdk pin is 1.25.0 and matches createAnthropicFetchModel anthropic-version header', async t => {

@@ -356,18 +356,21 @@ function anthropicApiVersion(baseUrl = ANTHROPIC_API) {
 export function createAnthropicFetchModel({
   apiKey,
   baseUrl = ANTHROPIC_API,
-  apiVersion = anthropicApiVersion(baseUrl),
+  apiVersion,
   fetchImpl = fetch,
 }) {
+  const normalizedBaseUrl = String(baseUrl ?? '').trim() || ANTHROPIC_API;
+  const resolvedApiVersion =
+    (typeof apiVersion === 'string' && apiVersion.trim()) || anthropicApiVersion(normalizedBaseUrl);
   const headers = (betas = []) => ({
     'x-api-key': apiKey,
-    'anthropic-version': apiVersion,
+    'anthropic-version': resolvedApiVersion,
     'content-type': 'application/json',
     ...(betas.length ? { 'anthropic-beta': betas.join(',') } : {}),
   });
 
   async function post(endpoint, body, { betas = [], stream = false } = {}) {
-    const response = await fetchImpl(`${baseUrl.replace(/\/+$/, '')}${endpoint}`, {
+    const response = await fetchImpl(`${normalizedBaseUrl.replace(/\/+$/, '')}${endpoint}`, {
       method: 'POST',
       headers: headers(betas),
       body: JSON.stringify(body),
@@ -700,7 +703,7 @@ export function createFetchProvider({ provider, env = {}, fetchImpl = fetch }) {
   if (provider === 'anthropic') {
     return createAnthropicFetchModel({
       apiKey: env.ANTHROPIC_API_KEY,
-      baseUrl: env.ANTHROPIC_BASE_URL || ANTHROPIC_API,
+      baseUrl: env.ANTHROPIC_BASE_URL?.trim() || ANTHROPIC_API,
       fetchImpl,
     });
   }
