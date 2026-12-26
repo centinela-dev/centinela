@@ -2051,6 +2051,7 @@ async function executeAiReview(
   const profile = config.ai?.profile ?? 'chill';
   let latestExisting = existing;
   let latestComments = comments;
+  let hasFreshPostComments = false;
   let skipPublish = false;
   let effectiveReviewComments = rawReviewComments;
   if (!dryRun) {
@@ -2058,7 +2059,10 @@ async function executeAiReview(
       client.pull(number).catch(() => null),
       client.comments(number).catch(() => null),
     ]);
-    if (freshComments) latestComments = freshComments;
+    if (freshComments) {
+      latestComments = freshComments;
+      hasFreshPostComments = true;
+    }
     latestExisting = (freshComments ? findAiComment(freshComments, botLogin) : null) ?? existing;
     const headMoved = Boolean(currentPr?.head?.sha && currentPr.head.sha !== pr.head.sha);
     const alreadyPublished = Boolean(
@@ -2130,6 +2134,7 @@ async function executeAiReview(
           client.pull(number).catch(() => null),
           client.comments(number).catch(() => null),
         ]);
+        hasFreshPostComments = Boolean(afterComments);
         if (afterComments) {
           latestComments = afterComments;
           latestExisting = findAiComment(afterComments, botLogin) ?? latestExisting;
@@ -2213,6 +2218,7 @@ async function executeAiReview(
     lease.published = true;
     lease.publishedCommentId = savedAi?.data?.id ?? savedAi?.id ?? latestExisting?.id ?? null;
   } else if (
+    hasFreshPostComments &&
     typeof client.updateComment === 'function' &&
     (modelCalls.length > 0 || (automatic && (outcome.result || outcome.error)))
   ) {

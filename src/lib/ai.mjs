@@ -561,7 +561,7 @@ export function readAiFindings(body = '') {
 
 /** Reads automated AI review epoch-ms timestamps anchored directly beneath Centinela's top marker. */
 export function readAiRunTimestamps(body = '') {
-  const header = String(body ?? '').slice(0, 1000);
+  const header = String(body ?? '').slice(0, MAX_HEADER_CHARS);
   const match = header.match(
     /^(?:<!-- centinela-ai [^\n]*-->|<!-- centinela key=[a-f0-9]+(?: [a-z]+=[a-f0-9,]*)* -->)\r?\n<!-- centinela-ai-runs ([0-9,]*) -->/
   );

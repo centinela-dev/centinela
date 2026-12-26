@@ -17,7 +17,7 @@ import {
 import { scaffoldForRepo } from '../src/cli-init.mjs';
 import * as ai from '../src/lib/ai.mjs';
 import { resolveConfig } from '../src/lib/config.mjs';
-import { parseMarker, readMarker } from '../src/lib/core.mjs';
+import { markerFor, parseMarker, readMarker } from '../src/lib/core.mjs';
 import { createClient } from '../src/lib/github.mjs';
 import { renderComment } from '../src/lib/render.mjs';
 
@@ -2191,4 +2191,89 @@ test('transient comments() failure in triagePullRequest falls back to initial co
   const summary = ownComment(state.comments, 'centinela[bot]');
   assert.equal(ai.readAiPending(summary.body)?.src, 'cmd', 'active src=cmd lease must stay preserved');
   assert.equal(ai.readAiPending(summary.body)?.run, 'active-cmd-lease');
+});
+
+test('readAiRunTimestamps and patchAiLedger preserve timestamps beneath >1000-char summary markers', () => {
+  const now = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const seen = Array.from({ length: 100 }, (_, i) => i.toString(16).padStart(8, '0'));
+  const line1 = markerFor('a'.repeat(32), {
+    approved: 'b'.repeat(40),
+    tree: 'c'.repeat(40),
+    seen,
+  });
+  assert.ok(line1.length > 1000, `expected >1000-char header line, got ${line1.length}`);
+
+  const summary = `${line1}\nSummary body`;
+  const patched = ai.patchAiLedger(summary, {
+    runTimestamps: [now - 5000, now],
+    cost: { month: '2026-12', usd: 0.05, partial: false },
+  });
+  assert.deepEqual(ai.readAiRunTimestamps(patched), [now - 5000, now]);
+  assert.deepEqual(ai.readAiCost(patched), { month: '2026-12', usd: 0.05, partial: false });
+
+  // Updating cost alone must not drop centinela-ai-runs beneath a long summary marker.
+  const repatched = ai.patchAiLedger(patched, {
+    cost: { month: '2026-12', usd: 0.08, partial: false },
+  });
+  assert.deepEqual(ai.readAiRunTimestamps(repatched), [now - 5000, now]);
+  assert.deepEqual(ai.readAiCost(repatched), { month: '2026-12', usd: 0.08, partial: false });
+});
+
+test('stale-head skip does not overwrite newer summary or active lease when post-LLM comments() fails', async () => {
+  const now = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const head1 = 'f7770000f7770001';
+  const head2 = 'f7770000f7770002';
+  const config = baseConfig();
+  const h1Summary = '<!-- centinela key=1111111111111111 seen= -->\nHead 1 summary';
+  const h2Summary = ai.withAiPending(
+    '<!-- centinela key=2222222222222222 seen= -->\nHead 2 summary',
+    head2,
+    now + 1000,
+    { src: 'triage', run: 'h2-active' }
+  );
+
+  let postLlm = false;
+  const { state, client } = makeStatefulRepo({
+    headSha: head1,
+    comments: [{ id: 71, user: { type: 'Bot', login: 'centinela[bot]' }, body: h1Summary }],
+    hooks: {
+      comments: async () => {
+        if (postLlm) throw new Error('GitHub API 503');
+      },
+    },
+  });
+  const { model } = makeFakeModel({
+    summary: 'Stale H1 review',
+    onComplete: async () => {
+      postLlm = true;
+      state.headSha = head2;
+      state.comments[0] = { ...state.comments[0], body: h2Summary };
+    },
+  });
+
+  await runAiReview({
+    options: {
+      client,
+      config,
+      number: 7,
+      dryRun: false,
+      repo: 'owner/repo',
+      version: 'v1',
+      botLogin: 'centinela[bot]',
+      runId: 'stale-503-1',
+      clock: () => now,
+      log: () => {},
+    },
+    model,
+    automatic: true,
+  });
+
+  assert.equal(state.comments.length, 1, 'must not create a duplicate comment');
+  assert.equal(state.comments[0].body, h2Summary, 'must not clobber Head 2 summary or active src=triage lease');
+  assert.deepEqual(ai.readAiPending(state.comments[0].body), {
+    head: head2,
+    at: now + 1000,
+    src: 'triage',
+    run: 'h2-active',
+  });
 });
