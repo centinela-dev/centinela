@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Xcode selection and early Swift toolchain verification in Tier 2 execute workflow (`.github/workflows/reusable-centinela-execute.yml`, `examples/centinela-execute.yml`, `README.md`, `README.es.md`):** added optional mutually exclusive `xcode-version` and `developer-dir` inputs (propagated via `DEVELOPER_DIR` in `GITHUB_ENV`), updated the `runs-on` recommendation from `macos-15` to `macos-26`, and added an early `Package.swift` `swift-tools-version` check before launching the Claude Code agent in both `draft-pr` and `fix-nits`.
+
 ## [1.16.2] - 2026-12-25
 
 ### Security

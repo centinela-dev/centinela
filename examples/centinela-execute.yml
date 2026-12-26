@@ -20,3 +20,8 @@ jobs:
     uses: centinela-dev/centinela/.github/workflows/reusable-centinela-execute.yml@v1
     with:
       runs-on: ubuntu-latest
+      # For Swift/Xcode repos that need local tests, use macos-26 and optionally pin Xcode:
+      # runs-on: macos-26
+      # xcode-version: '26.2'
+      # Or set a custom DEVELOPER_DIR on self-hosted macOS runners (mutually exclusive with xcode-version):
+      # developer-dir: '/Library/Developer/CommandLineTools'
