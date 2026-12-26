@@ -100,6 +100,39 @@ test('validateRelease accepts matching stable and prerelease tags and rejects in
   }
 });
 
+test('readNpmVersion uses npm.cmd with shell: true on win32 and npm without shell on POSIX', async () => {
+  const { readNpmVersion } = await import('../scripts/validate-release.mjs');
+  assert.equal(typeof readNpmVersion, 'function');
+
+  const calls = [];
+  const fakeExec = (bin, args, opts) => {
+    calls.push({ bin, args, opts });
+    return '11.21.3\r\n';
+  };
+
+  assert.equal(readNpmVersion({ platform: 'win32', execFileSyncImpl: fakeExec }), '11.21.3');
+  assert.deepEqual(calls[0], {
+    bin: 'npm.cmd',
+    args: ['--version'],
+    opts: {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      shell: true,
+    },
+  });
+
+  assert.equal(readNpmVersion({ platform: 'linux', execFileSyncImpl: fakeExec }), '11.21.3');
+  assert.deepEqual(calls[1], {
+    bin: 'npm',
+    args: ['--version'],
+    opts: {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  });
+  assert.equal('shell' in calls[1].opts, false);
+});
+
 test('validate-release CLI writes is_prerelease to GITHUB_OUTPUT in an isolated environment', async () => {
   const pkg = JSON.parse(await readFile(path.join(REPO_ROOT, 'package.json'), 'utf8'));
   const dir = await mkdtemp(path.join(tmpdir(), 'centinela-release-out-'));
@@ -141,7 +174,8 @@ test('release workflow enforces tag trigger, OIDC job isolation, SHA pinning, an
   assert.match(verifyBlock, /permissions:\s*\n\s+contents:\s+read/);
   assert.doesNotMatch(verifyBlock, /id-token:\s*write/);
   assert.match(verifyBlock, /fetch-depth:\s*0/);
-  assert.match(verifyBlock, /git merge-base --is-ancestor "\$GITHUB_SHA" origin\/main/);
+  assert.match(verifyBlock, /git merge-base --is-ancestor "\$GITHUB_SHA" refs\/remotes\/origin\/main/);
+  assert.doesNotMatch(verifyBlock, /(?<!refs\/remotes\/)\borigin\/main\b/);
   assert.match(verifyBlock, /node scripts\/validate-release\.mjs/);
   assert.match(verifyBlock, /npm ci --ignore-scripts/);
   assert.match(verifyBlock, /npm test/);
@@ -153,8 +187,14 @@ test('release workflow enforces tag trigger, OIDC job isolation, SHA pinning, an
   assert.match(publishBlock, /id-token:\s*write/);
   assert.match(publishBlock, /contents:\s*read/);
   assert.match(publishBlock, /node scripts\/validate-release\.mjs/);
-  assert.match(publishBlock, /npm publish --provenance --access public --tag next/);
-  assert.match(publishBlock, /npm publish --provenance --access public(?:\s|$)/);
+  assert.match(
+    publishBlock,
+    /if \[ "\$IS_PRERELEASE" = "true" \]; then\s+npm publish --provenance --access public --tag next\s+elif \[ "\$IS_PRERELEASE" = "false" \]; then\s+npm publish --provenance --access public\s+else\b[\s\S]*?\bexit 1\b[\s\S]*?\bfi\b/
+  );
+  const elseMatch = publishBlock.match(/\belse\b([\s\S]*?)\bfi\b/);
+  assert.ok(elseMatch, 'publish job must have a fail-closed else branch');
+  assert.match(elseMatch[1], /\bexit 1\b/);
+  assert.doesNotMatch(elseMatch[1], /npm publish/);
   assert.doesNotMatch(publishBlock, /--tag\s+latest/);
   assert.doesNotMatch(publishBlock, /npm ci\b/);
   assert.doesNotMatch(publishBlock, /npm test\b/);

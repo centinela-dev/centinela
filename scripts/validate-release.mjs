@@ -57,16 +57,23 @@ export function validateRelease({ refName, pkg, lockfile, npmVersion }) {
   return { version, isPrerelease };
 }
 
+export function readNpmVersion({ platform = process.platform, execFileSyncImpl = execFileSync } = {}) {
+  const isWin = platform === 'win32';
+  const npmBin = isWin ? 'npm.cmd' : 'npm';
+  const options = {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    ...(isWin ? { shell: true } : {}),
+  };
+  return execFileSyncImpl(npmBin, ['--version'], options).trim();
+}
+
 if (isDirectExecution(import.meta.url)) {
   try {
     const refName = process.env.REF_NAME ?? '';
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
     const lockfile = JSON.parse(readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8'));
-    const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    const npmVersion = execFileSync(npmBin, ['--version'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }).trim();
+    const npmVersion = readNpmVersion();
 
     const result = validateRelease({ refName, pkg, lockfile, npmVersion });
     if (process.env.GITHUB_OUTPUT) {
