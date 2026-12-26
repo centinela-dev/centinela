@@ -696,35 +696,185 @@ export function buildXmlTagRegex(
       `|<\\s*(?:${names})(?![\\w-])(?=${CODE_ATTR_SAME_LINE}|${CODE_ATTR_MULTILINE}))`
     : `(?:<\\s*\\/\\s*(?:${names})(?![\\w-])(?:[ \\t]*>)?` +
       `|${openerGuard}<(?:${names})(?![\\w-])(?:[ \\t]*(?:\\/[ \\t]*)?>)?` +
-      `|<\\s+(?:${names})(?![\\w-])(?:[ \\t]*(?:\\/[ \\t]*)?>|(?=[ \\t]*$|[^<>]*>|\\s+(?:[a-zA-Z_][\\w:-]*\\s*=|["'=,\\/])|\\/)))`;
+      `|<\\s+(?:${names})(?![\\w-])(?:[ \\t]*(?:\\/[ \\t]*)?>|(?=[ \\t]*$|[ \\t]*(?:\\r?\\n[ \\t]*)?(?:\\/[ \\t]*(?:\\r?\\n[ \\t]*)?)?>|\\s+(?:[a-zA-Z_][\\w:-]*(?:[ \\t]*>|\\s*=)|["'=])|\\s+,>|\\/)))`;
   return new RegExp(pattern, caseSensitive ? 'g' : 'gi');
 }
 
 const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
-const PROMPT_XML_RE = buildXmlTagRegex(PROMPT_BOUNDARY_TAGS);
-const PROMPT_SINGLE_TAGS = PROMPT_BOUNDARY_TAGS.filter(t => !t.includes('_'));
-const PROMPT_CODE_COMPOUND_RE = buildXmlTagRegex(
-  PROMPT_BOUNDARY_TAGS.filter(t => t.includes('_')),
-  { code: true }
-);
-const SINGLE_TAG_NAMES = PROMPT_SINGLE_TAGS.map(escapeTagName).join('|');
-const PROMPT_CODE_SINGLE_OPENER_RE = new RegExp(
-  `(?:(?<![A-Za-z0-9_$])<\\s*(${SINGLE_TAG_NAMES})(?![\\w-])(?:[ \\t]*(?:\\/[ \\t]*)?>|(?=\\s*(?:\\/\\s*)?>|[ \\t]*$))` +
-    `|<\\s*(${SINGLE_TAG_NAMES})(?![\\w-])(?=${CODE_ATTR_SAME_LINE}|${CODE_ATTR_MULTILINE}))`,
+const PROMPT_TAG_TRIGGER_RE = new RegExp(
+  `<\\s*(?:(\\/)\\s*)?(${PROMPT_BOUNDARY_TAGS.map(escapeTagName).join('|')})(?![\\w-])`,
   'gi'
 );
-const PASCAL_PRESERVED_CLOSERS = new Set(['file', 'item', 'issue']);
-const PROMPT_CODE_CI_CLOSER_RE = new RegExp(
-  `<\\s*\\/\\s*(?:${PROMPT_SINGLE_TAGS.filter(t => !PASCAL_PRESERVED_CLOSERS.has(t))
-    .map(escapeTagName)
-    .join('|')})(?![\\w-])(?:[ \\t]*>)?`,
-  'gi'
-);
-const PROMPT_CODE_MIXED_CLOSER_RE = new RegExp(
-  `<\\s*\\/\\s*(${[...PASCAL_PRESERVED_CLOSERS].map(escapeTagName).join('|')})(?![\\w-])(?:[ \\t]*>)?`,
-  'gi'
-);
-const PASCAL_CASE_TAG_RE = /^[A-Z][a-z]+$/;
+const PASCAL_PRESERVED_TAGS = new Set(['File', 'Item', 'Issue']);
+const IDENT_GENERIC_TAGS = new Set(['file', 'item', 'issue', 'PR']);
+
+const isHorizWsCode = c => c === 32 || c === 9;
+const isWsCode = c => c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11;
+const isIdentPrevCode = c =>
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36;
+const isAttrStartCode = c => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+const isAttrCharCode = c =>
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 58 || c === 45;
+const isUnquotedAttrChar = ch => !isWsCode(ch.charCodeAt(0)) && !'"\'=<>`();{}'.includes(ch);
+
+/**
+ * Classifies an XML boundary opener tail starting right after the tag name.
+ * Never scans past `<`, keeping worst-case complexity strictly O(n) across the full string.
+ * Returns the index to consume up to (`>= start`), or `-1` when the text is not a boundary opener.
+ */
+function classifyXmlOpener(text, start, { code, spaced, precededByIdent }) {
+  const len = text.length;
+  let p = start;
+  while (p < len && isHorizWsCode(text.charCodeAt(p))) p++;
+  if (p < len && text.charCodeAt(p) === 62) return p + 1; // '>'
+  if (p < len && text.charCodeAt(p) === 47) { // '/'
+    let q = p + 1;
+    while (q < len && isHorizWsCode(text.charCodeAt(q))) q++;
+    if (q < len && text.charCodeAt(q) === 62) return q + 1;
+  }
+  if (p === len) return start;
+
+  if (!code && !spaced) return start;
+
+  const startCode = text.charCodeAt(start);
+  if (code && !spaced) {
+    if (startCode === 34 || startCode === 39) return start; // '"' or "'"
+    if (startCode === 61 && !precededByIdent) return start; // '='
+    if (
+      (startCode === 44 || startCode === 0x200b || startCode === 0xfeff) &&
+      text.charCodeAt(start + 1) === 62
+    ) {
+      return start;
+    }
+  }
+
+  if (!isWsCode(startCode) && startCode !== 47) return -1;
+
+  let i = start;
+  let sawNewline = false;
+  let sawBlankLine = false;
+  const skipWs = () => {
+    let nl = 0;
+    while (i < len) {
+      const c = text.charCodeAt(i);
+      if (!isWsCode(c)) break;
+      if (c === 10) {
+        sawNewline = true;
+        if (++nl >= 2) sawBlankLine = true;
+      }
+      i++;
+    }
+  };
+
+  skipWs();
+  if (i === len) return -1;
+  if (text.charCodeAt(i) === 62) return sawBlankLine ? -1 : start;
+
+  let firstSepWasSlash = false;
+  if (text.charCodeAt(i) === 47) {
+    firstSepWasSlash = true;
+    i++;
+    skipWs();
+    if (i < len && text.charCodeAt(i) === 62) return sawBlankLine ? -1 : start;
+  }
+
+  if ((!code || !spaced) && !sawBlankLine && i < len) {
+    const c = text.charCodeAt(i);
+    if (c === 34 || c === 39 || c === 61 || (c === 44 && text.charCodeAt(i + 1) === 62)) return start;
+  }
+
+  let kvCount = 0;
+  while (i < len) {
+    if (!isAttrStartCode(text.charCodeAt(i))) break;
+    const attrOnFirstLine = !sawNewline;
+    while (i < len && isAttrCharCode(text.charCodeAt(i))) i++;
+    const afterName = i;
+    skipWs();
+
+    if (i < len && text.charCodeAt(i) === 61) { // '='
+      i++;
+      skipWs();
+      if (i >= len) break;
+      let quoted = false;
+      const vc = text.charCodeAt(i);
+      if (vc === 34 || vc === 39) {
+        i++;
+        while (i < len) {
+          const c = text.charCodeAt(i);
+          if (c === vc || c === 60 || c === 62) break;
+          i++;
+        }
+        if (i >= len || text.charCodeAt(i) !== vc) break;
+        i++;
+        quoted = true;
+      } else {
+        const valStart = i;
+        while (i < len && isUnquotedAttrChar(text[i])) i++;
+        if (i === valStart) break;
+      }
+      kvCount++;
+      if (i < len) {
+        const nc = text.charCodeAt(i);
+        if (!isWsCode(nc) && nc !== 62 && nc !== 47 && !(quoted && isAttrStartCode(nc))) break;
+      }
+      if (attrOnFirstLine && (!firstSepWasSlash || quoted)) return start;
+    } else if (i === afterName && i < len && text.charCodeAt(i) !== 62 && text.charCodeAt(i) !== 47) {
+      break;
+    }
+
+    skipWs();
+    if (i < len && text.charCodeAt(i) === 47) {
+      i++;
+      skipWs();
+      if (i >= len || text.charCodeAt(i) !== 62) break;
+    }
+    if (i < len && text.charCodeAt(i) === 62) {
+      if (kvCount > 0) return start;
+      if (firstSepWasSlash || sawBlankLine) return -1;
+      return !code || !spaced ? start : -1;
+    }
+  }
+  return -1;
+}
+
+function redactPromptTags(text, code) {
+  PROMPT_TAG_TRIGGER_RE.lastIndex = 0;
+  let out = '';
+  let cursor = 0;
+  let match;
+  while ((match = PROMPT_TAG_TRIGGER_RE.exec(text)) !== null) {
+    const offset = match.index;
+    const raw = match[0];
+    const isCloser = Boolean(match[1]);
+    const name = match[2];
+    const after = offset + raw.length;
+    const spaced = raw.length > (isCloser ? 2 : 1) + name.length;
+
+    if (isCloser) {
+      if (code && !spaced && PASCAL_PRESERVED_TAGS.has(name)) continue;
+      let end = after;
+      while (end < text.length && isHorizWsCode(text.charCodeAt(end))) end++;
+      const consumeEnd = end < text.length && text.charCodeAt(end) === 62 ? end + 1 : after;
+      out += text.slice(cursor, offset) + '[redacted-tag]';
+      cursor = consumeEnd;
+      PROMPT_TAG_TRIGGER_RE.lastIndex = consumeEnd;
+      continue;
+    }
+
+    const precededByIdent = offset > 0 && isIdentPrevCode(text.charCodeAt(offset - 1));
+    if (code) {
+      if (PASCAL_PRESERVED_TAGS.has(name)) continue;
+      if (!spaced && precededByIdent && IDENT_GENERIC_TAGS.has(name) && text.charCodeAt(after) === 62) continue;
+    }
+
+    const consumeEnd = classifyXmlOpener(text, after, { code, spaced, precededByIdent });
+    if (consumeEnd < 0) continue;
+    out += text.slice(cursor, offset) + '[redacted-tag]';
+    cursor = consumeEnd;
+    PROMPT_TAG_TRIGGER_RE.lastIndex = consumeEnd;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
 
 /**
  * Sanitizes untrusted text before wrapping it in an XML prompt boundary: strips ASCII control
@@ -735,18 +885,7 @@ const PASCAL_CASE_TAG_RE = /^[A-Z][a-z]+$/;
 export function sanitizePromptText(value = '', max = null, { code = false } = {}) {
   let text = String(value ?? '').replace(CONTROL_CHARS_RE, '');
   if (typeof max === 'number' && max >= 0) text = text.slice(0, max);
-  if (code) {
-    return text
-      .replace(PROMPT_CODE_COMPOUND_RE, '[redacted-tag]')
-      .replace(PROMPT_CODE_SINGLE_OPENER_RE, (match, bareName, attrName) =>
-        PASCAL_CASE_TAG_RE.test(bareName ?? attrName) ? match : '[redacted-tag]'
-      )
-      .replace(PROMPT_CODE_CI_CLOSER_RE, '[redacted-tag]')
-      .replace(PROMPT_CODE_MIXED_CLOSER_RE, (match, name) =>
-        PASCAL_CASE_TAG_RE.test(name) ? match : '[redacted-tag]'
-      );
-  }
-  return text.replace(PROMPT_XML_RE, '[redacted-tag]');
+  return redactPromptTags(text, code);
 }
 
 /**
@@ -757,8 +896,7 @@ export function sanitizePromptText(value = '', max = null, { code = false } = {}
 export function sanitizePromptAttr(value = '', max = 4096) {
   let text = String(value ?? '').replace(CONTROL_CHARS_RE, '');
   if (typeof max === 'number' && max >= 0) text = text.slice(0, max);
-  return text
-    .replace(PROMPT_XML_RE, '[redacted-tag]')
+  return redactPromptTags(text, false)
     .replace(/[\r\n]+/g, ' ')
     .replace(/"/g, '&quot;')
     .replace(/</g, '&lt;')

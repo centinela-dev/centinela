@@ -1169,24 +1169,91 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
 }
 
 const BOUNDARY_TAG_SET = new Set(PROMPT_BOUNDARY_TAGS);
+const BOUNDARY_TAG_PREFIXES = new Set(
+  PROMPT_BOUNDARY_TAGS.flatMap(tag => Array.from({ length: tag.length }, (_, i) => tag.slice(0, i + 1)))
+);
 
-/** Drops an unclosed `<...` fragment left at the cut point (same-line or multiline). */
+/** True when `rest` is whitespace or a truncated XML attribute list (no blank lines or code tokens). */
+function isTruncatedAttrTail(rest) {
+  const len = rest.length;
+  let j = 0;
+  const skipWs = () => {
+    let nl = 0;
+    while (j < len && /\s/.test(rest[j])) {
+      if (rest[j] === '\n' && ++nl >= 2) return false;
+      j++;
+    }
+    return true;
+  };
+  if (!skipWs()) return false;
+  if (j === len) return true;
+  if (rest[j] === '/') {
+    j++;
+    return skipWs() && j === len;
+  }
+  while (j < len) {
+    if (!/[a-zA-Z_]/.test(rest[j])) return false;
+    while (j < len && /[\w:-]/.test(rest[j])) j++;
+    const afterName = j;
+    if (!skipWs()) return false;
+    if (j === len) return true;
+    if (rest[j] === '=') {
+      j++;
+      if (!skipWs()) return false;
+      if (j === len) return true;
+      if (rest[j] === '"' || rest[j] === "'") {
+        const q = rest[j++];
+        while (j < len && rest[j] !== q && rest[j] !== '<' && rest[j] !== '>') j++;
+        if (j === len) return true;
+        if (rest[j] !== q) return false;
+        j++;
+      } else {
+        const start = j;
+        while (j < len && !/[\s"'=<>`();{}]/.test(rest[j])) j++;
+        if (j === start) return false;
+        if (j === len) return true;
+      }
+      if (!skipWs()) return false;
+      if (j === len) return true;
+    } else if (j === afterName) {
+      return false;
+    }
+    if (rest[j] === '/') {
+      j++;
+      return skipWs() && j === len;
+    }
+  }
+  return true;
+}
+
+/** Drops an unclosed `<...` boundary-tag fragment left at the cut point (same-line or multiline). */
 function trimTrailingPartialTag(cut) {
-  const lastNewline = cut.lastIndexOf('\n');
-  const tailLine = lastNewline >= 0 ? cut.slice(lastNewline + 1) : cut;
-  const lastLt = tailLine.lastIndexOf('<');
-  if (lastLt >= 0 && lastLt > tailLine.lastIndexOf('>')) {
-    const trimAt = (lastNewline >= 0 ? lastNewline + 1 : 0) + lastLt;
-    cut = lastLt === 0 && lastNewline >= 0 ? cut.slice(0, lastNewline) : cut.slice(0, trimAt);
+  const lastGt = cut.lastIndexOf('>');
+  const lastLt = cut.lastIndexOf('<');
+  if (lastLt < 0 || lastLt < lastGt) return cut;
+
+  const tail = cut.slice(lastLt + 1);
+  let p = 0;
+  while (p < tail.length && /\s/.test(tail[p])) p++;
+  if (p < tail.length && tail[p] === '/') {
+    p++;
+    while (p < tail.length && /\s/.test(tail[p])) p++;
   }
-  let i = cut.length;
-  while (i > 0 && /[\w-]/.test(cut[i - 1])) i--;
-  while (i > 0 && /\s/.test(cut[i - 1])) i--;
-  if (i > 0 && cut[i - 1] === '/') {
-    i--;
-    while (i > 0 && /\s/.test(cut[i - 1])) i--;
+
+  let shouldTrim = p === tail.length;
+  if (!shouldTrim && /[a-zA-Z_]/.test(tail[p])) {
+    let end = p + 1;
+    while (end < tail.length && /[\w-]/.test(tail[end])) end++;
+    const name = tail.slice(p, end).toLowerCase();
+    const rest = tail.slice(end);
+    if (!rest) {
+      shouldTrim = BOUNDARY_TAG_PREFIXES.has(name);
+    } else if (BOUNDARY_TAG_SET.has(name) && (/^\s/.test(rest) || rest[0] === '/')) {
+      shouldTrim = isTruncatedAttrTail(rest);
+    }
   }
-  return i > 0 && cut[i - 1] === '<' ? cut.slice(0, i - 1) : cut;
+  if (!shouldTrim) return cut;
+  return lastLt > 0 && cut[lastLt - 1] === '\n' ? cut.slice(0, lastLt - 1) : cut.slice(0, lastLt);
 }
 
 /** Truncates an XML-delimited prompt while dropping partial tags and closing open boundaries. */
