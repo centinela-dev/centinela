@@ -232,6 +232,28 @@
           "default": false,
           "description": "Show the estimated USD cost in the AI review comment footer."
         },
+        "pricing": {
+          "type": "object",
+          "default": {},
+          "maxProperties": 100,
+          "propertyNames": {
+            "minLength": 1,
+            "maxLength": 120,
+            "pattern": "^\\S(?:.*\\S)?$"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "required": ["in", "out"],
+            "additionalProperties": false,
+            "properties": {
+              "in": { "type": "number", "minimum": 0, "maximum": 1000000 },
+              "out": { "type": "number", "minimum": 0, "maximum": 1000000 },
+              "cacheRead": { "type": "number", "minimum": 0, "maximum": 1000000 },
+              "cacheWrite": { "type": "number", "minimum": 0, "maximum": 1000000 }
+            }
+          },
+          "description": "Optional per-model USD per 1M token overrides ({ in, out, cacheRead?, cacheWrite? }) for unlisted, newly released, or custom-hosted models."
+        },
         "maxInputTokens": { "type": "integer", "minimum": 1 },
         "maxFileTokens": { "type": "integer", "minimum": 0 },
         "maxRelatedTokens": { "type": "integer", "minimum": 0 },

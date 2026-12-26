@@ -17,6 +17,7 @@ export const PROVIDER_CAPABILITIES = {
     supportsEffort: true,
     supportsTools: true,
     cacheReadMultiplier: 0.1,
+    cacheWriteMultiplier: 1.25,
     defaultModel: 'claude-opus-5-5',
     defaultFastModel: 'claude-sonnet-5-5',
   },
@@ -26,6 +27,7 @@ export const PROVIDER_CAPABILITIES = {
     supportsEffort: true,
     supportsTools: true,
     cacheReadMultiplier: 0.1,
+    cacheWriteMultiplier: 1.25,
     defaultModel: 'claude-opus-5-5',
     defaultFastModel: 'claude-sonnet-5-5',
   },
@@ -36,6 +38,7 @@ export const PROVIDER_CAPABILITIES = {
     supportsEffort: false,
     supportsTools: true,
     cacheReadMultiplier: 0.5,
+    cacheWriteMultiplier: 1,
     defaultModel: 'gpt-5',
     defaultFastModel: 'gpt-4.1-mini',
   },
@@ -46,6 +49,7 @@ export const PROVIDER_CAPABILITIES = {
     supportsEffort: false,
     supportsTools: true,
     cacheReadMultiplier: 0.25,
+    cacheWriteMultiplier: 1,
     defaultModel: 'gemini-2.5-pro',
     defaultFastModel: 'gemini-2.5-flash',
   },
@@ -56,55 +60,312 @@ export const PROVIDER_CAPABILITIES = {
     supportsEffort: false,
     supportsTools: false,
     cacheReadMultiplier: 0.5,
+    cacheWriteMultiplier: 1,
     defaultModel: 'openai/gpt-4.1-mini',
     defaultFastModel: 'openai/gpt-4.1-mini',
   },
 };
 
-/** USD per 1M tokens (input / output); used for operator telemetry and USD spending caps. */
-const MODEL_PRICING = [
-  [/(?:fable|mythos)-5[-.]2/i, { in: 8, out: 40, cacheRead: 0.025 }],
-  [/(?:fable|mythos)-5[-.]1/i, { in: 10, out: 50, cacheRead: 0.025 }],
-  [/(?:fable|mythos)-5/i, { in: 10, out: 50, cacheRead: 0.1 }],
-  [/opus-5[-.][56]/i, { in: 4, out: 20, cacheRead: 0.05 }],
-  [/opus-4(?:[-.]1|-0|-20\d{6}|[@:]|$)|3-opus/i, { in: 15, out: 75, cacheRead: 0.1 }],
-  [/opus/i, { in: 5, out: 25, cacheRead: 0.1 }],
-  [/sonnet-5[-.][56]/i, { in: 2, out: 10, cacheRead: 0.05 }],
-  [/sonnet-5/i, { in: 2, out: 10, cacheRead: 0.1 }],
-  [/sonnet/i, { in: 3, out: 15, cacheRead: 0.1 }],
-  [
-    /haiku-5[-.]5/i,
-    { in: 0.1, out: 0.5, cacheRead: 0.1, long: { over: 100_000, in: 0.5, out: 2.5 } },
-  ],
-  [/haiku/i, { in: 1, out: 5, cacheRead: 0.1 }],
-  [/gpt-4\.1-mini|gpt-4o-mini/i, { in: 0.4, out: 1.6, cacheRead: 0.5 }],
-  [/gpt-5|gpt-4\.1|gpt-4o/i, { in: 2.5, out: 10, cacheRead: 0.5 }],
-  [/gemini.*flash-lite/i, { in: 0.1, out: 0.4, cacheRead: 0.25 }],
-  [/gemini.*flash/i, { in: 0.3, out: 2.5, cacheRead: 0.25 }],
-  [/gemini.*pro/i, { in: 1.25, out: 10, cacheRead: 0.25 }],
-];
+export const PRICING_VERIFIED_DATE = '2026-12-26';
 
-export function estimateCostUsd({ model = '', usage = null, provider = null } = {}) {
-  if (!usage) return null;
-  const input = Number(usage.input ?? usage.input_tokens ?? 0) || 0;
-  const output = Number(usage.output ?? usage.output_tokens ?? 0) || 0;
-  const cacheRead = Number(usage.cacheRead ?? usage.cache_read_input_tokens ?? 0) || 0;
-  const cacheWrite = Number(usage.cacheWrite ?? usage.cache_creation_input_tokens ?? 0) || 0;
-  if (provider === 'github-models') {
-    return { usd: 0, input, output, cacheRead, cacheWrite };
+const FORBIDDEN_PRICING_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function freezePricingTable(entries) {
+  const table = Object.create(null);
+  for (const [id, row] of Object.entries(entries)) {
+    const frozenLong = row.long ? Object.freeze({ ...row.long }) : undefined;
+    table[id] = Object.freeze({
+      ...row,
+      ...(frozenLong ? { long: frozenLong } : {}),
+      checkedOn: row.checkedOn ?? PRICING_VERIFIED_DATE,
+    });
   }
-  const listed = MODEL_PRICING.find(([re]) => re.test(String(model)))?.[1] ?? null;
+  return Object.freeze(table);
+}
+
+const anthropicRow = (input, out, cacheRead, cacheWrite, long) => ({
+  in: input,
+  out,
+  cacheRead,
+  cacheWrite,
+  ...(long ? { long } : {}),
+});
+const flatCacheWriteRow = (input, out, cacheRead, long) => ({
+  in: input,
+  out,
+  cacheRead,
+  cacheWrite: input,
+  ...(long ? { long } : {}),
+});
+
+/** Exact-ID USD per 1M tokens (`in`, `out`, `cacheRead`, `cacheWrite`); unlisted models fail closed. */
+export const MODEL_PRICING = freezePricingTable({
+  // Anthropic
+  'claude-fable-5-2': anthropicRow(8, 40, 0.2, 10),
+  'claude-mythos-5-2': anthropicRow(8, 40, 0.2, 10),
+  'claude-fable-5-1': anthropicRow(10, 50, 0.25, 12.5),
+  'claude-mythos-5-1': anthropicRow(10, 50, 0.25, 12.5),
+  'claude-fable-5': anthropicRow(10, 50, 1, 12.5),
+  'claude-mythos-5': anthropicRow(10, 50, 1, 12.5),
+  'claude-opus-5-6': anthropicRow(4, 20, 0.2, 5),
+  'claude-opus-5-5': anthropicRow(4, 20, 0.2, 5),
+  'claude-opus-5': anthropicRow(5, 25, 0.5, 6.25),
+  'claude-opus-4-8': anthropicRow(5, 25, 0.5, 6.25),
+  'claude-opus-4-7': anthropicRow(5, 25, 0.5, 6.25),
+  'claude-opus-4-6': anthropicRow(5, 25, 0.5, 6.25),
+  'claude-opus-4-5': anthropicRow(5, 25, 0.5, 6.25),
+  'claude-opus-4-1': anthropicRow(15, 75, 1.5, 18.75),
+  'claude-opus-4': anthropicRow(15, 75, 1.5, 18.75),
+  'claude-sonnet-5-6': anthropicRow(2, 10, 0.1, 2.5),
+  'claude-sonnet-5-5': anthropicRow(2, 10, 0.1, 2.5),
+  'claude-sonnet-5': anthropicRow(2, 10, 0.2, 2.5),
+  'claude-sonnet-4-6': anthropicRow(3, 15, 0.3, 3.75),
+  'claude-sonnet-4-5': anthropicRow(3, 15, 0.3, 3.75),
+  'claude-sonnet-4': anthropicRow(3, 15, 0.3, 3.75),
+  'claude-haiku-5-5': anthropicRow(0.1, 0.5, 0.01, 0.125, {
+    over: 100_000,
+    in: 0.5,
+    out: 2.5,
+    cacheRead: 0.05,
+    cacheWrite: 0.625,
+  }),
+  'claude-haiku-4-5': anthropicRow(1, 5, 0.1, 1.25),
+
+  // OpenAI (no separate cache-write surcharge through gpt-5.5)
+  'gpt-5.5': flatCacheWriteRow(5, 30, 0.5, {
+    over: 272_000,
+    in: 10,
+    out: 45,
+    cacheRead: 1,
+    cacheWrite: 10,
+  }),
+  'gpt-5.5-pro': flatCacheWriteRow(30, 180, 30, {
+    over: 272_000,
+    in: 60,
+    out: 270,
+    cacheRead: 60,
+    cacheWrite: 60,
+  }),
+  'gpt-5.4': flatCacheWriteRow(2.5, 15, 0.25, {
+    over: 272_000,
+    in: 5,
+    out: 22.5,
+    cacheRead: 0.5,
+    cacheWrite: 5,
+  }),
+  'gpt-5.4-mini': flatCacheWriteRow(0.75, 4.5, 0.075),
+  'gpt-5.4-nano': flatCacheWriteRow(0.2, 1.25, 0.02),
+  'gpt-5.4-pro': flatCacheWriteRow(30, 180, 30, {
+    over: 272_000,
+    in: 60,
+    out: 270,
+    cacheRead: 60,
+    cacheWrite: 60,
+  }),
+  'gpt-5.2': flatCacheWriteRow(1.75, 14, 0.175),
+  'gpt-5.2-pro': flatCacheWriteRow(21, 168, 21),
+  'gpt-5.1': flatCacheWriteRow(1.25, 10, 0.125),
+  // Retired 2026-12-11; kept until provider defaults move to a successor.
+  'gpt-5': flatCacheWriteRow(1.25, 10, 0.125),
+  'gpt-5-mini': flatCacheWriteRow(0.25, 2, 0.025),
+  'gpt-5-nano': flatCacheWriteRow(0.05, 0.4, 0.005),
+  'gpt-4.1': flatCacheWriteRow(2, 8, 0.5),
+  'gpt-4.1-mini': flatCacheWriteRow(0.4, 1.6, 0.1),
+  'gpt-4.1-nano': flatCacheWriteRow(0.1, 0.4, 0.025),
+  'gpt-4o': flatCacheWriteRow(2.5, 10, 1.25),
+  'gpt-4o-mini': flatCacheWriteRow(0.15, 0.6, 0.075),
+
+  // Gemini
+  // Rerouted server-side since 2026-12-01; kept until provider defaults update.
+  'gemini-2.5-pro': flatCacheWriteRow(1.25, 10, 0.125, {
+    over: 200_000,
+    in: 2.5,
+    out: 15,
+    cacheRead: 0.25,
+    cacheWrite: 2.5,
+  }),
+  'gemini-2.5-flash': flatCacheWriteRow(0.3, 2.5, 0.03),
+  'gemini-2.5-flash-lite': flatCacheWriteRow(0.1, 0.4, 0.01),
+  'gemini-3-flash': flatCacheWriteRow(0.5, 3, 0.05),
+  'gemini-3.1-pro': flatCacheWriteRow(2, 12, 0.2, {
+    over: 200_000,
+    in: 4,
+    out: 18,
+    cacheRead: 0.4,
+    cacheWrite: 4,
+  }),
+  'gemini-3.1-flash-lite': flatCacheWriteRow(0.25, 1.5, 0.025),
+  'gemini-3.5-flash-lite': flatCacheWriteRow(0.3, 2.5, 0.03),
+  // Post-cutover (2027-01-01) rate so spending caps do not undercount.
+  'gemini-3.6-flash': flatCacheWriteRow(1.5, 7.5, 0.15),
+  'gemini-3.8-flash': flatCacheWriteRow(1.5, 7.5, 0.15),
+});
+
+const MODEL_PREFIX_RE =
+  /^(?:(?:anthropic|openai|google|models)\/|(?:(?:us|eu|ap|apac|jp|au|global)\.)?anthropic\.)/;
+
+export function stripModelPrefix(raw = '') {
+  return String(raw ?? '').trim().toLowerCase().replace(MODEL_PREFIX_RE, '');
+}
+
+/** Normalizes route prefixes, Bedrock revisions, and anchored snapshot suffixes without collapsing minor versions. */
+export function canonicalizeModelId(raw = '') {
+  let id = stripModelPrefix(raw);
+  if (!id) return '';
+  id = id.replace(/-v\d+:\d+$/, '');
+  id = id.replace(/(?:-20\d{2}-\d{2}-\d{2}|-20\d{6}|@20\d{6}|-latest)$/, '');
+  if (id.startsWith('claude-')) {
+    id = id.replace(/\./g, '-');
+    id = id.replace(/^(claude-(?:opus|sonnet|haiku|fable|mythos)-\d+)-0$/, '$1');
+  } else if (id.startsWith('gemini-')) {
+    id = id.replace(/(?:-preview(?:-\d{2}-\d{2}|-\d{4})?|-\d{3})$/, '');
+  }
+  return id;
+}
+
+export const MAX_PRICING_RATE_USD = 1_000_000;
+
+const isFiniteRate = value =>
+  typeof value === 'number' &&
+  Number.isFinite(value) &&
+  value >= 0 &&
+  value <= MAX_PRICING_RATE_USD;
+
+function isValidPricingRate(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+  if (entry.long !== undefined) return false;
+  if (!isFiniteRate(entry.in) || !isFiniteRate(entry.out)) return false;
+  if (entry.cacheRead !== undefined && !isFiniteRate(entry.cacheRead)) return false;
+  if (entry.cacheWrite !== undefined && !isFiniteRate(entry.cacheWrite)) return false;
+  return true;
+}
+
+export function lookupUserPricing(model, pricing) {
+  if (!pricing || typeof pricing !== 'object' || Array.isArray(pricing)) return null;
+  const raw = String(model ?? '').trim();
+  if (!raw || FORBIDDEN_PRICING_KEYS.has(raw)) return null;
+  if (Object.hasOwn(pricing, raw) && isValidPricingRate(pricing[raw])) return pricing[raw];
+  const lower = raw.toLowerCase();
+  const keys = Object.keys(pricing).filter(k => !FORBIDDEN_PRICING_KEYS.has(k));
+  for (const key of keys) {
+    if (key.toLowerCase() === lower && isValidPricingRate(pricing[key])) return pricing[key];
+  }
+  const canonical = canonicalizeModelId(raw);
+  if (!canonical) return null;
+  for (const key of keys) {
+    if (key.toLowerCase() === canonical && isValidPricingRate(pricing[key])) return pricing[key];
+  }
+  for (const key of keys) {
+    if (canonicalizeModelId(key) === canonical && isValidPricingRate(pricing[key])) {
+      return pricing[key];
+    }
+  }
+  return null;
+}
+
+function lookupBuiltinPricing(model) {
+  const stripped = stripModelPrefix(model);
+  if (!stripped || FORBIDDEN_PRICING_KEYS.has(stripped)) return null;
+  if (Object.hasOwn(MODEL_PRICING, stripped)) return MODEL_PRICING[stripped];
+  const canonical = canonicalizeModelId(model);
+  if (!canonical || FORBIDDEN_PRICING_KEYS.has(canonical)) return null;
+  return Object.hasOwn(MODEL_PRICING, canonical) ? MODEL_PRICING[canonical] : null;
+}
+
+function parseTokenCount(raw) {
+  if (raw === undefined || raw === null) return 0;
+  if (typeof raw !== 'number' && typeof raw !== 'string') return null;
+  if (typeof raw === 'string' && !raw.trim()) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function allowRequestedModelFallback({ model, requestedModel, provider }) {
+  if (!requestedModel) return false;
+  if (provider === 'anthropic' || provider === 'anthropic-wif') return false;
+  if (!provider) {
+    if (
+      /^claude-/i.test(canonicalizeModelId(model)) ||
+      /^claude-/i.test(canonicalizeModelId(requestedModel))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function estimateCostUsd({
+  model = '',
+  requestedModel = null,
+  usage = null,
+  provider = null,
+  pricing = null,
+} = {}) {
+  if (!usage) return null;
+  const rawInput = parseTokenCount(usage.input ?? usage.input_tokens);
+  const rawOutput = parseTokenCount(usage.output ?? usage.output_tokens);
+  const rawCacheRead = parseTokenCount(usage.cacheRead ?? usage.cache_read_input_tokens);
+  const rawCacheWrite = parseTokenCount(usage.cacheWrite ?? usage.cache_creation_input_tokens);
+  const input = rawInput ?? 0;
+  const output = rawOutput ?? 0;
+  const cacheRead = rawCacheRead ?? 0;
+  const cacheWrite = rawCacheWrite ?? 0;
+  if (
+    rawInput === null ||
+    rawOutput === null ||
+    rawCacheRead === null ||
+    rawCacheWrite === null
+  ) {
+    return { usd: null, input, output, cacheRead, cacheWrite };
+  }
+
+  let listed = lookupUserPricing(model, pricing);
+  if (!listed) {
+    if (provider === 'github-models') {
+      return { usd: 0, input, output, cacheRead, cacheWrite };
+    }
+    listed = lookupBuiltinPricing(model);
+    // Anthropic server-side fallbacks change the actual billed model, so never price them by requestedModel.
+    if (!listed && allowRequestedModelFallback({ model, requestedModel, provider })) {
+      listed = lookupUserPricing(requestedModel, pricing);
+    }
+  }
   if (!listed) return { usd: null, input, output, cacheRead, cacheWrite };
-  const isLong = listed.long && input + cacheRead + cacheWrite > listed.long.over;
+  const totalPromptTokens = input + cacheRead + cacheWrite;
+  if (!Number.isFinite(totalPromptTokens)) {
+    return { usd: null, input, output, cacheRead, cacheWrite };
+  }
+  const isLong =
+    Object.hasOwn(listed, 'long') && listed.long && totalPromptTokens > listed.long.over;
   const rates = isLong ? { ...listed, ...listed.long } : listed;
-  const cacheReadMult =
-    rates.cacheRead ?? (provider ? providerCapabilities(provider).cacheReadMultiplier : 0.1);
-  const usd =
-    (input * rates.in +
-      cacheWrite * rates.in * 1.25 +
-      cacheRead * rates.in * cacheReadMult +
-      output * rates.out) /
-    1_000_000;
+  const caps = provider ? providerCapabilities(provider) : null;
+  const cacheReadRate = rates.cacheRead ?? rates.in * (caps?.cacheReadMultiplier ?? 0.1);
+  const cacheWriteRate = rates.cacheWrite ?? rates.in * (caps?.cacheWriteMultiplier ?? 1.25);
+  if (
+    !Number.isFinite(rates.in) ||
+    rates.in < 0 ||
+    !Number.isFinite(rates.out) ||
+    rates.out < 0 ||
+    !Number.isFinite(cacheReadRate) ||
+    cacheReadRate < 0 ||
+    !Number.isFinite(cacheWriteRate) ||
+    cacheWriteRate < 0
+  ) {
+    return { usd: null, input, output, cacheRead, cacheWrite };
+  }
+  const parts = [
+    input * rates.in,
+    cacheWrite * cacheWriteRate,
+    cacheRead * cacheReadRate,
+    output * rates.out,
+  ];
+  if (parts.some(p => !Number.isFinite(p) || p < 0)) {
+    return { usd: null, input, output, cacheRead, cacheWrite };
+  }
+  const usd = (parts[0] + parts[1] + parts[2] + parts[3]) / 1_000_000;
+  if (!Number.isFinite(usd) || usd < 0) {
+    return { usd: null, input, output, cacheRead, cacheWrite };
+  }
   return { usd, input, output, cacheRead, cacheWrite };
 }
 

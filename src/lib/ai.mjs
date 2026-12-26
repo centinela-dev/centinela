@@ -637,6 +637,8 @@ export function addAiCost(previous, { now = Date.now(), usd } = {}) {
   };
 }
 
+const isFiniteUsd = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+
 /** Sums this UTC month's spend across Centinela's AI comments, or null when part of it is unknown. */
 export function sumMonthlyCostUsd({ comments = [], botLogin = null, now = Date.now() } = {}) {
   const month = utcMonthKey(now);
@@ -653,8 +655,9 @@ export function sumMonthlyCostUsd({ comments = [], botLogin = null, now = Date.n
     }
     const cost = readAiCost(comment.body);
     if (cost?.month !== month) continue;
-    if (cost.partial) return null;
+    if (cost.partial || !isFiniteUsd(cost.usd)) return null;
     total += cost.usd;
+    if (!isFiniteUsd(total)) return null;
   }
   return Number(total.toFixed(6));
 }
@@ -704,9 +707,15 @@ export function estimateMaxReviewCostUsd({
             input: Math.min(effectiveMaxInput, baseInput + deltaAccumulated),
             output: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
           };
-      const cost = estimateCostUsd({ model: exploreModel, provider, usage: stepUsage });
-      if (!cost || cost.usd === null) return null;
+      const cost = estimateCostUsd({
+        model: exploreModel,
+        provider,
+        usage: stepUsage,
+        pricing: config.ai?.pricing,
+      });
+      if (!cost || !isFiniteUsd(cost.usd)) return null;
       total += cost.usd;
+      if (!isFiniteUsd(total)) return null;
       deltaAccumulated += stepGrowth;
     }
   }
@@ -732,9 +741,11 @@ export function estimateMaxReviewCostUsd({
       cacheWrite,
       output: mainOutput,
     },
+    pricing: config.ai?.pricing,
   });
-  if (!mainCost || mainCost.usd === null) return null;
+  if (!mainCost || !isFiniteUsd(mainCost.usd)) return null;
   total += mainCost.usd;
+  if (!isFiniteUsd(total)) return null;
 
   if (config.ai?.verify !== false) {
     const verifierModel = resolveModelForProvider(
@@ -750,9 +761,11 @@ export function estimateMaxReviewCostUsd({
       model: verifierModel,
       provider,
       usage: { input: verifierInput, output: VERIFIER_MAX_OUTPUT_TOKENS },
+      pricing: config.ai?.pricing,
     });
-    if (!verifierCost || verifierCost.usd === null) return null;
+    if (!verifierCost || !isFiniteUsd(verifierCost.usd)) return null;
     total += verifierCost.usd;
+    if (!isFiniteUsd(total)) return null;
   }
 
   return Number(total.toFixed(6));
@@ -772,12 +785,13 @@ export function applyReviewCostCap({
   const capUsd = config.ai?.maxCostUsdPerReview ?? null;
   const estimate = (nextTier, nextAgentic) =>
     estimateMaxReviewCostUsd({ ...request, config, tier: nextTier, agentic: nextAgentic });
-  const initialEstimateUsd = capUsd === null ? null : estimate(tier, agentic);
+  const rawInitial = capUsd === null ? null : estimate(tier, agentic);
+  const initialEstimateUsd = isFiniteUsd(rawInitial) ? rawInitial : null;
   let choice = { tier, agentic, finalEstimateUsd: initialEstimateUsd };
   for (const nextAgentic of [agentic, false]) {
-    if (choice.finalEstimateUsd === null || choice.finalEstimateUsd <= capUsd) break;
+    if (!isFiniteUsd(choice.finalEstimateUsd) || choice.finalEstimateUsd <= capUsd) break;
     const finalEstimateUsd = estimate('fast', nextAgentic);
-    if (finalEstimateUsd !== null && finalEstimateUsd < choice.finalEstimateUsd) {
+    if (isFiniteUsd(finalEstimateUsd) && finalEstimateUsd < choice.finalEstimateUsd) {
       choice = { tier: 'fast', agentic: nextAgentic, finalEstimateUsd };
     }
   }
@@ -786,7 +800,7 @@ export function applyReviewCostCap({
     initialEstimateUsd,
     capUsd,
     downgraded: choice.tier !== tier || choice.agentic !== agentic,
-    stillOverCap: choice.finalEstimateUsd !== null && choice.finalEstimateUsd > capUsd,
+    stillOverCap: isFiniteUsd(choice.finalEstimateUsd) && choice.finalEstimateUsd > capUsd,
   };
 }
 
@@ -827,14 +841,20 @@ export function checkAutoReviewQuota({
 }
 
 /** Formats token counts, cache hits and estimated USD cost for logs and step summaries. */
-export function formatUsageTelemetry({ model = '', usage = null, provider = null } = {}) {
-  const cost = estimateCostUsd({ model, usage, provider });
+export function formatUsageTelemetry({
+  model = '',
+  requestedModel = null,
+  usage = null,
+  provider = null,
+  pricing = null,
+} = {}) {
+  const cost = estimateCostUsd({ model, requestedModel, usage, provider, pricing });
   if (!cost) return '';
   const cachePart =
     cost.cacheRead || cost.cacheWrite
       ? `, cache ${cost.cacheRead} read / ${cost.cacheWrite} write`
       : '';
-  const usdPart = cost.usd === null ? '' : ` (~$${cost.usd.toFixed(4)})`;
+  const usdPart = isFiniteUsd(cost.usd) ? ` (~$${cost.usd.toFixed(4)})` : '';
   return `${cost.input} input, ${cost.output} output${cachePart} tokens${usdPart}`;
 }
 
@@ -1097,6 +1117,8 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
       messages,
     });
     usages.push({
+      model: response.model || exploreModel,
+      requestedModel: exploreModel,
       input: response.usage?.input_tokens ?? 0,
       output: response.usage?.output_tokens ?? 0,
       cacheRead: response.usage?.cache_read_input_tokens ?? 0,
@@ -1245,7 +1267,13 @@ export async function verifyFindings({
     config.ai?.verify === false ||
     typeof model?.messages?.create !== 'function'
   ) {
-    return { findings, dropped: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+    return {
+      findings,
+      dropped: 0,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      model: null,
+      requestedModel: null,
+    };
   }
   const verifierModel = resolveModelForProvider(
     config.ai.verifierModel || config.ai.fastModel || config.ai.model,
@@ -1309,6 +1337,7 @@ export async function verifyFindings({
     cacheRead: response.usage?.cache_read_input_tokens ?? 0,
     cacheWrite: response.usage?.cache_creation_input_tokens ?? 0,
   };
+  const usedModel = response.model || verifierModel;
   const text = response.content?.find(b => b.type === 'text')?.text ?? '';
   try {
     const parsed = JSON.parse(text);
@@ -1321,9 +1350,15 @@ export async function verifyFindings({
         decision?.severity ? { ...findings[i], severity: decision.severity } : findings[i]
       );
     }
-    return { findings: kept, dropped: findings.length - kept.length, usage };
+    return {
+      findings: kept,
+      dropped: findings.length - kept.length,
+      usage,
+      model: usedModel,
+      requestedModel: verifierModel,
+    };
   } catch {
-    return { findings, dropped: 0, usage };
+    return { findings, dropped: 0, usage, model: usedModel, requestedModel: verifierModel };
   }
 }
 
@@ -1385,13 +1420,17 @@ export async function askClaude({ model, prompt, config, tier = 'deep' }) {
     cacheWrite: response.usage?.cache_creation_input_tokens ?? 0,
   };
   const usedModel = response.model ?? chosenModel;
-  if (response.stop_reason === 'refusal') return { error: 'refusal', usage, model: usedModel };
-  if (response.stop_reason === 'max_tokens') return { error: 'truncated', usage, model: usedModel };
+  if (response.stop_reason === 'refusal') {
+    return { error: 'refusal', usage, model: usedModel, requestedModel: chosenModel };
+  }
+  if (response.stop_reason === 'max_tokens') {
+    return { error: 'truncated', usage, model: usedModel, requestedModel: chosenModel };
+  }
   const text = response.content.find(block => block.type === 'text')?.text ?? '';
   try {
-    return { result: JSON.parse(text), usage, model: usedModel, tier };
+    return { result: JSON.parse(text), usage, model: usedModel, requestedModel: chosenModel, tier };
   } catch {
-    return { error: 'unreadable', usage, model: usedModel };
+    return { error: 'unreadable', usage, model: usedModel, requestedModel: chosenModel };
   }
 }
 

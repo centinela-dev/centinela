@@ -1,6 +1,6 @@
 import defaults from '../defaults.json' with { type: 'json' };
 import { regexRisk } from './core.mjs';
-import { AI_PROVIDERS } from './providers.mjs';
+import { AI_PROVIDERS, MAX_PRICING_RATE_USD } from './providers.mjs';
 
 export const DEFAULTS = defaults;
 
@@ -24,13 +24,38 @@ export const SENSITIVE_FLOOR = [
 ];
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function assertNoForbiddenKeys(value, seen = new Set()) {
+  if (value === null || typeof value !== 'object') return;
+  if (seen.has(value)) return;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) assertNoForbiddenKeys(item, seen);
+    return;
+  }
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (FORBIDDEN_KEYS.has(key)) throw new Error(`centinela: forbidden config key "${key}"`);
+    assertNoForbiddenKeys(value[key], seen);
+  }
+}
+
+function mergeValidated(base, override) {
+  if (!isObject(base) || !isObject(override)) return override === undefined ? base : override;
+  const out = { ...base };
+  for (const [key, value] of Object.entries(override)) {
+    if (value === undefined) continue;
+    const baseVal = Object.hasOwn(base, key) ? base[key] : undefined;
+    out[key] = mergeValidated(baseVal, value);
+  }
+  return out;
+}
 
 /** Objects merge key by key; arrays and scalars from the project replace the defaults. */
 export function merge(base, override) {
-  if (!isObject(base) || !isObject(override)) return override === undefined ? base : override;
-  const out = { ...base };
-  for (const [key, value] of Object.entries(override)) out[key] = merge(base[key], value);
-  return out;
+  assertNoForbiddenKeys(base);
+  assertNoForbiddenKeys(override);
+  return mergeValidated(base, override);
 }
 
 export function parseRemoteRef(spec) {
@@ -47,6 +72,7 @@ const ALLOWED_TOP_LEVEL_KEYS = new Set(Object.keys(DEFAULTS));
 
 export function resolveConfig(project = {}, { warn = null } = {}) {
   if (!isObject(project)) throw new Error('centinela: the config must be a JSON object');
+  assertNoForbiddenKeys(project);
   const { $schema: _schema, ...rest } = project;
   for (const key of Object.keys(rest)) {
     if (!ALLOWED_TOP_LEVEL_KEYS.has(key)) {
@@ -148,6 +174,7 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
   if (typeof config.ai.showCost !== 'boolean') {
     throw new Error('centinela: ai.showCost must be a boolean');
   }
+  validatePricing(config.ai.pricing);
   if (!(Number.isInteger(config.ai.maxInputTokens) && config.ai.maxInputTokens > 0))
     throw new Error('centinela: ai.maxInputTokens must be a positive number');
   for (const key of ['maxFileTokens', 'maxRelatedTokens']) {
@@ -236,6 +263,54 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
 }
 
 const SEVERITIES = ['blocking', 'maintainer', 'suggestion'];
+const PRICING_ENTRY_KEYS = new Set(['in', 'out', 'cacheRead', 'cacheWrite']);
+const PRICING_KEY_RE = /^\S(?:.*\S)?$/;
+
+function validatePricing(pricing) {
+  if (!isObject(pricing)) {
+    throw new Error('centinela: ai.pricing must be an object mapping model IDs to USD rates');
+  }
+  const keys = Object.getOwnPropertyNames(pricing);
+  if (keys.length > 100) {
+    throw new Error('centinela: ai.pricing accepts at most 100 model entries');
+  }
+  for (const key of keys) {
+    if (
+      FORBIDDEN_KEYS.has(key) ||
+      key.length > 120 ||
+      !PRICING_KEY_RE.test(key)
+    ) {
+      throw new Error(`centinela: ai.pricing key "${key}" must be 1–120 chars with no leading/trailing spaces`);
+    }
+    const entry = pricing[key];
+    if (!isObject(entry)) {
+      throw new Error(`centinela: ai.pricing["${key}"] must be an object with { in, out }`);
+    }
+    for (const field of Object.getOwnPropertyNames(entry)) {
+      if (!PRICING_ENTRY_KEYS.has(field)) {
+        throw new Error(`centinela: ai.pricing["${key}"].${field} is not a known key`);
+      }
+    }
+    const isValidRate = val =>
+      typeof val === 'number' && Number.isFinite(val) && val >= 0 && val <= MAX_PRICING_RATE_USD;
+    for (const field of ['in', 'out']) {
+      const val = entry[field];
+      if (!isValidRate(val)) {
+        throw new Error(
+          `centinela: ai.pricing["${key}"].${field} must be a number between 0 and ${MAX_PRICING_RATE_USD}`
+        );
+      }
+    }
+    for (const field of ['cacheRead', 'cacheWrite']) {
+      const val = entry[field];
+      if (val !== undefined && !isValidRate(val)) {
+        throw new Error(
+          `centinela: ai.pricing["${key}"].${field} must be a number between 0 and ${MAX_PRICING_RATE_USD}`
+        );
+      }
+    }
+  }
+}
 
 function validateStack(stack) {
   if (stack === 'auto' || (Array.isArray(stack) && stack.every(id => typeof id === 'string')))
