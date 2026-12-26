@@ -8,10 +8,20 @@ on:
   workflow_call:
     inputs:
       runs-on:
-        description: Runner image (use macos-15 for Swift/Xcode repos that need local tests).
+        description: Runner image (use macos-26 for recent Swift/Xcode repos that need local tests).
         required: false
         type: string
         default: ubuntu-latest
+      xcode-version:
+        description: Optional Xcode version on macOS runners (e.g. 26.2), resolved to /Applications/Xcode_<version>.app/Contents/Developer.
+        required: false
+        type: string
+        default: ''
+      developer-dir:
+        description: Optional absolute DEVELOPER_DIR path on macOS runners (mutually exclusive with xcode-version).
+        required: false
+        type: string
+        default: ''
 
 permissions: {}
 
@@ -66,6 +76,120 @@ jobs:
           else
             gh api -X DELETE "repos/${GITHUB_REPOSITORY}/issues/${ISSUE_NUMBER}/labels/centinela%3A%20draft-pr" || true
           fi
+      - name: Select Xcode
+        if: steps.perm.outputs.allowed == 'true' && (inputs.xcode-version != '' || inputs.developer-dir != '')
+        shell: bash
+        env:
+          XCODE_VERSION: ${{ inputs.xcode-version }}
+          REQUESTED_DEVELOPER_DIR: ${{ inputs.developer-dir }}
+        run: |
+          xcode_version="${XCODE_VERSION:-}"
+          requested_developer_dir="${REQUESTED_DEVELOPER_DIR:-}"
+          if [ -n "$xcode_version" ] && [ -n "$requested_developer_dir" ]; then
+            echo "::error::Set either xcode-version or developer-dir, not both."
+            exit 1
+          fi
+          case "$xcode_version$requested_developer_dir" in
+            *$'\n'*|*$'\r'*)
+              echo "::error::xcode-version and developer-dir must be single-line values."
+              exit 1
+              ;;
+          esac
+          if [ -n "$xcode_version" ]; then
+            ver_re='^[0-9]+(\.[0-9]+)*([._-][A-Za-z0-9]+)*$'
+            if [[ ! "$xcode_version" =~ $ver_re ]] || [[ "$xcode_version" == *..* ]]; then
+              echo "::error::Invalid xcode-version '${xcode_version}'. Expected a version such as 26.2."
+              exit 1
+            fi
+            target_dir="/Applications/Xcode_${xcode_version}.app/Contents/Developer"
+          else
+            dotdot_re='(^|/)\.\.(/|$)'
+            if [[ "$requested_developer_dir" != /* ]] || [[ "$requested_developer_dir" =~ $dotdot_re ]]; then
+              echo "::error::Invalid developer-dir '${requested_developer_dir}'. Must be an absolute path without '..' segments."
+              exit 1
+            fi
+            target_dir="$requested_developer_dir"
+          fi
+          if [ ! -d "$target_dir" ]; then
+            available=""
+            for app in /Applications/Xcode*.app; do
+              [ -e "$app" ] || continue
+              available="${available:+${available}, }${app}"
+            done
+            if [ -n "$available" ]; then
+              echo "::error::Xcode developer directory not found: ${target_dir}. Available in /Applications: ${available}"
+            else
+              echo "::error::Xcode developer directory not found: ${target_dir}. No Xcode*.app bundles found in /Applications (set runs-on: macos-26 for macOS runners)."
+            fi
+            exit 1
+          fi
+          printf 'DEVELOPER_DIR=%s\n' "$target_dir" >> "$GITHUB_ENV"
+          echo "Selected DEVELOPER_DIR=${target_dir}"
+      - name: Check Swift toolchain
+        if: steps.perm.outputs.allowed == 'true'
+        shell: bash
+        run: |
+          if [ ! -f Package.swift ] || [ -L Package.swift ]; then
+            exit 0
+          fi
+          required=""
+          line_num=0
+          tools_re='^[[:blank:]]*//[[:blank:]]*swift-tools-version:[[:blank:]]*([0-9]+(\.[0-9]+){1,2})([[:blank:];/-]|$)'
+          shopt -s nocasematch
+          while IFS= read -r line || [ -n "$line" ]; do
+            line_num=$((line_num + 1))
+            if [ "$line_num" -eq 1 ]; then
+              line="${line#$'\xef\xbb\xbf'}"
+            fi
+            line="${line%$'\r'}"
+            if [[ "$line" =~ $tools_re ]]; then
+              required="${BASH_REMATCH[1]}"
+              break
+            fi
+          done < Package.swift
+          shopt -u nocasematch
+          if [ -z "$required" ]; then
+            echo "::warning::Could not parse swift-tools-version from Package.swift; skipping Swift toolchain check."
+            exit 0
+          fi
+          if ! command -v swift >/dev/null 2>&1; then
+            echo "::error::Package.swift requires Swift ${required}, but swift is not installed on this runner. Select a newer Xcode with xcode-version, or use a newer image such as runs-on: macos-26."
+            exit 1
+          fi
+          if ! swift_out=$(swift --version 2>&1); then
+            swift_out_line="${swift_out//$'\r'/ }"
+            swift_out_line="${swift_out_line//$'\n'/ }"
+            echo "::error::Failed to run 'swift --version' (required Swift ${required}): ${swift_out_line}"
+            exit 1
+          fi
+          swift_re='Swift version ([0-9]+(\.[0-9]+){1,2})'
+          if [[ ! "$swift_out" =~ $swift_re ]]; then
+            swift_out_line="${swift_out//$'\r'/ }"
+            swift_out_line="${swift_out_line//$'\n'/ }"
+            echo "::error::Could not determine Swift version from 'swift --version' (required Swift ${required}): ${swift_out_line}"
+            exit 1
+          fi
+          installed="${BASH_REMATCH[1]}"
+          IFS=. read -r i1 i2 i3 <<< "$installed"
+          IFS=. read -r r1 r2 r3 <<< "$required"
+          i1=$((10#${i1:-0})); i2=$((10#${i2:-0})); i3=$((10#${i3:-0}))
+          r1=$((10#${r1:-0})); r2=$((10#${r2:-0})); r3=$((10#${r3:-0}))
+          if (( i1 < r1 || (i1 == r1 && i2 < r2) || (i1 == r1 && i2 == r2 && i3 < r3) )); then
+            manifest_re='^Package@swift-([0-9]+(\.[0-9]+){0,2})\.swift$'
+            for manifest in Package@swift-*.swift; do
+              if [ -f "$manifest" ] && [ ! -L "$manifest" ] && [[ "$manifest" =~ $manifest_re ]]; then
+                IFS=. read -r m1 m2 m3 <<< "${BASH_REMATCH[1]}"
+                m1=$((10#${m1:-0})); m2=$((10#${m2:-0})); m3=$((10#${m3:-0}))
+                if (( m1 < i1 || (m1 == i1 && m2 < i2) || (m1 == i1 && m2 == i2 && m3 <= i3) )); then
+                  echo "::warning::Package.swift requires Swift ${required} (runner has ${installed}), but version-specific manifest '${manifest}' is present; skipping hard failure."
+                  exit 0
+                fi
+              fi
+            done
+            echo "::error::Package.swift requires Swift ${required}, but this runner has Swift ${installed}. Select a newer Xcode with xcode-version, or use a newer image such as runs-on: macos-26."
+            exit 1
+          fi
+          echo "Swift ${installed} satisfies Package.swift swift-tools-version ${required}."
       - name: Run autonomous implementation agent
         if: steps.perm.outputs.allowed == 'true'
         uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
@@ -188,6 +312,120 @@ jobs:
         with:
           ref: ${{ steps.guard.outputs.head_sha }}
           persist-credentials: false
+      - name: Select Xcode
+        if: steps.guard.outputs.allowed == 'true' && (inputs.xcode-version != '' || inputs.developer-dir != '')
+        shell: bash
+        env:
+          XCODE_VERSION: ${{ inputs.xcode-version }}
+          REQUESTED_DEVELOPER_DIR: ${{ inputs.developer-dir }}
+        run: |
+          xcode_version="${XCODE_VERSION:-}"
+          requested_developer_dir="${REQUESTED_DEVELOPER_DIR:-}"
+          if [ -n "$xcode_version" ] && [ -n "$requested_developer_dir" ]; then
+            echo "::error::Set either xcode-version or developer-dir, not both."
+            exit 1
+          fi
+          case "$xcode_version$requested_developer_dir" in
+            *$'\n'*|*$'\r'*)
+              echo "::error::xcode-version and developer-dir must be single-line values."
+              exit 1
+              ;;
+          esac
+          if [ -n "$xcode_version" ]; then
+            ver_re='^[0-9]+(\.[0-9]+)*([._-][A-Za-z0-9]+)*$'
+            if [[ ! "$xcode_version" =~ $ver_re ]] || [[ "$xcode_version" == *..* ]]; then
+              echo "::error::Invalid xcode-version '${xcode_version}'. Expected a version such as 26.2."
+              exit 1
+            fi
+            target_dir="/Applications/Xcode_${xcode_version}.app/Contents/Developer"
+          else
+            dotdot_re='(^|/)\.\.(/|$)'
+            if [[ "$requested_developer_dir" != /* ]] || [[ "$requested_developer_dir" =~ $dotdot_re ]]; then
+              echo "::error::Invalid developer-dir '${requested_developer_dir}'. Must be an absolute path without '..' segments."
+              exit 1
+            fi
+            target_dir="$requested_developer_dir"
+          fi
+          if [ ! -d "$target_dir" ]; then
+            available=""
+            for app in /Applications/Xcode*.app; do
+              [ -e "$app" ] || continue
+              available="${available:+${available}, }${app}"
+            done
+            if [ -n "$available" ]; then
+              echo "::error::Xcode developer directory not found: ${target_dir}. Available in /Applications: ${available}"
+            else
+              echo "::error::Xcode developer directory not found: ${target_dir}. No Xcode*.app bundles found in /Applications (set runs-on: macos-26 for macOS runners)."
+            fi
+            exit 1
+          fi
+          printf 'DEVELOPER_DIR=%s\n' "$target_dir" >> "$GITHUB_ENV"
+          echo "Selected DEVELOPER_DIR=${target_dir}"
+      - name: Check Swift toolchain
+        if: steps.guard.outputs.allowed == 'true'
+        shell: bash
+        run: |
+          if [ ! -f Package.swift ] || [ -L Package.swift ]; then
+            exit 0
+          fi
+          required=""
+          line_num=0
+          tools_re='^[[:blank:]]*//[[:blank:]]*swift-tools-version:[[:blank:]]*([0-9]+(\.[0-9]+){1,2})([[:blank:];/-]|$)'
+          shopt -s nocasematch
+          while IFS= read -r line || [ -n "$line" ]; do
+            line_num=$((line_num + 1))
+            if [ "$line_num" -eq 1 ]; then
+              line="${line#$'\xef\xbb\xbf'}"
+            fi
+            line="${line%$'\r'}"
+            if [[ "$line" =~ $tools_re ]]; then
+              required="${BASH_REMATCH[1]}"
+              break
+            fi
+          done < Package.swift
+          shopt -u nocasematch
+          if [ -z "$required" ]; then
+            echo "::warning::Could not parse swift-tools-version from Package.swift; skipping Swift toolchain check."
+            exit 0
+          fi
+          if ! command -v swift >/dev/null 2>&1; then
+            echo "::error::Package.swift requires Swift ${required}, but swift is not installed on this runner. Select a newer Xcode with xcode-version, or use a newer image such as runs-on: macos-26."
+            exit 1
+          fi
+          if ! swift_out=$(swift --version 2>&1); then
+            swift_out_line="${swift_out//$'\r'/ }"
+            swift_out_line="${swift_out_line//$'\n'/ }"
+            echo "::error::Failed to run 'swift --version' (required Swift ${required}): ${swift_out_line}"
+            exit 1
+          fi
+          swift_re='Swift version ([0-9]+(\.[0-9]+){1,2})'
+          if [[ ! "$swift_out" =~ $swift_re ]]; then
+            swift_out_line="${swift_out//$'\r'/ }"
+            swift_out_line="${swift_out_line//$'\n'/ }"
+            echo "::error::Could not determine Swift version from 'swift --version' (required Swift ${required}): ${swift_out_line}"
+            exit 1
+          fi
+          installed="${BASH_REMATCH[1]}"
+          IFS=. read -r i1 i2 i3 <<< "$installed"
+          IFS=. read -r r1 r2 r3 <<< "$required"
+          i1=$((10#${i1:-0})); i2=$((10#${i2:-0})); i3=$((10#${i3:-0}))
+          r1=$((10#${r1:-0})); r2=$((10#${r2:-0})); r3=$((10#${r3:-0}))
+          if (( i1 < r1 || (i1 == r1 && i2 < r2) || (i1 == r1 && i2 == r2 && i3 < r3) )); then
+            manifest_re='^Package@swift-([0-9]+(\.[0-9]+){0,2})\.swift$'
+            for manifest in Package@swift-*.swift; do
+              if [ -f "$manifest" ] && [ ! -L "$manifest" ] && [[ "$manifest" =~ $manifest_re ]]; then
+                IFS=. read -r m1 m2 m3 <<< "${BASH_REMATCH[1]}"
+                m1=$((10#${m1:-0})); m2=$((10#${m2:-0})); m3=$((10#${m3:-0}))
+                if (( m1 < i1 || (m1 == i1 && m2 < i2) || (m1 == i1 && m2 == i2 && m3 <= i3) )); then
+                  echo "::warning::Package.swift requires Swift ${required} (runner has ${installed}), but version-specific manifest '${manifest}' is present; skipping hard failure."
+                  exit 0
+                fi
+              fi
+            done
+            echo "::error::Package.swift requires Swift ${required}, but this runner has Swift ${installed}. Select a newer Xcode with xcode-version, or use a newer image such as runs-on: macos-26."
+            exit 1
+          fi
+          echo "Swift ${installed} satisfies Package.swift swift-tools-version ${required}."
       - name: Run mechanical PR nit fixer
         if: steps.guard.outputs.allowed == 'true'
         uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290

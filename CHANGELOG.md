@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Xcode selection and early Swift toolchain verification in Tier 2 execute workflow (`.github/workflows/reusable-centinela-execute.yml`, `examples/centinela-execute.yml`, `README.md`, `README.es.md`):** added optional mutually exclusive `xcode-version` and `developer-dir` inputs (propagated via `DEVELOPER_DIR` in `GITHUB_ENV`), updated the `runs-on` recommendation from `macos-15` to `macos-26`, and added an early `Package.swift` `swift-tools-version` check before launching the Claude Code agent in both `draft-pr` and `fix-nits`.
+
 ### Fixed
 - **Pull request checkouts started by a comment (`src/lib/workflows.mjs`, `src/lib/render.mjs`):** `workflow-pr-target-checkout` now covers `issue_comment` workflows, which run with the base repository's token and secrets. Fetching `refs/pull/N`, `pull/N/head` or `gh pr checkout` blocks, and a `ref` computed in an earlier step needs a maintainer. Before, only `pull_request_target` and `workflow_run` were checked.
 - **Actions in the workflow checks (`src/lib/workflows.mjs`, `src/centinela.mjs`, `src/cli-review.mjs`):** changed `action.yml` files get the script injection, pull request checkout and pinning checks. Before, moving a step from a workflow to a composite action hid it from them.
