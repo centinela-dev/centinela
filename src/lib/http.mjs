@@ -3,7 +3,36 @@ export const DEFAULT_RETRIES = 3;
 export const DEFAULT_BASE_DELAY_MS = 1_000;
 export const DEFAULT_MAX_DELAY_MS = 60_000;
 
-const defaultSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+function abortReason(signal) {
+  return (
+    signal?.reason ??
+    (typeof DOMException === 'function'
+      ? new DOMException('The operation was aborted.', 'AbortError')
+      : Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }))
+  );
+}
+
+function defaultSleep(ms, { signal } = {}) {
+  if (signal?.aborted) return Promise.reject(abortReason(signal));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortReason(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
+async function waitForRetry(sleep, delayMs, signal) {
+  if (sleep !== defaultSleep && signal?.aborted) throw abortReason(signal);
+  await sleep(delayMs, { signal });
+  if (signal?.aborted) throw abortReason(signal);
+}
+
 const stripCrlf = value => String(value).replace(/[\r\n]+/g, '');
 
 function getHeader(headers, name) {
@@ -62,6 +91,21 @@ export function isRetryableResponse(response) {
   return false;
 }
 
+function parseRateLimitResetMs(value, now) {
+  if (value == null) return null;
+  const trimmed = String(value).trim();
+  if (trimmed === '') return null;
+  const resetVal = Number(trimmed);
+  if (!Number.isFinite(resetVal) || resetVal <= 0) return null;
+  // Values < 1e9 are delta-seconds (proxies/gateways); 1e9..1e12 are Unix seconds; >= 1e12 are epoch ms.
+  if (resetVal < 1_000_000_000) {
+    return Math.round(resetVal * 1_000);
+  }
+  const resetEpochMs = resetVal >= 1e12 ? resetVal : resetVal * 1_000;
+  const deltaMs = Math.round(resetEpochMs - now);
+  return deltaMs > 0 ? deltaMs : null;
+}
+
 /**
  * Computes the wait before the 1-based `attempt` retry, or returns `null` when a rate-limit
  * header explicitly asks to wait longer than `maxDelayMs` (signaling callers to fail fast).
@@ -85,15 +129,12 @@ export function retryDelayMs({
       (response.status === 429 && (remaining === null || remaining === '' || remaining === '0')) ||
       (response.status === 403 && remaining === '0');
     if (resetApplies) {
-      const rawReset = getHeader(response.headers, 'x-ratelimit-reset')?.trim();
-      if (rawReset) {
-        const resetVal = Number(rawReset);
-        if (Number.isFinite(resetVal) && resetVal > 0) {
-          // OpenRouter reports epoch milliseconds (>= 1e12); GitHub reports epoch seconds.
-          const resetEpochMs = resetVal >= 1e12 ? resetVal : resetVal * 1_000;
-          const resetMs = Math.max(0, Math.round(resetEpochMs - currentNow));
-          return resetMs > maxDelayMs ? null : resetMs;
-        }
+      const resetMs = parseRateLimitResetMs(
+        getHeader(response.headers, 'x-ratelimit-reset'),
+        currentNow
+      );
+      if (resetMs !== null) {
+        return resetMs > maxDelayMs ? null : resetMs;
       }
     }
   }
@@ -107,16 +148,40 @@ export function sanitizeUrlForLog(url) {
     typeof url === 'string' ? url : url instanceof URL ? url.href : (url?.url ?? String(url ?? ''));
   try {
     const parsed = new URL(raw);
-    return stripCrlf(`${parsed.origin}${parsed.pathname}`);
+    if (parsed.origin !== 'null') {
+      return stripCrlf(`${parsed.origin}${parsed.pathname}`);
+    }
   } catch {
-    return stripCrlf(
-      raw
-        .split('#')[0]
-        .split('?')[0]
-        .replace(/\/\/[^/@]*@/, '//')
-        .replace(/^[^/@\s]+@/, '')
-    );
+    // Fall through to linear O(n) sanitizer for malformed or opaque URLs.
   }
+  let clean = raw;
+  const hashIdx = clean.indexOf('#');
+  if (hashIdx !== -1) clean = clean.slice(0, hashIdx);
+  const queryIdx = clean.indexOf('?');
+  if (queryIdx !== -1) clean = clean.slice(0, queryIdx);
+
+  const schemeSep = clean.indexOf('://');
+  if (schemeSep !== -1 || clean.startsWith('//')) {
+    const authStart = schemeSep !== -1 ? schemeSep + 3 : 2;
+    const pathStart = clean.indexOf('/', authStart);
+    const authEnd = pathStart === -1 ? clean.length : pathStart;
+    if (authEnd > authStart) {
+      const atIdx = clean.lastIndexOf('@', authEnd - 1);
+      if (atIdx >= authStart) {
+        clean = clean.slice(0, authStart) + clean.slice(atIdx + 1);
+      }
+    }
+  } else {
+    const pathStart = clean.indexOf('/');
+    const authEnd = pathStart === -1 ? clean.length : pathStart;
+    if (authEnd > 0) {
+      const atIdx = clean.lastIndexOf('@', authEnd - 1);
+      if (atIdx > 0 && !/\s/.test(clean.slice(0, atIdx))) {
+        clean = clean.slice(atIdx + 1);
+      }
+    }
+  }
+  return stripCrlf(clean);
 }
 
 /** Builds a safe error label from structured fields only (never `error.message`). */
@@ -155,6 +220,7 @@ export async function fetchWithRetry(fetchImpl, url, init = {}, options = {}) {
     retryOnTimeout = true,
     baseDelayMs = DEFAULT_BASE_DELAY_MS,
     maxDelayMs = DEFAULT_MAX_DELAY_MS,
+    maxTotalDelayMs = maxDelayMs,
     sleep = defaultSleep,
     now = () => Date.now(),
     random = Math.random,
@@ -165,6 +231,7 @@ export async function fetchWithRetry(fetchImpl, url, init = {}, options = {}) {
   const method = String(
     init?.method || (typeof url === 'object' && url && 'method' in url ? url.method : null) || 'GET'
   ).toUpperCase();
+  let totalSleptMs = 0;
 
   for (let attempt = 0; ; attempt++) {
     const attemptSignal = timeoutMs != null ? AbortSignal.timeout(timeoutMs) : null;
@@ -187,6 +254,9 @@ export async function fetchWithRetry(fetchImpl, url, init = {}, options = {}) {
       }
       const retryNumber = attempt + 1;
       const delayMs = retryDelayMs({ attempt: retryNumber, baseDelayMs, maxDelayMs, now, random });
+      if (totalSleptMs + delayMs > maxTotalDelayMs) {
+        throw error;
+      }
       onRetry?.({
         attempt: retryNumber,
         maxRetries,
@@ -196,12 +266,18 @@ export async function fetchWithRetry(fetchImpl, url, init = {}, options = {}) {
         method,
         url,
       });
-      await sleep(delayMs);
+      await waitForRetry(sleep, delayMs, init?.signal);
+      totalSleptMs += delayMs;
       continue;
     }
 
     if (attempt >= maxRetries || !isRetryableResponse(response)) {
       return response;
+    }
+
+    if (init?.signal?.aborted) {
+      await response.body?.cancel?.().catch(() => {});
+      throw abortReason(init.signal);
     }
 
     const retryNumber = attempt + 1;
@@ -213,11 +289,14 @@ export async function fetchWithRetry(fetchImpl, url, init = {}, options = {}) {
       now,
       random,
     });
-    if (delayMs === null) {
+    if (delayMs === null || totalSleptMs + delayMs > maxTotalDelayMs) {
       return response;
     }
 
     await response.body?.cancel?.().catch(() => {});
+    if (init?.signal?.aborted) {
+      throw abortReason(init.signal);
+    }
     onRetry?.({
       attempt: retryNumber,
       maxRetries,
@@ -227,6 +306,7 @@ export async function fetchWithRetry(fetchImpl, url, init = {}, options = {}) {
       method,
       url,
     });
-    await sleep(delayMs);
+    await waitForRetry(sleep, delayMs, init?.signal);
+    totalSleptMs += delayMs;
   }
 }

@@ -42,10 +42,10 @@ export function createClient({
         body: body ? JSON.stringify(body) : undefined,
       },
       {
-        idempotent: isIdempotent,
         timeoutMs: 20_000,
         onRetry,
         ...retry,
+        idempotent: isIdempotent,
         ...(retries !== undefined ? { retries } : {}),
       }
     );

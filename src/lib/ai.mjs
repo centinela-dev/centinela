@@ -1052,6 +1052,8 @@ export async function createModel(
     }
   }
   const { default: Anthropic } = await import('@anthropic-ai/sdk');
+  // Keep maxRetries=0 so fetchWithRetry owns retries without multiplying SDK attempts;
+  // this disables SDK reactive 401 refresh, which cannot re-exchange single-use OIDC JWTs anyway.
   const client = new Anthropic({
     timeout: 8 * 60_000,
     maxRetries: 0,

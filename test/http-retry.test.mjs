@@ -331,6 +331,81 @@ test('retryDelayMs scopes x-ratelimit-reset strictly and supports Unix seconds a
     }),
     1_000
   );
+
+  // Delta-seconds (< 1e9): '5' -> 5000ms, '3600' -> 3600000ms (or null under default 60s cap)
+  assert.equal(
+    retryDelayMs({
+      attempt: 1,
+      response: new Response('rl', {
+        status: 429,
+        headers: { 'x-ratelimit-reset': '5' },
+      }),
+      now: () => nowMs,
+      random: () => 1,
+    }),
+    5_000
+  );
+  assert.equal(
+    retryDelayMs({
+      attempt: 1,
+      response: new Response('rl', {
+        status: 429,
+        headers: { 'x-ratelimit-reset': '3600' },
+      }),
+      maxDelayMs: 4_000_000,
+      now: () => nowMs,
+      random: () => 1,
+    }),
+    3_600_000
+  );
+  assert.equal(
+    retryDelayMs({
+      attempt: 1,
+      response: new Response('rl', {
+        status: 429,
+        headers: { 'x-ratelimit-reset': '3600' },
+      }),
+      now: () => nowMs,
+      random: () => 1,
+    }),
+    null
+  );
+
+  // Delta-seconds '3600' fails fast in fetchWithRetry (1 call, 0 sleeps)
+  const deltaOverRec = makeRecorder(nowMs);
+  let deltaOverCalls = 0;
+  const deltaOverRes = await fetchWithRetry(
+    async () => {
+      deltaOverCalls++;
+      return new Response('gateway rl', {
+        status: 429,
+        headers: { 'x-ratelimit-reset': '3600' },
+      });
+    },
+    'https://api.example.com/delta-reset',
+    { method: 'GET' },
+    { ...deltaOverRec.retry, onRetry: deltaOverRec.onRetry }
+  );
+  assert.equal(deltaOverCalls, 1);
+  assert.equal(deltaOverRes.status, 429);
+  assert.deepEqual(deltaOverRec.waits, []);
+
+  // Zero, past Unix epoch seconds/ms, and equal-to-now epochs fall back to exponential backoff (> 0ms)
+  for (const staleReset of ['0', String(nowSec - 10), String(nowSec), String(nowMs - 5_000)]) {
+    assert.equal(
+      retryDelayMs({
+        attempt: 1,
+        response: new Response('rl', {
+          status: 429,
+          headers: { 'x-ratelimit-reset': staleReset },
+        }),
+        now: () => nowMs,
+        random: () => 1,
+      }),
+      1_000,
+      `x-ratelimit-reset=${staleReset} should fall back to exponential backoff`
+    );
+  }
 });
 
 test('fetchWithRetry cancels intermediate response bodies and preserves final error body', async () => {
@@ -430,6 +505,177 @@ test('fetchWithRetry builds fresh per-attempt AbortSignal and respects retryOnTi
   assert.deepEqual(recAbort.waits, []);
 });
 
+test('fetchWithRetry aborts defaultSleep and custom sleep immediately without extra fetch calls', async () => {
+  // 1. Mid-sleep abort with default sleep during a 5s Retry-After rejects in <200ms with 1 call
+  const acMid = new AbortController();
+  const notices = [];
+  let midCalls = 0;
+  const start = performance.now();
+  setTimeout(() => acMid.abort(new Error('mid-sleep cancel')), 20);
+  await assert.rejects(
+    () =>
+      fetchWithRetry(
+        async () => {
+          midCalls++;
+          return new Response('slow down', { status: 429, headers: { 'retry-after': '5' } });
+        },
+        'https://api.example.com/mid-sleep',
+        { method: 'GET', signal: acMid.signal },
+        { onRetry: info => notices.push(info) }
+      ),
+    /mid-sleep cancel/
+  );
+  const elapsedMs = performance.now() - start;
+  assert.equal(midCalls, 1);
+  assert.equal(notices.length, 1);
+  assert.ok(elapsedMs < 200, `expected abort in <200ms, took ${elapsedMs.toFixed(1)}ms`);
+
+  // 2. Signal already aborted when retryable response returns rejects without onRetry or sleep
+  const acAlready = new AbortController();
+  let alreadyCalls = 0;
+  let bodyCanceled = false;
+  const alreadyNotices = [];
+  await assert.rejects(
+    () =>
+      fetchWithRetry(
+        async () => {
+          alreadyCalls++;
+          acAlready.abort(new Error('aborted during response'));
+          return {
+            ok: false,
+            status: 503,
+            headers: new Headers(),
+            body: {
+              cancel: async () => {
+                bodyCanceled = true;
+              },
+            },
+          };
+        },
+        'https://api.example.com/already-aborted',
+        { method: 'GET', signal: acAlready.signal },
+        { onRetry: info => alreadyNotices.push(info) }
+      ),
+    /aborted during response/
+  );
+  assert.equal(alreadyCalls, 1);
+  assert.equal(bodyCanceled, true);
+  assert.equal(alreadyNotices.length, 0);
+
+  // 3. Signal aborted inside onRetry before defaultSleep rejects immediately without waiting
+  const acOnRetry = new AbortController();
+  let onRetryCalls = 0;
+  const startPre = performance.now();
+  await assert.rejects(
+    () =>
+      fetchWithRetry(
+        async () => {
+          onRetryCalls++;
+          return new Response('slow down', { status: 429, headers: { 'retry-after': '5' } });
+        },
+        'https://api.example.com/pre-sleep-abort',
+        { method: 'GET', signal: acOnRetry.signal },
+        {
+          onRetry: () => {
+            acOnRetry.abort(new Error('aborted in onRetry'));
+          },
+        }
+      ),
+    /aborted in onRetry/
+  );
+  assert.equal(onRetryCalls, 1);
+  assert.ok(performance.now() - startPre < 200);
+
+  // 4. Custom sleep receives { signal } and aborting during custom sleep prevents a 2nd fetch
+  for (const mode of ['http-503', 'network-error']) {
+    const acCustom = new AbortController();
+    let customCalls = 0;
+    let receivedSignal = null;
+    await assert.rejects(
+      () =>
+        fetchWithRetry(
+          async () => {
+            customCalls++;
+            if (mode === 'network-error') throw new TypeError('fetch failed');
+            return new Response('unavailable', { status: 503 });
+          },
+          `https://api.example.com/custom-${mode}`,
+          { method: 'GET', signal: acCustom.signal },
+          {
+            sleep: async (_ms, opts) => {
+              receivedSignal = opts?.signal ?? null;
+              acCustom.abort(new Error(`custom abort ${mode}`));
+            },
+          }
+        ),
+      new RegExp(`custom abort ${mode}`)
+    );
+    assert.equal(customCalls, 1, `${mode} should not call fetch again after abort during sleep`);
+    assert.equal(receivedSignal, acCustom.signal);
+  }
+});
+
+test('fetchWithRetry enforces cumulative maxTotalDelayMs retry-wait budget', async () => {
+  // 1. Default maxTotalDelayMs (60s): consecutive 429 Retry-After: 60 stops after 1 sleep (60s, not 180s)
+  const rec = makeRecorder();
+  let calls = 0;
+  const res = await fetchWithRetry(
+    async () => {
+      calls++;
+      return new Response(`still rate limited #${calls}`, {
+        status: 429,
+        headers: { 'retry-after': '60' },
+      });
+    },
+    'https://api.example.com/cumulative',
+    { method: 'GET' },
+    { ...rec.retry, onRetry: rec.onRetry }
+  );
+  assert.equal(calls, 2);
+  assert.equal(res.status, 429);
+  assert.equal(await res.text(), 'still rate limited #2');
+  assert.deepEqual(rec.waits, [60_000]);
+  assert.equal(rec.notices.length, 1);
+
+  // 2. Explicit maxTotalDelayMs override allows larger cumulative waits
+  const recLarge = makeRecorder();
+  let largeCalls = 0;
+  const largeRes = await fetchWithRetry(
+    async () => {
+      largeCalls++;
+      return new Response('still rate limited', {
+        status: 429,
+        headers: { 'retry-after': '60' },
+      });
+    },
+    'https://api.example.com/cumulative-large',
+    { method: 'GET' },
+    { ...recLarge.retry, maxTotalDelayMs: 120_000, onRetry: recLarge.onRetry }
+  );
+  assert.equal(largeCalls, 3);
+  assert.equal(largeRes.status, 429);
+  assert.deepEqual(recLarge.waits, [60_000, 60_000]);
+
+  // 3. Network errors also respect maxTotalDelayMs
+  const recNet = makeRecorder();
+  let netCalls = 0;
+  await assert.rejects(
+    () =>
+      fetchWithRetry(
+        async () => {
+          netCalls++;
+          throw new TypeError('socket hang up');
+        },
+        'https://api.example.com/cumulative-net',
+        { method: 'GET' },
+        { ...recNet.retry, baseDelayMs: 1_000, maxTotalDelayMs: 2_500, onRetry: recNet.onRetry }
+      ),
+    TypeError
+  );
+  assert.equal(netCalls, 2);
+  assert.deepEqual(recNet.waits, [1_000]);
+});
+
 test('sanitizeUrlForLog, formatRetryError, and formatRetryNotice strip secrets and prevent Actions command injection', () => {
   assert.equal(
     sanitizeUrlForLog(new Request('https://api.github.com/repos/o/r?access_token=ghp_secret#frag')),
@@ -443,6 +689,23 @@ test('sanitizeUrlForLog, formatRetryError, and formatRetryNotice strip secrets a
     sanitizeUrlForLog('not a url://user:secret@host.local/path?token=xyz#hash\r\n::error::inject'),
     'not a url://host.local/path'
   );
+  assert.equal(
+    sanitizeUrlForLog('https://user:p@ss@host:badport/path?sig=secret'),
+    'https://host:badport/path'
+  );
+  assert.equal(
+    sanitizeUrlForLog('https://user:a@b@c@host:badport/@org/pkg?sig=secret'),
+    'https://host:badport/@org/pkg'
+  );
+  assert.equal(
+    sanitizeUrlForLog('user:p@ss@host:badport/path?sig=secret'),
+    'host:badport/path'
+  );
+  const perfStart = performance.now();
+  const repeatedSlashes = '//'.repeat(25_000);
+  assert.equal(sanitizeUrlForLog(repeatedSlashes), repeatedSlashes);
+  const perfMs = performance.now() - perfStart;
+  assert.ok(perfMs < 50, `sanitizeUrlForLog should run in O(n), took ${perfMs.toFixed(1)}ms`);
 
   // Error message containing a secret token URL must NEVER leak into formatRetryError or formatRetryNotice
   const leakyErr = new TypeError(
@@ -631,6 +894,32 @@ test('github.mjs retries idempotent requests, skips mutations and search 403, an
   assert.equal(posted.data.id, 200);
   assert.deepEqual(methods, ['PATCH', 'POST']);
   assert.deepEqual(fbRec.waits, []);
+
+  // 5. Passing retry: { idempotent: true } MUST NOT override the per-method write guard
+  for (const [label, invoke] of [
+    ['comment', c => c.comment(1, 'hi')],
+    ['createReview', c => c.createReview(1, { body: 'ok', event: 'COMMENT' })],
+    ['replyToReviewComment', c => c.replyToReviewComment(1, 2, 'ok')],
+    ['setStatus', c => c.setStatus('abc123', 'success', 'ok')],
+    ['close', c => c.close(1)],
+  ]) {
+    let overrideCalls = 0;
+    const overrideGh = createClient({
+      token: 'ghs_test',
+      repo: 'o/r',
+      retry: { idempotent: true, baseDelayMs: 1, sleep: async () => {} },
+      fetchImpl: async () => {
+        overrideCalls++;
+        return new Response('bad gateway', { status: 502 });
+      },
+    });
+    await assert.rejects(
+      () => invoke(overrideGh),
+      /502/,
+      `${label} must not retry even when retry.idempotent=true`
+    );
+    assert.equal(overrideCalls, 1, `${label} must only call fetch once`);
+  }
 });
 
 test('providers.mjs retries transient errors, skips timeouts, and never retries mid-stream Anthropic SSE cuts or errors', async () => {
@@ -794,6 +1083,7 @@ test('Anthropic WIF SDK uses maxRetries=0 and routes retries, fail-fast cap, and
 
     const rec = makeRecorder();
     let msgCalls = 0;
+    let oauthCalls = 0;
     let mode = 'recover-529';
     const stubFetch = async (url, init) => {
       const u = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url;
@@ -801,6 +1091,7 @@ test('Anthropic WIF SDK uses maxRetries=0 and routes retries, fail-fast cap, and
         return Response.json({ value: 'jwt-oidc-token' });
       }
       if (u.endsWith('/v1/oauth/token')) {
+        oauthCalls++;
         return Response.json({ access_token: 'ant-access', token_type: 'Bearer', expires_in: 3600 });
       }
       if (u.endsWith('/v1/messages')) {
@@ -819,6 +1110,9 @@ test('Anthropic WIF SDK uses maxRetries=0 and routes retries, fail-fast cap, and
         }
         if (mode === 'over-cap') {
           return new Response('slow down', { status: 429, headers: { 'retry-after': '120' } });
+        }
+        if (mode === 'unauthorized-401') {
+          return new Response('unauthorized', { status: 401 });
         }
         if (mode === 'timeout') {
           return new Promise((_resolve, reject) => {
@@ -873,6 +1167,22 @@ test('Anthropic WIF SDK uses maxRetries=0 and routes retries, fail-fast cap, and
       )
     );
     assert.equal(msgCalls, 1);
+
+    // 4. WIF 401 fails fast (1 /v1/messages call, no retry or second OAuth exchange)
+    mode = 'unauthorized-401';
+    msgCalls = 0;
+    const oauthBefore401 = oauthCalls;
+    const noticesBefore401 = rec.notices.length;
+    await assert.rejects(() =>
+      model.messages.create({
+        model: 'claude-sonnet-5-5',
+        max_tokens: 32,
+        messages: [{ role: 'user', content: 'hi' }],
+      })
+    );
+    assert.equal(msgCalls, 1);
+    assert.equal(oauthCalls, oauthBefore401);
+    assert.equal(rec.notices.length, noticesBefore401);
   } finally {
     for (const k of keys) {
       if (saved[k] === undefined) delete process.env[k];
