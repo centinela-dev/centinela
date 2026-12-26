@@ -1870,7 +1870,11 @@ export async function runAiReview({
   // An incremental summary keeps earlier findings on files whose blob did not change.
   const carried =
     delta.incremental && outcome.result
-      ? validFindings({ findings: readAiFindings(existing?.body) }, unchangedFiles.map(f => f.filename))
+      ? validFindings(
+          { findings: readAiFindings(existing?.body) },
+          unchangedFiles.map(f => f.filename),
+          { learningIds: learned.learnings }
+        )
       : [];
   const posted = dryRun ? new Set() : postedFingerprints(rawReviewComments, botLogin);
   const shown = outcome.result
@@ -2219,10 +2223,10 @@ export async function runLearn({
     isPrivate,
     config,
   });
-  const localRetirements = plan.retirements.filter(r => r.scope === 'repo');
-  const sharedRetirements = plan.retirements.filter(r => r.scope !== 'repo');
-  const localStats = (plan.updatedStats ?? []).filter(s => s.scope === 'repo');
-  const sharedStats = (plan.updatedStats ?? []).filter(s => s.scope !== 'repo');
+  const localRetirements = plan.retirements.filter(r => !r.targetKey);
+  const sharedRetirements = plan.retirements.filter(r => Boolean(r.targetKey));
+  const localStats = (plan.updatedStats ?? []).filter(s => !s.targetKey);
+  const sharedStats = (plan.updatedStats ?? []).filter(s => Boolean(s.targetKey));
   const body = renderLearningPrBody(plan, { repo, language: uiLanguage, formality });
   for (const { id, reason } of plan.droppedPatterns) {
     log(`learn: pattern of ${JSON.stringify(id)} not used: ${JSON.stringify(reason)}`);

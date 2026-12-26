@@ -1432,16 +1432,13 @@ const clean = (text = '', max = 700) =>
 const codeRef = f => `\`${f.file.replace(/`/g, "'")}${f.line > 0 ? `:${f.line}` : ''}\``;
 
 /** Findings kept only when they point at a file this pull request changes. */
-export function validFindings(result, files, { learningIds = null } = {}) {
+export function validFindings(result, files, { learningIds = [] } = {}) {
   const changed = new Set(files);
-  const allowedIds =
-    learningIds !== null
-      ? new Set(
-          [...learningIds]
-            .map(v => (typeof v === 'string' ? v : v?.id))
-            .filter(isSafeLearningId)
-        )
-      : null;
+  const allowedIds = new Set(
+    (learningIds ? [...learningIds] : [])
+      .map(v => (typeof v === 'string' ? v : v?.id))
+      .filter(isSafeLearningId)
+  );
   return (Array.isArray(result?.findings) ? result.findings : [])
     .filter(
       f =>
@@ -1453,7 +1450,7 @@ export function validFindings(result, files, { learningIds = null } = {}) {
     .slice(0, MAX_FINDINGS)
     .map(f => {
       const trimmed = typeof f.learningId === 'string' ? f.learningId.trim() : '';
-      const keepId = isSafeLearningId(trimmed) && (allowedIds === null || allowedIds.has(trimmed));
+      const keepId = isSafeLearningId(trimmed) && allowedIds.has(trimmed);
       if (keepId) return f.learningId === trimmed ? f : { ...f, learningId: trimmed };
       if (!Object.hasOwn(f, 'learningId')) return f;
       const { learningId: _drop, ...rest } = f;

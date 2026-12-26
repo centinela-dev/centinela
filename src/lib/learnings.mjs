@@ -16,6 +16,7 @@ const VALID_STATUS = new Set(['active', 'candidate', 'retired']);
 const VALID_FEEDBACK_OUTCOMES = new Set(['shown', 'accepted', 'dismissed']);
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const MAX_COUNTED_FEEDBACK = 500;
+const MAX_SHARED_COUNTED_FEEDBACK = 2000;
 
 /** Parses and normalizes a learnings JSON document, returning an empty store when absent. */
 export function parseLearningsDoc(text) {
@@ -1529,7 +1530,23 @@ function applyFeedbackToEntry({ doc, entry, repoKey, findingKey, outcome, touche
   return true;
 }
 
-function pruneCountedFeedback(doc, touchedKeys, { perPrefix = false } = {}) {
+function evictOldest(ledger, keys, excess, touchedKeys) {
+  let remaining = excess;
+  for (const key of keys) {
+    if (remaining <= 0) return;
+    if (touchedKeys.has(key) || !Object.hasOwn(ledger, key)) continue;
+    delete ledger[key];
+    remaining--;
+  }
+  for (const key of keys) {
+    if (remaining <= 0) return;
+    if (!Object.hasOwn(ledger, key)) continue;
+    delete ledger[key];
+    remaining--;
+  }
+}
+
+function pruneCountedFeedback(doc, touchedKeys = new Set(), { perPrefix = false } = {}) {
   const ledger = doc?.countedFeedback;
   if (!ledger || typeof ledger !== 'object') return;
   const keys = Object.keys(ledger);
@@ -1538,13 +1555,8 @@ function pruneCountedFeedback(doc, touchedKeys, { perPrefix = false } = {}) {
     return;
   }
   if (!perPrefix) {
-    let excess = keys.length - MAX_COUNTED_FEEDBACK;
-    if (excess <= 0) return;
-    for (const key of keys) {
-      if (excess <= 0) break;
-      if (touchedKeys.has(key)) continue;
-      delete ledger[key];
-      excess--;
+    if (keys.length > MAX_COUNTED_FEEDBACK) {
+      evictOldest(ledger, keys, keys.length - MAX_COUNTED_FEEDBACK, touchedKeys);
     }
     if (!Object.keys(ledger).length) delete doc.countedFeedback;
     return;
@@ -1561,14 +1573,13 @@ function pruneCountedFeedback(doc, touchedKeys, { perPrefix = false } = {}) {
     list.push(key);
   }
   for (const list of byPrefix.values()) {
-    let excess = list.length - MAX_COUNTED_FEEDBACK;
-    if (excess <= 0) continue;
-    for (const key of list) {
-      if (excess <= 0) break;
-      if (touchedKeys.has(key)) continue;
-      delete ledger[key];
-      excess--;
+    if (list.length > MAX_COUNTED_FEEDBACK) {
+      evictOldest(ledger, list, list.length - MAX_COUNTED_FEEDBACK, touchedKeys);
     }
+  }
+  const remaining = Object.keys(ledger);
+  if (remaining.length > MAX_SHARED_COUNTED_FEEDBACK) {
+    evictOldest(ledger, remaining, remaining.length - MAX_SHARED_COUNTED_FEEDBACK, touchedKeys);
   }
   if (!Object.keys(ledger).length) delete doc.countedFeedback;
 }
@@ -1596,7 +1607,7 @@ export function planLearningUpdates({
   const shareScope = config.learnings?.shareScope ?? 'public-only';
   const canShare =
     shareScope === 'all' || (shareScope === 'public-only' && (!isPrivate || !sharedIsPublic));
-  const sharedRepoKey = isPrivate && sharedIsPublic ? `private-${sha256(repo).slice(0, 8)}` : repoShort;
+  const sharedRepoKey = isPrivate && sharedIsPublic ? `private-${sha256(repo).slice(0, 8)}` : repo;
 
   const nextLocal = structuredClone(parseLearningsDoc(currentLocal));
   if (signals?.harvestedAt) nextLocal.lastHarvestAt = signals.harvestedAt;
@@ -1678,11 +1689,6 @@ export function planLearningUpdates({
         });
       }
     }
-  }
-
-  if (updatedLocalIds.size) pruneCountedFeedback(nextLocal, localTouchedKeys);
-  for (const [targetKey, doc] of sharedUpdates) {
-    pruneCountedFeedback(doc, sharedTouchedKeys.get(targetKey) ?? new Set(), { perPrefix: true });
   }
 
   for (const entry of nextLocal.learnings) {
@@ -1829,6 +1835,11 @@ export function planLearningUpdates({
       addedShared.push({ targetKey, entry: clean });
     }
     if (reason) droppedPatterns.push({ id, reason });
+  }
+
+  pruneCountedFeedback(nextLocal, localTouchedKeys);
+  for (const [targetKey, doc] of sharedUpdates) {
+    pruneCountedFeedback(doc, sharedTouchedKeys.get(targetKey) ?? new Set(), { perPrefix: true });
   }
 
   return {

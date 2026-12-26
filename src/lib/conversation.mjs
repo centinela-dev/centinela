@@ -63,13 +63,22 @@ export async function answerThread({
   item,
   comment,
   parentComment = null,
-  ownRoot = true,
+  ownRoot = undefined,
+  botLogin = null,
   rules = [],
   learnings = [],
   language = 'en',
   config,
 }) {
-  const marker = ownRoot ? parseFindingMarker(parentComment?.body) : null;
+  const trustedRoot =
+    typeof ownRoot === 'boolean'
+      ? ownRoot
+      : Boolean(
+          botLogin &&
+            parentComment?.user?.type === 'Bot' &&
+            parentComment.user.login === botLogin
+        );
+  const marker = trustedRoot ? parseFindingMarker(parentComment?.body) : null;
   const parentFp = marker?.fp ?? null;
   const parentRule = marker?.learningId ?? null;
 
