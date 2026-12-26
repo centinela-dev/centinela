@@ -12,13 +12,27 @@ on:
   pull_request_review:
     types: [submitted]
   workflow_dispatch:
+    inputs:
+      mode:
+        description: What to run (lifecycle, review, triage, learn)
+        type: choice
+        options: [lifecycle, review, triage, learn]
+        default: lifecycle
+      number:
+        description: PR or issue number (for review or triage)
+        type: string
+        required: false
+      dry_run:
+        description: Preview without posting comments or opening PRs
+        type: boolean
+        default: true
 
 permissions: {}
 
 jobs:
   centinela:
     permissions:
-      # Only the scheduled job writes contents; GitHub checks the grant even when that job is skipped.
+      # Reusable workflow defines a lifecycle job with contents:write; GitHub validates grants across all jobs.
       contents: write
       issues: write
       pull-requests: write

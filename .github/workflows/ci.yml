@@ -4,13 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -24,8 +25,11 @@ jobs:
         with:
           node-version-file: .nvmrc
           check-latest: true
-      - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm test
       - run: npm run eval
-      - name: Validate the default config
-        run: node -e "import('./src/lib/config.mjs').then(m => m.resolveConfig({}))"
+      - name: Validate default and example configs
+        run: |
+          node -e "import('./src/lib/config.mjs').then(m => m.resolveConfig({}))"
+          node src/cli.mjs check-config .github/centinela.json
+          node src/cli.mjs check-config examples/centinela.json
+          node src/cli.mjs check-config examples/centinela-memory/base.json
