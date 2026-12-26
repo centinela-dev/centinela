@@ -1,6 +1,6 @@
 import defaults from '../defaults.json' with { type: 'json' };
 import { regexRisk } from './core.mjs';
-import { AI_PROVIDERS } from './providers.mjs';
+import { AI_PROVIDERS, OPENAI_APIS } from './providers.mjs';
 
 export const DEFAULTS = defaults;
 
@@ -116,6 +116,9 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
     !AI_PROVIDERS.includes(config.ai.provider ?? 'auto')
   ) {
     throw new Error(`centinela: ai.provider must be ${AI_PROVIDERS.join(', ')}`);
+  }
+  if (!OPENAI_APIS.includes(config.ai.openaiApi)) {
+    throw new Error('centinela: ai.openaiApi must be auto, responses or chat-completions');
   }
   for (const key of ['effort', 'fastEffort']) {
     if (config.ai[key] && !['low', 'medium', 'high', 'xhigh', 'max'].includes(config.ai[key]))

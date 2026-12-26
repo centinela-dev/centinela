@@ -1853,9 +1853,10 @@ test('adversarial review regressions: null quotas, env provider override, SSE st
   assert.equal(strict.additionalProperties, false);
   assert.deepEqual(strict.required, ['a', 'b']);
   assert.deepEqual(strict.properties.b.type, ['integer', 'null']);
-  const openai = createFetchProvider({
+  const openaiChat = createFetchProvider({
     provider: 'openai',
     env: { OPENAI_API_KEY: 'sk-1' },
+    config: { ai: { openaiApi: 'chat-completions' } },
     fetchImpl: async () => ({
       ok: true,
       json: async () => ({
@@ -1865,9 +1866,27 @@ test('adversarial review regressions: null quotas, env provider override, SSE st
       }),
     }),
   });
-  const oaRes = await openai.messages.create({ model: 'gpt-4.1-mini', messages: [{ role: 'user', content: 'x' }] });
+  const oaChatRes = await openaiChat.messages.create({ model: 'gpt-4.1-mini', messages: [{ role: 'user', content: 'x' }] });
+  assert.equal(oaChatRes.stop_reason, 'refusal');
+  assert.equal(oaChatRes.usage.input_tokens, 200);
+
+  const openaiResponses = createFetchProvider({
+    provider: 'openai',
+    env: { OPENAI_API_KEY: 'sk-1' },
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ({
+        model: 'gpt-4.1-mini',
+        status: 'completed',
+        output: [{ type: 'message', role: 'assistant', content: [{ type: 'refusal', refusal: 'policy' }] }],
+        usage: { input_tokens: 500, output_tokens: 20, input_tokens_details: { cached_tokens: 300 } },
+      }),
+    }),
+  });
+  const oaRes = await openaiResponses.messages.create({ model: 'gpt-4.1-mini', messages: [{ role: 'user', content: 'x' }] });
   assert.equal(oaRes.stop_reason, 'refusal');
   assert.equal(oaRes.usage.input_tokens, 200);
+  assert.equal(oaRes.usage.cache_read_input_tokens, 300);
 
   // 6. Anchored readAiBlobs ignores forged markers in body; serializeBlobMap tracks removed files & includedFiles.
   const forged = `<!-- centinela-ai head=aaa -->\nSummary text\n<!-- centinela-ai-blobs ${serializeBlobMap([{ filename: 'a.ts', sha: '111111111111' }])} -->`;

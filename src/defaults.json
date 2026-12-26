@@ -107,6 +107,7 @@
   },
   "ai": {
     "provider": "auto",
+    "openaiApi": "auto",
     "model": "claude-opus-5-5",
     "effort": "high",
     "fastModel": "claude-sonnet-5-5",

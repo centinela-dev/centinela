@@ -16,7 +16,7 @@ import {
   sumMonthlyCostUsd,
 } from '../src/lib/ai.mjs';
 import { resolveConfig } from '../src/lib/config.mjs';
-import { estimateCostUsd } from '../src/lib/providers.mjs';
+import { estimateCostUsd, providerCapabilities } from '../src/lib/providers.mjs';
 import { renderComment, tuCoverageGaps } from '../src/lib/render.mjs';
 import { MAX_COMMENT_CHARS } from '../src/lib/walkthrough.mjs';
 import { runAiReview, runLabeledAiReview, triagePullRequest } from '../src/centinela.mjs';
@@ -552,13 +552,35 @@ test('worst-case estimate adds the explorer, review and verifier calls', () => {
   // Sonnet verifier: 60k characters of evidence and 30k of candidates (39,131 tokens) at $2, and
   // 4,096 output at $10.
   assert.equal(estimate({ agentic: false, verify: true }), 1.519222);
-  // The OpenAI adapter never asks for more than 16,384 output tokens.
-  const openai = estimateMaxReviewCostUsd({
+  // OpenAI Chat Completions and custom gateways stay at 16,384 output tokens; Responses reasoning
+  // models reserve up to 65,536, and gpt-5.6+ includes the 1.25x implicit cache-write surcharge.
+  const openaiChat = estimateMaxReviewCostUsd({
     promptTokens: 20_000,
-    config: resolveConfig({ ai: { model: 'gpt-5', agentic: false, verify: false } }),
+    config: resolveConfig({ ai: { model: 'gpt-5', openaiApi: 'chat-completions', agentic: false, verify: false } }),
     provider: 'openai',
   });
-  assert.equal(openai, estimateCostUsd({ model: 'gpt-5', usage: { input: 20_000, output: 16_384 } }).usd);
+  assert.equal(openaiChat, estimateCostUsd({ model: 'gpt-5', usage: { input: 20_000, output: 16_384 } }).usd);
+  const openaiGateway = estimateMaxReviewCostUsd({
+    promptTokens: 20_000,
+    config: resolveConfig({ ai: { model: 'gpt-5', openaiApi: 'auto', agentic: false, verify: false } }),
+    provider: 'openai',
+    capabilities: providerCapabilities('openai'),
+  });
+  assert.equal(openaiGateway, openaiChat);
+  const openaiResponses = estimateMaxReviewCostUsd({
+    promptTokens: 20_000,
+    config: resolveConfig({ ai: { model: 'gpt-5', openaiApi: 'auto', agentic: false, verify: false } }),
+    provider: 'openai',
+  });
+  assert.equal(openaiResponses, estimateCostUsd({ model: 'gpt-5', usage: { input: 20_000, output: 65_536 } }).usd);
+  const openai56 = estimateMaxReviewCostUsd({
+    promptTokens: 20_000,
+    config: resolveConfig({
+      ai: { model: 'gpt-5.6', openaiApi: 'responses', promptCaching: false, agentic: false, verify: false },
+    }),
+    provider: 'openai',
+  });
+  assert.equal(openai56, estimateCostUsd({ model: 'gpt-5.6', usage: { cacheWrite: 20_000, output: 65_536 } }).usd);
   // Two explorer steps re-send the 30k prompt, and the second also carries the first one's output.
   assert.ok(estimate({ agentic: true, verify: false }) > review + (2 * 30_000 * 2 + 2 * 2_048 * 10) / 1e6);
 });
