@@ -36,7 +36,8 @@ import {
   pinnedVersion,
 } from '../src/lib/enrich.mjs';
 import { createClient } from '../src/lib/github.mjs';
-import { renderComment } from '../src/lib/render.mjs';
+import { renderComment, tuCoverageGaps } from '../src/lib/render.mjs';
+import { applySuppressions } from '../src/lib/learnings.mjs';
 import {
   loadConfig,
   outcome,
@@ -338,7 +339,7 @@ test('risky changes are flagged for a maintainer or blocked', () => {
       file('.github/workflows/ci.yml'),
       file('apps/desktop/src/main/window.ts', [
         '  sandbox: false,',
-        'const x = "‮";',
+        'const x = "\u202E";',
         'eval(code)',
       ]),
       file('package.json', ['    "postinstall": "node x.js",', '  "author": "someone"']),
@@ -2705,5 +2706,328 @@ test('the secret rule stays linear on a very long line', () => {
     const start = performance.now();
     checkSensitive({ config, files: [file('src/a.ts', [line])] });
     assert.ok(performance.now() - start < 2_000, `${unit} took too long`);
+  }
+});
+
+test('hidden-unicode allows legitimate emoji ZWJ, variation selectors, RGI flags, and joining scripts', () => {
+  const unicodeIn = line =>
+    checkSensitive({ config, files: [file('src/a.ts', [line])] }).filter(
+      f => f.id === 'hidden-unicode' || f.id === 'directional-mark'
+    );
+  const england = '\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}';
+  const scotland = '\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}';
+  const wales = '\u{1F3F4}\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}';
+  const allowed = [
+    // Compound & chained emoji ZWJ
+    ['woman technologist', '\u{1F469}\u200D\u{1F4BB}'],
+    ['family emoji', '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u200D\u{1F466}'],
+    ['skin tone ZWJ', '\u{1F469}\u{1F3FD}\u200D\u{1F4BB}'],
+    ['rainbow flag', '\u{1F3F3}\uFE0F\u200D\u{1F308}'],
+    ['pirate flag', '\u{1F3F4}\u200D\u2620\uFE0F'],
+    ['woman shrugging dark skin', '\u{1F937}\u{1F3FF}\u200D\u2640\uFE0F'],
+    ['man running facing right', '\u{1F3C3}\u{1F3FD}\u200D\u2642\uFE0F\u200D\u27A1\uFE0F'],
+    ['heart on fire', '\u2764\uFE0F\u200D\u{1F525}'],
+    ['kiss couple', '\u{1F469}\u200D\u2764\uFE0F\u200D\u{1F48B}\u200D\u{1F469}'],
+    ['eye in speech bubble', '\u{1F441}\uFE0F\u200D\u{1F5E8}\uFE0F'],
+    // Single VS16 / VS15 after Extended_Pictographic & keycap emoji
+    ['warning emoji', '\u26A0\uFE0F'],
+    ['red heart', '\u2764\uFE0F'],
+    ['info emoji', '\u2139\uFE0F'],
+    ['copyright emoji', '\u00A9\uFE0F'],
+    ['registered emoji', '\u00AE\uFE0F'],
+    ['trademark emoji', '\u2122\uFE0F'],
+    ['double exclamation', '\u203C\uFE0F'],
+    ['exclamation question', '\u2049\uFE0F'],
+    ['check mark', '\u2714\uFE0F'],
+    ['cross mark', '\u2716\uFE0F'],
+    ['keycap 1', '1\uFE0F\u20E3'],
+    ['keycap #', '#\uFE0F\u20E3'],
+    ['keycap *', '*\uFE0F\u20E3'],
+    ['footnote return text presentation', '\u21A9\uFE0E'],
+    ['play button text presentation', '\u25B6\uFE0E'],
+    // Exact RGI regional flag tag sequences
+    ['flag England', england],
+    ['flag Scotland', scotland],
+    ['flag Wales', wales],
+    ['back-to-back RGI flags', `${england}${scotland}`],
+    // Joining & Indic scripts using ZWNJ/ZWJ
+    ['Persian ZWNJ verb', '\u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645'],
+    ['Persian ZWNJ plural', '\u062E\u0627\u0646\u0647\u200C\u0647\u0627'],
+    ['Arabic ZWNJ after diacritic', '\u0628\u064E\u200C\u0647'],
+    ['Arabic ZWNJ after tatweel', '\u0628\u0640\u200C\u0647'],
+    ['Hindi ZWJ', '\u0915\u094D\u200D\u0937'],
+    ['Hindi ZWNJ', '\u0915\u094D\u200C\u0937'],
+    ['Bengali ZWJ', '\u09B0\u200D\u09CD\u09AF'],
+    ['Sinhala ZWJ', '\u0D9A\u0DCA\u200D\u0DBA'],
+  ];
+  for (const [label, sample] of allowed) {
+    assert.deepEqual(unicodeIn(`const s = "${sample}";`), [], label);
+  }
+});
+
+test('hidden-unicode blocks bidi, invisible chars, fillers, tag smuggling, bad joiners, and suspicious variation selectors', () => {
+  const unicodeIn = line =>
+    checkSensitive({ config, files: [file('src/a.ts', [line])] }).filter(
+      f => f.id === 'hidden-unicode' || f.id === 'directional-mark'
+    );
+  const blocked = [
+    // Bidi overrides/embeddings/isolates
+    ['LRE', 'a\u202Ab', 'U+202A', 2],
+    ['RLE', 'a\u202Bb', 'U+202B', 2],
+    ['PDF', 'a\u202Cb', 'U+202C', 2],
+    ['LRO', 'a\u202Db', 'U+202D', 2],
+    ['RLO', 'a\u202Eb', 'U+202E', 2],
+    ['LRI', 'a\u2066b', 'U+2066', 2],
+    ['RLI', 'a\u2067b', 'U+2067', 2],
+    ['FSI', 'a\u2068b', 'U+2068', 2],
+    ['PDI', 'a\u2069b', 'U+2069', 2],
+    // Zero-width / invisible / fillers
+    ['ZWSP', 'const s = "a\u200Bb";', 'U+200B', 13],
+    ['WJ', 'a\u2060b', 'U+2060', 2],
+    ['function application', 'a\u2061b', 'U+2061', 2],
+    ['invisible times', 'a\u2062b', 'U+2062', 2],
+    ['invisible separator', 'a\u2063b', 'U+2063', 2],
+    ['invisible plus', 'a\u2064b', 'U+2064', 2],
+    ['BOM', '\uFEFFconst a = 1;', 'U+FEFF', 1],
+    ['Hangul filler', 'const \u3164 = 1;', 'U+3164', 7],
+    ['Halfwidth Hangul filler', 'const \uFFA0 = 1;', 'U+FFA0', 7],
+    ['Hangul Choseong filler', 'const \u115F = 1;', 'U+115F', 7],
+    ['Hangul Jungseong filler', 'const \u1160 = 1;', 'U+1160', 7],
+    // Astral-before-hidden column accuracy (1-based code point index, not UTF-16 unit)
+    ['astral before hidden', 'const s = "\u{1F600}\u200B";', 'U+200B', 13],
+    // Joiners in invalid contexts
+    ['Latin ZWJ', 'foo\u200Dbar', 'U+200D', 4],
+    ['Latin ZWNJ', 'foo\u200Cbar', 'U+200C', 4],
+    ['mixed script ZWNJ', '\u0645\u06CC\u200Cfoo', 'U+200C', 3],
+    ['double ZWNJ in Persian', '\u0645\u06CC\u200C\u200C\u062E\u0648\u0627\u0647\u0645', 'U+200C', 3],
+    ['double emoji ZWJ', '\u{1F600}\u200D\u200D\u{1F600}', 'U+200D', 2],
+    ['emoji ZWJ Latin', '\u{1F600}\u200Dfoo', 'U+200D', 2],
+    ['emoji ZWNJ emoji', '\u{1F600}\u200C\u{1F600}', 'U+200C', 2],
+    ['leading ZWJ', '\u200D\u{1F600}', 'U+200D', 1],
+    ['trailing ZWJ', '\u{1F600}\u200D', 'U+200D', 2],
+    ['leading ZWNJ', '\u200C\u0628', 'U+200C', 1],
+    ['trailing ZWNJ', '\u0628\u200C', 'U+200C', 2],
+    // Tag smuggling
+    ['bare tag chars', 'a\u{E0061}\u{E0062}', 'U+E0061', 2],
+    ['unclosed flag tag', '\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}', 'U+E0067', 2],
+    ['non-RGI flag ustx', '\u{1F3F4}\u{E0075}\u{E0073}\u{E0074}\u{E0078}\u{E007F}', 'U+E0075', 2],
+    ['flag smuggling ignore', '\u{1F3F4}\u{E0069}\u{E0067}\u{E006E}\u{E006F}\u{E0072}\u{E0065}\u{E007F}', 'U+E0069', 2],
+    [
+      'repeated flag smuggling',
+      '\u{1F3F4}\u{E0069}\u{E0067}\u{E006E}\u{E006F}\u{E0072}\u{E0065}\u{E007F}\u{1F3F4}\u{E0069}\u{E0067}\u{E006E}\u{E006F}\u{E0072}\u{E0065}\u{E007F}',
+      'U+E0069',
+      2,
+    ],
+    [
+      'extra tag after valid flag',
+      '\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}\u{E0061}',
+      'U+E0067',
+      2,
+    ],
+    ['tag space', 'x\u{E0020}y', 'U+E0020', 2],
+    ['tag uppercase A', 'x\u{E0041}y', 'U+E0041', 2],
+    // Variation selectors
+    ['VS supplement E0100', 'a\u{E0100}', 'U+E0100', 2],
+    ['VS supplement E0101', 'a\u{E0101}', 'U+E0101', 2],
+    ['VS run FE00 FE01', 'a\uFE00\uFE01', 'U+FE00', 2],
+    ['VS run after warning emoji', '\u26A0\uFE0F\uFE0F', 'U+FE0F', 2],
+    ['VS16 followed by supplement', '\u{1F600}\uFE0F\u{E0100}', 'U+FE0F', 2],
+    ['single FE00 after letter', 'a\uFE00', 'U+FE00', 2],
+    ['single FE00 after emoji', '\u{1F600}\uFE00', 'U+FE00', 2],
+    ['VS16 after letter', 'a\uFE0F', 'U+FE0F', 2],
+    ['VS16 after digit without keycap', '1\uFE0F', 'U+FE0F', 2],
+    ['VS16 after dollar', '$\uFE0F', 'U+FE0F', 2],
+    ['VS15 after dollar', '$\uFE0E', 'U+FE0E', 2],
+    ['VS16 after plus', 'a+\uFE0Fb', 'U+FE0F', 3],
+    ['VS15 after equals', 'a=\uFE0Eb', 'U+FE0E', 3],
+    ['VS16 after pipe', '|\uFE0F', 'U+FE0F', 2],
+    ['VS16 after backtick', '`\uFE0F', 'U+FE0F', 2],
+    ['VS16 after skin tone', '\u{1F469}\u{1F3FD}\uFE0F', 'U+FE0F', 3],
+  ];
+  for (const [label, line, codePoint, column] of blocked) {
+    const found = unicodeIn(line);
+    assert.equal(found.length, 1, `${label}: expected 1 finding, got ${JSON.stringify(found)}`);
+    assert.equal(found[0].id, 'hidden-unicode', label);
+    assert.equal(found[0].severity, 'blocking', label);
+    assert.deepEqual(found[0].params.matches[0], { codePoint, column }, label);
+  }
+});
+
+test('directional-mark flags implicit marks as maintainer, isolates suppressions/fingerprints, and never masks blocking', () => {
+  const unicodeIn = (filename, lines) =>
+    checkSensitive({ config, files: [file(filename, lines)] }).filter(
+      f => f.id === 'hidden-unicode' || f.id === 'directional-mark'
+    );
+
+  for (const [cp, hex] of [
+    ['\u200E', 'U+200E'],
+    ['\u200F', 'U+200F'],
+    ['\u061C', 'U+061C'],
+  ]) {
+    const found = unicodeIn('locales/fa.json', [`"label": "a${cp}b"`]);
+    assert.deepEqual(
+      found.map(({ id, severity, params }) => ({ id, severity, params })),
+      [{ id: 'directional-mark', severity: 'maintainer', params: { matches: [{ codePoint: hex, column: 12 }], total: 1 } }],
+      hex
+    );
+  }
+
+  // Blocking character later on the line beats an earlier directional mark.
+  for (const [hidden, hex] of [
+    ['\u202E', 'U+202E'],
+    ['\u200B', 'U+200B'],
+  ]) {
+    const found = unicodeIn('src/a.js', [`const s = "a\u200Eb${hidden}c";`]);
+    assert.deepEqual(
+      found.map(({ id, severity, params }) => ({ id, severity, params })),
+      [{ id: 'hidden-unicode', severity: 'blocking', params: { matches: [{ codePoint: hex, column: 15 }], total: 1 } }],
+      hex
+    );
+  }
+
+  // Cap matches at 3 and report full total.
+  const tenTags = Array.from({ length: 10 }, (_, i) => String.fromCodePoint(0xe0061 + i)).join('');
+  const capped = unicodeIn('src/a.js', [tenTags]);
+  assert.equal(capped.length, 1);
+  assert.equal(capped[0].params.matches.length, 3);
+  assert.equal(capped[0].params.total, 10);
+  assert.deepEqual(capped[0].params.matches, [
+    { codePoint: 'U+E0061', column: 1 },
+    { codePoint: 'U+E0062', column: 2 },
+    { codePoint: 'U+E0063', column: 3 },
+  ]);
+
+  // Suppressing directional-mark on locales/** leaves hidden-unicode active.
+  const raw = unicodeIn('locales/fa.json', ['"rtl": "a\u200Eb"', '"trojan": "a\u202Eb"']);
+  const kept = applySuppressions(raw, [{ ruleId: 'directional-mark', paths: ['locales/**'] }]);
+  assert.deepEqual(ids(kept), ['hidden-unicode:blocking']);
+
+  // New hidden-unicode on a file already seen for directional-mark gets isNew: true.
+  const first = unicodeIn('locales/fa.json', ['"rtl": "a\u200Eb"']);
+  const firstSeen = compareFindings(first, null).seen;
+  const second = unicodeIn('locales/fa.json', ['"rtl": "a\u200Eb"', '"trojan": "a\u202Eb"']);
+  const diff = compareFindings(second, firstSeen);
+  const blocking = diff.findings.find(f => f.id === 'hidden-unicode');
+  assert.equal(blocking?.isNew, true);
+});
+
+test('hidden-unicode and directional-mark render code points, group with cap, and cover es tu', () => {
+  const render = (findings, language, formality = 'usted') =>
+    renderComment({
+      kind: 'pr',
+      repo: 'o/r',
+      config: { ...config, language: { ...config.language, formality } },
+      author: 'ana',
+      findings,
+      language,
+      rulesVersion: 'abc',
+      key: 'k',
+    });
+
+  const singleBlocking = [
+    {
+      id: 'hidden-unicode',
+      severity: 'blocking',
+      file: 'src/a.js',
+      line: 1,
+      params: { matches: [{ codePoint: 'U+200B', column: 14 }], total: 1 },
+    },
+  ];
+  assert.match(
+    render(singleBlocking, 'en'),
+    /- `src\/a\.js:1` \(U\+200B at column 14\): It contains invisible or bidirectional Unicode/
+  );
+  assert.match(
+    render(singleBlocking, 'es', 'usted'),
+    /- `src\/a\.js:1` \(U\+200B en la columna 14\): Contiene caracteres Unicode invisibles.*elimínelos\./
+  );
+  assert.match(
+    render(singleBlocking, 'es', 'tu'),
+    /- `src\/a\.js:1` \(U\+200B en la columna 14\): Contiene caracteres Unicode invisibles.*elimínalos\./
+  );
+
+  const singleMark = [
+    {
+      id: 'directional-mark',
+      severity: 'maintainer',
+      file: 'src/a.js',
+      line: 1,
+      params: { matches: [{ codePoint: 'U+200E', column: 12 }], total: 1 },
+    },
+  ];
+  const enMark = render(singleMark, 'en');
+  assert.match(enMark, /Needs a maintainer review/);
+  assert.match(
+    enMark,
+    /- `src\/a\.js:1` \(U\+200E at column 12\): It contains Unicode directional mark characters\./
+  );
+  for (const formality of ['usted', 'tu']) {
+    const esMark = render(singleMark, 'es', formality);
+    assert.match(esMark, /Requiere revisión de un mantenedor/);
+    assert.match(
+      esMark,
+      /- `src\/a\.js:1` \(U\+200E en la columna 12\): Contiene marcas direccionales Unicode\./
+    );
+  }
+
+  // 50 findings at 50 distinct columns collapse into one bullet with 5 locations + (+45).
+  const fifty = Array.from({ length: 50 }, (_, i) => ({
+    id: 'hidden-unicode',
+    severity: 'blocking',
+    file: 'src/a.js',
+    line: i + 1,
+    params: { matches: [{ codePoint: 'U+200B', column: 14 + i }], total: 1 },
+  }));
+  for (const [lang, formality, colWord] of [
+    ['en', 'usted', 'at column'],
+    ['es', 'usted', 'en la columna'],
+    ['es', 'tu', 'en la columna'],
+  ]) {
+    const body = render(fifty, lang, formality);
+    const bullets = body.split('\n').filter(l => l.startsWith('- `src/a.js:'));
+    assert.equal(bullets.length, 1, `${lang}/${formality} should group into 1 bullet`);
+    assert.ok(
+      bullets[0].includes(
+        `\`src/a.js:1\` (U+200B ${colWord} 14), \`src/a.js:2\` (U+200B ${colWord} 15), \`src/a.js:3\` (U+200B ${colWord} 16), \`src/a.js:4\` (U+200B ${colWord} 17), \`src/a.js:5\` (U+200B ${colWord} 18) (+45):`
+      ),
+      `${lang}/${formality}: ${bullets[0]}`
+    );
+  }
+
+  // Empty params render cleanly with no parens; file-less findings append detail once.
+  const emptyParams = render(
+    [{ id: 'hidden-unicode', severity: 'blocking', file: 'src/a.js', line: 1, params: {} }],
+    'en'
+  );
+  assert.match(emptyParams, /- `src\/a\.js:1`: It contains invisible or bidirectional Unicode/);
+  const noFile = render(
+    [
+      {
+        id: 'hidden-unicode',
+        severity: 'blocking',
+        params: { matches: [{ codePoint: 'U+200B', column: 14 }], total: 1 },
+      },
+    ],
+    'en'
+  );
+  assert.match(noFile, /Please remove them\. \(U\+200B at column 14\)/);
+
+  assert.deepEqual(tuCoverageGaps(), []);
+});
+
+test('hidden-unicode stays linear on a very long line', () => {
+  const units = [
+    '\u200D',
+    'a\u200Db',
+    '\u26A0\uFE0F',
+    '\u0645\u06CC\u200C',
+    '\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}',
+    '\u{E0061}',
+  ];
+  for (const unit of units) {
+    const line = unit.repeat(Math.ceil(400_000 / unit.length));
+    const start = performance.now();
+    checkSensitive({ config, files: [file('src/a.ts', [line])] });
+    assert.ok(performance.now() - start < 2_000, `${unit.codePointAt(0)?.toString(16)} took too long`);
   }
 });

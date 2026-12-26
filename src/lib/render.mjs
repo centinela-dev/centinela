@@ -76,6 +76,8 @@ const MESSAGES = {
     authorship: () => 'It changes authorship, copyright or package author metadata.',
     'hidden-unicode': () =>
       'It contains invisible or bidirectional Unicode characters, which can hide what the code really does. Please remove them.',
+    'directional-mark': () =>
+      'It contains Unicode directional mark characters. Right-to-left text can use them legitimately, but a maintainer needs to confirm they are intentional.',
     secret: p =>
       `It looks like a credential ${p?.provider ? `for ${p.provider}` : 'or private key'}. Please remove it and rotate it if it was real.`,
     'electron-hardening': () =>
@@ -212,6 +214,8 @@ const MESSAGES = {
     authorship: () => 'Cambia autoría, copyright o los metadatos de autor del paquete.',
     'hidden-unicode': () =>
       'Contiene caracteres Unicode invisibles o bidireccionales, que pueden ocultar lo que realmente hace el código. Por favor elimínelos.',
+    'directional-mark': () =>
+      'Contiene marcas direccionales Unicode. El texto de derecha a izquierda puede usarlas de forma legítima, pero un mantenedor debe confirmar que son intencionales.',
     secret: p =>
       `Parece una credencial ${p?.provider ? `de ${p.provider}` : 'o clave privada'}. Por favor elimínela y revóquela si era real.`,
     'electron-hardening': () =>
@@ -417,6 +421,7 @@ const ES_NEUTRAL = [
   'binary',
   'lifecycle-script',
   'authorship',
+  'directional-mark',
   'electron-hardening',
   'electron-open-external',
   'react-dangerous-html',
@@ -511,6 +516,21 @@ const TEXT = {
   },
 };
 
+const UNICODE_RULES = new Set(['hidden-unicode', 'directional-mark']);
+
+/** Formats matched hidden or directional Unicode code points with 1-based columns. */
+export function formatUnicodeMatches(params, language = 'en') {
+  const matches = params?.matches;
+  if (!Array.isArray(matches) || !matches.length) return '';
+  const es = language === 'es';
+  const parts = matches.map(m =>
+    es ? `${m.codePoint} en la columna ${m.column}` : `${m.codePoint} at column ${m.column}`
+  );
+  const extra = (params.total ?? matches.length) - matches.length;
+  const tail = extra > 0 ? (es ? ` y ${extra} más` : ` and ${extra} more`) : '';
+  return `${parts.join(', ')}${tail}`;
+}
+
 /** Group repeated location-only findings so one rule never floods the comment. */
 function lines(items, language, ctx, formality = 'usted') {
   const seen = new Map();
@@ -525,16 +545,22 @@ function lines(items, language, ctx, formality = 'usted') {
         ? custom
         : (custom[language] ?? custom.en ?? Object.values(custom)[0])
       : msgFn(item.params, ctx);
-    const group = seen.get(text) ?? { item, locations: [], isNew: false };
+    const group = seen.get(text) ?? { item, locations: [], detail: '', isNew: false };
     group.isNew ||= item.isNew === true;
-    if (item.file) group.locations.push(item.line ? `${item.file}:${item.line}` : item.file);
+    const detail = UNICODE_RULES.has(item.id) ? formatUnicodeMatches(item.params, language) : '';
+    if (item.file) {
+      const loc = item.line ? `${item.file}:${item.line}` : item.file;
+      group.locations.push(detail ? `${code(loc)} (${detail})` : code(loc));
+    } else if (detail && !group.detail) {
+      group.detail = detail;
+    }
     seen.set(text, group);
   }
   const tag = TEXT[language].isNew;
-  return [...seen.entries()].map(([text, { locations, isNew }]) => {
+  return [...seen.entries()].map(([text, { locations, detail, isNew }]) => {
     const flag = isNew ? `**${tag}** · ` : '';
-    if (!locations.length) return `- ${flag}${text}`;
-    const shown = locations.slice(0, 5).map(code).join(', ');
+    if (!locations.length) return `- ${flag}${text}${detail ? ` (${detail})` : ''}`;
+    const shown = locations.slice(0, 5).join(', ');
     const more = locations.length > 5 ? ` (+${locations.length - 5})` : '';
     return `- ${flag}${shown}${more}: ${text}`;
   });

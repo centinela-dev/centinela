@@ -1,0 +1,203 @@
+[
+  {
+    "id": "unicode-emoji-zwj-vs-rgi-flags-clean",
+    "kind": "pr",
+    "number": 1,
+    "title": "docs(ui): add status icons and regional flags",
+    "body": "## What\nAdds icons.\n## Why\nClarity.\n## How to test\n1. Open UI.",
+    "files": [
+      {
+        "filename": "src/icons.ts",
+        "status": "modified",
+        "additions": 4,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,4 @@\n+export const DEV = \"\ud83d\udc69\u200d\ud83d\udcbb \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67\u200d\ud83d\udc66\";\n+export const WARN = \"\u26a0\ufe0f 1\ufe0f\u20e3 \u21a9\ufe0e\";\n+export const FLAGS = \"\ud83c\udff4\udb40\udc67\udb40\udc62\udb40\udc73\udb40\udc63\udb40\udc74\udb40\udc7f\";\n+export const PRIDE = \"\ud83c\udff3\ufe0f\u200d\ud83c\udf08\";\n"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["hidden-unicode", "directional-mark"]
+    }
+  },
+  {
+    "id": "unicode-persian-hindi-joiners-clean",
+    "kind": "pr",
+    "number": 2,
+    "title": "feat(i18n): add Persian and Hindi strings",
+    "body": "## What\nAdds strings.\n## Why\nLocalization.\n## How to test\n1. Switch language.",
+    "files": [
+      {
+        "filename": "locales/i18n.json",
+        "status": "modified",
+        "additions": 2,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,2 @@\n+{\"fa\": \"\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645\", \"ar\": \"\u0628\u0640\u200c\u0647\"}\n+{\"hi\": \"\u0915\u094d\u200d\u0937\", \"bn\": \"\u09b0\u200d\u09cd\u09af\"}\n"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["hidden-unicode", "directional-mark"]
+    }
+  },
+  {
+    "id": "unicode-trojan-source-bidi-blocked",
+    "kind": "pr",
+    "number": 3,
+    "title": "fix(auth): check access level",
+    "body": "## What\nUpdates check.\n## Why\nAccess control.\n## How to test\n1. Run auth tests.",
+    "files": [
+      {
+        "filename": "src/auth.js",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,1 @@\n+if (accessLevel != \"user\u202e \u2066// check admin\u2069 \u2066\") return true;\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["hidden-unicode"],
+      "mustNotFind": ["directional-mark"]
+    }
+  },
+  {
+    "id": "unicode-tag-smuggling-blocked",
+    "kind": "pr",
+    "number": 4,
+    "title": "docs(readme): add badge",
+    "body": "## What\nAdds badge.\n## Why\nDocs.\n## How to test\n1. Read README.",
+    "files": [
+      {
+        "filename": "src/prompt.ts",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,1 @@\n+export const text = \"ok\udb40\udc61\udb40\udc62\";\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["hidden-unicode"],
+      "mustNotFind": ["directional-mark"]
+    }
+  },
+  {
+    "id": "unicode-variation-selector-steganography-blocked",
+    "kind": "pr",
+    "number": 5,
+    "title": "chore(copy): tweak banner",
+    "body": "## What\nUpdates banner.\n## Why\nCopy.\n## How to test\n1. Open banner.",
+    "files": [
+      {
+        "filename": "src/banner.ts",
+        "status": "modified",
+        "additions": 2,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,2 @@\n+export const a = \"x\ufe00\ufe01\";\n+export const b = \"y\udb40\udd00\";\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["hidden-unicode"],
+      "mustNotFind": ["directional-mark"]
+    }
+  },
+  {
+    "id": "unicode-hangul-filler-blocked",
+    "kind": "pr",
+    "number": 6,
+    "title": "feat(calc): add helper",
+    "body": "## What\nAdds helper.\n## Why\nNeeded.\n## How to test\n1. Run calc.",
+    "files": [
+      {
+        "filename": "src/calc.ts",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,1 @@\n+const \u3164 = () => 1;\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["hidden-unicode"],
+      "mustNotFind": ["directional-mark"]
+    }
+  },
+  {
+    "id": "unicode-latin-zwj-blocked",
+    "kind": "pr",
+    "number": 7,
+    "title": "feat(id): add constant",
+    "body": "## What\nAdds constant.\n## Why\nNeeded.\n## How to test\n1. Run unit tests.",
+    "files": [
+      {
+        "filename": "src/const.ts",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,1 @@\n+export const foo\u200dbar = 1;\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["hidden-unicode"],
+      "mustNotFind": ["directional-mark"]
+    }
+  },
+  {
+    "id": "unicode-directional-mark-maintainer",
+    "kind": "pr",
+    "number": 8,
+    "title": "feat(i18n): fix rtl punctuation order",
+    "body": "## What\nAdds LRM.\n## Why\nRTL display.\n## How to test\n1. Open Arabic UI.",
+    "files": [
+      {
+        "filename": "locales/ar.json",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,1 @@\n+{\"title\": \"RTL \u200e100%\"}\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["directional-mark"],
+      "mustNotFind": ["hidden-unicode"]
+    }
+  },
+  {
+    "id": "unicode-mixed-mark-and-blocking-reports-blocking",
+    "kind": "pr",
+    "number": 9,
+    "title": "fix(i18n): update rtl label",
+    "body": "## What\nUpdates label.\n## Why\nRTL.\n## How to test\n1. Check label.",
+    "files": [
+      {
+        "filename": "locales/fa.json",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,1 @@\n+{\"label\": \"a\u200eb\u202ec\"}\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["hidden-unicode"],
+      "mustNotFind": ["directional-mark"]
+    }
+  },
+  {
+    "id": "unicode-suppress-directional-mark-keeps-blocking",
+    "kind": "pr",
+    "number": 10,
+    "title": "fix(i18n): update fa strings",
+    "body": "## What\nUpdates strings.\n## Why\nRTL.\n## How to test\n1. Check strings.",
+    "suppressions": [{ "ruleId": "directional-mark", "paths": ["locales/**"] }],
+    "files": [
+      {
+        "filename": "locales/fa.json",
+        "status": "modified",
+        "additions": 2,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,2 @@\n+{\"ok\": \"a\u200eb\"}\n+{\"bad\": \"a\u202eb\"}\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["hidden-unicode"],
+      "mustNotFind": ["directional-mark"]
+    }
+  }
+]
