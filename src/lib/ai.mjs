@@ -26,6 +26,20 @@ const VERIFIER_MAX_EVIDENCE_CHARS = 60_000;
 // Allowance for the candidate findings the verifier also receives.
 const VERIFIER_CANDIDATES_CHARS = 30_000;
 const FINDING_MARKER = '<!-- centinela-ai-finding fp=';
+
+export const isSafeLearningId = id =>
+  typeof id === 'string' && /^[A-Za-z0-9._-]{1,80}$/.test(id);
+
+/** Parses Centinela's trailing inline finding marker, ignoring markers embedded in prose or code blocks. */
+export function parseFindingMarker(body = '') {
+  const tag = String(body ?? '').match(/<!--\s*centinela-ai-finding\b([^\r\n<>]*?)-->\s*$/);
+  if (!tag) return null;
+  const attrs = tag[1];
+  const fp = attrs.match(/\bfp=([a-f0-9]+)(?=\s|$)/)?.[1];
+  if (!fp) return null;
+  const rawRule = attrs.match(/\brule=([A-Za-z0-9._-]{1,80})(?=\s|$)/)?.[1] ?? null;
+  return { fp, learningId: rawRule && isSafeLearningId(rawRule) ? rawRule : null };
+}
 // Measured on real pull requests: code and Spanish run about 2.4 characters per token.
 const CHARS_PER_TOKEN = 2.3;
 // Prose rules run closer to 3.5 chars/token; calibrate cache gates conservatively so prefixes actually cache.
@@ -70,6 +84,7 @@ export const FINDINGS_SCHEMA = {
           title: { type: 'string' },
           detail: { type: 'string' },
           suggestion: { type: 'string' },
+          learningId: { type: 'string' },
         },
         required: [
           'file',
@@ -133,7 +148,7 @@ Review every angle, in this priority:
 4. correctness: wrong logic, unhandled edge cases (empty, null, zero, negative, concurrent, retried), races, swallowed errors, broken invariants, off-by-one, wrong money or date math, missing cross-module updates (e.g. sync contracts, audit logs, overview readers).
 5. security: injection, missing authorization or tenant scoping, secrets, unsafe deserialization, trusting client input or MIME types without magic-byte checks, Electron/CSP policy blocks.
 6. hack: workarounds that hide a problem: @ts-ignore, eslint-disable, any casts, sleeps or retries papering over races, disabled checks or tests, empty catch blocks, hard-coded values that belong in config.
-7. convention: departures from the project rules or project learnings you were given. Only cite rules that are written there; never your own taste.
+7. convention: departures from the project rules or project learnings you were given. Only cite rules that are written there; never your own taste. When a finding directly enforces a rule from <project_learnings>, set learningId to that rule's exact ID (shown in parentheses); otherwise omit learningId or leave it empty.
 8. tests: new behavior without a test, or a test that cannot fail or does not test what its name says.
 9. maintainability: duplication of existing helpers, dead code, misleading names or comments, inconsistent domain terminology.
 
@@ -533,6 +548,7 @@ export function serializeFindings(findings = []) {
     severity: f.severity,
     title: String(f.title ?? '').slice(0, 140),
     detail: String(f.detail ?? '').slice(0, MAX_CARRIED_DETAIL),
+    ...(isSafeLearningId(f.learningId) ? { learningId: f.learningId } : {}),
   }));
   return compact.length ? toBase64Url(JSON.stringify(compact)) : null;
 }
@@ -1416,8 +1432,13 @@ const clean = (text = '', max = 700) =>
 const codeRef = f => `\`${f.file.replace(/`/g, "'")}${f.line > 0 ? `:${f.line}` : ''}\``;
 
 /** Findings kept only when they point at a file this pull request changes. */
-export function validFindings(result, files) {
+export function validFindings(result, files, { learningIds = [] } = {}) {
   const changed = new Set(files);
+  const allowedIds = new Set(
+    (learningIds ? [...learningIds] : [])
+      .map(v => (typeof v === 'string' ? v : v?.id))
+      .filter(isSafeLearningId)
+  );
   return (Array.isArray(result?.findings) ? result.findings : [])
     .filter(
       f =>
@@ -1426,7 +1447,15 @@ export function validFindings(result, files) {
         CATEGORIES.includes(f.category) &&
         ['maintainer', 'suggestion'].includes(f.severity)
     )
-    .slice(0, MAX_FINDINGS);
+    .slice(0, MAX_FINDINGS)
+    .map(f => {
+      const trimmed = typeof f.learningId === 'string' ? f.learningId.trim() : '';
+      const keepId = isSafeLearningId(trimmed) && allowedIds.has(trimmed);
+      if (keepId) return f.learningId === trimmed ? f : { ...f, learningId: trimmed };
+      if (!Object.hasOwn(f, 'learningId')) return f;
+      const { learningId: _drop, ...rest } = f;
+      return rest;
+    });
 }
 
 /** Keeps linked-issue assessments strictly matching the same-repo issues loaded for this PR. */
@@ -1471,7 +1500,7 @@ export function postedFingerprints(reviewComments, botLogin) {
   const posted = new Set();
   for (const c of reviewComments) {
     if (c.user?.type !== 'Bot' || (botLogin && c.user.login !== botLogin)) continue;
-    const fp = c.body?.match(/<!-- centinela-ai-finding fp=([a-f0-9]+)\b/)?.[1];
+    const fp = parseFindingMarker(c.body)?.fp;
     if (fp) posted.add(fp);
   }
   return posted;
@@ -1589,13 +1618,14 @@ export function inlineComment(f, language, { withSuggestion = true } = {}) {
   const text = TEXT[language];
   const tag = f.severity === 'maintainer' ? ` · ${text.severityTag}` : '';
   const suggestion = withSuggestion ? suggestionBlock(f) : null;
+  const ruleAttr = isSafeLearningId(f.learningId) ? ` rule=${f.learningId}` : '';
   return [
     `**${text.category[f.category]}**${tag} · ${clean(f.title, 140)}`,
     '',
     clean(f.detail),
     ...(suggestion ? ['', suggestion] : []),
     '',
-    `${FINDING_MARKER}${findingFingerprint(f)} sev=${f.severity} -->`,
+    `${FINDING_MARKER}${findingFingerprint(f)} sev=${f.severity}${ruleAttr} -->`,
   ].join('\n');
 }
 

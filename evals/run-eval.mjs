@@ -10,7 +10,12 @@ import { askClaude, buildPrompt, createModel, validFindings } from '../src/lib/a
 import { checkIssue, checkPullRequest } from '../src/lib/checks.mjs';
 import { parseConfig, resolveConfig } from '../src/lib/config.mjs';
 import { checkBranchState, checkCiFailures, checkMigrationCollisions, checkPrOverlap } from '../src/lib/hygiene.mjs';
-import { applySuppressions, detectRegressionPulls, planLearningUpdates } from '../src/lib/learnings.mjs';
+import {
+  aggregateStats,
+  applySuppressions,
+  detectRegressionPulls,
+  planLearningUpdates,
+} from '../src/lib/learnings.mjs';
 import { applyStack } from '../src/lib/packs.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -23,6 +28,56 @@ export function evaluateCase(entry) {
   });
 
   let actual = [];
+  if (entry.kind === 'learning-feedback') {
+    let localDoc = entry.currentLocal ?? { version: 1, learnings: [] };
+    let sharedMap = new Map(Object.entries(entry.currentShared ?? {}));
+    const foundIds = new Set();
+    for (const harvest of entry.harvests ?? []) {
+      const plan = planLearningUpdates({
+        currentLocal: localDoc,
+        currentShared: sharedMap,
+        signals: { maintainerComments: [], feedback: harvest.feedback ?? [], regressions: [] },
+        candidates: [],
+        stacks: entry.stacks ?? [],
+        repo: entry.repo ?? 'owner/repo',
+        isPrivate: entry.isPrivate === true,
+        sharedIsPublic: entry.sharedIsPublic !== false,
+        config,
+      });
+      localDoc = plan.nextLocal;
+      for (const [key, doc] of plan.sharedUpdates) {
+        sharedMap.set(key, doc);
+        foundIds.add(`shared-updated:${key}`);
+      }
+      for (const r of plan.retirements) foundIds.add(`retired:${r.id}`);
+      for (const p of plan.promotions) foundIds.add(`promoted:${p.id}`);
+    }
+    for (const l of localDoc.learnings ?? []) {
+      const s = aggregateStats(l);
+      foundIds.add(`stats:${l.id}:${s.shown}/${s.accepted}/${s.dismissed}`);
+    }
+    for (const doc of sharedMap.values()) {
+      for (const l of doc.learnings ?? []) {
+        const s = aggregateStats(l);
+        if (s.shown || s.accepted || s.dismissed) {
+          foundIds.add(`stats:${l.id}:${s.shown}/${s.accepted}/${s.dismissed}`);
+        }
+      }
+    }
+    const mustFind = entry.expect?.mustFind ?? [];
+    const mustNotFind = entry.expect?.mustNotFind ?? [];
+    const truePositives = mustFind.filter(id => foundIds.has(id));
+    const falseNegatives = mustFind.filter(id => !foundIds.has(id));
+    const falsePositives = mustNotFind.filter(id => foundIds.has(id));
+    return {
+      id: entry.id,
+      passed: falseNegatives.length === 0 && falsePositives.length === 0,
+      truePositives,
+      falseNegatives,
+      falsePositives,
+      found: [...foundIds],
+    };
+  }
   if (entry.kind === 'regression-learn') {
     const detected =
       config.learnings?.harvestRegressions === false
@@ -138,6 +193,7 @@ export function evaluateCase(entry) {
 const DEFAULT_FIXTURES = [
   path.join(here, 'fixtures/puntovivo-cases.json'),
   path.join(here, 'fixtures/regression-learning-cases.json'),
+  path.join(here, 'fixtures/learning-feedback-cases.json'),
   path.join(here, 'fixtures/glob-cases.json'),
   path.join(here, 'fixtures/regex-safety-cases.json'),
 ];

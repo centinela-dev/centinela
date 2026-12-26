@@ -1,4 +1,4 @@
-import { resolveReviewLanguage } from './ai.mjs';
+import { isSafeLearningId, parseFindingMarker, resolveReviewLanguage } from './ai.mjs';
 import { resolveModelForProvider } from './providers.mjs';
 
 export const FEEDBACK_MARKER = '<!-- centinela-feedback';
@@ -63,13 +63,24 @@ export async function answerThread({
   item,
   comment,
   parentComment = null,
+  ownRoot = undefined,
+  botLogin = null,
   rules = [],
   learnings = [],
   language = 'en',
   config,
 }) {
-  const parentFp =
-    parentComment?.body?.match(/<!-- centinela-ai-finding fp=([a-f0-9]+)\b/)?.[1] ?? null;
+  const trustedRoot =
+    typeof ownRoot === 'boolean'
+      ? ownRoot
+      : Boolean(
+          botLogin &&
+            parentComment?.user?.type === 'Bot' &&
+            parentComment.user.login === botLogin
+        );
+  const marker = trustedRoot ? parseFindingMarker(parentComment?.body) : null;
+  const parentFp = marker?.fp ?? null;
+  const parentRule = marker?.learningId ?? null;
 
   const user = [
     `<item number="${item.number}">\nTitle: ${item.title}\n</item>`,
@@ -100,13 +111,13 @@ export async function answerThread({
   const text = response.content?.find(b => b.type === 'text')?.text ?? '';
   try {
     const result = JSON.parse(text);
-    return { result, parentFp };
+    return { result, parentFp, parentRule };
   } catch {
     return { error: 'unreadable' };
   }
 }
 
-export function renderThreadReply({ result, parentFp }) {
+export function renderThreadReply({ result, parentFp, parentRule = null, maintainer = false }) {
   const clean = String(result.reply ?? '')
     .slice(0, 1200)
     .replace(/@(?=\w)/g, '@\u200b')
@@ -116,6 +127,8 @@ export function renderThreadReply({ result, parentFp }) {
   const meta = [
     `outcome=${result.outcome}`,
     ...(parentFp ? [`fp=${parentFp}`] : []),
+    ...(parentFp && isSafeLearningId(parentRule) ? [`rule=${parentRule}`] : []),
+    ...(maintainer ? ['by=maintainer'] : []),
   ].join(' ');
   return `${clean}\n\n${FEEDBACK_MARKER} ${meta} -->`;
 }

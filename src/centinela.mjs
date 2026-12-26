@@ -52,6 +52,7 @@ import {
   loadFileContents,
   loadRelatedFiles,
   loadProjectRules,
+  parseFindingMarker,
   planInline,
   postedFingerprints,
   findingFingerprint,
@@ -1765,7 +1766,7 @@ export async function runAiReview({
     const verified = await verifyFindings({
       model: activeModel,
       prompt,
-      findings: validFindings(outcome.result, prompt.files),
+      findings: validFindings(outcome.result, prompt.files, { learningIds: selectedLearnings }),
       files: reviewFiles,
       contents,
       existingReviews,
@@ -1775,7 +1776,11 @@ export async function runAiReview({
     }).catch(error => {
       // The review is already paid for: keep it and its cost.
       log(`verifier failed, keeping every finding: ${error.message}`);
-      return { findings: validFindings(outcome.result, prompt.files), dropped: 0, usage: null };
+      return {
+        findings: validFindings(outcome.result, prompt.files, { learningIds: selectedLearnings }),
+        dropped: 0,
+        usage: null,
+      };
     });
     if (verified.dropped > 0) log(`verifier filtered ${verified.dropped} low-signal finding(s)`);
     logUsage(
@@ -1794,7 +1799,7 @@ export async function runAiReview({
   let inline = [];
   if (outcome.result) {
     const plan = planInline({
-      findings: validFindings(outcome.result, prompt.files),
+      findings: validFindings(outcome.result, prompt.files, { learningIds: selectedLearnings }),
       files: reviewFiles,
       posted: dryRun ? new Set() : postedFingerprints(rawReviewComments, botLogin),
       enabled: config.ai.inline,
@@ -1865,10 +1870,16 @@ export async function runAiReview({
   // An incremental summary keeps earlier findings on files whose blob did not change.
   const carried =
     delta.incremental && outcome.result
-      ? validFindings({ findings: readAiFindings(existing?.body) }, unchangedFiles.map(f => f.filename))
+      ? validFindings(
+          { findings: readAiFindings(existing?.body) },
+          unchangedFiles.map(f => f.filename),
+          { learningIds: learned.learnings }
+        )
       : [];
   const posted = dryRun ? new Set() : postedFingerprints(rawReviewComments, botLogin);
-  const shown = outcome.result ? [...validFindings(outcome.result, prompt.files), ...carried] : [];
+  const shown = outcome.result
+    ? [...validFindings(outcome.result, prompt.files, { learningIds: selectedLearnings }), ...carried]
+    : [];
   // Fail closed: missing head/base repo metadata (e.g. deleted fork) is treated as an untrusted fork.
   const isForkPr =
     !pr.head?.repo?.full_name ||
@@ -2039,11 +2050,17 @@ export async function runConversation({
     config,
   });
   const activeModel = model ?? (await createModel(env, fetch, config));
+  // Verify root ownership before extracting finding markers or allowing conversational resolution.
+  const ownRoot =
+    rootComment?.user?.type === 'Bot' &&
+    (!botLogin || rootComment.user.login === botLogin) &&
+    Boolean(parseFindingMarker(rootComment.body));
   const response = await answerThread({
     model: activeModel,
     item,
     comment,
     parentComment: rootComment ?? parentComment,
+    ownRoot,
     rules,
     learnings: learned.learnings,
     language: conversation.language,
@@ -2051,10 +2068,6 @@ export async function runConversation({
   });
   if (!response.result) return log('could not generate thread reply');
   // Never let a non-maintainer conversationally auto-resolve a maintainer-severity thread.
-  const ownRoot =
-    rootComment?.user?.type === 'Bot' &&
-    (!botLogin || rootComment.user.login === botLogin) &&
-    String(rootComment.body ?? '').includes('<!-- centinela-ai-finding');
   const canResolve =
     maintainer ||
     (ownRoot &&
@@ -2074,7 +2087,7 @@ export async function runConversation({
           },
         }
       : response;
-  const reply = renderThreadReply(effectiveResponse);
+  const reply = renderThreadReply({ ...effectiveResponse, maintainer });
   if (dryRun) {
     log(reply);
     return effectiveResponse;
@@ -2094,6 +2107,23 @@ export async function runConversation({
     await client.comment(number, reply);
   }
   return effectiveResponse;
+}
+
+function sharedHubIdentity(repo, isPrivate) {
+  const key = String(repo ?? '');
+  const hash = sha256(key).slice(0, 8);
+  if (isPrivate) {
+    const label = `private-${hash}`;
+    return { sourceLabel: label, sharedBranch: `chore/centinela-learnings-${label}` };
+  }
+  const slug = key
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/\.{2,}/g, '-')
+    .replace(/^[.-]+|[.-]+$/g, '')
+    .slice(0, 64)
+    .replace(/[.-]+$/g, '');
+  const branchSlug = slug ? `${slug}-${hash}` : hash;
+  return { sourceLabel: key, sharedBranch: `chore/centinela-learnings-${branchSlug}` };
 }
 
 /**
@@ -2210,18 +2240,23 @@ export async function runLearn({
     isPrivate,
     config,
   });
+  const localRetirements = plan.retirements.filter(r => !r.targetKey);
+  const sharedRetirements = plan.retirements.filter(r => Boolean(r.targetKey));
+  const localStats = (plan.updatedStats ?? []).filter(s => !s.targetKey);
+  const sharedStats = (plan.updatedStats ?? []).filter(s => Boolean(s.targetKey));
   const body = renderLearningPrBody(plan, { repo, language: uiLanguage, formality });
   for (const { id, reason } of plan.droppedPatterns) {
     log(`learn: pattern of ${JSON.stringify(id)} not used: ${JSON.stringify(reason)}`);
   }
   log(
-    `learn: scanned ${signals.scannedPrs} PRs, ${plan.regressions.length} regression(s) · +${plan.addedLocal.length} local, +${plan.addedShared.length} shared, -${plan.retirements.length} retired, ${plan.promotions.length} promotable, ${plan.astGrepProposals.length} ast-grep, ${plan.pathInstructionProposals.length} path-instruction`
+    `learn: scanned ${signals.scannedPrs} PRs, ${plan.regressions.length} regression(s) · +${plan.addedLocal.length} local, +${plan.addedShared.length} shared, -${plan.retirements.length} retired, ${plan.updatedStats?.length ?? 0} stat(s) updated, ${plan.promotions.length} promotable, ${plan.astGrepProposals.length} ast-grep, ${plan.pathInstructionProposals.length} path-instruction`
   );
   if (dryRun || !openPr) {
     if (
       plan.addedLocal.length ||
       plan.addedShared.length ||
       plan.retirements.length ||
+      plan.updatedStats?.length ||
       plan.regressions.length ||
       plan.astGrepProposals.length ||
       plan.pathInstructionProposals.length
@@ -2234,7 +2269,16 @@ export async function runLearn({
   let localPrUrl = null;
   let sharedPrUrl = null;
   const branch = 'chore/centinela-learnings';
-  if ((plan.addedLocal.length || plan.retirements.length) && client.ensureBranch) {
+  if ((plan.addedLocal.length || localRetirements.length || localStats.length) && client.ensureBranch) {
+    const localBody = renderLearningPrBody(
+      {
+        ...plan,
+        addedShared: [],
+        retirements: localRetirements,
+        updatedStats: localStats,
+      },
+      { repo, language: uiLanguage, formality }
+    );
     await client.ensureBranch({ targetRepo: repo, branch, from: baseBranch });
     await client.upsertRepoFile({
       targetRepo: repo,
@@ -2248,13 +2292,12 @@ export async function runLearn({
       head: branch,
       base: baseBranch,
       title: 'chore(centinela): update learned rules',
-      body,
+      body: localBody,
     });
     localPrUrl = pr?.html_url ?? null;
   }
   if (sharedRef && plan.sharedUpdates.size && client.ensureBranch) {
-    const sourceLabel = isPrivate ? `private-${sha256(repo).slice(0, 8)}` : repo.split('/').pop();
-    const sharedBranch = `chore/centinela-learnings-${sourceLabel}`;
+    const { sourceLabel, sharedBranch } = sharedHubIdentity(repo, isPrivate);
     const prefix = sharedRef.path ? `${sharedRef.path.replace(/\/+$/, '')}/` : 'learnings/';
     await client.ensureBranch({
       targetRepo: sharedRef.repo,
@@ -2274,7 +2317,8 @@ export async function runLearn({
       {
         addedLocal: [],
         addedShared: plan.addedShared,
-        retirements: [],
+        retirements: sharedRetirements,
+        updatedStats: sharedStats,
         promotions: [],
         regressions: [],
         astGrepProposals: [],

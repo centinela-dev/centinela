@@ -517,7 +517,7 @@ export async function reviewLocalRepo({
       throw new Error(`centinela review --ai: model returned "${outcome.error}"`);
     }
     if (outcome.result) {
-      let verified = validFindings(outcome.result, prompt.files);
+      let verified = validFindings(outcome.result, prompt.files, { learningIds: [] });
       if (verified.length) {
         const audit = await verifyFindings({
           model: activeModel,
