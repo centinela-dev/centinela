@@ -61,6 +61,7 @@ import {
   readAiHead,
   readAiRunTimestamps,
   renderAiComment,
+  resolveExploreModel,
   reviewBody,
   reviewComment,
   selectIncrementalFiles,
@@ -1718,10 +1719,7 @@ export async function runAiReview({
       config,
       tier: effectiveTier,
     });
-    const exploreModel = resolveModelForProvider(config.ai.fastModel || config.ai.model, {
-      provider: activeModel?.provider,
-      tier: 'fast',
-    });
+    const exploreModel = explored.model ?? resolveExploreModel(config, activeModel?.provider);
     for (const usage of explored.usages) logUsage('explore', exploreModel, usage);
     if (explored.context) {
       exploredSummary = explored.context;

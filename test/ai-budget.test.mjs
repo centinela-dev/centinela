@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import {
   AI_COSTS_MARKER,
@@ -720,4 +721,193 @@ test('runAiReview keeps a paid review when the verifier fails, and prices each e
   );
   assert.equal(step, 3);
   assert.equal(readAiCost(explored).usd, 0.0195);
+});
+
+test('resolveConfig and schema validate ai.exploreModel', async () => {
+  assert.equal(resolveConfig({}).ai.exploreModel, null);
+  assert.equal(resolveConfig({ ai: { exploreModel: null } }).ai.exploreModel, null);
+  assert.equal(
+    resolveConfig({ ai: { exploreModel: 'claude-haiku-5-5' } }).ai.exploreModel,
+    'claude-haiku-5-5'
+  );
+
+  for (const bad of ['', '   ', 42, true, {}]) {
+    assert.throws(
+      () => resolveConfig({ ai: { exploreModel: bad } }),
+      /ai\.exploreModel must be a non-empty string or null/
+    );
+  }
+
+  const schema = JSON.parse(
+    await readFile(new URL('../schema/centinela.schema.json', import.meta.url), 'utf8')
+  );
+  assert.deepEqual(schema.properties.ai.properties.exploreModel.type, ['string', 'null']);
+  assert.equal(schema.properties.ai.properties.exploreModel.default, null);
+});
+
+test('estimateMaxReviewCostUsd and checkMonthlyAiBudget respect ai.exploreModel and sliding-window caching', async () => {
+  // 1. Cheaper ai.exploreModel lowers worst-case review estimate.
+  const sonnetExplore = estimateMaxReviewCostUsd({
+    promptTokens: 30_000,
+    config: resolveConfig({
+      ai: { fastModel: 'claude-sonnet-5-5', exploreModel: null, verify: false, maxToolSteps: 6 },
+    }),
+    provider: 'anthropic',
+    tier: 'deep',
+  });
+  const haikuExplore = estimateMaxReviewCostUsd({
+    promptTokens: 30_000,
+    config: resolveConfig({
+      ai: { fastModel: 'claude-sonnet-5-5', exploreModel: 'claude-haiku-5-5', verify: false, maxToolSteps: 6 },
+    }),
+    provider: 'anthropic',
+    tier: 'deep',
+  });
+  assert.ok(haikuExplore < sonnetExplore, 'cheaper exploreModel lowers worst-case estimate');
+
+  // 2. Unpriced ai.exploreModel returns null and pauses monthly-capped automatic reviews fail-closed.
+  const unpricedExploreCfg = resolveConfig({
+    mode: 'external',
+    ai: {
+      provider: 'anthropic',
+      autoReview: 'tiered',
+      fastModel: 'claude-sonnet-5-5',
+      exploreModel: 'claude-unpriced-9-9',
+      maxCostUsdPerMonth: 5,
+    },
+  });
+  assert.equal(
+    estimateMaxReviewCostUsd({
+      promptTokens: 10_000,
+      config: unpricedExploreCfg,
+      provider: 'anthropic',
+      tier: 'deep',
+    }),
+    null
+  );
+  const client = makePrClient();
+  await triagePullRequest({
+    client,
+    config: unpricedExploreCfg,
+    number: 42,
+    repo: 'acme/repo',
+    version: 'abcdef12',
+    botLogin: 'github-actions[bot]',
+    env: {},
+    log: () => {},
+    clock: () => Date.parse('2026-12-15T12:00:00Z'),
+    model: {
+      provider: 'anthropic',
+      capabilities: { maxInputTokens: 180_000, supportsCaching: true, supportsEffort: true, supportsTools: true, cacheReadMultiplier: 0.1 },
+      messages: { create: async () => ({ content: [], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }) },
+      beta: { messages: { stream: () => ({ finalMessage: async () => ({ model: 'claude-sonnet-5-5', stop_reason: 'end_turn', content: [{ type: 'text', text: '{"summary":"ok","findings":[]}' }], usage: { input_tokens: 100, output_tokens: 50 } }) }) } },
+    },
+  });
+  assert.match(client.postedComments[0], /monthly spend could not be verified/);
+
+  // 3. Sliding-window caching on a 6-step explorer beats both uncached and static-prefix-only caching.
+  const uncached6 = estimateMaxReviewCostUsd({
+    promptTokens: 30_000,
+    config: resolveConfig({ ai: { promptCaching: false, maxToolSteps: 6, verify: false } }),
+    provider: 'anthropic',
+    tier: 'deep',
+  });
+  const cached6 = estimateMaxReviewCostUsd({
+    promptTokens: 30_000,
+    config: resolveConfig({ ai: { promptCaching: true, maxToolSteps: 6, verify: false } }),
+    provider: 'anthropic',
+    tier: 'deep',
+  });
+  const noExploreCached = estimateMaxReviewCostUsd({
+    promptTokens: 30_000,
+    config: resolveConfig({ ai: { promptCaching: true, agentic: false, verify: false } }),
+    provider: 'anthropic',
+    tier: 'deep',
+  });
+  const stepGrowth = Math.ceil((4 * 14_000) / 2.3) + 2_048;
+  let staticOnlyExplore = 0;
+  for (let i = 0; i < 6; i++) {
+    const usage =
+      i === 0
+        ? { cacheWrite: 30_000, output: 2_048 }
+        : { cacheRead: 30_000, input: Math.min(180_000, 30_000 + i * stepGrowth) - 30_000, output: 2_048 };
+    staticOnlyExplore += estimateCostUsd({ model: 'claude-sonnet-5-5', provider: 'anthropic', usage }).usd;
+  }
+  const exploreCached = cached6 - noExploreCached;
+  assert.ok(cached6 < uncached6, 'cached 6-step estimate is lower than uncached');
+  assert.ok(
+    exploreCached < staticOnlyExplore,
+    `sliding-window explorer (${exploreCached}) should be strictly cheaper than static-prefix-only (${staticOnlyExplore})`
+  );
+});
+
+test('runAiReview passes ai.exploreModel to exploreContext and bills explorer usage under ai.exploreModel', async () => {
+  const now = Date.parse('2026-12-16T09:00:00Z');
+  const client = makePrClient();
+  const seenExploreModels = [];
+  const seenReviewModels = [];
+  let step = 0;
+  await runAiReview({
+    options: {
+      client,
+      config: resolveConfig({
+        ai: {
+          model: 'claude-opus-5-5',
+          fastModel: 'claude-sonnet-5-5',
+          exploreModel: 'claude-haiku-5-5',
+          verify: false,
+        },
+      }),
+      number: 42,
+      repo: 'acme/repo',
+      version: 'abcdef12',
+      botLogin: 'github-actions[bot]',
+      log: () => {},
+      clock: () => now,
+    },
+    tier: 'fast',
+    env: {},
+    model: {
+      provider: 'anthropic',
+      capabilities: { maxInputTokens: 180_000, supportsCaching: true, supportsTools: true },
+      messages: {
+        create: async req => {
+          seenExploreModels.push(req.model);
+          step++;
+          return {
+            stop_reason: step < 2 ? 'tool_use' : 'end_turn',
+            content:
+              step < 2
+                ? [{ type: 'tool_use', id: 't1', name: 'list_dir', input: { path: '.' } }]
+                : [{ type: 'text', text: 'Explored context.' }],
+            usage: { input_tokens: 40_000, output_tokens: 1_000 },
+          };
+        },
+      },
+      beta: {
+        messages: {
+          stream: req => {
+            seenReviewModels.push(req.model);
+            return {
+              finalMessage: async () => ({
+                model: req.model,
+                stop_reason: 'end_turn',
+                content: [{ type: 'text', text: JSON.stringify({ summary: 'Clean', findings: [] }) }],
+                usage: { input_tokens: 10_000, output_tokens: 1_000 },
+              }),
+            };
+          },
+        },
+      },
+    },
+  });
+
+  assert.deepEqual(seenExploreModels, ['claude-haiku-5-5', 'claude-haiku-5-5']);
+  assert.deepEqual(seenReviewModels, ['claude-sonnet-5-5']);
+  // Explorer: 2 x Haiku 5.5 (40k in @ $0.10/1M + 1k out @ $0.50/1M = $0.0045 each -> $0.009)
+  // Fast review: Sonnet 5.5 (10k in @ $2/1M + 1k out @ $10/1M = $0.03)
+  // Total: $0.039 (versus $0.18 + $0.03 = $0.21 if billed as Sonnet).
+  const expectedExplore = 2 * estimateCostUsd({ model: 'claude-haiku-5-5', provider: 'anthropic', usage: { input: 40_000, output: 1_000 } }).usd;
+  const expectedReview = estimateCostUsd({ model: 'claude-sonnet-5-5', provider: 'anthropic', usage: { input: 10_000, output: 1_000 } }).usd;
+  assert.equal(readAiCost(client.postedComments[0]).usd, Number((expectedExplore + expectedReview).toFixed(6)));
 });

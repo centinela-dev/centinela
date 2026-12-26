@@ -111,6 +111,7 @@
     "effort": "high",
     "fastModel": "claude-sonnet-5-5",
     "fastEffort": "medium",
+    "exploreModel": null,
     "verifierModel": "claude-sonnet-5-5",
     "autoReview": "tiered",
     "deepFromSize": "L",
