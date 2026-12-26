@@ -1263,8 +1263,219 @@ test('workflow changes are checked for injection, privileged checkouts and timeo
     'workflow-pr-target-checkout:10',
     'workflow-timeout:5',
     'workflow-unpinned-action:11',
+    'workflow-unpinned-action:8',
     'workflow-write-all:3',
   ]);
+});
+
+test('workflow-unpinned-action flags actions/* and github/*, rejects bypasses, and respects scope', async () => {
+  const { checkWorkflows } = await import('../src/lib/workflows.mjs');
+  const sha = '3d3c42e5aac5ba805825da76410c181273ba90b1';
+  const upperSha = sha.toUpperCase();
+  const content = [
+    'on: push',
+    'jobs:',
+    '  build:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - uses: actions/checkout@v6',
+    '      - uses: actions/setup-node@v6',
+    '      - uses: github/codeql-action/init@v3',
+    '      - uses: thirdparty/action@main',
+    '      - { uses: evil/tool@v1 }',
+    '      - { name: step, uses: actions/checkout@v6 }',
+    `      - uses: actions/checkout@${sha}/evil`,
+    `      - uses: actions/checkout@${sha}#evil`,
+    '      - uses: actions/checkout@refs/heads/main',
+    `      - uses: actions/checkout@${sha},`,
+    `      - uses: actions/checkout@${sha}}`,
+    `      - uses: actions/checkout@${sha}'`,
+    `      - uses: actions/checkout@${sha}`,
+    `      - uses: actions/checkout@${upperSha}`,
+    `      - uses: 'actions/checkout@${sha}'`,
+    `      - uses: "actions/checkout@${sha}"`,
+    `      - { uses: actions/checkout@${sha} }`,
+    `      - { uses: 'actions/checkout@${sha}', with: {} }`,
+    `      - uses: actions/checkout@${sha} # v7.0.1`,
+    '      - uses: centinela-dev/centinela@v1',
+    '      - uses: ./.github/actions/local',
+    '      - uses: ./.github/actions/@scope/build',
+    '      - uses: ../shared/action@v1',
+    '      - uses: docker://alpine:3.18',
+    '      # uses: actions/checkout@v6',
+    '      - name: uses: actions/checkout@v6',
+    '      - run: |',
+    '          cat <<EOF',
+    '          uses: actions/checkout@v6',
+    '          EOF',
+  ].join('\n');
+  const lines = content.split('\n');
+  const findings = checkWorkflows({
+    owner: 'Centinela-Dev',
+    files: [
+      {
+        filename: '.github/workflows/ci.yml',
+        status: 'added',
+        patch: `@@ -0,0 +1,${lines.length} @@\n${lines.map(l => `+${l}`).join('\n')}`,
+      },
+    ],
+    workflows: [{ file: '.github/workflows/ci.yml', content }],
+  });
+  assert.deepEqual(
+    findings.map(f => `${f.id}:${f.severity}:${f.line}`),
+    [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18].map(
+      n => `workflow-unpinned-action:suggestion:${n}`
+    )
+  );
+
+  // Newly adding pull_request_target or workflow_run scans pre-existing unpinned uses lines.
+  for (const trigger of ['  pull_request_target:', '  workflow_run:']) {
+    const baseWf = [
+      'on:',
+      trigger,
+      'jobs:',
+      '  test:',
+      '    runs-on: ubuntu-latest',
+      '    timeout-minutes: 5',
+      '    steps:',
+      '      - uses: actions/checkout@v6',
+    ].join('\n');
+    const res = checkWorkflows({
+      owner: 'centinela-dev',
+      files: [
+        {
+          filename: '.github/workflows/priv.yml',
+          status: 'modified',
+          patch: `@@ -1,1 +1,2 @@\n on:\n+${trigger}`,
+        },
+      ],
+      workflows: [{ file: '.github/workflows/priv.yml', content: baseWf }],
+    });
+    assert.deepEqual(
+      res.map(f => `${f.id}:${f.line}`),
+      ['workflow-unpinned-action:8'],
+      `adding ${trigger.trim()} scans pre-existing unpinned actions`
+    );
+  }
+
+  // Non-trigger references to pull_request_target or workflow_run do not trigger a full-file scan.
+  const nonTriggerCases = [
+    "      if: github.event.workflow_run.conclusion == 'success'",
+    '      with: { id: ${{ github.event.workflow_run.id }} }',
+    '      # pull_request_target is intentionally avoided here',
+  ];
+  for (const addedLine of nonTriggerCases) {
+    const wf = [
+      'on: push',
+      'jobs:',
+      '  test:',
+      '    runs-on: ubuntu-latest',
+      '    timeout-minutes: 5',
+      '    steps:',
+      '      - uses: actions/checkout@v6',
+      '      - name: Check',
+      addedLine,
+      '        run: echo ok',
+    ].join('\n');
+    const res = checkWorkflows({
+      owner: 'centinela-dev',
+      files: [
+        {
+          filename: '.github/workflows/ci.yml',
+          status: 'modified',
+          patch: `@@ -8,1 +8,2 @@\n       - name: Check\n+${addedLine}`,
+        },
+      ],
+      workflows: [{ file: '.github/workflows/ci.yml', content: wf }],
+    });
+    assert.deepEqual(res, [], `non-trigger line should not scan untouched uses: ${addedLine}`);
+  }
+
+  // Rendered EN and ES copy describes external actions rather than third-party actions.
+  const sample = [{ id: 'workflow-unpinned-action', severity: 'suggestion', file: '.github/workflows/ci.yml', line: 7, params: {} }];
+  const enBody = renderComment({
+    kind: 'pr',
+    repo: 'o/r',
+    config,
+    author: 'ana',
+    findings: sample,
+    language: 'en',
+    key: 'k',
+    rulesVersion: 'r',
+  });
+  assert.match(enBody, /external action/i);
+  assert.doesNotMatch(enBody, /third-party/i);
+  for (const formality of ['usted', 'tu']) {
+    const esBody = renderComment({
+      kind: 'pr',
+      repo: 'o/r',
+      config: resolveConfig({ language: { output: 'es', formality } }),
+      author: 'ana',
+      findings: sample,
+      language: 'es',
+      key: 'k',
+      rulesVersion: 'r',
+    });
+    assert.match(esBody, /action externa/i);
+    assert.doesNotMatch(esBody, /de terceros/i);
+  }
+});
+
+test('createClient sends GitHub REST API 2026-03-10 and commitPulls degrades cleanly', async () => {
+  const { GITHUB_API_VERSION } = await import('../src/lib/github.mjs');
+  assert.equal(GITHUB_API_VERSION, '2026-03-10');
+
+  const seen = [];
+  const client = createClient({
+    token: 't',
+    repo: 'o/r',
+    fetchImpl: async (url, init) => {
+      seen.push({ url, method: init.method, version: init.headers['x-github-api-version'] });
+      if (url.includes('/commits/deadbeef/pulls')) {
+        return new Response(JSON.stringify([{ number: 42, merged_at: '2026-12-01T00:00:00Z' }]), {
+          status: 200,
+        });
+      }
+      if (url.includes('/commits/s403/pulls')) return new Response('forbidden', { status: 403 });
+      if (url.includes('/commits/s404/pulls')) return new Response('not found', { status: 404 });
+      if (url.includes('/commits/s422/pulls')) return new Response('unprocessable', { status: 422 });
+      return new Response('{}', { status: 200 });
+    },
+  });
+
+  await client.repository();
+  const pulls = await client.commitPulls('deadbeef');
+  assert.deepEqual(pulls, [{ number: 42, merged_at: '2026-12-01T00:00:00Z' }]);
+  assert.deepEqual(await client.commitPulls('s403'), []);
+  assert.deepEqual(await client.commitPulls('s404'), []);
+  assert.deepEqual(await client.commitPulls('s422'), []);
+  assert.ok(seen.length >= 5);
+  for (const call of seen) {
+    assert.equal(call.version, '2026-03-10');
+  }
+  assert.equal(seen[1].url, 'https://api.github.com/repos/o/r/commits/deadbeef/pulls');
+  assert.equal(seen[1].method, 'GET');
+});
+
+test('reusable-centinela-execute pins claude-code-action consistently to one SHA with a version comment', () => {
+  const yml = readFileSync(
+    new URL('../.github/workflows/reusable-centinela-execute.yml', import.meta.url),
+    'utf8'
+  );
+  const matches = [
+    ...yml.matchAll(
+      /uses:\s*anthropics\/claude-code-action@([0-9a-f]{40})\s+#\s+(v\d+\.\d+\.\d+)\b/g
+    ),
+  ];
+  assert.equal(matches.length, 2, 'both jobs pin anthropics/claude-code-action with a 40-char SHA and version comment');
+  assert.equal(matches[0][1], matches[1][1], 'both jobs share the same pinned SHA');
+  assert.equal(matches[0][2], matches[1][2], 'both jobs share the same version comment');
+  assert.notEqual(
+    matches[0][1],
+    '4411a9e9b0283becf4b924f7bce360fd7756c78c',
+    'claude-code-action pin is updated beyond v1.0.290'
+  );
 });
 
 test('a pull request review uses the detected stack and fetches changed workflows', async () => {

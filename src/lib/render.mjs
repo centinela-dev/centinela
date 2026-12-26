@@ -139,7 +139,7 @@ const MESSAGES = {
     'workflow-write-all': () =>
       'It grants `permissions: write-all`. Please grant only the permissions the job needs.',
     'workflow-unpinned-action': () =>
-      'It uses a third-party action by tag or branch. Please pin it to a full commit SHA so a moved tag cannot change what runs.',
+      'It uses an external action by tag or branch. Please pin it to a full commit SHA so a moved tag cannot change what runs.',
     'workflow-timeout': p =>
       `The job ${code(p.job)} has no \`timeout-minutes\`, so a hung run can hold a runner for hours. Please set one.`,
     'dynamic-code': () => 'It evaluates code dynamically (`eval` or `new Function`).',
@@ -275,7 +275,7 @@ const MESSAGES = {
     'workflow-write-all': () =>
       'Otorga `permissions: write-all`. Por favor otorgue solo los permisos que el job necesita.',
     'workflow-unpinned-action': () =>
-      'Usa una action de terceros por tag o rama. Por favor fíjela a un SHA completo para que un tag movido no cambie lo que se ejecuta.',
+      'Usa una action externa por tag o rama. Por favor fíjela a un SHA completo para que un tag movido no cambie lo que se ejecuta.',
     'workflow-timeout': p =>
       `El job ${code(p.job)} no tiene \`timeout-minutes\`, así que una ejecución colgada puede ocupar un runner por horas. Por favor defina uno.`,
     'dynamic-code': () => 'Evalúa código dinámicamente (`eval` o `new Function`).',
@@ -396,7 +396,7 @@ const MESSAGES = {
     'workflow-write-all': () =>
       'Otorga `permissions: write-all`. Por favor otorga solo los permisos que el job necesita.',
     'workflow-unpinned-action': () =>
-      'Usa una action de terceros por tag o rama. Por favor fíjala a un SHA completo para que un tag movido no cambie lo que se ejecuta.',
+      'Usa una action externa por tag o rama. Por favor fíjala a un SHA completo para que un tag movido no cambie lo que se ejecuta.',
     'workflow-timeout': p =>
       `El job ${code(p.job)} no tiene \`timeout-minutes\`, así que una ejecución colgada puede ocupar un runner por horas. Por favor define uno.`,
     obfuscation: () =>

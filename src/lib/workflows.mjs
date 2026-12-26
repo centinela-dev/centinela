@@ -31,8 +31,13 @@ export function untrusted(text) {
   });
 }
 
-const USES = /\buses:\s*['"]?([\w.-]+)\/[\w./-]+@([\w.-]+)/;
+const USES =
+  /^\s*(?:-\s+)?(\{(?:.*,)?\s*)?uses:\s*(['"])?([A-Za-z0-9][\w-]*)\/[\w./-]+@(\S+)/;
 const indent = line => line.match(/^\s*/)[0].length;
+const isSameOwner = (actionOwner, repoOwner) =>
+  Boolean(repoOwner) && actionOwner.toLowerCase() === repoOwner.toLowerCase();
+const stripExprAndComment = text =>
+  text.replace(EXPRESSION, '').replace(/(?:^|\s)#.*$/, '');
 
 /** Line numbers (1-based) inside `run:` scripts, where `${{ }}` lands in a shell. */
 export function runLines(content) {
@@ -103,10 +108,9 @@ export function checkWorkflows({ files, workflows = [], owner }) {
     const addedSet = new Set(added.map(l => l.line));
     const scripts = runLines(content);
     const privileged = PRIVILEGED.test(content);
+    const allLines = content.split('\n').map((text, i) => ({ line: i + 1, text }));
     // A newly privileged workflow runs its existing steps with a write token: review all of it.
-    const scanned = added.some(l => PRIVILEGED.test(l.text))
-      ? content.split('\n').map((text, i) => ({ line: i + 1, text }))
-      : added;
+    const scanned = added.some(l => PRIVILEGED.test(l.text)) ? allLines : added;
     for (const { line, text } of scanned) {
       if (scripts.has(line) && untrusted(text)) {
         results.push(finding('workflow-injection', 'blocking', file, line));
@@ -119,12 +123,22 @@ export function checkWorkflows({ files, workflows = [], owner }) {
       if (/\bpermissions:\s*write-all\b/.test(text)) {
         results.push(finding('workflow-write-all', 'maintainer', file, line));
       }
+    }
+    const newlyPrivileged = added.some(
+      l =>
+        !scripts.has(l.line) &&
+        !/^\s*(?:-\s+)?if:/.test(l.text) &&
+        PRIVILEGED.test(stripExprAndComment(l.text))
+    );
+    const unpinnedScope = newlyPrivileged ? allLines : added;
+    for (const { line, text } of unpinnedScope) {
+      if (scripts.has(line)) continue;
       const uses = text.match(USES);
-      if (
-        uses &&
-        !['actions', 'github', owner].includes(uses[1]) &&
-        !/^[0-9a-f]{40}$/.test(uses[2])
-      ) {
+      if (!uses) continue;
+      const [, flow, quote, actionOwner, rawRef] = uses;
+      let ref = flow ? rawRef.replace(/[,}]+$/, '') : rawRef;
+      if (quote && ref.endsWith(quote)) ref = ref.slice(0, -1);
+      if (!isSameOwner(actionOwner, owner) && !/^[0-9a-f]{40}$/i.test(ref)) {
         results.push(finding('workflow-unpinned-action', 'suggestion', file, line));
       }
     }

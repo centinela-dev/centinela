@@ -4,6 +4,13 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Security
+- **Flag unpinned `actions/*` and `github/*` tags (`src/lib/workflows.mjs`, `src/lib/render.mjs`):** `workflow-unpinned-action` no longer exempts `actions/*` and `github/*`, matches only YAML `uses:` keys (including flow-style maps) outside `run:` scripts, compares the repository owner case-insensitively, rejects SHA-prefix and trailing-delimiter bypasses, and scans pre-existing `uses:` lines when a PR newly adds `pull_request_target` or `workflow_run`.
+- **Update pinned `claude-code-action` (`.github/workflows/reusable-centinela-execute.yml`):** bumped both Tier 2 jobs from `v1.0.290` to `v1.0.298` (`bbf0250c9672175517039bce8e01e0ec1dfc7b23`).
+
+### Changed
+- **GitHub REST API `2026-03-10` (`src/lib/github.mjs`, `src/lib/learnings.mjs`, `src/lib/ai.mjs`):** upgraded the `x-github-api-version` header from `2022-11-28` to `2026-03-10`, added `client.commitPulls` as a fallback in `harvestRegressions` for commit-only reverts now that `merge_commit_sha` is removed from PR payloads, and preserved `submodule` and `symlink` types in the explorer's `list_dir` tool.
+
 ## [1.16.2] - 2026-12-25
 
 ### Security

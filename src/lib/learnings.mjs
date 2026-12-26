@@ -712,27 +712,41 @@ export async function harvestRegressions({
     });
 
     let regressedPr = null;
+    let targetRaw = null;
     if (reg.targetPr && reg.targetPr !== reg.pr) {
-      const targetRaw =
+      targetRaw =
         byNumber.get(reg.targetPr) ??
         (client.pull ? await client.pull(reg.targetPr).catch(() => null) : null);
-      if (targetRaw && targetRaw.number !== reg.pr && (targetRaw.merged_at || targetRaw.merged === true)) {
-        const targetFilesRaw = client.pullFiles
-          ? await client.pullFiles(targetRaw.number).catch(() => [])
-          : [];
-        const targetSummary = summarizePrDiff(targetFilesRaw, {
-          maxFiles: boundedFiles,
-          maxBytes: boundedBytes,
-        });
-        regressedPr = {
-          number: targetRaw.number,
-          title: String(targetRaw.title ?? '').trim().slice(0, 200),
-          body: String(targetRaw.body ?? '').slice(0, 1500),
-          mergedAt: targetRaw.merged_at ?? null,
-          files: targetSummary.filenames,
-          diff: targetSummary.diff,
-        };
-      }
+    } else if (!reg.targetPr && reg.revertedCommit && client.commitPulls) {
+      const related = await client.commitPulls(reg.revertedCommit).catch(() => []);
+      const revertMs = Date.parse(reg.mergedAt);
+      const match = (Array.isArray(related) ? related : []).find(p => {
+        if (!p || !Number.isInteger(p.number) || p.number === reg.pr) return false;
+        if (!p.merged_at && p.merged !== true) return false;
+        const targetMs = Date.parse(p.merged_at);
+        if (Number.isFinite(revertMs) && Number.isFinite(targetMs) && targetMs > revertMs) {
+          return false;
+        }
+        return true;
+      });
+      if (match) targetRaw = byNumber.get(match.number) ?? match;
+    }
+    if (targetRaw && targetRaw.number !== reg.pr && (targetRaw.merged_at || targetRaw.merged === true)) {
+      const targetFilesRaw = client.pullFiles
+        ? await client.pullFiles(targetRaw.number).catch(() => [])
+        : [];
+      const targetSummary = summarizePrDiff(targetFilesRaw, {
+        maxFiles: boundedFiles,
+        maxBytes: boundedBytes,
+      });
+      regressedPr = {
+        number: targetRaw.number,
+        title: String(targetRaw.title ?? '').trim().slice(0, 200),
+        body: String(targetRaw.body ?? '').slice(0, 1500),
+        mergedAt: targetRaw.merged_at ?? null,
+        files: targetSummary.filenames,
+        diff: targetSummary.diff,
+      };
     }
 
     const paths = [

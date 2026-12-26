@@ -270,6 +270,20 @@ test('read-only agentic tools search, read bounded lines, reject traversal, and 
   );
 });
 
+test('executeReadOnlyTool list_dir preserves submodule and symlink entry types', async () => {
+  const client = {
+    listDir: async () => [
+      { name: 'src', path: 'src', type: 'dir' },
+      { name: 'index.mjs', path: 'index.mjs', type: 'file' },
+      { name: 'vendor', path: 'vendor', type: 'submodule' },
+      { name: 'latest', path: 'latest', type: 'symlink' },
+    ],
+  };
+  const pr = { number: 1, base: { sha: 'b1' }, head: { sha: 'h1' } };
+  const out = await executeReadOnlyTool({ name: 'list_dir', input: { path: '' }, client, pr });
+  assert.equal(out, ['dir  src', 'file index.mjs', 'submodule vendor', 'symlink latest'].join('\n'));
+});
+
 test('agentic exploration + critic verifier filter false positives in runAiReview', async () => {
   const pr = {
     number: 526,
@@ -4059,6 +4073,123 @@ test('harvestRegressions bounds diffs, skips lockfiles, respects toggle, and deg
   assert.deepEqual(harvested[0].paths, ['src/http.ts']);
   assert.equal(harvested[1].fixPr.number, 203);
   assert.equal(harvested[1].regressedPr, null, 'missing target PR degrades gracefully to null');
+});
+
+test('harvestRegressions resolves commit-only reverts via commitPulls when merge_commit_sha is absent', async () => {
+  const { createClient } = await import('../src/lib/github.mjs');
+  const now = Date.parse('2026-12-04T12:00:00Z');
+  const commitCalls = [];
+  const client = {
+    closedPulls: async () => [
+      {
+        number: 310,
+        title: 'Revert "feat(cache): enable write-through"',
+        body: 'This reverts commit deadbeef1234.',
+        merged_at: '2026-12-03T10:00:00Z',
+      },
+      {
+        number: 311,
+        title: 'Revert "chore: missing target"',
+        body: 'This reverts commit aaaaaaa11111.',
+        merged_at: '2026-12-03T11:00:00Z',
+      },
+      {
+        number: 312,
+        title: 'Revert "chore: error target"',
+        body: 'This reverts commit bbbbbbb22222.',
+        merged_at: '2026-12-03T12:00:00Z',
+      },
+    ],
+    commitPulls: async sha => {
+      commitCalls.push(sha);
+      if (sha === 'deadbeef1234') {
+        return [
+          { number: 308, title: 'unmerged', merged_at: null },
+          { number: 310, title: 'self match', merged_at: '2026-12-03T10:00:00Z' },
+          { number: 315, title: 'merged after revert', merged_at: '2026-12-04T09:00:00Z' },
+          {
+            number: 305,
+            title: 'feat(cache): enable write-through',
+            body: 'Turns on write-through caching.',
+            merged_at: '2026-12-01T08:00:00Z',
+          },
+        ];
+      }
+      if (sha === 'aaaaaaa11111') return [];
+      throw new Error('network error');
+    },
+    pullFiles: async num =>
+      num === 305 || num === 310
+        ? [{ filename: 'src/cache.mjs', status: 'modified', patch: '@@ -1 +1 @@\n+x' }]
+        : [],
+  };
+
+  const harvested = await harvestRegressions({
+    client,
+    config: defaults,
+    repo: 'acme/service',
+    now,
+  });
+  assert.deepEqual(commitCalls, ['deadbeef1234', 'aaaaaaa11111', 'bbbbbbb22222']);
+  assert.equal(harvested.length, 3);
+  assert.equal(harvested[0].fixPr.number, 310);
+  assert.equal(harvested[0].regressedPr?.number, 305);
+  assert.equal(harvested[0].regressedPr?.title, 'feat(cache): enable write-through');
+  assert.equal(harvested[1].regressedPr, null, 'empty commitPulls degrades to null');
+  assert.equal(harvested[2].regressedPr, null, 'rejected commitPulls degrades to null');
+
+  // End-to-end with createClient verifying 2026-03-10 header and /commits/<sha>/pulls call.
+  const requests = [];
+  const realClient = createClient({
+    token: 't',
+    repo: 'acme/service',
+    fetchImpl: async (url, init) => {
+      requests.push({ url, version: init.headers['x-github-api-version'] });
+      if (url.includes('/pulls?state=closed')) {
+        return new Response(
+          JSON.stringify([
+            {
+              number: 410,
+              title: 'Revert "feat: toggle"',
+              body: 'This reverts commit cafe12345678.',
+              merged_at: '2026-12-03T10:00:00Z',
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/commits/cafe12345678/pulls')) {
+        return new Response(
+          JSON.stringify([
+            {
+              number: 401,
+              title: 'feat: toggle',
+              body: 'Adds toggle.',
+              merged_at: '2026-12-02T10:00:00Z',
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/pulls/410/files') || url.includes('/pulls/401/files')) {
+        return new Response(
+          JSON.stringify([{ filename: 'src/toggle.mjs', status: 'modified', patch: '@@ -1 +1 @@\n+1' }]),
+          { status: 200 }
+        );
+      }
+      return new Response('[]', { status: 200 });
+    },
+  });
+  const e2e = await harvestRegressions({
+    client: realClient,
+    config: defaults,
+    repo: 'acme/service',
+    now,
+  });
+  assert.equal(e2e.length, 1);
+  assert.equal(e2e[0].regressedPr?.number, 401);
+  assert.ok(requests.every(r => r.version === '2026-03-10'));
+  assert.ok(requests.some(r => r.url.endsWith('/repos/acme/service/commits/cafe12345678/pulls')));
 });
 
 test('regression prompt wraps untrusted input in XML, redacts breakout tags, and schema is provider-safe', () => {
