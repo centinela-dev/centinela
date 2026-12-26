@@ -21,7 +21,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: What to run (lifecycle, review, triage, learn)
+        description: What to run (lifecycle, queue, review, triage, learn)
         required: false
         default: lifecycle
       number:

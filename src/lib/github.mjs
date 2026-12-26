@@ -44,15 +44,22 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
     return { status: response.status, data, link: response.headers.get('link') };
   }
 
-  async function paginate(path, limit = 3000) {
+  async function paginateWithMeta(path, limit = 3000, { stopWhen = null } = {}) {
     const items = [];
     let next = `${path}${path.includes('?') ? '&' : '?'}per_page=100`;
     while (next && items.length < limit) {
       const { data, link } = await request('GET', next);
-      items.push(...data);
+      for (const item of data) {
+        items.push(item);
+        if (stopWhen?.(item)) return { items, complete: true };
+      }
       next = link?.match(/<([^>]+)>;\s*rel="next"/)?.[1] ?? null;
     }
-    return items;
+    return { items, complete: !next };
+  }
+
+  async function paginate(path, limit = 3000) {
+    return (await paginateWithMeta(path, limit)).items;
   }
 
   return {
@@ -169,10 +176,123 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
         r => (Array.isArray(r.data) ? r.data : [])
       );
     },
-    openPulls: (limit = 30) =>
-      paginate('/{repo}/pulls?state=open&sort=updated&direction=desc', limit),
+    openPulls: (limit = 30, { sort = 'updated', direction = 'desc' } = {}) =>
+      paginate(
+        `/{repo}/pulls?state=open&sort=${encodeURIComponent(sort)}&direction=${encodeURIComponent(direction)}`,
+        limit
+      ),
     closedPulls: (limit = 30) =>
       paginate('/{repo}/pulls?state=closed&sort=updated&direction=desc', limit),
+    createIssue: ({ title, body, labels } = {}) =>
+      request('POST', '/{repo}/issues', {
+        body: { title, body, ...(labels?.length ? { labels } : {}) },
+      }).then(r => r.data),
+    updateIssue: (number, { title, body } = {}) =>
+      request('PATCH', `/{repo}/issues/${number}`, { body: { title, body } }).then(r => r.data),
+    async openIssues(limit = 2000, { stopWhen = null } = {}) {
+      const [owner, name] = repo.split('/');
+      const query = `query($owner: String!, $name: String!, $after: String) {
+        repository(owner: $owner, name: $name) {
+          pinnedIssues(first: 3) {
+            nodes { issue { id number state title body author { __typename login } } }
+          }
+          issues(states: OPEN, first: 100, after: $after, orderBy: { field: UPDATED_AT, direction: DESC }) {
+            pageInfo { hasNextPage endCursor }
+            nodes { id number title body author { __typename login } }
+          }
+        }
+      }`;
+      const normalize = (node, pinnedIds) => {
+        const isBot = node.author?.__typename === 'Bot';
+        const rawLogin = node.author?.login ?? null;
+        const login =
+          isBot && rawLogin && !rawLogin.endsWith('[bot]') ? `${rawLogin}[bot]` : rawLogin;
+        return {
+          number: node.number,
+          node_id: node.id,
+          title: node.title ?? '',
+          body: node.body ?? '',
+          pinned: pinnedIds.has(node.id),
+          user: rawLogin ? { login, type: isBot ? 'Bot' : 'User' } : null,
+        };
+      };
+      const pinnedIds = new Set();
+      const byNumber = new Map();
+      let after = null;
+      let complete = true;
+      let useRestFallback = false;
+
+      while (byNumber.size < limit) {
+        const res = await request('POST', `${API}/graphql`, {
+          body: { query, variables: { owner, name, after } },
+          allow: [403],
+        });
+        const repoData = res.data?.data?.repository;
+        if (!res.data || res.data.errors?.length || !repoData) {
+          useRestFallback = true;
+          break;
+        }
+        if (after === null) {
+          for (const entry of repoData.pinnedIssues?.nodes ?? []) {
+            const issue = entry?.issue;
+            if (!issue || issue.state !== 'OPEN') continue;
+            pinnedIds.add(issue.id);
+            const normalized = normalize(issue, pinnedIds);
+            byNumber.set(normalized.number, normalized);
+            if (stopWhen?.(normalized)) {
+              return { issues: [...byNumber.values()], complete: true };
+            }
+          }
+        }
+        for (const node of repoData.issues?.nodes ?? []) {
+          if (!node) continue;
+          const normalized = normalize(node, pinnedIds);
+          if (!byNumber.has(normalized.number)) byNumber.set(normalized.number, normalized);
+          if (stopWhen?.(byNumber.get(normalized.number))) {
+            return { issues: [...byNumber.values()], complete: true };
+          }
+        }
+        const pageInfo = repoData.issues?.pageInfo;
+        if (!pageInfo?.hasNextPage || !pageInfo?.endCursor) {
+          complete = true;
+          break;
+        }
+        after = pageInfo.endCursor;
+        if (byNumber.size >= limit) {
+          complete = false;
+          break;
+        }
+      }
+
+      if (useRestFallback) {
+        const rest = await paginateWithMeta(
+          '/{repo}/issues?state=open&sort=updated&direction=desc',
+          limit,
+          { stopWhen: stopWhen ? item => !item.pull_request && Boolean(stopWhen(item)) : null }
+        );
+        return {
+          issues: rest.items.filter(item => !item.pull_request),
+          complete: rest.complete,
+        };
+      }
+      return { issues: [...byNumber.values()], complete };
+    },
+    async pinIssue(issueNodeId) {
+      if (!issueNodeId) return false;
+      const mutation = `mutation($issueId: ID!) {
+        pinIssue(input: { issueId: $issueId }) { issue { id number } }
+      }`;
+      try {
+        const res = await request('POST', `${API}/graphql`, {
+          body: { query: mutation, variables: { issueId: issueNodeId } },
+          allow: [403],
+        });
+        if (!res.data || res.data.errors?.length) return false;
+        return Boolean(res.data?.data?.pinIssue?.issue?.id);
+      } catch {
+        return false;
+      }
+    },
     async tree(ref) {
       const { data } = await request('GET', `/{repo}/git/trees/${ref}?recursive=1`);
       return data.tree.filter(entry => entry.type === 'blob').map(entry => entry.path);

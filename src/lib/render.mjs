@@ -1,5 +1,5 @@
 import { linkFor } from './config.mjs';
-import { detectLanguage, markerFor } from './core.mjs';
+import { QUEUE_MARKER, detectLanguage, markerFor, stateMarkerFor } from './core.mjs';
 import { packName } from './packs.mjs';
 import { enforceCommentBudget, MAX_COMMENT_CHARS } from './walkthrough.mjs';
 
@@ -511,6 +511,11 @@ const TEXT = {
   },
 };
 
+export const COMMENT_HEADINGS = {
+  blocking: [TEXT.en.blocking, TEXT.es.blocking],
+  maintainer: [TEXT.en.maintainer, TEXT.es.maintainer],
+};
+
 /** Group repeated location-only findings so one rule never floods the comment. */
 function lines(items, language, ctx, formality = 'usted') {
   const seen = new Map();
@@ -567,6 +572,7 @@ export function renderComment({
   walkthrough = null,
   stack = [],
   aiBudgetNotice = null,
+  stateSummary = null,
 }) {
   const formality = config?.language?.formality === 'tu' ? 'tu' : 'usted';
   const text = language === 'es' && formality === 'tu' ? { ...TEXT.es, ...TEXT_ES_TU } : TEXT[language];
@@ -581,13 +587,13 @@ export function renderComment({
     },
   };
   const pr = kind === 'pr';
+  const headerLines = [markerFor(key, { approved: approvedSha, tree, seen })];
+  if (pr && stateSummary) headerLines.push(stateMarkerFor(stateSummary));
+  headerLines.push(pr ? text.thanksPr(author) : text.thanksIssue(author));
   const sections = [
     {
       key: 'header',
-      text: [
-        markerFor(key, { approved: approvedSha, tree, seen }),
-        pr ? text.thanksPr(author) : text.thanksIssue(author),
-      ].join('\n'),
+      text: headerLines.join('\n'),
     },
   ];
   if (welcome) {
@@ -669,4 +675,262 @@ export function renderComment({
     text: `<sub>[Centinela](${HOME}) · ${rules}${detected} · ${text.footer(pr)}</sub>`,
   });
   return enforceCommentBudget(sections, MAX_COMMENT_CHARS);
+}
+
+const SAFE_GH_URL = /^https:\/\/github\.com\/[^\s()<>]+$/;
+
+/** Sanitizes untrusted prose for a single Markdown table cell, truncating before escaping. */
+function sanitizeTableCell(text = '', maxLen = 80) {
+  let clean = String(text ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (clean.length > maxLen) {
+    clean = `${clean.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
+  }
+  return clean
+    .replace(/\\/g, '\\\\')
+    .replace(/\|/g, '\\|')
+    .replace(/`/g, "'")
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/@(?=\w)/g, '@\u200b')
+    .replace(/!\[/g, '!\\[')
+    .replace(/\]\(/g, ']\\(');
+}
+
+function sanitizeAuthorCode(login = '') {
+  const clean = String(login ?? '')
+    .replace(/[\u0000-\u001f\u007f-\u009f`|]/g, '')
+    .trim();
+  return `\`${clean || 'unknown'}\``;
+}
+
+export const QUEUE_TEXT = {
+  en: {
+    defaultTitle: 'Pull request queue',
+    intro: 'Open pull requests ranked by review priority from deterministic signals and existing reviews.',
+    empty: 'No open pull requests in scope right now.',
+    truncated: count =>
+      `Showing the oldest ${count} open pull requests in scope; additional open pull requests were not scored.`,
+    truncatedEmpty:
+      'No open pull requests in scope were found within the scan limit; additional open pull requests were not scored.',
+    omitted: count =>
+      `${count} more pull ${count === 1 ? 'request' : 'requests'} omitted due to comment length limit.`,
+    headers: {
+      pr: 'PR',
+      score: 'Score',
+      author: 'Author',
+      reason: 'Main reason',
+      details: 'Details',
+    },
+    reasons: {
+      blocking: 'Blocking checks',
+      maintainer: 'Needs maintainer',
+      sensitivePath: 'Sensitive path',
+      size: 'Large diff',
+      dependency: 'Dependency change',
+      firstContribution: 'First contribution',
+      daysWithoutResponse: 'Waiting for response',
+      approved: 'Approved',
+      unreviewed: 'Not reviewed yet',
+      stale: 'New commits since review',
+      clean: 'Ready for review',
+    },
+    blockingDetail: count => `${count} blocking`,
+    maintainerDetail: count => `${count} maintainer`,
+    waitingDetail: days => `${days}d waiting`,
+    firstTimerDetail: 'first-time',
+    staleDetail: 'stale review',
+    unreviewedDetail: 'unreviewed',
+    approvedDetail: 'approved',
+    suggestDetail: label => `suggest \`${label}\``,
+    suggestNote: label =>
+      `Note: \`${label}\` suggestions appear only when multiple non-blocking signals combine; Centinela never applies the label automatically.`,
+    updatedAt: iso => `Updated ${iso} UTC by [Centinela](${HOME}).`,
+  },
+  es: {
+    defaultTitle: 'Cola de pull requests',
+    intro:
+      'Pull requests abiertas ordenadas por prioridad de revisión según señales determinísticas y revisiones existentes. Revise primero las de mayor puntaje.',
+    empty: 'No hay pull requests abiertas en alcance en este momento.',
+    truncated: count =>
+      `Se muestran las ${count} pull requests abiertas más antiguas en alcance; las demás no se puntuaron.`,
+    truncatedEmpty:
+      'No se encontraron pull requests abiertas en alcance dentro del límite de escaneo; las demás pull requests abiertas no se puntuaron.',
+    omitted: count =>
+      `Se omitieron ${count} pull ${count === 1 ? 'request adicional' : 'requests adicionales'} por el límite de longitud del comentario.`,
+    headers: {
+      pr: 'PR',
+      score: 'Puntaje',
+      author: 'Autor',
+      reason: 'Motivo principal',
+      details: 'Detalles',
+    },
+    reasons: {
+      blocking: 'Chequeos bloqueantes',
+      maintainer: 'Requiere mantenedor',
+      sensitivePath: 'Ruta sensible',
+      size: 'Cambio grande',
+      dependency: 'Cambio de dependencia',
+      firstContribution: 'Primera contribución',
+      daysWithoutResponse: 'Esperando respuesta',
+      approved: 'Aprobada',
+      unreviewed: 'Sin revisar aún',
+      stale: 'Commits nuevos tras revisión',
+      clean: 'Lista para revisar',
+    },
+    blockingDetail: count => `${count} ${count === 1 ? 'bloqueante' : 'bloqueantes'}`,
+    maintainerDetail: count => `${count} mantenedor`,
+    waitingDetail: days => `${days}d esperando`,
+    firstTimerDetail: 'primera vez',
+    staleDetail: 'revisión desactualizada',
+    unreviewedDetail: 'sin revisar',
+    approvedDetail: 'aprobada',
+    suggestDetail: label => `sugerir \`${label}\``,
+    suggestNote: label =>
+      `Nota: la sugerencia de \`${label}\` solo aparece cuando se combinan varias señales no bloqueantes; Centinela nunca aplica la etiqueta automáticamente.`,
+    updatedAt: iso => `Actualizado el ${iso} UTC por [Centinela](${HOME}).`,
+  },
+  esTu: {
+    defaultTitle: 'Cola de pull requests',
+    intro:
+      'Pull requests abiertas ordenadas por prioridad de revisión según señales determinísticas y revisiones existentes. Revisa primero las de mayor puntaje.',
+    empty: 'No hay pull requests abiertas en alcance en este momento.',
+    truncated: count =>
+      `Se muestran las ${count} pull requests abiertas más antiguas en alcance; las demás no se puntuaron.`,
+    truncatedEmpty:
+      'No se encontraron pull requests abiertas en alcance dentro del límite de escaneo; las demás pull requests abiertas no se puntuaron.',
+    omitted: count =>
+      `Se omitieron ${count} pull ${count === 1 ? 'request adicional' : 'requests adicionales'} por el límite de longitud del comentario.`,
+    headers: {
+      pr: 'PR',
+      score: 'Puntaje',
+      author: 'Autor',
+      reason: 'Motivo principal',
+      details: 'Detalles',
+    },
+    reasons: {
+      blocking: 'Chequeos bloqueantes',
+      maintainer: 'Requiere mantenedor',
+      sensitivePath: 'Ruta sensible',
+      size: 'Cambio grande',
+      dependency: 'Cambio de dependencia',
+      firstContribution: 'Primera contribución',
+      daysWithoutResponse: 'Esperando respuesta',
+      approved: 'Aprobada',
+      unreviewed: 'Sin revisar aún',
+      stale: 'Commits nuevos tras revisión',
+      clean: 'Lista para revisar',
+    },
+    blockingDetail: count => `${count} ${count === 1 ? 'bloqueante' : 'bloqueantes'}`,
+    maintainerDetail: count => `${count} mantenedor`,
+    waitingDetail: days => `${days}d esperando`,
+    firstTimerDetail: 'primera vez',
+    staleDetail: 'revisión desactualizada',
+    unreviewedDetail: 'sin revisar',
+    approvedDetail: 'aprobada',
+    suggestDetail: label => `sugerir \`${label}\``,
+    suggestNote: label =>
+      `Nota: la sugerencia de \`${label}\` solo aparece cuando se combinan varias señales no bloqueantes; Centinela nunca aplica la etiqueta automáticamente.`,
+    updatedAt: iso => `Actualizado el ${iso} UTC por [Centinela](${HOME}).`,
+  },
+};
+
+function queueCatalog(language = 'en', formality = 'usted') {
+  if (language === 'es') return formality === 'tu' ? QUEUE_TEXT.esTu : QUEUE_TEXT.es;
+  return QUEUE_TEXT.en;
+}
+
+/** Resolves the issue title for the PR queue from config or the localized default. */
+export function queueTitle({ config = {}, language = 'en' } = {}) {
+  const configured = config?.queue?.title;
+  const resolved = linkFor(configured, language);
+  if (typeof resolved === 'string' && resolved.trim()) return resolved.trim();
+  return queueCatalog(language).defaultTitle;
+}
+
+function formatQueueRow(entry, text) {
+  const prLink = SAFE_GH_URL.test(entry.url ?? '')
+    ? `[#${entry.number}](${entry.url})`
+    : `#${entry.number}`;
+  const title = sanitizeTableCell(entry.title ?? '', 80);
+  const prCell = title ? `${prLink} ${title}` : prLink;
+  const authorCell = sanitizeAuthorCode(entry.author);
+  const primaryKey = entry.state?.approved
+    ? 'approved'
+    : (entry.reasons?.[0] ?? (entry.state?.reviewed ? 'clean' : 'unreviewed'));
+  const reasonCell = text.reasons[primaryKey] ?? text.reasons.clean;
+
+  const details = [];
+  if (entry.state?.approved) details.push(text.approvedDetail);
+  if (!entry.state?.reviewed) details.push(text.unreviewedDetail);
+  if (entry.state?.blocking > 0) details.push(text.blockingDetail(entry.state.blocking));
+  const totalMaintainer = (entry.state?.maintainer ?? 0) + (entry.state?.aiMaintainer ?? 0);
+  if (totalMaintainer > 0) details.push(text.maintainerDetail(totalMaintainer));
+  if (entry.state?.sizeLabel) details.push(`size/${sanitizeTableCell(entry.state.sizeLabel, 16)}`);
+  if (entry.firstTimer) details.push(text.firstTimerDetail);
+  if (entry.daysWaiting > 0) details.push(text.waitingDetail(entry.daysWaiting));
+  if (entry.state?.headStale) details.push(text.staleDetail);
+  if (entry.suggestedLabel) {
+    details.push(text.suggestDetail(sanitizeTableCell(entry.suggestedLabel, 50)));
+  }
+
+  return `| ${prCell} | ${entry.score} | ${authorCell} | ${reasonCell} | ${details.join(', ') || '—'} |`;
+}
+
+/** Renders the prioritized PR queue Markdown body under a row-aware MAX_COMMENT_CHARS budget. */
+export function renderQueue({
+  entries = [],
+  repo: _repo = '',
+  config = {},
+  language = 'en',
+  formality = 'usted',
+  now = Date.now(),
+  truncated = false,
+} = {}) {
+  const text = queueCatalog(language, formality);
+  const iso = new Date(Number.isFinite(now) ? now : Date.now()).toISOString().replace(/\.\d{3}Z$/, '');
+  const footerParts = [];
+  if (config?.queue?.suggestLabel && entries.some(e => e.suggestedLabel)) {
+    footerParts.push(text.suggestNote(sanitizeTableCell(config.queue.suggestLabel, 50)));
+  }
+  footerParts.push(`<sub>${text.updatedAt(iso)}</sub>`);
+  const footer = `\n\n${footerParts.join('\n\n')}`;
+
+  if (!entries.length) {
+    const emptyLines = [QUEUE_MARKER, text.intro];
+    if (truncated) emptyLines.push('', `> ${text.truncatedEmpty}`);
+    else emptyLines.push('', text.empty);
+    return `${emptyLines.join('\n')}${footer}`;
+  }
+
+  const headerLines = [QUEUE_MARKER, text.intro];
+  if (truncated) headerLines.push('', `> ${text.truncated(entries.length)}`);
+  headerLines.push(
+    '',
+    `| ${text.headers.pr} | ${text.headers.score} | ${text.headers.author} | ${text.headers.reason} | ${text.headers.details} |`,
+    '| --- | ---: | --- | --- | --- |'
+  );
+  const prefix = headerLines.join('\n');
+  const reserveNotice = `\n\n_${text.omitted(entries.length)}_`;
+
+  const keptRows = [];
+  let length = prefix.length;
+  for (let i = 0; i < entries.length; i++) {
+    const row = formatQueueRow(entries[i], text);
+    const remainingAfter = entries.length - (i + 1);
+    const trailing = remainingAfter > 0 ? reserveNotice.length + footer.length : footer.length;
+    if (length + 1 + row.length + trailing > MAX_COMMENT_CHARS) break;
+    keptRows.push(row);
+    length += 1 + row.length;
+  }
+
+  const omittedCount = entries.length - keptRows.length;
+  const bodyLines = [prefix, ...keptRows];
+  if (omittedCount > 0) {
+    bodyLines.push('', `_${text.omitted(omittedCount)}_`);
+  }
+  return `${bodyLines.join('\n')}${footer}`;
 }

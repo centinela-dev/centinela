@@ -221,6 +221,7 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
     if (days !== null && !(Number.isInteger(days) && days > 0))
       throw new Error(`centinela: lifecycle.${key} must be a positive number of days or null`);
   }
+  validateQueue(config.queue);
   const paused = config.labels.paused;
   if (!isObject(paused) || typeof paused.name !== 'string' || !paused.name.trim()) {
     throw new Error('centinela: labels.paused.name must be a non-empty label name');
@@ -236,6 +237,66 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
 }
 
 const SEVERITIES = ['blocking', 'maintainer', 'suggestion'];
+const QUEUE_KEYS = new Set(['enabled', 'pin', 'maxPrs', 'title', 'suggestLabel', 'weights']);
+const QUEUE_WEIGHT_KEYS = new Set([
+  'blocking',
+  'maintainer',
+  'sensitivePath',
+  'size',
+  'dependency',
+  'firstContribution',
+  'daysWithoutResponse',
+]);
+
+function validateQueue(queue) {
+  if (!isObject(queue)) throw new Error('centinela: queue must be an object');
+  const unknown = Object.keys(queue).find(key => !QUEUE_KEYS.has(key));
+  if (unknown) throw new Error(`centinela: unknown config key "queue.${unknown}"`);
+  if (typeof queue.enabled !== 'boolean') {
+    throw new Error('centinela: queue.enabled must be a boolean');
+  }
+  if (typeof queue.pin !== 'boolean') {
+    throw new Error('centinela: queue.pin must be a boolean');
+  }
+  if (!(Number.isInteger(queue.maxPrs) && queue.maxPrs >= 1 && queue.maxPrs <= 200)) {
+    throw new Error('centinela: queue.maxPrs must be an integer between 1 and 200');
+  }
+  const title = queue.title;
+  if (title !== null && title !== undefined) {
+    const validTitleString = value =>
+      typeof value === 'string' && value.trim().length > 0 && value.length <= 120;
+    const validTitleMap =
+      isObject(title) &&
+      Object.keys(title).length > 0 &&
+      Object.values(title).every(validTitleString);
+    if (!validTitleString(title) && !validTitleMap) {
+      throw new Error(
+        'centinela: queue.title must be null, a non-empty string (<= 120 chars), or a non-empty language map'
+      );
+    }
+  }
+  const suggestLabel = queue.suggestLabel;
+  if (
+    suggestLabel !== null &&
+    suggestLabel !== undefined &&
+    (typeof suggestLabel !== 'string' || !suggestLabel.trim() || suggestLabel.length > 50)
+  ) {
+    throw new Error('centinela: queue.suggestLabel must be null or a non-empty string (<= 50 chars)');
+  }
+  if (!isObject(queue.weights)) {
+    throw new Error('centinela: queue.weights must be an object');
+  }
+  const unknownWeight = Object.keys(queue.weights).find(key => !QUEUE_WEIGHT_KEYS.has(key));
+  if (unknownWeight) {
+    throw new Error(`centinela: unknown config key "queue.weights.${unknownWeight}"`);
+  }
+  for (const key of QUEUE_WEIGHT_KEYS) {
+    const val = queue.weights[key];
+    if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) {
+      throw new Error(`centinela: queue.weights.${key} must be a non-negative finite number`);
+    }
+  }
+}
 
 function validateStack(stack) {
   if (stack === 'auto' || (Array.isArray(stack) && stack.every(id => typeof id === 'string')))

@@ -313,6 +313,51 @@
         "closeAfterDays": { "type": ["integer", "null"], "minimum": 1 }
       }
     },
+    "queue": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Prioritized open pull request queue maintained as a single pinned issue during scheduled runs.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "pin": { "type": "boolean", "default": true },
+        "maxPrs": { "type": "integer", "minimum": 1, "maximum": 200, "default": 100 },
+        "title": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "minLength": 1, "maxLength": 120, "pattern": "\\S" },
+            {
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120,
+                "pattern": "\\S"
+              }
+            }
+          ]
+        },
+        "suggestLabel": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "minLength": 1, "maxLength": 50, "pattern": "\\S" }
+          ]
+        },
+        "weights": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "blocking": { "type": "number", "minimum": 0 },
+            "maintainer": { "type": "number", "minimum": 0 },
+            "sensitivePath": { "type": "number", "minimum": 0 },
+            "size": { "type": "number", "minimum": 0 },
+            "dependency": { "type": "number", "minimum": 0 },
+            "firstContribution": { "type": "number", "minimum": 0 },
+            "daysWithoutResponse": { "type": "number", "minimum": 0 }
+          }
+        }
+      }
+    },
     "issues": {
       "type": "object",
       "properties": {
