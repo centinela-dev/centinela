@@ -309,7 +309,15 @@ export async function parseAnthropicSse(response) {
     } else if (evt.type === 'message_delta') {
       if (typeof evt.delta?.model === 'string' && evt.delta.model) model = evt.delta.model;
       if (evt.delta?.stop_reason) stop_reason = evt.delta.stop_reason;
-      if (evt.usage?.output_tokens !== undefined) usage.output_tokens = evt.usage.output_tokens;
+      const u = evt.usage;
+      if (u) {
+        if (u.input_tokens != null) usage.input_tokens = u.input_tokens;
+        if (u.output_tokens != null) usage.output_tokens = u.output_tokens;
+        if (u.cache_read_input_tokens != null) usage.cache_read_input_tokens = u.cache_read_input_tokens;
+        if (u.cache_creation_input_tokens != null) {
+          usage.cache_creation_input_tokens = u.cache_creation_input_tokens;
+        }
+      }
     }
   };
 

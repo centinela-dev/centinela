@@ -4750,28 +4750,40 @@ test('parseAnthropicSse tracks fallback model on content_block_start fallback an
 
   const fallbackSse = await parseAnthropicSse({
     body: toStream([
-      'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":40}}}\n\n',
+      'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":40,"cache_read_input_tokens":5,"cache_creation_input_tokens":2}}}\n\n',
       'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
       'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"{\\"partial\\":"}}\n\n',
       'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"fallback","from":{"model":"claude-opus-5-5"},"to":{"model":"claude-sonnet-5-5"},"trigger":{"type":"refusal","category":"cyber"}}}\n\n',
       'event: content_block_start\ndata: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}\n\n',
       'event: content_block_delta\ndata: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"{\\"summary\\":\\"Fallback review\\",\\"findings\\":[]}"}}\n\n',
-      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}\n\n',
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":95,"cache_read_input_tokens":15,"cache_creation_input_tokens":8,"output_tokens":20}}\n\n',
     ]),
   });
   assert.equal(fallbackSse.model, 'claude-sonnet-5-5');
   assert.equal(fallbackSse.content[1].type, 'fallback');
   assert.equal(fallbackSse.content[2].text, '{"summary":"Fallback review","findings":[]}');
+  assert.deepEqual(fallbackSse.usage, {
+    input_tokens: 95,
+    output_tokens: 20,
+    cache_read_input_tokens: 15,
+    cache_creation_input_tokens: 8,
+  });
 
   const deltaModelSse = await parseAnthropicSse({
     body: toStream([
-      'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":10}}}\n\n',
+      'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":10,"cache_read_input_tokens":4,"cache_creation_input_tokens":1}}}\n\n',
       'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
       'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n',
-      'event: message_delta\ndata: {"type":"message_delta","delta":{"model":"claude-haiku-5-5","stop_reason":"end_turn"},"usage":{"output_tokens":3}}\n\n',
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"model":"claude-haiku-5-5","stop_reason":"end_turn"},"usage":{"input_tokens":null,"cache_read_input_tokens":null,"output_tokens":3}}\n\n',
     ]),
   });
   assert.equal(deltaModelSse.model, 'claude-haiku-5-5');
+  assert.deepEqual(deltaModelSse.usage, {
+    input_tokens: 10,
+    output_tokens: 3,
+    cache_read_input_tokens: 4,
+    cache_creation_input_tokens: 1,
+  });
 });
 
 test('ai.serverFallback config option and server-side fallback handling across askClaude, verifyFindings, and exploreContext', async () => {
