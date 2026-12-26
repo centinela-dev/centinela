@@ -160,9 +160,15 @@ export function sanitizeUrlForLog(url) {
   const queryIdx = clean.indexOf('?');
   if (queryIdx !== -1) clean = clean.slice(0, queryIdx);
 
+  const firstSlash = clean.indexOf('/');
   const schemeSep = clean.indexOf('://');
-  if (schemeSep !== -1 || clean.startsWith('//')) {
-    const authStart = schemeSep !== -1 ? schemeSep + 3 : 2;
+  const firstAt = clean.indexOf('@');
+  const hasSchemeAuthority =
+    schemeSep !== -1 &&
+    firstSlash === schemeSep + 1 &&
+    (firstAt === -1 || firstAt > schemeSep);
+  if (clean.startsWith('//') || hasSchemeAuthority) {
+    const authStart = clean.startsWith('//') ? 2 : schemeSep + 3;
     const pathStart = clean.indexOf('/', authStart);
     const authEnd = pathStart === -1 ? clean.length : pathStart;
     if (authEnd > authStart) {
@@ -172,8 +178,7 @@ export function sanitizeUrlForLog(url) {
       }
     }
   } else {
-    const pathStart = clean.indexOf('/');
-    const authEnd = pathStart === -1 ? clean.length : pathStart;
+    const authEnd = firstSlash === -1 ? clean.length : firstSlash;
     if (authEnd > 0) {
       const atIdx = clean.lastIndexOf('@', authEnd - 1);
       if (atIdx > 0 && !/\s/.test(clean.slice(0, atIdx))) {

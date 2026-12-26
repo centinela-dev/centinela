@@ -701,6 +701,22 @@ test('sanitizeUrlForLog, formatRetryError, and formatRetryNotice strip secrets a
     sanitizeUrlForLog('user:p@ss@host:badport/path?sig=secret'),
     'host:badport/path'
   );
+  assert.equal(
+    sanitizeUrlForLog('//user:secret@host/proxy/https://target'),
+    '//host/proxy/https://target'
+  );
+  assert.equal(
+    sanitizeUrlForLog('user:secret@host/proxy/https://target'),
+    'host/proxy/https://target'
+  );
+  assert.equal(
+    sanitizeUrlForLog('user:secret@host:badport/proxy/https://target'),
+    'host:badport/proxy/https://target'
+  );
+  assert.equal(
+    sanitizeUrlForLog('https://user:p@ss@host:badport/proxy/https://target'),
+    'https://host:badport/proxy/https://target'
+  );
   const perfStart = performance.now();
   const repeatedSlashes = '//'.repeat(25_000);
   assert.equal(sanitizeUrlForLog(repeatedSlashes), repeatedSlashes);
