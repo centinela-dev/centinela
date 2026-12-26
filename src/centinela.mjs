@@ -1585,13 +1585,16 @@ export async function runCommand({ command, options, kind, env = process.env }) 
   if (command.name === 'resolve') {
     if (kind !== 'pr') return react('confused');
     let failedResolve = false;
-    const rawThreads = client.reviewThreads
-      ? await client.reviewThreads(options.number).catch(error => {
-          log(`could not load review threads on #${options.number}: ${error.message}`);
-          options.onFailure?.(error);
-          return [];
-        })
-      : [];
+    let rawThreads = [];
+    if (client.reviewThreads) {
+      try {
+        rawThreads = await client.reviewThreads(options.number, { strict: true });
+      } catch (error) {
+        log(`could not load review threads on #${options.number}: ${error.message}`);
+        options.onFailure?.(error);
+        return react('confused');
+      }
+    }
     const { ownOpen } = partitionOpenThreads(rawThreads, options.botLogin);
     const targets = command.all
       ? ownOpen
@@ -2110,11 +2113,13 @@ export async function runConversation({
   let existingReviewComments = [];
   if (conversation.isReviewComment) {
     if (!conversation.inReplyToId) return log('top-level review comment is not a Centinela reply');
-    existingReviewComments = await client.reviewComments(number).catch(error => {
+    try {
+      existingReviewComments = await client.reviewComments(number);
+    } catch (error) {
       log(`could not load review comments on #${number}: ${error.message}`);
       options.onFailure?.(error);
-      return [];
-    });
+      return;
+    }
     parentComment = existingReviewComments.find(c => c.id === conversation.inReplyToId) ?? null;
     const isOwnParent =
       parentComment?.user?.type === 'Bot' &&
@@ -2239,7 +2244,11 @@ export async function runConversation({
     ) {
       await client
         .resolveReviewThreadForComment(number, rootComment?.id ?? parentComment?.id ?? comment.id)
-        .catch(() => false);
+        .catch(error => {
+          log(`could not resolve review thread on #${number}: ${error.message}`);
+          options.onFailure?.(error);
+          return false;
+        });
     }
   } else {
     await client.comment(number, reply);

@@ -79,7 +79,7 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
       request('POST', `/{repo}/pulls/${number}/reviews`, { body: review }),
     replyToReviewComment: (number, commentId, body) =>
       request('POST', `/{repo}/pulls/${number}/comments/${commentId}/replies`, { body: { body } }),
-    async reviewThreads(number) {
+    async reviewThreads(number, { strict = false } = {}) {
       const [owner, name] = repo.split('/');
       const query = `query($owner: String!, $name: String!, $number: Int!) {
         repository(owner: $owner, name: $name) {
@@ -105,8 +105,11 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
       }`;
       const { data } = await request('POST', `${API}/graphql`, {
         body: { query, variables: { owner, name, number } },
-        allow: [403],
+        allow: strict ? [] : [403],
       });
+      if (data?.errors?.length) {
+        throw new Error(data.errors.map(e => e.message).join('; '));
+      }
       return (data?.data?.repository?.pullRequest?.reviewThreads?.nodes ?? []).map(withThreadComments);
     },
     async resolveReviewThread(threadId) {

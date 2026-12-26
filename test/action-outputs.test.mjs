@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import * as centinela from '../src/centinela.mjs';
 import { resolveConfig } from '../src/lib/config.mjs';
+import { createClient } from '../src/lib/github.mjs';
 import { buildRunEvent } from '../src/lib/run-event.mjs';
 
 const {
@@ -802,14 +803,19 @@ test('main() writes outcome=failure when /centinela resolve or runConversation c
     };
 
     let reactions = [];
+    let issueCommentsPosted = [];
+    let reviewRepliesPosted = [];
+    let aiCalls = 0;
     let graphqlMode = 'ok';
     let failIssueComments = false;
     let failReviewComments = false;
+    let reviewCommentsList = [];
     let aiReplyText = JSON.stringify({ outcome: 'explained', reply: 'Checked.' });
 
     globalThis.fetch = async (url, { method = 'GET', body } = {}) => {
       const parsed = new URL(url);
       if (parsed.hostname === 'mock.ai.invalid') {
+        aiCalls++;
         return Response.json({
           choices: [{ message: { content: aiReplyText }, finish_reason: 'stop' }],
         });
@@ -820,6 +826,12 @@ test('main() writes outcome=failure when /centinela resolve or runConversation c
         if (query.includes('reviewThreads')) {
           if (graphqlMode === 'threads-500') {
             return Response.json({ message: 'Internal Server Error' }, { status: 500 });
+          }
+          if (graphqlMode === 'threads-403') {
+            return Response.json({ message: 'Resource not accessible by integration' }, { status: 403 });
+          }
+          if (graphqlMode === 'threads-error') {
+            return Response.json({ errors: [{ message: 'threads query failed' }] });
           }
           return Response.json({
             data: { repository: { pullRequest: { reviewThreads: { nodes: [openCentinelaThread] } } } },
@@ -841,6 +853,14 @@ test('main() writes outcome=failure when /centinela resolve or runConversation c
         reactions.push(JSON.parse(body).content);
         return Response.json({});
       }
+      if (method === 'POST' && pathname === '/repos/o/r/issues/12/comments') {
+        issueCommentsPosted.push(JSON.parse(body).body);
+        return Response.json({});
+      }
+      if (method === 'POST' && /^\/repos\/o\/r\/pulls\/12\/comments\/\d+\/replies$/.test(pathname)) {
+        reviewRepliesPosted.push({ pathname, body: JSON.parse(body).body });
+        return Response.json({});
+      }
       if (method !== 'GET') return Response.json({});
       if (pathname === '/repos/o/r') return Response.json({ default_branch: 'main' });
       if (pathname === '/repos/o/r/collaborators/maint/permission') {
@@ -857,7 +877,7 @@ test('main() writes outcome=failure when /centinela resolve or runConversation c
       }
       if (pathname === '/repos/o/r/pulls/12/comments') {
         if (failReviewComments) return Response.json({ message: 'Internal Server Error' }, { status: 500 });
-        return Response.json([]);
+        return Response.json(reviewCommentsList);
       }
       return Response.json({ message: 'Not Found' }, { status: 404 });
     };
@@ -904,12 +924,19 @@ test('main() writes outcome=failure when /centinela resolve or runConversation c
       repository: { default_branch: 'main' },
     };
 
-    // (a) /centinela resolve when reviewThreads GraphQL query throws HTTP 500 -> outcome=failure.
-    reactions = [];
-    graphqlMode = 'threads-500';
-    const threadsErr = await runMain({ eventName: 'issue_comment', payload: resolvePayload });
-    assert.equal(threadsErr.caught, null);
-    assert.equal(threadsErr.entries.outcome, 'failure');
+    // (a) /centinela resolve when reviewThreads GraphQL query fails (HTTP 500, HTTP 403, or GraphQL errors)
+    //     -> reacts confused (never +1), posts no misleading "no threads matched" comment, and emits outcome=failure.
+    for (const mode of ['threads-500', 'threads-403', 'threads-error']) {
+      reactions = [];
+      issueCommentsPosted = [];
+      graphqlMode = mode;
+      const threadsErr = await runMain({ eventName: 'issue_comment', payload: resolvePayload });
+      assert.equal(threadsErr.caught, null, mode);
+      assert.equal(threadsErr.entries.outcome, 'failure', mode);
+      assert.deepEqual(reactions, ['eyes', 'confused'], mode);
+      assert.ok(!reactions.includes('+1'), mode);
+      assert.equal(issueCommentsPosted.length, 0, mode);
+    }
 
     // (b) /centinela resolve when resolveReviewThread returns HTTP 403 (failedCount > 0) -> outcome=failure.
     reactions = [];
@@ -986,8 +1013,13 @@ test('main() writes outcome=failure when /centinela resolve or runConversation c
     assert.equal(convUnreadable.caught, null);
     assert.equal(convUnreadable.entries.outcome, 'failure');
 
-    // (g) runConversation on pull_request_review_comment when client.reviewComments() fails -> outcome=failure.
+    // (g) runConversation on pull_request_review_comment mentioning @centinela when client.reviewComments() fails
+    //     -> fails closed: outcome=failure, zero LLM calls, and zero posted replies.
     failReviewComments = true;
+    aiCalls = 0;
+    reviewRepliesPosted = [];
+    issueCommentsPosted = [];
+    aiReplyText = JSON.stringify({ outcome: 'explained', reply: 'Checked.' });
     const convInitialReviewCommentsErr = await runMain({
       eventName: 'pull_request_review_comment',
       payload: {
@@ -996,7 +1028,7 @@ test('main() writes outcome=failure when /centinela resolve or runConversation c
         comment: {
           id: 91,
           in_reply_to_id: 500,
-          body: 'Thanks, fixed.',
+          body: '@centinela thanks, fixed.',
           user: { login: 'ana', type: 'User' },
           author_association: 'NONE',
         },
@@ -1006,6 +1038,64 @@ test('main() writes outcome=failure when /centinela resolve or runConversation c
     });
     assert.equal(convInitialReviewCommentsErr.caught, null);
     assert.equal(convInitialReviewCommentsErr.entries.outcome, 'failure');
+    assert.equal(aiCalls, 0);
+    assert.equal(reviewRepliesPosted.length, 0);
+    assert.equal(issueCommentsPosted.length, 0);
+
+    // (h) runConversation when resolveReviewThreadForComment throws -> outcome=failure,
+    //     while a clean false return (e.g. 403 / already resolved) does not report failure.
+    failReviewComments = false;
+    reviewCommentsList = [
+      {
+        id: 500,
+        body: 'Bug\n<!-- centinela-ai-finding fp=aaa111 -->',
+        user: { login: 'github-actions[bot]', type: 'Bot' },
+      },
+    ];
+    aiReplyText = JSON.stringify({ outcome: 'dismissed', reply: 'Fair point, resolving.' });
+    const dismissPayload = {
+      action: 'created',
+      pull_request: pr,
+      comment: {
+        id: 92,
+        in_reply_to_id: 500,
+        body: 'This is intentional.',
+        user: { login: 'maint', type: 'User' },
+        author_association: 'OWNER',
+      },
+      repository: { default_branch: 'main' },
+    };
+
+    reviewRepliesPosted = [];
+    graphqlMode = 'resolve-error';
+    const convResolveErr = await runMain({
+      eventName: 'pull_request_review_comment',
+      payload: dismissPayload,
+      extraEnv: aiEnv,
+    });
+    assert.equal(convResolveErr.caught, null);
+    assert.equal(reviewRepliesPosted.length, 1);
+    assert.equal(convResolveErr.entries.outcome, 'failure');
+
+    reviewRepliesPosted = [];
+    graphqlMode = 'resolve-403';
+    const convResolveFalse = await runMain({
+      eventName: 'pull_request_review_comment',
+      payload: dismissPayload,
+      extraEnv: aiEnv,
+    });
+    assert.equal(convResolveFalse.caught, null);
+    assert.equal(reviewRepliesPosted.length, 1);
+    assert.equal(convResolveFalse.entries.outcome, 'skipped');
+
+    // (i) createClient().reviewThreads keeps 403 returning [] by default, throws on GraphQL errors,
+    //     and throws on 403 when strict: true.
+    graphqlMode = 'threads-403';
+    const ghClient = createClient({ token: 'ghs_test', repo: 'o/r', fetchImpl: globalThis.fetch });
+    assert.deepEqual(await ghClient.reviewThreads(12), []);
+    await assert.rejects(() => ghClient.reviewThreads(12, { strict: true }), /403/);
+    graphqlMode = 'threads-error';
+    await assert.rejects(() => ghClient.reviewThreads(12), /threads query failed/);
   } finally {
     globalThis.fetch = realFetch;
     if (realTypos === undefined) delete process.env.TYPOS_BIN;
