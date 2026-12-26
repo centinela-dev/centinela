@@ -19,6 +19,9 @@ export const DOCTOR_USAGE = `Usage:
 export const EVENT_POLICY_DOCS =
   'https://github.com/centinela-dev/centinela#public-repositories-allow-pull_request_target';
 const GH_TIMEOUT_MS = 10000;
+const NPM_TIMEOUT_MS = 5000;
+const STRICT_SEMVER_RE =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 const DOCTOR_CLI_OPTIONS = {
   dir: { type: 'string' },
@@ -51,6 +54,94 @@ function semverGte(current, minimum) {
     if (a[i] !== b[i]) return a[i] > b[i];
   }
   return true;
+}
+
+function parseStrictSemver(raw) {
+  if (typeof raw !== 'string') return null;
+  const match = STRICT_SEMVER_RE.exec(raw);
+  if (!match) return null;
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] ? match[4].split('.') : null,
+  };
+}
+
+export function compareSemver(a, b) {
+  const pa = parseStrictSemver(a);
+  const pb = parseStrictSemver(b);
+  if (!pa || !pb) return null;
+  for (const key of ['major', 'minor', 'patch']) {
+    if (pa[key] !== pb[key]) return pa[key] < pb[key] ? -1 : 1;
+  }
+  if (!pa.prerelease && !pb.prerelease) return 0;
+  if (pa.prerelease && !pb.prerelease) return -1;
+  if (!pa.prerelease && pb.prerelease) return 1;
+  const len = Math.min(pa.prerelease.length, pb.prerelease.length);
+  for (let i = 0; i < len; i++) {
+    const ia = pa.prerelease[i];
+    const ib = pb.prerelease[i];
+    if (ia === ib) continue;
+    const na = /^\d+$/.test(ia);
+    const nb = /^\d+$/.test(ib);
+    if (na && nb) {
+      const ba = BigInt(ia);
+      const bb = BigInt(ib);
+      return ba < bb ? -1 : 1;
+    }
+    if (na !== nb) return na ? -1 : 1;
+    return ia < ib ? -1 : 1;
+  }
+  if (pa.prerelease.length === pb.prerelease.length) return 0;
+  return pa.prerelease.length < pb.prerelease.length ? -1 : 1;
+}
+
+export async function checkPackageVersion({
+  currentVersion = pkg.version,
+  packageName = pkg.name,
+  fetchImpl = fetch,
+} = {}) {
+  if (typeof fetchImpl !== 'function' || typeof packageName !== 'string' || !packageName) return null;
+  const url = `https://registry.npmjs.org/-/package/${encodeURIComponent(packageName)}/dist-tags`;
+  let response;
+  try {
+    response = await fetchImpl(url, {
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(NPM_TIMEOUT_MS),
+    });
+  } catch {
+    return null;
+  }
+  if (!response?.ok) {
+    try {
+      await response?.body?.cancel?.();
+    } catch {
+      // ignore cancellation failures
+    }
+    return null;
+  }
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    return null;
+  }
+  const latest = typeof data?.latest === 'string' ? data.latest : null;
+  const cmp = latest ? compareSemver(currentVersion, latest) : null;
+  if (cmp === null) return null;
+  if (cmp < 0) {
+    return {
+      name: 'version',
+      status: 'warn',
+      detail: `v${currentVersion} is older than the latest published ${packageName}@${latest} on npm (run \`npx ${packageName}@${latest}\` or \`npm i -g ${packageName}@${latest}\`).`,
+    };
+  }
+  return {
+    name: 'version',
+    status: 'ok',
+    detail: `v${currentVersion} (latest on npm: v${latest}).`,
+  };
 }
 
 function defaultExec(bin, args, opts = {}) {
@@ -321,12 +412,14 @@ export function checkEventPolicy({ workflow, gh }) {
 /**
  * Runs deterministic diagnostics for a repository and local environment without reading or printing secrets.
  */
-export function diagnoseRepo({
+export async function diagnoseRepo({
   dir = '.',
   configFile = null,
   env = process.env,
   nodeVersion = process.versions.node,
   execImpl = defaultExec,
+  fetchImpl = fetch,
+  currentVersion = pkg.version,
   repo = null,
   offline = false,
 } = {}) {
@@ -510,6 +603,12 @@ export function diagnoseRepo({
     if (policyCheck) checks.push(policyCheck);
   }
 
+  // 9. Installed CLI version against the latest published package on npm.
+  if (!offline) {
+    const versionCheck = await checkPackageVersion({ currentVersion, packageName: pkg.name, fetchImpl });
+    if (versionCheck) checks.push(versionCheck);
+  }
+
   const ok = checks.every(c => c.status !== 'fail');
   return { version: pkg.version, ok, checks };
 }
@@ -534,7 +633,7 @@ export function formatDoctorReport(report, asJson = false) {
   return lines.join('\n');
 }
 
-export function runDoctorCli(argv = process.argv.slice(2), log = console.log, extra = {}) {
+export async function runDoctorCli(argv = process.argv.slice(2), log = console.log, extra = {}) {
   let values;
   try {
     ({ values } = parseArgs({
@@ -553,7 +652,7 @@ export function runDoctorCli(argv = process.argv.slice(2), log = console.log, ex
   if (values.repo !== undefined && !REPO_PATTERN.test(values.repo)) {
     throw new Error(`centinela doctor: invalid --repo "${values.repo}" (expected owner/name)`);
   }
-  const report = diagnoseRepo({
+  const report = await diagnoseRepo({
     dir: values.dir || '.',
     configFile: values.config ?? null,
     repo: values.repo ?? null,
@@ -565,10 +664,11 @@ export function runDoctorCli(argv = process.argv.slice(2), log = console.log, ex
 }
 
 if (isDirectExecution(import.meta.url)) {
-  try {
-    process.exit(runDoctorCli());
-  } catch (error) {
-    console.error(error.message);
-    process.exit(1);
-  }
+  Promise.resolve()
+    .then(() => runDoctorCli())
+    .then(code => process.exit(code ?? 0))
+    .catch(error => {
+      console.error(error.message);
+      process.exit(1);
+    });
 }

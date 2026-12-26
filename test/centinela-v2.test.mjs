@@ -2324,7 +2324,7 @@ test('Phase 2 adversarial regressions: symlink CLI, strict parseArgs, fork PR gu
     const linkPath = path.join(tmpDir, 'centinela');
     await symlink(cliTarget, linkPath);
     const out = execFileSync(process.execPath, [linkPath, '--version'], { encoding: 'utf8' }).trim();
-    assert.match(out, /^\d+\.\d+\.\d+$/);
+    assert.match(out, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
 
     // 2. Strict CLI flag parsing: supports --flag=value, per-subcommand --help, rejects unknown flags and eaten flags.
     const helpLines = [];
@@ -3618,10 +3618,17 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
       'on:\n  pull_request:\njobs:\n  centinela:\n    permissions:\n      id-token: write\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n    with:\n      ast-grep: \'true\'\n'
     );
     const fakeSecret = 'test-fake-token-never-echo-9999';
-    const healthy = diagnoseRepo({
+    const stubNpmFetch = async () => ({
+      ok: true,
+      async json() {
+        return { latest: '0.0.0' };
+      },
+    });
+    const healthy = await diagnoseRepo({
       dir: tmpDir,
       env: { ANTHROPIC_API_KEY: fakeSecret },
       nodeVersion: '26.14.0',
+      fetchImpl: stubNpmFetch,
       execImpl: bin => {
         if (bin === 'git') return `${tmpDir}\n`;
         if (bin === 'typos') return 'typos-cli 1.51.1\n';
@@ -3639,10 +3646,11 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
       path.join(tmpDir, '.github/workflows/centinela.yml'),
       'on:\n  pull_request_target:\njobs:\n  centinela:\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n'
     );
-    const broken = diagnoseRepo({
+    const broken = await diagnoseRepo({
       dir: tmpDir,
       env: { CENTINELA_AI_PROVIDER: 'typo-provider' },
       nodeVersion: '22.0.0',
+      fetchImpl: stubNpmFetch,
       execImpl: bin => {
         if (bin === 'git') return `${tmpDir}\n`;
         if (bin === 'sg') return 'Usage: sg [-] [group]\n';
@@ -3655,9 +3663,10 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
     assert.equal(broken.checks.find(c => c.name === 'ast-grep').status, 'warn');
 
     const jsonLogs = [];
-    const exitCode = runDoctorCli(['--dir', tmpDir, '--json'], msg => jsonLogs.push(msg), {
+    const exitCode = await runDoctorCli(['--dir', tmpDir, '--json'], msg => jsonLogs.push(msg), {
       env: {},
       nodeVersion: '26.14.0',
+      fetchImpl: stubNpmFetch,
       execImpl: bin => {
         if (bin === 'git') return `${tmpDir}\n`;
         throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
@@ -3668,7 +3677,7 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
     assert.equal(parsedJson.ok, false);
 
     const helpLogs = [];
-    assert.equal(runCli(['doctor', '--help'], msg => helpLogs.push(msg)), 0);
+    assert.equal(await runCli(['doctor', '--help'], msg => helpLogs.push(msg)), 0);
     assert.match(helpLogs[0], /centinela doctor/);
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
@@ -3693,14 +3702,18 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
     assert.ok(fs.existsSync(abs), `package.json export "${subpath}" -> "${target}" must exist`);
   }
   const changelog = await readFile(new URL('../CHANGELOG.md', import.meta.url), 'utf8');
-  assert.match(changelog, new RegExp(`## \\[${pkg.version.replace(/\./g, '\\.')}\\]`));
+  if (pkg.version.includes('-')) {
+    assert.match(changelog, /^## \[Unreleased\]/m);
+  } else {
+    assert.match(changelog, new RegExp(`## \\[${pkg.version.replace(/\./g, '\\.')}\\]`));
+  }
 
   // 5. Phase 4 adversarial regressions: YAML comments, nonexistent --dir, empty --config, env forwarding, non-ast-grep AST_GREP_BIN, malformed nodeVersion, and scoped AST_GREP_BIN output.
   assert.match(actionYml, /echo "bin=\$RUNNER_TEMP\/ast-grep\/ast-grep" >> "\$GITHUB_OUTPUT"/);
   assert.match(actionYml, /CENTINELA_AST_GREP_INSTALLED_BIN: \$\{\{ steps\.ast_grep\.outputs\.bin \}\}/);
   assert.match(actionYml, /::error::Unsupported runner platform/);
 
-  const missingDirReport = diagnoseRepo({ dir: path.join(tmpdir(), 'centinela-does-not-exist-99999'), nodeVersion: '26.14.0' });
+  const missingDirReport = await diagnoseRepo({ dir: path.join(tmpdir(), 'centinela-does-not-exist-99999'), nodeVersion: '26.14.0', offline: true });
   assert.equal(missingDirReport.ok, false);
   assert.equal(missingDirReport.checks.find(c => c.name === 'dir').status, 'fail');
 
@@ -3721,11 +3734,12 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
       'on: [pull_request_target]\njobs:\n  centinela:\n    permissions:\n      # id-token: write\n      contents: read\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n    with:\n      ast-grep: true\n'
     );
     let capturedEnv = null;
-    const advReport = diagnoseRepo({
+    const advReport = await diagnoseRepo({
       dir: regDir,
       configFile: '',
       env: { PATH: '/custom/bin', AST_GREP_BIN: '/usr/bin/sg', TYPOS_BIN: '/missing/typos' },
       nodeVersion: 'unparseable',
+      offline: true,
       execImpl: (bin, args, opts) => {
         capturedEnv = opts?.env ?? null;
         if (bin === 'git') return `${regDir}\n`;
@@ -3740,10 +3754,11 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
     assert.equal(advReport.checks.find(c => c.name === 'typos').status, 'fail', 'broken explicit TYPOS_BIN fails');
 
     // Re-run with valid config file so workflow & AST_GREP_BIN checks run against the team/astGrep config.
-    const wfReport = diagnoseRepo({
+    const wfReport = await diagnoseRepo({
       dir: regDir,
       env: { AST_GREP_BIN: '/usr/bin/sg' },
       nodeVersion: '26.14.0',
+      offline: true,
       execImpl: bin => {
         if (bin === 'git') return `${regDir}\n`;
         if (bin === '/usr/bin/sg') return 'Usage: sg [-] [group]\n';
@@ -3787,10 +3802,11 @@ test('centinela doctor accepts write-all and flow-style id-token permissions', a
     };
     const statusFor = async yml => {
       await writeFile(path.join(dir, '.github/workflows/centinela.yml'), yml);
-      const report = diagnoseRepo({
+      const report = await diagnoseRepo({
         dir,
         nodeVersion: '26.14.0',
         env: {},
+        offline: true,
         execImpl: bin => {
           if (bin === 'git') return `${dir}\n`;
           throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });

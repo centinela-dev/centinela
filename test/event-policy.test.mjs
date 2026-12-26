@@ -159,21 +159,27 @@ test('doctor asks gh for the repository of the checkout or --repo, honors --offl
       }
       throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
     };
-    const base = { dir, env: {}, nodeVersion: '26.14.0', execImpl };
+    const fetchImpl = async () => ({
+      ok: true,
+      async json() {
+        return { latest: '0.0.0' };
+      },
+    });
+    const base = { dir, env: {}, nodeVersion: '26.14.0', execImpl, fetchImpl };
 
-    assert.equal(diagnoseRepo(base).checks.find(c => c.name === 'event-policy').status, 'ok');
+    assert.equal((await diagnoseRepo(base)).checks.find(c => c.name === 'event-policy').status, 'ok');
     assert.deepEqual(ghCalls, [{ args: ['api', REPO], cwd: dir, repo: undefined, timeout: 10000 }]);
 
     ghCalls.length = 0;
-    assert.equal(runDoctorCli(['--dir', dir, '--repo', 'x/y'], () => {}, base), 0);
+    assert.equal(await runDoctorCli(['--dir', dir, '--repo', 'x/y'], () => {}, base), 0);
     assert.equal(ghCalls[0].repo, 'x/y');
 
     ghCalls.length = 0;
-    diagnoseRepo({ ...base, offline: true });
+    await diagnoseRepo({ ...base, offline: true });
     assert.equal(ghCalls.length, 0);
 
     for (const invalid of ['not a repo', 'o/..', 'o/r/x', 'host/o/r']) {
-      assert.throws(() => runDoctorCli(['--dir', dir, `--repo=${invalid}`], () => {}, base), /invalid --repo/, invalid);
+      await assert.rejects(() => runDoctorCli(['--dir', dir, `--repo=${invalid}`], () => {}, base), /invalid --repo/, invalid);
     }
   } finally {
     await rm(dir, { recursive: true, force: true });

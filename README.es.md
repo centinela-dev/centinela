@@ -90,15 +90,15 @@ Una vez al día también da una primera revisión a las contribuciones abiertas 
 Para agregar Centinela a otro repositorio en un solo paso con el CLI:
 
 ```bash
-npx github:centinela-dev/centinela init --dir ../<repo> --mode all --provider anthropic --formality tu --write
-npx github:centinela-dev/centinela check-config ../<repo>/.github/centinela.json
-npx github:centinela-dev/centinela doctor --dir ../<repo>
-npx github:centinela-dev/centinela review --staged --format prompt
+npx centinela-dev@1 init --dir ../<repo> --mode all --provider anthropic --formality tu --write
+npx centinela-dev@1 check-config ../<repo>/.github/centinela.json
+npx centinela-dev@1 doctor --dir ../<repo>
+npx centinela-dev@1 review --staged --format prompt
 ```
 
-También puede instalarlo globalmente (`npm i -g github:centinela-dev/centinela`) para ejecutar `centinela init`, `centinela doctor` y `centinela review` directamente.
+También puede instalarlo globalmente (`npm i -g centinela-dev@1`) para ejecutar `centinela init`, `centinela doctor` y `centinela review` directamente. Fije una versión exacta con `centinela-dev@<version>`, o use `npx github:centinela-dev/centinela` solo si necesita probar cambios aún no publicados desde `main`.
 
-Ejecute `centinela doctor` para diagnosticar versión de Node, configuración, credenciales BYOK locales, binarios `typos`/`ast-grep`, alineación del workflow y, en repositorios públicos, la [política de eventos](#repositorios-públicos-permitir-pull_request_target) (solo lectura con `gh`; `--offline` la omite). Ejecute `centinela review` localmente antes de abrir un PR (`--staged` lee solo el índice de git, `--base main` compara contra una rama, `--ai` activa revisión con IA BYOK y `--format prompt` genera un prompt estructurado para agentes como Claude Code, Cursor o Antigravity).
+Ejecute `centinela doctor` para diagnosticar versión de Node, configuración, credenciales BYOK locales, binarios `typos`/`ast-grep`, alineación del workflow, si hay una versión más reciente de `centinela-dev` en npm y, en repositorios públicos, la [política de eventos](#repositorios-públicos-permitir-pull_request_target) (solo lectura con `gh`; `--offline` omite las consultas de red a npm y `gh`). Ejecute `centinela review` localmente antes de abrir un PR (`--staged` lee solo el índice de git, `--base main` compara contra una rama, `--ai` activa revisión con IA BYOK y `--format prompt` genera un prompt estructurado para agentes como Claude Code, Cursor o Antigravity).
 
 Use `--mode team` para repositorios privados o internos (genera un workflow más seguro con `pull_request`), `--mode external` para contribuciones externas o `--mode all` para ambos. Agregue `--schedule` si desea recordatorios diarios. Con `pull_request`, el workflow se lee de la rama de la pull request, así que `team` confía en que ningún autor del mismo repositorio lo edite.
 
@@ -204,6 +204,7 @@ Desde código, pase `onRunComplete(event)` a `triagePullRequest`, `triageIssue` 
 
 Fije `centinela-dev/centinela@v1` para la última versión compatible, o un SHA completo para revisar usted mismo cada actualización.
 Una regla o un mensaje nuevo cambia la versión de las reglas, así que cada contribución abierta se revisa una vez más después de actualizar.
+El paquete de npm (`centinela-dev`) se publica desde GitHub Actions en cada tag de release con atestaciones de procedencia (provenance). Inspeccione las atestaciones del registro con `npm view centinela-dev@<version> dist.attestations`, o ejecute `npm audit signatures` dentro de un proyecto que instale `centinela-dev` localmente.
 
 ## Licencia
 
