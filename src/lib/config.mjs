@@ -25,11 +25,16 @@ export const SENSITIVE_FLOOR = [
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 /** Objects merge key by key; arrays and scalars from the project replace the defaults. */
 export function merge(base, override) {
   if (!isObject(base) || !isObject(override)) return override === undefined ? base : override;
   const out = { ...base };
-  for (const [key, value] of Object.entries(override)) out[key] = merge(base[key], value);
+  for (const [key, value] of Object.entries(override)) {
+    if (UNSAFE_KEYS.has(key)) continue;
+    out[key] = merge(base[key], value);
+  }
   return out;
 }
 
@@ -38,9 +43,12 @@ export function parseRemoteRef(spec) {
   const [left, ref = 'main'] = spec.trim().split('@');
   const parts = left.split('/').filter(Boolean);
   if (parts.length < 2) return null;
+  if (parts[0] === '.' || parts[0] === '..' || parts[1] === '.' || parts[1] === '..') return null;
   const repo = `${parts[0]}/${parts[1]}`;
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return null;
-  return { repo, path: parts.slice(2).join('/'), ref: ref || 'main' };
+  const pathParts = parts.slice(2);
+  if (pathParts.some(p => p === '.' || p === '..' || /[\0\r\n\\]/.test(p))) return null;
+  return { repo, path: pathParts.join('/'), ref: ref || 'main' };
 }
 
 const ALLOWED_TOP_LEVEL_KEYS = new Set(Object.keys(DEFAULTS));
@@ -57,11 +65,25 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
   if (!['external', 'team', 'all'].includes(config.mode)) {
     throw new Error('centinela: mode must be external, team or all');
   }
-  if (!isObject(config.pullRequest)) {
-    throw new Error('centinela: pullRequest must be an object');
-  }
-  if (!isObject(config.language)) {
-    throw new Error('centinela: language must be an object');
+  for (const section of [
+    'pullRequest',
+    'language',
+    'paths',
+    'size',
+    'labels',
+    'rules',
+    'deps',
+    'issues',
+    'ai',
+    'hygiene',
+    'learnings',
+    'lifecycle',
+    'conversation',
+    'links',
+  ]) {
+    if (!isObject(config[section])) {
+      throw new Error(`centinela: ${section} must be an object`);
+    }
   }
   config.paths.sensitive = [...new Set([...SENSITIVE_FLOOR, ...(config.paths.sensitive ?? [])])];
   validateStack(config.stack);
@@ -214,8 +236,12 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
   }
   if (config.learnings.shared && !parseRemoteRef(config.learnings.shared))
     throw new Error('centinela: learnings.shared must look like owner/repo[@ref]');
-  if (config.extends && !parseRemoteRef(config.extends))
-    throw new Error('centinela: extends must look like owner/repo/path.json[@ref]');
+  if (config.extends) {
+    const parsedExtends = parseRemoteRef(config.extends);
+    if (!parsedExtends?.path) {
+      throw new Error('centinela: extends must look like owner/repo/path.json[@ref]');
+    }
+  }
   for (const key of ['remindAfterDays', 'closeAfterDays']) {
     const days = config.lifecycle[key];
     if (days !== null && !(Number.isInteger(days) && days > 0))
@@ -224,6 +250,9 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
   const paused = config.labels.paused;
   if (!isObject(paused) || typeof paused.name !== 'string' || !paused.name.trim()) {
     throw new Error('centinela: labels.paused.name must be a non-empty label name');
+  }
+  if (!isObject(config.labels.size) || !Object.keys(config.labels.size).length) {
+    throw new Error('centinela: labels.size must be a non-empty object');
   }
   const sizes = Object.keys(config.labels.size);
   if (!sizes.includes(config.size.justifyFrom)) {
@@ -246,11 +275,24 @@ function validateStack(stack) {
 /** A project rule needs an id, a severity, a message and a pattern or paths. */
 function validateRule(rule, index, warn = null) {
   const where = `rules.custom[${index}]`;
-  if (!/^[a-z0-9][a-z0-9-]*$/.test(rule?.id ?? ''))
+  if (!isObject(rule)) throw new Error(`centinela: ${where} must be an object`);
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(rule.id ?? ''))
     throw new Error(`centinela: ${where}.id must be lowercase words joined by hyphens`);
   if (!SEVERITIES.includes(rule.severity))
     throw new Error(`centinela: ${where}.severity must be one of ${SEVERITIES.join(', ')}`);
-  if (!rule.message) throw new Error(`centinela: ${where}.message is required`);
+  if (!isValidMessage(rule.message))
+    throw new Error(`centinela: ${where}.message is required`);
+  for (const key of ['paths', 'exclude']) {
+    if (
+      rule[key] !== undefined &&
+      (!Array.isArray(rule[key]) || !rule[key].every(p => typeof p === 'string' && p.trim().length > 0))
+    ) {
+      throw new Error(`centinela: ${where}.${key} must be a list of non-empty globs`);
+    }
+  }
+  if (rule.flags !== undefined && typeof rule.flags !== 'string') {
+    throw new Error(`centinela: ${where}.flags must be a string`);
+  }
   if (!rule.pattern && !rule.paths?.length)
     throw new Error(`centinela: ${where} needs a pattern, paths or both`);
   for (const key of ['pattern', 'unless']) {

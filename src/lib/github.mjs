@@ -1,4 +1,48 @@
 const API = 'https://api.github.com';
+const API_ORIGIN = new URL(API).origin;
+const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
+
+function isValidRepo(value) {
+  if (!REPO_RE.test(value ?? '')) return false;
+  const [owner, name] = value.split('/');
+  return owner !== '.' && owner !== '..' && name !== '.' && name !== '..';
+}
+
+function encodeRepoPath(filePath, { allowEmpty = false } = {}) {
+  const clean = String(filePath ?? '').replace(/^\/+|\/+$/g, '');
+  if (!clean) {
+    if (allowEmpty) return '';
+    throw new Error('centinela: repository path must not be empty');
+  }
+  const segments = clean.split('/');
+  for (const segment of segments) {
+    if (!segment || segment === '.' || segment === '..' || /[\0\r\n\\]/.test(segment)) {
+      throw new Error(`centinela: unsafe repository path "${filePath}"`);
+    }
+  }
+  return segments.map(encodeURIComponent).join('/');
+}
+
+function encodeUtf8Base64(text) {
+  let binary = '';
+  for (const byte of new TextEncoder().encode(String(text))) {
+    binary += String.fromCharCode(byte);
+  }
+  return btoa(binary);
+}
+
+function assertApiUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`centinela: invalid GitHub API URL "${rawUrl}"`);
+  }
+  if (parsed.protocol !== 'https:' || parsed.origin !== API_ORIGIN) {
+    throw new Error(`centinela: refusing to send GitHub credentials to untrusted origin ${parsed.origin}`);
+  }
+  return parsed.toString();
+}
 
 /**
  * Joins a thread's root comment with its latest replies, so reply checks still see Centinela's
@@ -12,13 +56,17 @@ export function withThreadComments({ root, recent, ...thread }) {
 
 export function createClient({ token, repo, statusContext = 'centinela', fetchImpl = fetch }) {
   if (!token) throw new Error('centinela: a GitHub token is required');
-  if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? ''))
+  if (!isValidRepo(repo))
     throw new Error(`centinela: invalid repository ${repo}`);
 
   async function request(method, path, { body, accept, allow = [] } = {}) {
-    const url = path.startsWith('http') ? path : `${API}${path.replace('{repo}', `repos/${repo}`)}`;
+    const rawUrl = path.startsWith('http')
+      ? path
+      : `${API}${path.replace('{repo}', `repos/${repo}`)}`;
+    const url = assertApiUrl(rawUrl);
     const response = await fetchImpl(url, {
       method,
+      redirect: 'manual',
       headers: {
         authorization: `Bearer ${token}`,
         accept: accept ?? 'application/vnd.github+json',
@@ -46,13 +94,15 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
 
   async function paginate(path, limit = 3000) {
     const items = [];
-    let next = `${path}${path.includes('?') ? '&' : '?'}per_page=100`;
+    const perPage = Math.max(1, Math.min(100, limit));
+    let next = `${path}${path.includes('?') ? '&' : '?'}per_page=${perPage}`;
     while (next && items.length < limit) {
       const { data, link } = await request('GET', next);
       items.push(...data);
-      next = link?.match(/<([^>]+)>;\s*rel="next"/)?.[1] ?? null;
+      const candidate = link?.match(/<([^>]+)>;\s*rel="next"/)?.[1] ?? null;
+      next = candidate ? assertApiUrl(candidate) : null;
     }
-    return items;
+    return items.slice(0, limit);
   }
 
   return {
@@ -81,10 +131,11 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
       request('POST', `/{repo}/pulls/${number}/comments/${commentId}/replies`, { body: { body } }),
     async reviewThreads(number) {
       const [owner, name] = repo.split('/');
-      const query = `query($owner: String!, $name: String!, $number: Int!) {
+      const query = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
         repository(owner: $owner, name: $name) {
           pullRequest(number: $number) {
-            reviewThreads(first: 100) {
+            reviewThreads(first: 100, after: $after) {
+              pageInfo { hasNextPage endCursor }
               nodes {
                 id
                 isResolved
@@ -103,11 +154,20 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
           }
         }
       }`;
-      const { data } = await request('POST', `${API}/graphql`, {
-        body: { query, variables: { owner, name, number } },
-        allow: [403],
-      });
-      return (data?.data?.repository?.pullRequest?.reviewThreads?.nodes ?? []).map(withThreadComments);
+      const threads = [];
+      let after = null;
+      for (let page = 0; page < 5; page++) {
+        const { data } = await request('POST', `${API}/graphql`, {
+          body: { query, variables: { owner, name, number, after } },
+          allow: [403],
+        });
+        const connection = data?.data?.repository?.pullRequest?.reviewThreads;
+        const nodes = connection?.nodes ?? [];
+        for (const node of nodes) threads.push(withThreadComments(node));
+        if (!connection?.pageInfo?.hasNextPage || !connection.pageInfo.endCursor) break;
+        after = connection.pageInfo.endCursor;
+      }
+      return threads;
     },
     async resolveReviewThread(threadId) {
       const mutation = `mutation($threadId: ID!) {
@@ -174,30 +234,38 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
     closedPulls: (limit = 30) =>
       paginate('/{repo}/pulls?state=closed&sort=updated&direction=desc', limit),
     async tree(ref) {
-      const { data } = await request('GET', `/{repo}/git/trees/${ref}?recursive=1`);
+      const { data } = await request(
+        'GET',
+        `/{repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`
+      );
       return data.tree.filter(entry => entry.type === 'blob').map(entry => entry.path);
     },
     async listDir(dirPath, ref) {
-      const clean = String(dirPath ?? '').replace(/^\/+|\/+$/g, '');
-      const encoded = clean ? clean.split('/').map(encodeURIComponent).join('/') : '';
+      const encoded = encodeRepoPath(dirPath ?? '', { allowEmpty: true });
       const suffix = encoded ? `/${encoded}` : '';
-      const { data } = await request('GET', `/{repo}/contents${suffix}?ref=${ref}`, {
-        allow: [404],
-      });
+      const { data } = await request(
+        'GET',
+        `/{repo}/contents${suffix}?ref=${encodeURIComponent(ref)}`,
+        { allow: [404] }
+      );
       if (!Array.isArray(data)) return [];
       return data.map(entry => ({ name: entry.name, path: entry.path, type: entry.type }));
     },
     async fileAt(path, ref) {
-      const encoded = path.split('/').map(encodeURIComponent).join('/');
-      const { data } = await request('GET', `/{repo}/contents/${encoded}?ref=${ref}`, {
-        accept: 'application/vnd.github.raw+json',
-        allow: [404],
-      });
+      const encoded = encodeRepoPath(path);
+      const { data } = await request(
+        'GET',
+        `/{repo}/contents/${encoded}?ref=${encodeURIComponent(ref)}`,
+        {
+          accept: 'application/vnd.github.raw+json',
+          allow: [404],
+        }
+      );
       return data;
     },
     async externalFileAt(ownerRepo, filePath, ref = 'main') {
-      if (!/^[\w.-]+\/[\w.-]+$/.test(ownerRepo ?? '')) return null;
-      const encoded = filePath.split('/').map(encodeURIComponent).join('/');
+      if (!isValidRepo(ownerRepo)) return null;
+      const encoded = encodeRepoPath(filePath);
       const { data } = await request(
         'GET',
         `${API}/repos/${ownerRepo}/contents/${encoded}?ref=${encodeURIComponent(ref)}`,
@@ -206,7 +274,7 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
       return data;
     },
     async externalTree(ownerRepo, ref = 'main') {
-      if (!/^[\w.-]+\/[\w.-]+$/.test(ownerRepo ?? '')) return [];
+      if (!isValidRepo(ownerRepo)) return [];
       const { data } = await request(
         'GET',
         `${API}/repos/${ownerRepo}/git/trees/${encodeURIComponent(ref)}?recursive=1`,
@@ -250,7 +318,10 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
       branch,
       message,
     }) {
-      const encoded = filePath.split('/').map(encodeURIComponent).join('/');
+      if (!isValidRepo(targetRepo)) {
+        throw new Error(`centinela: invalid repository ${targetRepo}`);
+      }
+      const encoded = encodeRepoPath(filePath);
       const existing = await request(
         'GET',
         `${API}/repos/${targetRepo}/contents/${encoded}?ref=${encodeURIComponent(branch)}`,
@@ -259,13 +330,16 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
       return request('PUT', `${API}/repos/${targetRepo}/contents/${encoded}`, {
         body: {
           message,
-          content: Buffer.from(content, 'utf8').toString('base64'),
+          content: encodeUtf8Base64(content),
           branch,
           ...(existing.data?.sha ? { sha: existing.data.sha } : {}),
         },
       });
     },
     async ensureBranch({ targetRepo = repo, branch, from = 'main' }) {
+      if (!isValidRepo(targetRepo)) {
+        throw new Error(`centinela: invalid repository ${targetRepo}`);
+      }
       const existing = await request(
         'GET',
         `${API}/repos/${targetRepo}/git/ref/heads/${encodeURIComponent(branch)}`,
@@ -281,6 +355,9 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
       }).then(r => r.data);
     },
     async openOrUpdatePull({ targetRepo = repo, head, base = 'main', title, body }) {
+      if (!isValidRepo(targetRepo)) {
+        throw new Error(`centinela: invalid repository ${targetRepo}`);
+      }
       const owner = targetRepo.split('/')[0];
       const existing = await request(
         'GET',

@@ -62,7 +62,10 @@ export async function isVerifiedMaintainer({ client, login, association, config 
 /** The author and maintainers may run safe checks; AI, learning and execution commands stay maintainer-only. */
 export function canRun({ name, login, association, itemAuthor, config }) {
   if (MAINTAINER_ONLY.has(name)) return isMaintainer({ login, association, config });
-  return login === itemAuthor || isMaintainer({ login, association, config });
+  const lowerLogin = String(login ?? '').toLowerCase();
+  const lowerAuthor = String(itemAuthor ?? '').toLowerCase();
+  const isAuthor = Boolean(lowerLogin && lowerAuthor && lowerLogin === lowerAuthor);
+  return isAuthor || isMaintainer({ login, association, config });
 }
 
 /** `--again` after the command name asks for a review the current commit already has. */

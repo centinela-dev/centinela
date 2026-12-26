@@ -95,7 +95,7 @@ export function pinnedVersion(spec) {
 }
 
 export async function registryInfo(name, version, { fetchImpl = fetch, now = Date.now() } = {}) {
-  const url = `https://registry.npmjs.org/${name.replace('/', '%2f')}`;
+  const url = `https://registry.npmjs.org/${encodeURIComponent(name)}`;
   try {
     const response = await fetchImpl(url, { signal: AbortSignal.timeout(10_000) });
     if (!response.ok) return { license: null, ageDays: null };
@@ -155,6 +155,7 @@ export async function findTypos({
   spanishEnabled = false,
   binary = process.env.TYPOS_BIN || 'typos',
   required = false,
+  log = console.warn,
 }) {
   const skip = matcher([...LOCKFILES, '**/*.svg', ...exclude]);
   const ignored = new Set([
@@ -166,12 +167,17 @@ export async function findTypos({
   try {
     for (const file of files) {
       if (skip(file.filename)) continue;
+      if (!isSafeRelativeFile(file.filename)) continue;
       const lines = addedLines(file.patch);
       if (!lines.length) continue;
       const target = path.resolve(dir, file.filename);
       if (!target.startsWith(`${dir}${path.sep}`)) continue;
-      await mkdir(path.dirname(target), { recursive: true });
-      await writeFile(target, lines.map(l => l.text).join('\n'));
+      try {
+        await mkdir(path.dirname(target), { recursive: true });
+        await writeFile(target, lines.map(l => l.text).join('\n'));
+      } catch {
+        continue;
+      }
       map.set(path.relative(dir, target).split(path.sep).join('/'), lines);
     }
     if (!map.size) return [];
@@ -179,6 +185,7 @@ export async function findTypos({
     try {
       ({ stdout } = await run(binary, ['--format', 'json', '.'], {
         cwd: dir,
+        timeout: 15_000,
         maxBuffer: 16 * 1024 * 1024,
       }));
     } catch (error) {
@@ -189,13 +196,25 @@ export async function findTypos({
       stdout = error.stdout ?? '';
       if (!stdout) throw error;
     }
-    return stdout
-      .split('\n')
-      .filter(Boolean)
-      .map(line => JSON.parse(line))
-      .filter(entry => entry.type === 'typo' && !ignored.has(String(entry.typo).toLowerCase()))
+    const entries = [];
+    let malformed = 0;
+    for (const line of stdout.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        entries.push(JSON.parse(line));
+      } catch {
+        malformed++;
+      }
+    }
+    if (malformed > 0 && typeof log === 'function') {
+      log(`centinela: skipped ${malformed} non-JSON line(s) from typos output`);
+    }
+    return entries
+      .filter(entry => entry?.type === 'typo' && !ignored.has(String(entry.typo).toLowerCase()))
       .map(entry => {
-        const file = entry.path.replace(/^\.\//, '');
+        const file = String(entry.path ?? '')
+          .replace(/\\/g, '/')
+          .replace(/^\.\//, '');
         const original = map.get(file)?.[entry.line_num - 1];
         return {
           file,

@@ -246,6 +246,7 @@ export async function triageIssueWithAi({
       : {}),
   };
   const usedModel = response.model ?? chosenModel;
+  if (response.stop_reason === 'refusal') return { error: 'refusal', usage, model: usedModel };
   if (response.stop_reason === 'max_tokens') return { error: 'truncated', usage, model: usedModel };
   const text = (response.content?.find(b => b.type === 'text')?.text ?? '')
     .trim()
@@ -329,7 +330,10 @@ export function renderIssueAiComment({
     out.push('');
   }
   if (result.contributionBrief?.trim()) {
-    out.push(es ? '**Guía si desea abrir una PR**' : '**Direction for a pull request**', '');
+    out.push(
+      es ? `**Guía si ${tu ? 'deseas' : 'desea'} abrir una PR**` : '**Direction for a pull request**',
+      ''
+    );
     out.push(clean(result.contributionBrief, 1200));
     if (result.relevantFiles?.length) {
       const files = result.relevantFiles
@@ -343,7 +347,7 @@ export function renderIssueAiComment({
   out.push(
     `<sub>${
       es
-        ? 'Triage automático con IA de Centinela. Responda aquí si algo requiere ajuste o mencione `@centinela`.'
+        ? `Triage automático con IA de Centinela. ${tu ? 'Responde' : 'Responda'} aquí si algo requiere ajuste o ${tu ? 'menciona' : 'mencione'} \`@centinela\`.`
         : 'Automated AI triage by Centinela. Reply here if anything looks off or mention `@centinela`.'
     }</sub>`
   );

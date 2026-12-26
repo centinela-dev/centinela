@@ -1,6 +1,6 @@
 import { matcher } from './core.mjs';
 
-const MIGRATION_FILE = /^(.+\/migrations)\/(\d+)_[^/]+\.sql$/i;
+const MIGRATION_FILE = /^((?:.+\/)?migrations)\/(\d+)_[^/]+\.sql$/i;
 const TRIVIAL_SUBJECT = /^(merge\b|wip\b|fixup!|squash!|revert\b)/i;
 
 function finding(id, severity, params = {}, location = {}) {

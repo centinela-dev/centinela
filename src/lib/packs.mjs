@@ -259,7 +259,7 @@ export function detectPacks({ paths, manifests }) {
 
 /** Read the base tree and manifests through the API and return the stack it implies. */
 export async function detectStack({ client, ref, setting = 'auto', legacy = {} }) {
-  const forced = Array.isArray(setting) ? setting : [];
+  const forced = Array.isArray(setting) ? [...setting] : [];
   if (legacy.electron) forced.push('electron');
   if (setting !== 'auto') return { packs: [...new Set(forced)], paths: [] };
   const paths = await client.tree(ref);
