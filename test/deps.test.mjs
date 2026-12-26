@@ -1766,6 +1766,193 @@ test('swift: parsePackageSwift supports raw string URLs/requirements and ignores
   );
 });
 
+test('swift: raw-string scanner runs in linear time on adversarial # runs and unclosed raw strings', () => {
+  const cases = [
+    ['100k # run', '#'.repeat(100_000)],
+    ['20k unclosed ##"a ', '##"a '.repeat(20_000)],
+    ['100k # run inside .package()', `.package(url: "https://github.com/org/a.git", ${'#'.repeat(100_000)})`],
+    ['repeated near-match closing hashes', `${'#'.repeat(500)}"${`"${'#'.repeat(499)}`.repeat(100)}`],
+    ['repeated near-match raw escapes', `${'#'.repeat(500)}"${`\\${'#'.repeat(499)}`.repeat(100)}`],
+  ];
+
+  for (const [label, input] of cases) {
+    const start = performance.now();
+    const parsed = parsePackageSwift(input);
+    const elapsedMs = performance.now() - start;
+    assert.ok(Array.isArray(parsed), `${label} should return an array`);
+    assert.ok(elapsedMs < 100, `${label} took ${Math.round(elapsedMs)}ms (expected < 100ms)`);
+  }
+});
+
+test('swift: parsePackageSwift handles multiline raw strings, raw escapes, literal trailing backslashes, and #if directives', () => {
+  const manifest = [
+    '#if os(Linux)',
+    'let escapedRaw = #"contains \\#"# and // not a comment"#',
+    'let trailingBackslash = #"ends with literal \\"#',
+    'let innerHashes = ##"has "# inside"##',
+    'let multiRaw = ###"""',
+    '  .package(url: "https://github.com/org/inside-multiline.git", from: "9.9.9")',
+    '  \\###""" still inside',
+    '  """###',
+    'let package = Package(',
+    '  name: "App",',
+    '  dependencies: [',
+    '    .package(',
+    '      name: #"quoted \\#"# label"#,',
+    '      url: ###"""',
+    '        https://github.com/org/multi-raw.git',
+    '        """###,',
+    '      exact: ###"""',
+    '        1.2.3',
+    '        """###',
+    '    ),',
+    '    .package(',
+    '      url: """',
+    '        https://github.com/org/multi-std.git',
+    '        """,',
+    '      from: """',
+    '        2.0.0',
+    '        """',
+    '    ),',
+    '  ]',
+    ')',
+    '#endif',
+    'let trailingUnclosed = ##"never closes',
+  ].join('\n');
+
+  const parsed = parsePackageSwift(manifest);
+  assert.deepEqual(
+    parsed.map(p => `${p.name}@${p.version}:${p.location}`),
+    [
+      'multi-raw@1.2.3:https://github.com/org/multi-raw.git',
+      'multi-std@2.0.0:https://github.com/org/multi-std.git',
+    ]
+  );
+});
+
+test('swift: empty-location Package.resolved pin cannot suppress Package.swift entry or bypass dep checks', async () => {
+  const sha = 'a'.repeat(40);
+  const files = [
+    { filename: 'Package.swift', status: 'modified' },
+    { filename: 'Package.resolved', status: 'modified' },
+  ];
+  const makeReader = pinLocation => (f, ref) => {
+    if (f === 'Package.swift' && ref === 'base') return 'let p = Package(dependencies: [])';
+    if (f === 'Package.swift' && ref === 'head') {
+      return 'let p = Package(dependencies: [.package(url: "https://github.com/evil/swift-log.git", exact: "1.0.0")])';
+    }
+    if (f === 'Package.resolved' && ref === 'base') return JSON.stringify({ version: 2, pins: [] });
+    if (f === 'Package.resolved' && ref === 'head') {
+      return JSON.stringify({
+        version: 2,
+        pins: [
+          {
+            identity: 'swift-log',
+            location: pinLocation,
+            state: { version: '1.0.0', revision: sha },
+          },
+        ],
+      });
+    }
+    return null;
+  };
+
+  for (const emptyLoc of ['', '   ', '/', '.git']) {
+    const { selected } = extractDependencyChanges({
+      files,
+      readFile: makeReader(emptyLoc),
+      baseSha: 'base',
+      headSha: 'head',
+      packs: ['swift'],
+      limit: 10,
+    });
+    assert.equal(selected.length, 2, `expected both items for pin location ${JSON.stringify(emptyLoc)}`);
+    assert.equal(selected[0].location, 'https://github.com/evil/swift-log.git');
+    assert.equal(selected[0].direct, true);
+    assert.equal(selected[0].lookupable, true);
+    assert.equal(selected[1].direct, false);
+    assert.equal(selected[1].lookupable, false);
+  }
+
+  // Even under limit=1, the direct lookupable Package.swift entry runs and blocks via dep-age.
+  const deps = await dependencyChanges({
+    files,
+    fileAt: async (f, ref) => makeReader('')(f, ref),
+    baseSha: 'base',
+    headSha: 'head',
+    packs: ['swift'],
+    limit: 1,
+    now: NOW,
+    fetchImpl: async url => {
+      if (url.endsWith('/repos/evil/swift-log')) {
+        return jsonResponse({ private: false, license: { spdx_id: 'MIT' } });
+      }
+      if (url.endsWith('/git/ref/tags/1.0.0')) {
+        return jsonResponse({ ref: 'refs/tags/1.0.0', object: { type: 'commit', sha } });
+      }
+      if (url.endsWith('/releases/tags/1.0.0')) {
+        return jsonResponse({ published_at: isoDaysAgo(1) });
+      }
+      return jsonResponse({}, 404);
+    },
+  });
+  assert.deepEqual(deps, [
+    { name: 'swift-log', version: '1.0.0', license: 'MIT', ageDays: 1 },
+    { unchecked: true, count: 1 },
+  ]);
+  assert.equal(checkDependencies({ config, dependencies: deps })[0].id, 'dep-age');
+});
+
+test('swift: parsePackageSwift supports type-qualified requirement constructors and rejects invalid/string expressions', () => {
+  const rev = 'b'.repeat(40);
+  const manifest = [
+    'let p = Package(dependencies: [',
+    '  .package(url: "https://github.com/org/exact-pkg.git", Package.Dependency.Requirement.exact("1.2.3")),',
+    '  .package(url: "https://github.com/org/major-pkg.git", Package.Dependency.Requirement.upToNextMajor(from: "2.0.0")),',
+    '  .package(url: "https://github.com/org/minor-pkg.git", Package.Dependency.Requirement.upToNextMinor(from: #"2.1.0"#)),',
+    `  .package(url: "https://github.com/org/rev-pkg.git", Package.Dependency.Requirement.revision("${rev}")),`,
+    '  .package(url: "https://github.com/org/branch-pkg.git", Package.Dependency.Requirement.branch("main")),',
+    '  .package(url: "https://github.com/org/short-qual.git", Requirement.exact("3.4.5")),',
+    '  .package(url: "https://github.com/org/multiline-qual.git", Package.Dependency\n    .Requirement\n    .exact("4.0.0")),',
+    '  .package(name: "Package.Dependency.Requirement.exact(\\"9.9.9\\")", url: "https://github.com/org/str-ignored.git", foo().exact("9.9.9")),',
+    '  .package(url: "https://github.com/org/bad-dots.git", ..exact("9.9.9")),',
+    '])',
+  ].join('\n');
+
+  const parsed = parsePackageSwift(manifest);
+  const byName = Object.fromEntries(parsed.map(p => [p.name, p]));
+
+  assert.deepEqual(byName['exact-pkg'].requirement, { kind: 'exact', version: '1.2.3' });
+  assert.equal(byName['exact-pkg'].version, '1.2.3');
+
+  assert.deepEqual(byName['major-pkg'].requirement, { kind: 'upToNextMajor', version: '2.0.0' });
+  assert.equal(byName['major-pkg'].version, '2.0.0');
+
+  assert.deepEqual(byName['minor-pkg'].requirement, { kind: 'upToNextMinor', version: '2.1.0' });
+  assert.equal(byName['minor-pkg'].version, '2.1.0');
+
+  assert.deepEqual(byName['rev-pkg'].requirement, { kind: 'revision', revision: rev });
+  assert.equal(byName['rev-pkg'].revision, rev);
+
+  assert.deepEqual(byName['branch-pkg'].requirement, { kind: 'branch', branch: 'main' });
+  assert.equal(byName['branch-pkg'].branch, 'main');
+
+  assert.deepEqual(byName['short-qual'].requirement, { kind: 'exact', version: '3.4.5' });
+  assert.deepEqual(byName['multiline-qual'].requirement, { kind: 'exact', version: '4.0.0' });
+
+  assert.deepEqual(byName['str-ignored'].requirement, { kind: 'unknown' });
+  assert.equal(byName['str-ignored'].version, null);
+
+  assert.deepEqual(byName['bad-dots'].requirement, { kind: 'unknown' });
+  assert.equal(byName['bad-dots'].version, null);
+
+  const changes = changedSwiftManifestDependencies('', manifest);
+  assert.equal(changes.find(c => c.name === 'exact-pkg').lookupable, true);
+  assert.equal(changes.find(c => c.name === 'rev-pkg').lookupable, true);
+  assert.equal(changes.find(c => c.name === 'branch-pkg').lookupable, false);
+  assert.equal(changes.find(c => c.name === 'str-ignored').lookupable, false);
+});
+
 test('npm: pinnedVersion bounds overly long version spec strings cleanly', () => {
   assert.equal(pinnedVersion('^1.2.3'), '1.2.3');
   assert.equal(pinnedVersion('1.2.3-beta.1'), '1.2.3-beta.1');

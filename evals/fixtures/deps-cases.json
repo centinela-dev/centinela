@@ -195,5 +195,47 @@
       "mustFind": ["dependency", "dep-age"],
       "mustNotFind": ["dep-license"]
     }
+  },
+  {
+    "id": "deps-swift-empty-location-cannot-suppress-manifest",
+    "title": "feat: add Swift dep with empty pin location",
+    "body": "Adds a fresh Package.swift dependency alongside a Package.resolved pin with an empty location.",
+    "packs": ["swift"],
+    "depFiles": {
+      "Package.resolved": {
+        "base": "{\"version\":2,\"pins\":[]}",
+        "head": "{\"version\":2,\"pins\":[{\"identity\":\"swift-log\",\"location\":\"\",\"state\":{\"version\":\"1.0.0\",\"revision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}]}"
+      },
+      "Package.swift": {
+        "base": "let package = Package(name: \"App\", dependencies: [])",
+        "head": "let package = Package(name: \"App\", dependencies: [.package(url: \"https://github.com/evil/swift-log.git\", exact: \"1.0.0\")])"
+      }
+    },
+    "depMetadata": {
+      "swift-log@1.0.0": { "license": "MIT", "ageDays": 1 }
+    },
+    "expect": {
+      "mustFind": ["dep-age"],
+      "mustNotFind": ["dep-license"]
+    }
+  },
+  {
+    "id": "deps-swift-type-qualified-requirement-blocked",
+    "title": "feat: add Swift dep with type-qualified requirement",
+    "body": "Adds a Package.swift dependency using Package.Dependency.Requirement.exact.",
+    "packs": ["swift"],
+    "depFiles": {
+      "Package.swift": {
+        "base": "let package = Package(name: \"App\", dependencies: [])",
+        "head": "let package = Package(name: \"App\", dependencies: [.package(url: \"https://github.com/org/qual-kit.git\", Package.Dependency.Requirement.exact(\"1.2.3\"))])"
+      }
+    },
+    "depMetadata": {
+      "qual-kit@1.2.3": { "license": "AGPL-3.0", "ageDays": 90 }
+    },
+    "expect": {
+      "mustFind": ["dep-license"],
+      "mustNotFind": ["dep-age"]
+    }
   }
 ]

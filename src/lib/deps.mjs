@@ -1213,40 +1213,102 @@ export function parsePackageResolved(text) {
   return pins;
 }
 
-function matchSwiftStringAt(text, start) {
+function normalizeSwiftMultilineValue(raw) {
+  let text = raw.replace(/^\r?\n/, '');
+  const trailing = text.match(/\r?\n([ \t]*)$/);
+  if (!trailing) return text;
+  const indent = trailing[1];
+  text = text.slice(0, trailing.index);
+  if (!indent) return text;
+  return text
+    .split(/\r?\n/)
+    .map(line => (line.startsWith(indent) ? line.slice(indent.length) : line))
+    .join('\n');
+}
+
+function scanSwiftStringAt(text, start) {
   let hashCount = 0;
   while (start + hashCount < text.length && text[start + hashCount] === '#') {
     hashCount += 1;
   }
   const openQuote = start + hashCount;
-  if (text[openQuote] !== '"') return null;
-
-  let i = openQuote + 1;
-  if (hashCount === 0) {
-    let value = '';
-    while (i < text.length) {
-      const ch = text[i];
-      if (ch === '\\' && i + 1 < text.length) {
-        value += text[i + 1];
-        i += 2;
-      } else if (ch === '"') {
-        return { value, end: i + 1 };
-      } else {
-        value += ch;
-        i += 1;
-      }
-    }
-    return null;
+  if (text[openQuote] !== '"') {
+    return hashCount > 0 ? { matched: false, end: openQuote } : null;
   }
 
-  const closingHashes = '#'.repeat(hashCount);
+  const multiline = text.startsWith('"""', openQuote);
+  const minQuotes = multiline ? 3 : 1;
+  let i = openQuote + minQuotes;
+  let chunkStart = i;
+  const parts = [];
+
   while (i < text.length) {
-    if (text[i] === '"' && text.startsWith(closingHashes, i + 1)) {
-      return { value: text.slice(openQuote + 1, i), end: i + 1 + hashCount };
+    const ch = text[i];
+    if (ch === '\\') {
+      if (hashCount === 0) {
+        if (i + 1 < text.length) {
+          parts.push(text.slice(chunkStart, i), text[i + 1]);
+          i += 2;
+          chunkStart = i;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+      let h = 0;
+      while (i + 1 + h < text.length && text[i + 1 + h] === '#') h += 1;
+      if (h === hashCount && i + 1 + h < text.length) {
+        parts.push(text.slice(chunkStart, i), text[i + 1 + h]);
+        i += h + 2;
+        chunkStart = i;
+      } else {
+        i += 1 + h;
+      }
+      continue;
     }
+
+    if (ch === '"') {
+      let q = 0;
+      while (i + q < text.length && text[i + q] === '"') q += 1;
+      if (hashCount === 0) {
+        if (q >= minQuotes) {
+          parts.push(text.slice(chunkStart, i));
+          const raw = parts.join('');
+          return {
+            matched: true,
+            value: multiline ? normalizeSwiftMultilineValue(raw) : raw,
+            end: i + minQuotes,
+          };
+        }
+        i += q;
+        continue;
+      }
+
+      let h = 0;
+      while (i + q + h < text.length && text[i + q + h] === '#') h += 1;
+      if (q >= minQuotes && h >= hashCount) {
+        const closeStart = i + q - minQuotes;
+        parts.push(text.slice(chunkStart, closeStart));
+        const raw = parts.join('');
+        return {
+          matched: true,
+          value: multiline ? normalizeSwiftMultilineValue(raw) : raw,
+          end: i + q + hashCount,
+        };
+      }
+      i += q + h;
+      continue;
+    }
+
     i += 1;
   }
-  return null;
+
+  return { matched: false, end: text.length };
+}
+
+function matchSwiftStringAt(text, start) {
+  const res = scanSwiftStringAt(text, start);
+  return res?.matched ? { value: res.value, end: res.end } : null;
 }
 
 function stripSwiftComments(text) {
@@ -1273,7 +1335,7 @@ function stripSwiftComments(text) {
     }
 
     if (ch === '"' || ch === '#') {
-      const str = matchSwiftStringAt(text, i);
+      const str = scanSwiftStringAt(text, i);
       if (str) {
         out += text.slice(i, str.end);
         i = str.end;
@@ -1302,7 +1364,7 @@ function splitSwiftTopLevelArgs(args) {
   while (i < args.length) {
     const ch = args[i];
     if (ch === '"' || ch === '#') {
-      const str = matchSwiftStringAt(args, i);
+      const str = scanSwiftStringAt(args, i);
       if (str) {
         i = str.end;
         continue;
@@ -1329,7 +1391,9 @@ function parseSwiftArgLabel(arg) {
 }
 
 function extractSwiftMethodString(arg, methodName, innerLabel = null) {
-  const prefix = arg.match(new RegExp(`^\\.${methodName}\\s*\\(\\s*`));
+  const prefix = arg.match(
+    new RegExp(`^(?:(?:[A-Za-z_][A-Za-z0-9_]*\\s*\\.\\s*)+|\\.\\s*)${methodName}\\s*\\(\\s*`)
+  );
   if (!prefix) return null;
   let rest = arg.slice(prefix[0].length);
   if (innerLabel) {
@@ -1359,7 +1423,7 @@ function parseSwiftRangeArg(arg) {
   }
   const secondRest = afterFirst.slice(opLen).trimStart();
   const second = matchSwiftStringAt(secondRest, 0);
-  if (!second) return null;
+  if (!second || secondRest.slice(second.end).trim() !== '') return null;
   return { kind, min: first.value, max: second.value };
 }
 
@@ -1403,26 +1467,44 @@ export function parsePackageSwift(text) {
   if (typeof text !== 'string' || !text.trim()) return [];
   const cleaned = stripSwiftComments(text);
   const out = [];
-  const pattern = /\.package\s*\(/g;
-  let match;
+  let i = 0;
 
-  while ((match = pattern.exec(cleaned)) !== null) {
-    let i = match.index + match[0].length;
+  while (i < cleaned.length) {
+    const ch = cleaned[i];
+    if (ch === '"' || ch === '#') {
+      const str = scanSwiftStringAt(cleaned, i);
+      if (str) {
+        i = str.end;
+        continue;
+      }
+    }
+    if (ch !== '.' || !cleaned.startsWith('.package', i)) {
+      i += 1;
+      continue;
+    }
+    let j = i + '.package'.length;
+    while (j < cleaned.length && /\s/.test(cleaned[j])) j += 1;
+    if (cleaned[j] !== '(') {
+      i = j;
+      continue;
+    }
+
     let depth = 1;
-    const start = i;
+    const start = j + 1;
+    i = start;
 
     while (i < cleaned.length && depth > 0) {
-      const ch = cleaned[i];
-      if (ch === '"' || ch === '#') {
-        const str = matchSwiftStringAt(cleaned, i);
+      const c = cleaned[i];
+      if (c === '"' || c === '#') {
+        const str = scanSwiftStringAt(cleaned, i);
         if (str) {
           i = str.end;
           continue;
         }
       }
-      if (ch === '(') {
+      if (c === '(') {
         depth += 1;
-      } else if (ch === ')') {
+      } else if (c === ')') {
         depth -= 1;
       }
       i += 1;
@@ -1442,7 +1524,7 @@ export function parsePackageSwift(text) {
       }
       if (labeled.label === 'url') {
         const str = matchSwiftStringAt(labeled.rest, 0);
-        if (str) location = str.value.trim();
+        if (str && labeled.rest.slice(str.end).trim() === '') location = str.value.trim();
       }
     }
     if (isLocalPath || !location) continue;
@@ -1476,7 +1558,6 @@ export function parsePackageSwift(text) {
       branch,
       displayVersion,
     });
-    pattern.lastIndex = i;
   }
   return out;
 }
@@ -1484,9 +1565,9 @@ export function parsePackageSwift(text) {
 function swiftPinMatchesRepo(pin, entry) {
   const targetUrl = normalizeRepoUrl(entry.location);
   const pinUrl = normalizeRepoUrl(pin.location);
-  if (targetUrl && pinUrl) return pinUrl === targetUrl;
-  const targetName = entry.name.toLowerCase();
-  return Boolean(pin.identity && pin.identity.toLowerCase() === targetName);
+  if (targetUrl || pinUrl) return Boolean(targetUrl && pinUrl && pinUrl === targetUrl);
+  const targetName = String(entry.name ?? '').toLowerCase();
+  return Boolean(targetName && pin.identity && pin.identity.toLowerCase() === targetName);
 }
 
 export function changedSwiftResolvedDependencies(baseText, headText, { directEntries = [] } = {}) {
