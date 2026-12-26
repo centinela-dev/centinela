@@ -1674,3 +1674,139 @@ test('parseOpenAiResponsesPayload guards non-array message.content and non-objec
     assert.match(toolOut, /src/);
   }
 });
+
+test('OpenAI Responses streaming applies reasoning-aware SSE idle timeout', async () => {
+  const encoder = new TextEncoder();
+  const makePausedSseResponse = (delayMs, modelId) => {
+    const completed = JSON.stringify({
+      type: 'response.completed',
+      response: {
+        model: modelId,
+        status: 'completed',
+        output: [
+          {
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: `ok:${modelId}` }],
+          },
+        ],
+        usage: { input_tokens: 10, output_tokens: 5 },
+      },
+    });
+    let timer;
+    let step = 0;
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'text/event-stream' }),
+      body: {
+        getReader() {
+          return {
+            read() {
+              if (step === 0) {
+                step = 1;
+                return Promise.resolve({
+                  value: encoder.encode(
+                    'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress"}}\n\n'
+                  ),
+                  done: false,
+                });
+              }
+              if (step === 1) {
+                step = 2;
+                return new Promise(resolve => {
+                  timer = setTimeout(() => {
+                    resolve({
+                      value: encoder.encode(`event: response.completed\ndata: ${completed}\n\n`),
+                      done: false,
+                    });
+                  }, delayMs);
+                });
+              }
+              return Promise.resolve({ value: undefined, done: true });
+            },
+            async cancel() {
+              clearTimeout(timer);
+            },
+            releaseLock() {},
+          };
+        },
+      },
+    };
+  };
+
+  // Reasoning models survive silent pauses past sseReadTimeoutMs (including omitted effort,
+  // where OpenAI defaults to server-side reasoning), while non-reasoning models still abort.
+  const model = providers.createOpenAiResponsesModel({
+    apiKey: 'sk-test',
+    sseReadTimeoutMs: 25,
+    reasoningReadTimeoutMs: 2000,
+    fetchImpl: async (_url, init) => {
+      const { model: modelId } = JSON.parse(init.body);
+      const delayMs = providers.isOpenAiReasoningModel(modelId) ? 65 : 500;
+      return makePausedSseResponse(delayMs, modelId);
+    },
+  });
+
+  const [gpt5High, gpt5Default, gpt5Pro, o3Res] = await Promise.all([
+    model.beta.messages
+      .stream({
+        model: 'gpt-5',
+        output_config: { effort: 'high' },
+        messages: [{ role: 'user', content: 'hi' }],
+      })
+      .finalMessage(),
+    model.beta.messages
+      .stream({
+        model: 'gpt-5',
+        messages: [{ role: 'user', content: 'hi' }],
+      })
+      .finalMessage(),
+    model.beta.messages
+      .stream({
+        model: 'gpt-5-pro',
+        messages: [{ role: 'user', content: 'hi' }],
+      })
+      .finalMessage(),
+    model.beta.messages
+      .stream({
+        model: 'o3',
+        messages: [{ role: 'user', content: 'hi' }],
+      })
+      .finalMessage(),
+  ]);
+  assert.equal(gpt5High.content[0].text, 'ok:gpt-5');
+  assert.equal(gpt5Default.content[0].text, 'ok:gpt-5');
+  assert.equal(gpt5Pro.content[0].text, 'ok:gpt-5-pro');
+  assert.equal(o3Res.content[0].text, 'ok:o3');
+
+  await assert.rejects(
+    () =>
+      model.beta.messages
+        .stream({
+          model: 'gpt-4.1-mini',
+          messages: [{ role: 'user', content: 'hi' }],
+        })
+        .finalMessage(),
+    /idle timeout after 25ms/
+  );
+
+  // Reasoning models still enforce reasoningReadTimeoutMs when stalled past their own budget.
+  const shortReasoningModel = providers.createOpenAiResponsesModel({
+    apiKey: 'sk-test',
+    sseReadTimeoutMs: 15,
+    reasoningReadTimeoutMs: 30,
+    fetchImpl: async (_url, init) => makePausedSseResponse(500, JSON.parse(init.body).model),
+  });
+  await assert.rejects(
+    () =>
+      shortReasoningModel.beta.messages
+        .stream({
+          model: 'gpt-5',
+          output_config: { effort: 'high' },
+          messages: [{ role: 'user', content: 'hi' }],
+        })
+        .finalMessage(),
+    /idle timeout after 30ms/
+  );
+});

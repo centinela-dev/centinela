@@ -1075,6 +1075,8 @@ export function createOpenAiResponsesModel({
   apiKey,
   baseUrl = OPENAI_API,
   fetchImpl = fetch,
+  sseReadTimeoutMs = SSE_READ_TIMEOUT_MS,
+  reasoningReadTimeoutMs = REQUEST_TIMEOUT_MS,
 }) {
   const cleanBaseUrl = String(baseUrl ?? '').trim() || OPENAI_API;
   const endpoint = `${cleanBaseUrl.replace(/\/+$/, '')}/responses`;
@@ -1227,9 +1229,13 @@ export function createOpenAiResponsesModel({
     if (!response.ok) {
       throw new Error(`centinela: openai API failed with ${response.status}: ${await response.text()}`);
     }
-    return stream
-      ? parseOpenAiResponsesSse(response, { fallbackModel: body.model })
-      : parseOpenAiResponsesPayload(await response.json(), { fallbackModel: body.model });
+    if (!stream) {
+      return parseOpenAiResponsesPayload(await response.json(), { fallbackModel: body.model });
+    }
+    const readTimeoutMs = isOpenAiReasoningModel(body.model)
+      ? reasoningReadTimeoutMs
+      : sseReadTimeoutMs;
+    return parseOpenAiResponsesSse(response, { fallbackModel: body.model, readTimeoutMs });
   }
 
   const create = params => post(params, { stream: false });
