@@ -5,7 +5,7 @@
  *                  [--formality usted|tu] [--output auto|en|es] [--maintainer login] [--shared owner/centinela-memory@main]
  *                  [--extends owner/repo/base.json@main] [--schedule] [--write] [--non-interactive]
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -81,14 +81,53 @@ export function detectRepoPacks(dir) {
   return scanRepo(dir).packs;
 }
 
+function assertSafeWriteTarget(targetPath, label, { expectDir = false } = {}) {
+  let stat;
+  try {
+    stat = lstatSync(targetPath);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return;
+    throw error;
+  }
+  if (stat.isSymbolicLink()) {
+    throw new Error(`centinela init: refusing to follow symlink at ${label}`);
+  }
+  if (expectDir && !stat.isDirectory()) {
+    throw new Error(`centinela init: expected directory at ${label}`);
+  }
+  if (!expectDir && stat.isDirectory()) {
+    throw new Error(`centinela init: expected file at ${label}`);
+  }
+}
+
 /** Writes `.github/centinela.json` and `.github/workflows/centinela.yml` for a scaffold plan. */
 export function writeInitFiles(dir, plan) {
-  mkdirSync(path.join(dir, '.github/workflows'), { recursive: true });
+  const rootReal = realpathSync(dir);
+  const githubDir = path.join(rootReal, '.github');
+  const workflowsDir = path.join(githubDir, 'workflows');
+  const configPath = path.join(githubDir, 'centinela.json');
+  const workflowPath = path.join(workflowsDir, 'centinela.yml');
+
+  assertSafeWriteTarget(githubDir, '.github', { expectDir: true });
+  assertSafeWriteTarget(workflowsDir, '.github/workflows', { expectDir: true });
+  assertSafeWriteTarget(configPath, '.github/centinela.json');
+  assertSafeWriteTarget(workflowPath, '.github/workflows/centinela.yml');
+
+  mkdirSync(workflowsDir, { recursive: true });
+  const githubReal = realpathSync(githubDir);
+  const workflowsReal = realpathSync(workflowsDir);
+  if (
+    path.relative(rootReal, githubReal) !== '.github' ||
+    path.relative(rootReal, workflowsReal) !== path.join('.github', 'workflows')
+  ) {
+    throw new Error('centinela init: refusing to write outside target directory');
+  }
+
   writeFileSync(
-    path.join(dir, '.github/centinela.json'),
+    path.join(githubReal, 'centinela.json'),
     `${JSON.stringify(plan.config, null, 2)}\n`
   );
-  writeFileSync(path.join(dir, '.github/workflows/centinela.yml'), plan.workflow);
+  writeFileSync(path.join(workflowsReal, 'centinela.yml'), plan.workflow);
 }
 
 function walkShallow(root, maxDepth = 3, prefix = '') {
@@ -398,7 +437,8 @@ export function runInitCli(argv = process.argv.slice(2), log = console.log, io =
     log('Pass --write to write these files.');
   } else {
     writeInitFiles(dir, plan);
-    log(`Wrote .github/centinela.json and .github/workflows/centinela.yml (${plan.packs.join(', ') || 'generic'})`);
+    const displayedPacks = Array.isArray(plan.config.stack) ? plan.config.stack : plan.packs;
+    log(`Wrote .github/centinela.json and .github/workflows/centinela.yml (${displayedPacks.join(', ') || 'generic'})`);
     if (policyWarning) log(policyWarning);
   }
   return plan;
@@ -407,6 +447,9 @@ export function runInitCli(argv = process.argv.slice(2), log = console.log, io =
 if (isDirectExecution(import.meta.url)) {
   Promise.resolve()
     .then(() => runInitCli())
+    .then(res => {
+      if (res?.aborted) process.exitCode = 130;
+    })
     .catch(error => {
       console.error(error.message);
       process.exit(1);

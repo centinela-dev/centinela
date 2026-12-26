@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -299,21 +299,31 @@ test('wizard custom stack selection re-prompts on unknown pack IDs and validates
     });
     assert.equal(res.written, true);
     assert.match(logs.join('\n'), /Unknown stack pack/i);
+    assert.match(
+      logs.join('\n'),
+      /Wrote \.github\/centinela\.json and \.github\/workflows\/centinela\.yml \(react, node-server\)/
+    );
     const cfg = JSON.parse(await readFile(path.join(dir, '.github/centinela.json'), 'utf8'));
     assert.deepEqual(cfg.stack, ['react', 'node-server']);
     resolveConfig(cfg);
 
-    // Selecting 'none' writes stack: []
+    // Selecting 'none' in a Go repo writes stack: [] and logs (generic), not (go).
     const dirNone = await mkdtemp(path.join(tmpdir(), 'centinela-wizard-stack-none-'));
     try {
+      await writeFile(path.join(dirNone, 'go.mod'), 'module example.com/demo\n');
       const ttyNone = makeMockTty('\nnone\n\n\n2\nn\ny\n');
-      const resNone = await runInitCli([], () => {}, {
+      const noneLogs = [];
+      const resNone = await runInitCli([], msg => noneLogs.push(msg), {
         input: ttyNone.input,
         output: ttyNone.output,
         cwd: dirNone,
         env: {},
       });
       assert.equal(resNone.written, true);
+      assert.match(
+        noneLogs.join('\n'),
+        /Wrote \.github\/centinela\.json and \.github\/workflows\/centinela\.yml \(generic\)/
+      );
       const cfgNone = JSON.parse(await readFile(path.join(dirNone, '.github/centinela.json'), 'utf8'));
       assert.deepEqual(cfgNone.stack, []);
       resolveConfig(cfgNone);
@@ -471,12 +481,122 @@ test('runCli preserves synchronous return for non-wizard init and awaits interac
     assert.equal(typeof ret?.then, 'function');
     assert.equal(await ret, 0);
     assert.equal(existsSync(path.join(dir, '.github/centinela.json')), true);
+
+    // Clean decline at confirmation exits with 0.
+    const dirDecline = await mkdtemp(path.join(tmpdir(), 'centinela-cli-decline-'));
+    try {
+      const ttyDecline = makeMockTty('\n\n\n\n2\nn\nn\n');
+      const declineCode = await runCli(['init'], () => {}, {
+        input: ttyDecline.input,
+        output: ttyDecline.output,
+        cwd: dirDecline,
+        env: {},
+      });
+      assert.equal(declineCode, 0);
+    } finally {
+      await rm(dirDecline, { recursive: true, force: true });
+    }
+
+    // Premature EOF exits with 130 (SIGINT/abort convention).
+    const dirEof = await mkdtemp(path.join(tmpdir(), 'centinela-cli-eof-'));
+    try {
+      const ttyEof = makeMockTty('\n');
+      const eofCode = await runCli(['init'], () => {}, {
+        input: ttyEof.input,
+        output: ttyEof.output,
+        cwd: dirEof,
+        env: {},
+      });
+      assert.equal(eofCode, 130);
+    } finally {
+      await rm(dirEof, { recursive: true, force: true });
+    }
+
+    // Ctrl+C (\x03) exits with 130.
+    const dirCtrlC = await mkdtemp(path.join(tmpdir(), 'centinela-cli-ctrlc-'));
+    try {
+      const ttyRaw = makeMockTty(null, { withRawMode: true });
+      const pending = runCli(['init'], () => {}, {
+        input: ttyRaw.input,
+        output: ttyRaw.output,
+        cwd: dirCtrlC,
+        env: {},
+      });
+      setTimeout(() => ttyRaw.input.write('\x03'), 15);
+      assert.equal(await pending, 130);
+    } finally {
+      await rm(dirCtrlC, { recursive: true, force: true });
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test('formatNextSteps formats doctor --dir and omits event policy warning in team mode', () => {
+test('wizard and writeInitFiles detect dangling symlinks and refuse to follow symlinks outside repo', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'centinela-wizard-symlink-'));
+  try {
+    // (a) Dangling symlink .github/centinela.json -> ../outside.json
+    const repoA = path.join(root, 'repo-a');
+    const outsideFile = path.join(root, 'outside.json');
+    await mkdir(path.join(repoA, '.github'), { recursive: true });
+    await symlink('../outside.json', path.join(repoA, '.github/centinela.json'));
+
+    // Wizard detects dangling symlink as existing and defaults overwrite prompt to [y/N].
+    const ttyDefault = makeMockTty('\n\n\n\n2\nn\n\n');
+    const logs = [];
+    const res = await runInitCli([], msg => logs.push(msg), {
+      input: ttyDefault.input,
+      output: ttyDefault.output,
+      cwd: repoA,
+      env: {},
+    });
+    assert.equal(res.written, false);
+    assert.match(logs.join('\n'), /overwrite existing.*\.github\/centinela\.json/i);
+    assert.match(ttyDefault.getOutput(), /\[y\/N\]/);
+    assert.equal(existsSync(outsideFile), false);
+
+    // Even when confirming write (or calling writeInitFiles directly), symlinks are refused.
+    const planA = scaffoldForRepo({ dir: repoA, provider: 'none' });
+    assert.throws(() => writeInitFiles(repoA, planA), /symlink/i);
+    assert.equal(existsSync(outsideFile), false);
+
+    // (b) Symlinked .github directory -> ../outside-github
+    const repoB = path.join(root, 'repo-b');
+    const outsideDir = path.join(root, 'outside-github');
+    await mkdir(repoB, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+    await symlink('../outside-github', path.join(repoB, '.github'));
+
+    const planB = scaffoldForRepo({ dir: repoB, provider: 'none' });
+    assert.throws(() => writeInitFiles(repoB, planB), /symlink/i);
+    assert.equal(existsSync(path.join(outsideDir, 'centinela.json')), false);
+    assert.equal(existsSync(path.join(outsideDir, 'workflows')), false);
+
+    // (c) Symlinked .github/workflows directory and dangling workflow file symlink are also refused.
+    const repoC = path.join(root, 'repo-c');
+    const outsideWfDir = path.join(root, 'outside-workflows');
+    await mkdir(path.join(repoC, '.github'), { recursive: true });
+    await mkdir(outsideWfDir, { recursive: true });
+    await symlink('../outside-workflows', path.join(repoC, '.github/workflows'));
+
+    const planC = scaffoldForRepo({ dir: repoC, provider: 'none' });
+    assert.throws(() => writeInitFiles(repoC, planC), /symlink/i);
+    assert.equal(existsSync(path.join(outsideWfDir, 'centinela.yml')), false);
+
+    const repoD = path.join(root, 'repo-d');
+    const outsideWfFile = path.join(root, 'outside.yml');
+    await mkdir(path.join(repoD, '.github/workflows'), { recursive: true });
+    await symlink('../../outside.yml', path.join(repoD, '.github/workflows/centinela.yml'));
+
+    const planD = scaffoldForRepo({ dir: repoD, provider: 'none' });
+    assert.throws(() => writeInitFiles(repoD, planD), /symlink/i);
+    assert.equal(existsSync(outsideWfFile), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('formatNextSteps formats doctor --dir, escapes POSIX shell expansion chars, and omits event policy warning in team mode', () => {
   const sameDir = formatNextSteps({ provider: 'none', mode: 'team', dir: '/tmp/repo', cwd: '/tmp/repo' });
   assert.match(sameDir, /centinela doctor$/m);
   assert.equal(sameDir.includes(EVENT_POLICY_WARNING), false);
@@ -490,4 +610,12 @@ test('formatNextSteps formats doctor --dir and omits event policy warning in tea
   assert.match(subDir, /gh secret set ANTHROPIC_API_KEY/);
   assert.match(subDir, /centinela doctor --dir packages\/app/);
   assert.ok(subDir.includes(EVENT_POLICY_WARNING));
+
+  const expansionDir = formatNextSteps({
+    provider: 'none',
+    mode: 'team',
+    dir: '/tmp/repo/my$foo`bar`$(id)',
+    cwd: '/tmp/repo',
+  });
+  assert.match(expansionDir, /centinela doctor --dir "my\\\$foo\\`bar\\`\\\$\(id\)"/);
 });

@@ -2,7 +2,7 @@
  * Interactive guided setup wizard for `centinela init` on a TTY.
  * Uses only Node.js built-ins (`node:readline/promises`, `node:fs`, `node:path`).
  */
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { EVENT_POLICY_DOCS } from './cli-doctor.mjs';
@@ -57,7 +57,19 @@ export function shouldRunInitWizard(argv = [], io = {}) {
 }
 
 function formatShellArg(value) {
-  return /^[A-Za-z0-9_./:@-]+$/.test(value) ? value : JSON.stringify(value);
+  return /^[A-Za-z0-9_./:@-]+$/.test(value)
+    ? value
+    : JSON.stringify(value).replace(/[$`]/g, '\\$&');
+}
+
+function pathEntryExists(targetPath) {
+  try {
+    lstatSync(targetPath);
+    return true;
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return false;
+    throw error;
+  }
 }
 
 /** Formats tailored post-write setup commands for the chosen provider, mode, and directory. */
@@ -308,7 +320,7 @@ export async function runInitWizard({
     const existing = [
       '.github/centinela.json',
       '.github/workflows/centinela.yml',
-    ].filter(rel => existsSync(path.join(dir, rel)));
+    ].filter(rel => pathEntryExists(path.join(dir, rel)));
 
     let confirmWrite;
     if (existing.length > 0) {
@@ -331,8 +343,9 @@ export async function runInitWizard({
 
     resolveConfig(plan.config);
     writeInitFiles(dir, plan);
+    const displayedPacks = Array.isArray(plan.config.stack) ? plan.config.stack : plan.packs;
     log(
-      `Wrote .github/centinela.json and .github/workflows/centinela.yml (${plan.packs.join(', ') || 'generic'})`
+      `Wrote .github/centinela.json and .github/workflows/centinela.yml (${displayedPacks.join(', ') || 'generic'})`
     );
     log(`\n${formatNextSteps({ provider, mode, dir, cwd })}`);
     return { ...plan, written: true, aborted: false };

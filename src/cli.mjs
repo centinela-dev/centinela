@@ -66,7 +66,7 @@ export function runCli(argv = process.argv.slice(2), log = console.log, io = {})
   }
   if (cmd === 'init') {
     const result = runInitCli(rest, log, io);
-    return typeof result?.then === 'function' ? result.then(() => 0) : 0;
+    return typeof result?.then === 'function' ? result.then(res => (res?.aborted ? 130 : 0)) : 0;
   }
   if (cmd === 'review') {
     return runReviewCli(rest, log);
