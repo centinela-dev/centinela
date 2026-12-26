@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Optional automatic approval for low-risk changes (`src/lib/auto-approve.mjs`, `src/lib/core.mjs`, `src/lib/config.mjs`, `src/lib/ai.mjs`, `src/lib/github.mjs`, `src/centinela.mjs`):** added `autoApprove: { enabled: false, paths: [] }` (off by default, schema-validated, max 20 scoped relative globs rejecting catch-all patterns in linear time). When enabled from the default branch's base config, Centinela posts a GitHub `APPROVE` review only when every changed file (including rename sources) matches `autoApprove.paths`, never touches `SENSITIVE_FLOOR`, `paths.sensitive`, `ai.rules`, or `learnings.localPath`, passes deterministic and AI checks with zero findings (failing closed on API, quota, or AI errors), has low deterministic risk (`effort.score <= 2`, `< 250` raw changed lines, `<= 2` layers, zero exported symbol changes), and satisfies the maintainer guard on PR-head events. Stale or ineligible automatic approvals are dismissed automatically across pushes, base-branch retargets, pauses, drafts, and defects (locking the `centinela` commit status to `failure` if dismissal fails), while respecting manual maintainer dismissals until `/centinela recheck`.
+
 ## [1.16.2] - 2026-12-25
 
 ### Security

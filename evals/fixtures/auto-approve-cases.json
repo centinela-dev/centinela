@@ -1,0 +1,257 @@
+[
+  {
+    "id": "auto-approve-clean-docs-eligible",
+    "kind": "auto-approve",
+    "title": "docs: clarify setup guide",
+    "body": "Updates README docs.",
+    "config": {
+      "pullRequest": { "sections": [] },
+      "language": { "typos": false },
+      "autoApprove": { "enabled": true, "paths": ["docs/**"] }
+    },
+    "files": [
+      {
+        "filename": "docs/setup.md",
+        "status": "modified",
+        "additions": 4,
+        "deletions": 2,
+        "patch": "@@ -1,2 +1,4 @@\n-Old step\n+New step\n+Extra detail"
+      }
+    ],
+    "expect": {
+      "mustFind": ["auto-approve:eligible", "auto-approve:reason:eligible"],
+      "mustNotFind": ["auto-approve:blocked"]
+    }
+  },
+  {
+    "id": "auto-approve-security-md-blocked-under-wildcard-md",
+    "kind": "auto-approve",
+    "title": "docs: update security contact",
+    "body": "Updates SECURITY.md.",
+    "config": {
+      "pullRequest": { "sections": [] },
+      "language": { "typos": false },
+      "autoApprove": { "enabled": true, "paths": ["**/*.md"] }
+    },
+    "suppressions": [{ "ruleId": "sensitive-paths", "path": "SECURITY.md" }],
+    "files": [
+      {
+        "filename": "SECURITY.md",
+        "status": "modified",
+        "additions": 2,
+        "deletions": 1,
+        "patch": "@@ -1,1 +1,2 @@\n-old@example.com\n+sec@example.com"
+      }
+    ],
+    "expect": {
+      "mustFind": ["auto-approve:blocked", "auto-approve:reason:sensitive-path"],
+      "mustNotFind": ["auto-approve:eligible"]
+    }
+  },
+  {
+    "id": "auto-approve-agents-md-blocked-under-wildcard-md",
+    "kind": "auto-approve",
+    "title": "docs: update agent rules",
+    "body": "Updates AGENTS.md.",
+    "config": {
+      "pullRequest": { "sections": [] },
+      "language": { "typos": false },
+      "autoApprove": { "enabled": true, "paths": ["**/*.md"] }
+    },
+    "files": [
+      {
+        "filename": "AGENTS.md",
+        "status": "modified",
+        "additions": 3,
+        "deletions": 0,
+        "patch": "@@ -1,1 +1,4 @@\n+New instruction"
+      }
+    ],
+    "expect": {
+      "mustFind": ["auto-approve:blocked", "auto-approve:reason:sensitive-path"],
+      "mustNotFind": ["auto-approve:eligible"]
+    }
+  },
+  {
+    "id": "auto-approve-centinela-config-blocked",
+    "kind": "auto-approve",
+    "title": "chore: tweak centinela config",
+    "body": "Updates config.",
+    "config": {
+      "pullRequest": { "sections": [] },
+      "language": { "typos": false },
+      "autoApprove": { "enabled": true, "paths": [".github/**"] }
+    },
+    "suppressions": [{ "ruleId": "sensitive-paths", "path": ".github/centinela.json" }],
+    "files": [
+      {
+        "filename": ".github/centinela.json",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1,
+        "patch": "@@ -1,1 +1,1 @@\n-\"mode\": \"external\"\n+\"mode\": \"all\""
+      }
+    ],
+    "expect": {
+      "mustFind": ["auto-approve:blocked", "auto-approve:reason:sensitive-path"],
+      "mustNotFind": ["auto-approve:eligible"]
+    }
+  },
+  {
+    "id": "auto-approve-rename-from-code-to-docs-blocked",
+    "kind": "auto-approve",
+    "title": "docs: move auth notes",
+    "body": "Moves file.",
+    "config": {
+      "pullRequest": { "sections": [] },
+      "language": { "typos": false },
+      "autoApprove": { "enabled": true, "paths": ["docs/**"] }
+    },
+    "files": [
+      {
+        "filename": "docs/auth.md",
+        "previous_filename": "src/auth.js",
+        "status": "renamed",
+        "additions": 1,
+        "deletions": 1,
+        "patch": "@@ -1,1 +1,1 @@\n-export const auth = true;\n+# Auth"
+      }
+    ],
+    "expect": {
+      "mustFind": ["auto-approve:blocked", "auto-approve:reason:path-not-allowed"],
+      "mustNotFind": ["auto-approve:eligible"]
+    }
+  },
+  {
+    "id": "auto-approve-finding-in-docs-blocked",
+    "kind": "auto-approve",
+    "title": "update docs without conventional prefix",
+    "body": "Updates docs.",
+    "config": {
+      "pullRequest": { "sections": [] },
+      "language": { "typos": false },
+      "autoApprove": { "enabled": true, "paths": ["docs/**"] }
+    },
+    "files": [
+      {
+        "filename": "docs/guide.md",
+        "status": "modified",
+        "additions": 2,
+        "deletions": 0,
+        "patch": "@@ -1,1 +1,3 @@\n+Added note"
+      }
+    ],
+    "expect": {
+      "mustFind": ["auto-approve:blocked", "auto-approve:reason:findings"],
+      "mustNotFind": ["auto-approve:eligible"]
+    }
+  },
+  {
+    "id": "auto-approve-large-docs-diff-blocked",
+    "kind": "auto-approve",
+    "title": "docs: rewrite entire reference",
+    "body": "Large doc update.",
+    "config": {
+      "pullRequest": { "sections": [] },
+      "language": { "typos": false },
+      "autoApprove": { "enabled": true, "paths": ["docs/**"] }
+    },
+    "files": [
+      {
+        "filename": "docs/reference.md",
+        "status": "modified",
+        "additions": 260,
+        "deletions": 10,
+        "patch": "@@ -1,1 +1,2 @@\n+Rewrite"
+      }
+    ],
+    "expect": {
+      "mustFind": ["auto-approve:blocked", "auto-approve:reason:high-effort"],
+      "mustNotFind": ["auto-approve:eligible"]
+    }
+  },
+  {
+    "id": "auto-approve-changes-requested-blocked",
+    "kind": "auto-approve",
+    "title": "docs: fix typo",
+    "body": "Fixes typo.",
+    "config": {
+      "pullRequest": { "sections": [] },
+      "language": { "typos": false },
+      "autoApprove": { "enabled": true, "paths": ["docs/**"] }
+    },
+    "reviews": [
+      {
+        "id": 1,
+        "state": "CHANGES_REQUESTED",
+        "user": { "login": "reviewer", "type": "User" }
+      }
+    ],
+    "files": [
+      {
+        "filename": "docs/guide.md",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1,
+        "patch": "@@ -1,1 +1,1 @@\n-teh\n+the"
+      }
+    ],
+    "expect": {
+      "mustFind": ["auto-approve:blocked", "auto-approve:reason:changes-requested"],
+      "mustNotFind": ["auto-approve:eligible"]
+    }
+  },
+  {
+    "id": "auto-approve-pr-head-non-maintainer-blocked",
+    "kind": "auto-approve",
+    "title": "docs: fix typo",
+    "body": "Fixes typo.",
+    "eventName": "pull_request",
+    "authorIsMaintainer": false,
+    "config": {
+      "pullRequest": { "sections": [] },
+      "language": { "typos": false },
+      "autoApprove": { "enabled": true, "paths": ["docs/**"] }
+    },
+    "files": [
+      {
+        "filename": "docs/guide.md",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1,
+        "patch": "@@ -1,1 +1,1 @@\n-teh\n+the"
+      }
+    ],
+    "expect": {
+      "mustFind": ["auto-approve:blocked", "auto-approve:reason:untrusted-event"],
+      "mustNotFind": ["auto-approve:eligible"]
+    }
+  },
+  {
+    "id": "auto-approve-non-default-base-branch-blocked",
+    "kind": "auto-approve",
+    "title": "docs: backport note",
+    "body": "Backports docs.",
+    "baseRef": "release/1.0",
+    "repoDefaultBranch": "main",
+    "defaultBranch": false,
+    "config": {
+      "pullRequest": { "sections": [] },
+      "language": { "typos": false },
+      "autoApprove": { "enabled": true, "paths": ["docs/**"] }
+    },
+    "files": [
+      {
+        "filename": "docs/guide.md",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1,
+        "patch": "@@ -1,1 +1,1 @@\n-a\n+b"
+      }
+    ],
+    "expect": {
+      "mustFind": ["auto-approve:blocked", "auto-approve:reason:non-default-branch"],
+      "mustNotFind": ["auto-approve:eligible"]
+    }
+  }
+]

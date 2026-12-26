@@ -129,6 +129,44 @@ export function matcher(globs = []) {
   return file => patterns.some(pattern => pattern.test(file));
 }
 
+export const MAX_AUTO_APPROVE_GLOB_LENGTH = 200;
+
+const WILDCARD_OR_SEP_TOKENS = new Set(['dirs', 'deep', 'star', 'one', '/', '.']);
+const BROAD_GLOB_PROBES = [
+  '__centinela_probe_root__',
+  '__centinela_probe_root__.__ext1__',
+  '__centinela_probe_a__/file.__ext1__',
+  '__centinela_probe_a__/__centinela_probe_b__/file.__ext2__',
+  '__centinela_probe_a__/__centinela_probe_b__/__centinela_probe_c__/file.__ext3__',
+  '__centinela_probe_a__/.__centinela_probe_dot__',
+];
+
+function hasWildcardOnlyPath(tokens) {
+  for (const token of tokens) {
+    if (typeof token === 'object') {
+      if (!token.options.some(hasWildcardOnlyPath)) return false;
+    } else if (!WILDCARD_OR_SEP_TOKENS.has(token)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Returns true when a glob is invalid or too broad to safely allowlist paths for auto-approval.
+ * Runs in linear time over the glob tokens without expanding brace groups.
+ */
+export function isOverlyBroadGlob(glob) {
+  if (typeof glob !== 'string') return true;
+  if (!glob || glob !== glob.trim() || /[\r\n\0]/.test(glob)) return true;
+  if (glob.length > MAX_AUTO_APPROVE_GLOB_LENGTH) return true;
+  if (glob.startsWith('/') || glob.endsWith('/') || /(^|\/)\.\.?(\/|$)/.test(glob)) return true;
+  const tokens = tokenize(glob);
+  if (hasWildcardOnlyPath(tokens)) return true;
+  const pattern = globToRegExp(glob);
+  return BROAD_GLOB_PROBES.some(probe => pattern.test(probe));
+}
+
 /** Finding severities, highest first. */
 export const SEVERITIES = ['blocking', 'maintainer', 'suggestion'];
 
@@ -564,11 +602,15 @@ export function reviewKey({ rulesVersion, kind, headSha = '', title, body, label
 const MARKER_LINE = new RegExp(`^<!-- ${MARKER} key=([a-f0-9]+)((?: [a-z]+=[a-f0-9,]*)*) -->`);
 
 /** The hidden first line of the comment: review key, approval, approved tree and finding fingerprints. */
-export function markerFor(key, { approved = null, tree = null, seen = [] } = {}) {
+export function markerFor(
+  key,
+  { approved = null, tree = null, seen = [], autoPending = false } = {}
+) {
   const fields = [`key=${key}`];
   if (approved) fields.push(`approved=${approved}`);
   if (approved && tree) fields.push(`tree=${tree}`);
   fields.push(`seen=${seen.join(',')}`);
+  if (autoPending) fields.push('auto=1');
   return `<!-- ${MARKER} ${fields.join(' ')} -->`;
 }
 
@@ -597,6 +639,15 @@ export function readMarker(text = '') {
 
 export function readApproval(text = '') {
   return parseMarker(text)?.approved ?? null;
+}
+
+export function readAutoPending(text = '') {
+  const match = String(text ?? '').match(MARKER_LINE);
+  if (!match) return false;
+  return match[2]
+    .trim()
+    .split(' ')
+    .some(pair => pair === 'auto=1');
 }
 
 const MAX_SEEN = 100;

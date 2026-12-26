@@ -93,6 +93,7 @@ Once a day it also gives a first review to open contributions it never saw, such
 - It reads its config from the base branch, so a pull request cannot change its own rules.
 - When the API returns a truncated diff it fails closed and asks for a maintainer.
 - It reviews an item again only when something it reads changes: a new commit, the title, the description, the opt-in or approval labels, or its rules.
+- **Automatic approval (`autoApprove`)**: off by default (`autoApprove.enabled: false`). When opted in from the default branch's `.github/centinela.json`, Centinela can post an `APPROVE` review only when every changed file (including rename sources) matches a scoped `autoApprove.paths` allowlist (rejecting catch-all globs such as `**` or `*.*`), touches no `SENSITIVE_FLOOR`, `paths.sensitive`, `ai.rules`, or `learnings.localPath` files, has zero deterministic and AI findings (failing closed on AI, quota, or GitHub API errors), has no open review threads or active `CHANGES_REQUESTED` reviews, and has low deterministic risk (`effort.score <= 2`, `< 250` raw changed lines, `<= 2` layers, zero exported symbol changes). On PR-head events (`pull_request`, `pull_request_review`, `pull_request_review_comment`), only verified `write+` maintainers are eligible. Centinela automatically dismisses its approval on new pushes, base-branch retargets, pauses, drafts, or new findings, respects manual maintainer dismissals until `/centinela recheck`, and locks the `centinela` status to `failure` if dismissal fails. Using a GitHub App (or enabling "Allow GitHub Actions to create and approve pull requests" for `GITHUB_TOKEN`), granting dismissal permission on protected branches, and enabling GitHub's "Dismiss stale pull request approvals when new commits are pushed" as a backstop are recommended.
 
 ## Setup
 
@@ -183,6 +184,7 @@ The exception is `paths.sensitive`, which always keeps the built-in floor (workf
 | `learnings.harvestRegressions`, `regressionLookbackDays` | Harvest recent merged revert/hotfix PRs (`true`, `30` days default, `1–180`) into review-gated learning, `rules.astGrep`, and `ai.pathInstructions` proposals |
 | `lifecycle.remindAfterDays`, `closeAfterDays`            | Days before the reminder (`null` turns it off) and before closing after it (off by default) |
 | `links.security`, `rules`, `contributing`                | Repository paths, one string or one per language, linked from the comment                   |
+| `autoApprove.enabled`, `paths`                           | Optional automatic `APPROVE` reviews for low-risk changes matching scoped relative globs (`false` by default; max 20 globs, max 200 chars; rejects broad globs and never overrides sensitive/rule paths) |
 | `labels`, `optInLabel`, `overrideLabel`, `statusContext` | Names and colors Centinela uses                                                             |
 
 ## Required sections

@@ -31,9 +31,11 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
     });
     if (allow.includes(response.status)) return { status: response.status, data: null };
     if (!response.ok) {
-      throw new Error(
+      const error = new Error(
         `centinela: ${method} ${url} failed with ${response.status}: ${await response.text()}`
       );
+      error.status = response.status;
+      throw error;
     }
     const data =
       response.status === 204
@@ -77,6 +79,11 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
     reviews: number => paginate(`/{repo}/pulls/${number}/reviews`),
     createReview: (number, review) =>
       request('POST', `/{repo}/pulls/${number}/reviews`, { body: review }),
+    dismissReview: (number, reviewId, message) =>
+      request('PUT', `/{repo}/pulls/${number}/reviews/${reviewId}/dismissals`, {
+        body: { message },
+        allow: [404],
+      }),
     replyToReviewComment: (number, commentId, body) =>
       request('POST', `/{repo}/pulls/${number}/comments/${commentId}/replies`, { body: { body } }),
     async reviewThreads(number) {
@@ -103,11 +110,23 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
           }
         }
       }`;
-      const { data } = await request('POST', `${API}/graphql`, {
+      const res = await request('POST', `${API}/graphql`, {
         body: { query, variables: { owner, name, number } },
         allow: [403],
       });
-      return (data?.data?.repository?.pullRequest?.reviewThreads?.nodes ?? []).map(withThreadComments);
+      if (res.status === 403) {
+        const error = new Error('centinela: GraphQL reviewThreads forbidden (403)');
+        error.status = 403;
+        throw error;
+      }
+      if (res.data?.errors?.length) {
+        throw new Error(res.data.errors.map(e => e.message).join('; '));
+      }
+      const nodes = res.data?.data?.repository?.pullRequest?.reviewThreads?.nodes;
+      if (!Array.isArray(nodes)) {
+        throw new Error('centinela: GraphQL reviewThreads response missing nodes');
+      }
+      return nodes.map(withThreadComments);
     },
     async resolveReviewThread(threadId) {
       const mutation = `mutation($threadId: ID!) {
@@ -123,7 +142,7 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
       return res.data?.data?.resolveReviewThread?.thread?.isResolved === true;
     },
     async resolveReviewThreadForComment(number, commentId) {
-      const threads = await this.reviewThreads(number);
+      const threads = await this.reviewThreads(number).catch(() => []);
       const thread = threads.find(
         t => !t.isResolved && t.comments?.nodes?.some(c => c.databaseId === commentId)
       );

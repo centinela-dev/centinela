@@ -10,10 +10,21 @@ import {
   detectLanguage,
   isFirstTimer,
   parseMarker,
+  readAutoPending,
   readMarker,
   reviewKey,
   sha256,
 } from './lib/core.mjs';
+import {
+  activeAutoApprovals,
+  evaluateAutoApprove,
+  hasActiveChangesRequested,
+  hasDismissedAutoApproval,
+  planAutoApproveActions,
+  readAutoApproveBase,
+  renderAutoApproveBody,
+  renderAutoApproveDismissMessage,
+} from './lib/auto-approve.mjs';
 import { dependencyChanges, findAstGrepFindings, findTypos, localeGaps } from './lib/enrich.mjs';
 import { createClient } from './lib/github.mjs';
 import { collectHygiene } from './lib/hygiene.mjs';
@@ -60,6 +71,7 @@ import {
   readAiFindings,
   readAiHead,
   readAiRunTimestamps,
+  readAiStatus,
   renderAiComment,
   reviewBody,
   reviewComment,
@@ -578,6 +590,103 @@ async function checkMonthlyAiBudget({ client, config, tier, provider, botLogin, 
   }
 }
 
+async function dismissAutoApprovals({
+  client,
+  number,
+  reviews,
+  language = 'en',
+  formality = 'usted',
+  reason = 'stale',
+  dryRun = false,
+  log = () => {},
+}) {
+  const dismissedIds = new Set();
+  const failedIds = new Set();
+  if (!reviews?.length) return { dismissedIds, failedIds };
+  const message = renderAutoApproveDismissMessage({ language, formality, reason });
+  if (dryRun) {
+    for (const review of reviews) {
+      log(`#${number} dry-run: would dismiss auto-approval review ${review.id} (${reason})`);
+    }
+    return { dismissedIds, failedIds };
+  }
+  if (typeof client.dismissReview !== 'function') {
+    for (const review of reviews) {
+      failedIds.add(review.id);
+      log(`#${number} failed to dismiss auto-approval review ${review.id} (${reason}): dismissReview unavailable`);
+    }
+    return { dismissedIds, failedIds };
+  }
+  for (const review of reviews) {
+    try {
+      await client.dismissReview(number, review.id, message);
+      dismissedIds.add(review.id);
+    } catch (error) {
+      let alreadyDismissed = false;
+      const is422 = error?.status === 422 || /failed with 422\b/.test(String(error?.message ?? ''));
+      if (is422 && typeof client.reviews === 'function') {
+        const latest = await client.reviews(number).catch(() => null);
+        if (Array.isArray(latest)) {
+          const current = latest.find(r => r?.id === review.id);
+          if (!current || current.state !== 'APPROVED') alreadyDismissed = true;
+        }
+      }
+      if (alreadyDismissed) {
+        dismissedIds.add(review.id);
+      } else {
+        failedIds.add(review.id);
+        log(
+          `#${number} failed to dismiss auto-approval review ${review.id} (${reason}): ${error.message}`
+        );
+      }
+    }
+  }
+  return { dismissedIds, failedIds };
+}
+
+const DISMISS_FAILURE_STATUS = 'Failed to dismiss stale automatic approval';
+
+async function dismissActiveForPr({
+  client,
+  number,
+  botLogin = null,
+  language = 'en',
+  formality = 'usted',
+  reason = 'ineligible',
+  dryRun = false,
+  log = () => {},
+  dismissedIds = new Set(),
+  setFailureOnHead = null,
+}) {
+  if (dryRun || typeof client.reviews !== 'function' || typeof client.dismissReview !== 'function') {
+    return { dismissedIds: new Set(), failedIds: new Set() };
+  }
+  const revs = await client.reviews(number).catch(() => null);
+  if (!Array.isArray(revs)) return { dismissedIds: new Set(), failedIds: new Set() };
+  const active = activeAutoApprovals(revs, botLogin).filter(r => !dismissedIds.has(r.id));
+  if (!active.length) return { dismissedIds: new Set(), failedIds: new Set() };
+  const res = await dismissAutoApprovals({
+    client,
+    number,
+    reviews: active,
+    language,
+    formality,
+    reason,
+    dryRun,
+    log,
+  });
+  for (const id of res.dismissedIds) dismissedIds.add(id);
+  if (res.failedIds.size > 0 && setFailureOnHead && typeof client.setStatus === 'function') {
+    const sha = typeof setFailureOnHead === 'function' ? await setFailureOnHead() : setFailureOnHead;
+    if (sha) {
+      await client
+        .setStatus(sha, 'failure', DISMISS_FAILURE_STATUS)
+        .catch(error => log(`could not set dismissal-failure status: ${error.message}`));
+    }
+  }
+  return res;
+}
+
 export async function triagePullRequest({
   client,
   config,
@@ -588,6 +697,7 @@ export async function triagePullRequest({
   action = null,
   eventHeadSha = null,
   eventLabel = null,
+  eventName = undefined,
   repo,
   version,
   botLogin = null,
@@ -601,6 +711,7 @@ export async function triagePullRequest({
   clock = Date.now,
 }) {
   const startedAt = clock();
+  const activeEvent = eventName === undefined ? (env?.GITHUB_EVENT_NAME ?? null) : eventName;
   const pr = await client.pull(number);
   const labels = pr.labels.map(label => label.name);
   if (pr.state !== 'open' && !force) return log(`#${number} is ${pr.state}; nothing to do`);
@@ -612,19 +723,54 @@ export async function triagePullRequest({
   if (env.GITHUB_EVENT_NAME === 'pull_request' && isForkPr && !dryRun && !force) {
     return log(`#${number} skipped: fork pull request on read-only pull_request trigger`);
   }
+  const earlyLanguage = resolveUiLanguage({ title: pr.title, body: pr.body ?? '', config });
+  const earlyFormality = config?.language?.formality === 'tu' ? 'tu' : 'usted';
+  let dismissFailed = false;
+  const dismissedIds = new Set();
+  const dismissActiveEarly = async reason => {
+    const res = await dismissActiveForPr({
+      client,
+      number,
+      botLogin,
+      language: earlyLanguage,
+      formality: earlyFormality,
+      reason,
+      dryRun,
+      log,
+      dismissedIds,
+    });
+    if (res.failedIds.size > 0) dismissFailed = true;
+  };
+  const setDismissFailureStatus = async () => {
+    if (!dismissFailed || dryRun || typeof client.setStatus !== 'function') return;
+    await client
+      .setStatus(pr.head.sha, 'failure', DISMISS_FAILURE_STATUS)
+      .catch(error => log(`could not set dismissal-failure status: ${error.message}`));
+  };
   const pausedLabel = config.labels?.paused?.name;
   if (pausedLabel && labels.includes(pausedLabel) && !force && !recheck) {
+    await dismissActiveEarly('paused');
+    await setDismissFailureStatus();
     return log(`#${number} paused by maintainer (${pausedLabel})`);
   }
-  if (pr.draft && !force) return log(`#${number} skipped: draft`);
+  if (pr.draft && !force) {
+    await dismissActiveEarly('draft');
+    await setDismissFailureStatus();
+    return log(`#${number} skipped: draft`);
+  }
   const lowerAuthor = String(pr.user?.login ?? '').toLowerCase();
   const isAutomation = (config.skipAuthors ?? []).some(
     a => String(a).toLowerCase() === lowerAuthor
   );
   if (isAutomation && !force) {
+    await dismissActiveEarly('ineligible');
     if (!dryRun) {
       await client
-        .setStatus(pr.head.sha, 'success', 'Skipped: automation author')
+        .setStatus(
+          pr.head.sha,
+          dismissFailed ? 'failure' : 'success',
+          dismissFailed ? DISMISS_FAILURE_STATUS : 'Skipped: automation author'
+        )
         .catch(error => log(`could not set the skipped status: ${error.message}`));
     }
     return log(`#${number} skipped: automation author`);
@@ -644,15 +790,20 @@ export async function triagePullRequest({
     isMaintainerOverride: authorIsMaintainer,
   });
   if (skip && !force) {
+    await dismissActiveEarly(skip === 'draft' ? 'draft' : 'ineligible');
     // A required triage status must not leave skipped pull requests pending forever.
-    if (skip !== 'draft' && !dryRun) {
+    if ((skip !== 'draft' || dismissFailed) && !dryRun) {
       // Untrusted authors in team mode wait for a maintainer's opt-in instead of passing the gate.
       const awaitingOptIn = skip === 'external contributor without opt-in label';
       await client
         .setStatus(
           pr.head.sha,
-          awaitingOptIn ? 'pending' : 'success',
-          awaitingOptIn ? `Waiting for the ${config.optInLabel} label` : `Skipped: ${skip}`
+          dismissFailed ? 'failure' : awaitingOptIn ? 'pending' : 'success',
+          dismissFailed
+            ? DISMISS_FAILURE_STATUS
+            : awaitingOptIn
+              ? `Waiting for the ${config.optInLabel} label`
+              : `Skipped: ${skip}`
         )
         .catch(error => log(`could not set the skipped status: ${error.message}`));
     }
@@ -669,7 +820,37 @@ export async function triagePullRequest({
         c.body?.startsWith(AI_MARKER)
     ) ?? null;
   const previous = parseMarker(existing?.body);
-  const prReviews = client.reviews ? await client.reviews(number).catch(() => []) : [];
+  let reviewsLoaded = false;
+  let prReviews = [];
+  if (typeof client.reviews === 'function') {
+    try {
+      const loaded = await client.reviews(number);
+      if (Array.isArray(loaded)) {
+        prReviews = loaded;
+        reviewsLoaded = true;
+      }
+    } catch (error) {
+      log(`#${number} could not load pull request reviews: ${error.message}`);
+    }
+  }
+  const prBaseRef = pr.base?.ref ?? null;
+  const staleAutoApprovals = activeAutoApprovals(prReviews, botLogin).filter(
+    r => r.commit_id !== pr.head.sha || readAutoApproveBase(r.body) !== prBaseRef
+  );
+  if (staleAutoApprovals.length && !dryRun) {
+    const res = await dismissAutoApprovals({
+      client,
+      number,
+      reviews: staleAutoApprovals,
+      language: earlyLanguage,
+      formality: earlyFormality,
+      reason: 'stale',
+      dryRun,
+      log,
+    });
+    for (const id of res.dismissedIds) dismissedIds.add(id);
+    if (res.failedIds.size > 0) dismissFailed = true;
+  }
   let approvedSha =
     approvalFor({
       labels,
@@ -697,10 +878,52 @@ export async function triagePullRequest({
     labels: [
       ...labels.filter(name => name === config.optInLabel),
       approvedSha ?? (carrying ? `tree:${tree}` : ''),
+      prBaseRef ? `base:${prBaseRef}` : '',
     ],
   });
-  if (existing && readMarker(existing.body) === key && !force && !recheck)
+  const remainingActiveEarly = activeAutoApprovals(prReviews, botLogin).filter(
+    r => !dismissedIds.has(r.id)
+  );
+  const hasActiveForHeadAndBase = remainingActiveEarly.some(
+    r => r.commit_id === pr.head.sha && readAutoApproveBase(r.body) === prBaseRef
+  );
+  const shouldRetryPendingAuto =
+    Boolean(config.autoApprove?.enabled) &&
+    readAutoPending(existing?.body) &&
+    !hasActiveForHeadAndBase &&
+    !hasDismissedAutoApproval(prReviews, {
+      botLogin,
+      headSha: pr.head.sha,
+      baseRef: prBaseRef,
+    });
+  if (
+    existing &&
+    readMarker(existing.body) === key &&
+    !force &&
+    !recheck &&
+    !shouldRetryPendingAuto
+  ) {
+    if (
+      remainingActiveEarly.length &&
+      (!config.autoApprove?.enabled || hasActiveChangesRequested(prReviews)) &&
+      !dryRun
+    ) {
+      const res = await dismissAutoApprovals({
+        client,
+        number,
+        reviews: remainingActiveEarly,
+        language: earlyLanguage,
+        formality: earlyFormality,
+        reason: !config.autoApprove?.enabled ? 'disabled' : 'ineligible',
+        dryRun,
+        log,
+      });
+      for (const id of res.dismissedIds) dismissedIds.add(id);
+      if (res.failedIds.size > 0) dismissFailed = true;
+    }
+    await setDismissFailureStatus();
     return log(`#${number} unchanged since the last review`);
+  }
 
   const [files, commits] = await Promise.all([
     client.pullFiles(number),
@@ -818,10 +1041,21 @@ export async function triagePullRequest({
 
   // Verify Centinela's own open review threads against the new head and auto-resolve fixed ones.
   let threadProgress = null;
+  let threadsLoaded = false;
+  let openThreadsCount = 0;
   let sharedAiModel = model;
   const triageCalls = [];
   if (client.reviewThreads) {
-    const threads = await client.reviewThreads(number).catch(() => []);
+    let threads = [];
+    try {
+      const loaded = await client.reviewThreads(number);
+      if (Array.isArray(loaded)) {
+        threads = loaded;
+        threadsLoaded = loaded.length < 100;
+      }
+    } catch (error) {
+      log(`#${number} could not load review threads: ${error.message}`);
+    }
     const { ownOpen, otherOpen } = partitionOpenThreads(threads, botLogin);
     let resolvedNow = [];
     let remainingOwn = ownOpen;
@@ -920,6 +1154,7 @@ export async function triagePullRequest({
         otherOpen,
       };
     }
+    openThreadsCount = remainingOwn.length + otherOpen.length;
   }
 
   const size = sizeOf(files, config);
@@ -958,6 +1193,51 @@ export async function triagePullRequest({
     }
   }
 
+  const aiActive = tier !== 'off' && Boolean(sharedAiModel || aiConfigured(env, effective));
+  let preAiStatus = 'not-required';
+  if (aiActive && alreadyReviewed) {
+    const prevStatus = readAiStatus(previousAi?.body);
+    const prevFindings = readAiFindings(previousAi?.body);
+    if (prevStatus === 'clean' && prevFindings.length === 0) preAiStatus = 'clean';
+    else if (prevStatus === 'findings' || prevFindings.length > 0) preAiStatus = 'findings';
+    else preAiStatus = 'unavailable';
+  }
+  const incompleteChecks = Boolean(effective.rules?.astGrep?.length && astGrepFindings === null);
+  const autoEvalBase = {
+    config: effective,
+    files,
+    totals: { files: pr.changed_files ?? files.length, commits: pr.commits ?? commits.length },
+    commits: mappedCommits,
+    findings,
+    reviews: prReviews,
+    reviewsLoaded,
+    openThreads: openThreadsCount,
+    threadsLoaded,
+    incompleteChecks,
+    defaultBranch,
+    baseRef: prBaseRef,
+    repoDefaultBranch: pr.base?.repo?.default_branch ?? null,
+    eventName: activeEvent,
+    authorIsMaintainer,
+    paused: Boolean(pausedLabel && labels.includes(pausedLabel)),
+    draft: Boolean(pr.draft),
+    state: pr.state,
+  };
+  const deterministicEval = evaluateAutoApprove({ ...autoEvalBase, aiStatus: 'not-required' });
+  const transientReadOnlyBlocker =
+    Boolean(effective.autoApprove?.enabled) &&
+    (!reviewsLoaded || !threadsLoaded) &&
+    evaluateAutoApprove({
+      ...autoEvalBase,
+      aiStatus: 'not-required',
+      reviewsLoaded: true,
+      threadsLoaded: true,
+    }).eligible;
+  const autoPending =
+    (deterministicEval.eligible || transientReadOnlyBlocker) &&
+    preAiStatus !== 'findings' &&
+    !hasActiveForHeadAndBase;
+
   const walkthrough = buildWalkthrough({ files, config: effective, language });
   const body = renderComment({
     kind: 'pr',
@@ -978,6 +1258,7 @@ export async function triagePullRequest({
     welcome,
     walkthrough,
     aiBudgetNotice,
+    autoPending,
   });
   const description =
     result.state === 'success'
@@ -987,6 +1268,25 @@ export async function triagePullRequest({
       : `${findings.filter(f => f.severity !== 'suggestion').length} item(s) to resolve before review`;
 
   if (dryRun) {
+    if (staleAutoApprovals.length) {
+      log(
+        `#${number} dry-run: would dismiss ${staleAutoApprovals.length} stale auto-approval review(s)`
+      );
+    }
+    const dryPlan = planAutoApproveActions({
+      reviews: prReviews,
+      botLogin,
+      headSha: pr.head.sha,
+      baseRef: prBaseRef,
+      eligible: deterministicEval.eligible && (preAiStatus === 'not-required' || preAiStatus === 'clean'),
+      recheck,
+    });
+    if (dryPlan.dismiss.length) {
+      log(`#${number} dry-run: would dismiss ${dryPlan.dismiss.length} auto-approval review(s)`);
+    }
+    if (dryPlan.approve) {
+      log(`#${number} dry-run: would auto-approve ${pr.head.sha.slice(0, 7)}`);
+    }
     log(
       `size/${size.label} (${size.lines} lines) · status ${result.state}: ${description}\n\n${body}`
     );
@@ -1019,10 +1319,10 @@ export async function triagePullRequest({
       : Object.values(names).find(entry => entry?.name === label);
     if (definition) await client.ensureLabel(definition);
   }
-  // A push during the review gets its own run; never bind these results to a newer head.
+  // A push or base retarget during the review gets its own run; never bind these results to it.
   const current = await client.pull(number);
-  if (current.head.sha !== pr.head.sha)
-    return log(`#${number} moved to a new head; leaving it to the next run`);
+  if (current.head.sha !== pr.head.sha || current.base?.ref !== pr.base?.ref)
+    return log(`#${number} moved to a new head or base; leaving it to the next run`);
   await client.upsertComment(number, existing, body);
   const managed = [
     ...sizeLabels,
@@ -1031,7 +1331,11 @@ export async function triagePullRequest({
     ...(names.readyForMaintainer ? [names.readyForMaintainer.name] : []),
   ];
   await syncLabels(client, number, labels, wanted, managed);
-  await client.setStatus(pr.head.sha, result.state, description);
+  await client.setStatus(
+    pr.head.sha,
+    dismissFailed ? 'failure' : result.state,
+    dismissFailed ? DISMISS_FAILURE_STATUS : description
+  );
   log(`#${number} reviewed: ${result.state} (${findings.length} findings)`);
   await reportRun(
     { onRunComplete, log },
@@ -1066,13 +1370,17 @@ export async function triagePullRequest({
   );
 
   // Cost-tiered automatic AI review for ready external PRs when credentials are configured.
+  let aiStatus = aiActive ? (alreadyReviewed ? preAiStatus : 'unavailable') : 'not-required';
+  let aiRan = false;
   if (willConsiderAutoAi && quota) {
     if (!quota.allowed) {
+      aiStatus = 'unavailable';
       log(
         `#${number} auto AI review paused (${quota.reason}: ${quota.inLastHour}/hr, ${quota.total} total); comment /centinela review when ready`
       );
     } else {
-      await runAiReview({
+      aiRan = true;
+      const aiResult = await runAiReview({
         options: {
           client,
           config: effective,
@@ -1094,7 +1402,113 @@ export async function triagePullRequest({
         env,
         model: sharedAiModel,
         automatic: true,
-      }).catch(error => log(`auto AI review (${tier}) failed: ${error.message}`));
+      }).catch(error => {
+        log(`auto AI review (${tier}) failed: ${error.message}`);
+        return null;
+      });
+      if (aiResult && typeof aiResult === 'object') {
+        if (aiResult.dismissedIds) {
+          for (const id of aiResult.dismissedIds) dismissedIds.add(id);
+        }
+        if (aiResult.dismissFailed) dismissFailed = true;
+        if (aiResult.outcome?.error || aiResult.outcome?.tooLarge || !aiResult.outcome?.result) {
+          aiStatus = 'unavailable';
+        } else if (Array.isArray(aiResult.shown) && aiResult.shown.length > 0) {
+          aiStatus = 'findings';
+        } else if (Array.isArray(aiResult.shown)) {
+          aiStatus = 'clean';
+        } else {
+          aiStatus = 'unavailable';
+        }
+      } else {
+        aiStatus = 'unavailable';
+      }
+    }
+  }
+
+  const remainingReviews = prReviews.filter(r => !dismissedIds.has(r.id));
+  const finalEval = evaluateAutoApprove({
+    ...autoEvalBase,
+    reviews: remainingReviews,
+    aiStatus,
+  });
+  const autoPlan = planAutoApproveActions({
+    reviews: remainingReviews,
+    botLogin,
+    headSha: pr.head.sha,
+    baseRef: prBaseRef,
+    eligible: finalEval.eligible,
+    recheck,
+  });
+  if (autoPlan.dismiss.length) {
+    const res = await dismissAutoApprovals({
+      client,
+      number,
+      reviews: autoPlan.dismiss,
+      language,
+      formality: effective?.language?.formality === 'tu' ? 'tu' : 'usted',
+      reason: !effective.autoApprove?.enabled
+        ? 'disabled'
+        : aiStatus === 'findings' || aiStatus === 'unavailable'
+          ? 'ai-findings'
+          : 'ineligible',
+      dryRun,
+      log,
+    });
+    for (const id of res.dismissedIds) dismissedIds.add(id);
+    if (res.failedIds.size > 0) dismissFailed = true;
+  }
+  if (dismissFailed) {
+    await setDismissFailureStatus();
+  } else if (autoPlan.approve && typeof client.createReview === 'function') {
+    let livePr = current;
+    let liveReviews = remainingReviews;
+    let liveOk = true;
+    if (aiRan) {
+      livePr = await client.pull(number).catch(() => null);
+      const fetchedReviews =
+        typeof client.reviews === 'function' ? await client.reviews(number).catch(() => null) : null;
+      if (!livePr || !Array.isArray(fetchedReviews)) {
+        liveOk = false;
+      } else {
+        liveReviews = fetchedReviews.filter(r => !dismissedIds.has(r.id));
+      }
+    }
+    const liveLabels = (livePr?.labels ?? []).map(l => (typeof l === 'string' ? l : l.name));
+    const stillSafe =
+      liveOk &&
+      livePr?.head?.sha === pr.head.sha &&
+      livePr?.base?.ref === pr.base?.ref &&
+      livePr?.state === 'open' &&
+      !livePr?.draft &&
+      !(pausedLabel && liveLabels.includes(pausedLabel)) &&
+      !hasActiveChangesRequested(liveReviews) &&
+      !activeAutoApprovals(liveReviews, botLogin).some(
+        r => r.commit_id === pr.head.sha && readAutoApproveBase(r.body) === prBaseRef
+      ) &&
+      (recheck ||
+        !hasDismissedAutoApproval(liveReviews, {
+          botLogin,
+          headSha: pr.head.sha,
+          baseRef: prBaseRef,
+        }));
+    if (stillSafe) {
+      const approveBody = renderAutoApproveBody({
+        language,
+        formality: effective?.language?.formality === 'tu' ? 'tu' : 'usted',
+        sha: pr.head.sha,
+        baseRef: prBaseRef ?? '',
+      });
+      await client
+        .createReview(number, {
+          commit_id: pr.head.sha,
+          event: 'APPROVE',
+          body: approveBody,
+        })
+        .then(() => log(`#${number} auto-approved ${pr.head.sha.slice(0, 7)}`))
+        .catch(error => log(`#${number} could not post automatic approval: ${error.message}`));
+    } else {
+      log(`#${number} skipped automatic approval: pull request state changed before approval`);
     }
   }
   return { findings, result };
@@ -1434,6 +1848,17 @@ export async function runCommand({ command, options, kind, env = process.env }) 
     if (!dryRun) {
       await client.ensureLabel?.(pausedDef);
       await client.addLabels?.(options.number, [pausedDef.name]);
+      await dismissActiveForPr({
+        client,
+        number: options.number,
+        botLogin: options.botLogin ?? null,
+        language: command.language === 'es' ? 'es' : 'en',
+        formality: config.language?.formality === 'tu' ? 'tu' : 'usted',
+        reason: 'paused',
+        dryRun,
+        log,
+        setFailureOnHead: async () => (await client.pull?.(options.number).catch(() => null))?.head?.sha ?? null,
+      });
     }
     const tu = config.language?.formality === 'tu';
     const msg =
@@ -1900,9 +2325,26 @@ export async function runAiReview({
   if (dryRun) {
     log(body);
     for (const f of inline) log(`inline ${f.file}:${f.line}\n${inlineComment(f, language)}`);
-    return { prompt, outcome, inline };
+    return { prompt, outcome, inline, shown, dismissedIds: new Set(), dismissFailed: false };
   }
   await client.upsertComment(number, existing, body);
+  const dismissedIds = new Set();
+  let dismissFailed = false;
+  if (shown.length > 0 || outcome.error || outcome.tooLarge) {
+    const res = await dismissActiveForPr({
+      client,
+      number,
+      botLogin,
+      language,
+      formality: config?.language?.formality === 'tu' ? 'tu' : 'usted',
+      reason: 'ai-findings',
+      dryRun,
+      log,
+      dismissedIds,
+      setFailureOnHead: pr.head.sha,
+    });
+    if (res.failedIds.size > 0) dismissFailed = true;
+  }
   const authorIsMaintainer =
     typeof options.authorIsMaintainer === 'boolean' || !options.onRunComplete
       ? options.authorIsMaintainer === true
@@ -1946,7 +2388,7 @@ export async function runAiReview({
       endedAt: Math.max(startedAt, clock()),
     }
   );
-  return { prompt, outcome, inline };
+  return { prompt, outcome, inline, shown, dismissedIds, dismissFailed };
 }
 
 /**
@@ -2408,6 +2850,7 @@ export function relevantEvent(target, config) {
     config.labels.aiReview?.name,
     config.labels.aiTriage?.name,
     config.labels.learn?.name,
+    config.labels.paused?.name,
   ].filter(Boolean);
   if (requestLabels.includes(target.eventLabel)) return target.action === 'labeled';
   return [config.optInLabel, config.overrideLabel, config.issues.bugLabel].includes(

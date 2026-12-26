@@ -4,6 +4,7 @@
  * can import `centinela` without pulling `node:child_process`.
  */
 export * from './ai.mjs';
+export * from './auto-approve.mjs';
 export * from './checks.mjs';
 export * from './cloud.mjs';
 export * from './commands.mjs';

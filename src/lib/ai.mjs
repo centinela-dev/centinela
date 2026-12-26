@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { AUTO_APPROVE_MARKER } from './auto-approve.mjs';
 import { matcher, sha256 } from './core.mjs';
 import {
   createFetchProvider,
@@ -13,6 +14,7 @@ export const AI_MARKER = '<!-- centinela-ai';
 export const AI_BLOBS_MARKER = '<!-- centinela-ai-blobs ';
 export const AI_RUNS_MARKER = '<!-- centinela-ai-runs ';
 export const AI_FINDINGS_MARKER = '<!-- centinela-ai-findings ';
+export const AI_STATUS_MARKER = '<!-- centinela-ai-status ';
 export const AI_COSTS_MARKER = '<!-- centinela-ai-costs ';
 export const AI_MANUAL_MARKER = '<!-- centinela-ai-manual -->';
 const FAST_MAX_OUTPUT_TOKENS = 16_000;
@@ -604,6 +606,7 @@ function isCentinelaReview(review, botLogin) {
     return false;
   }
   const body = String(review.body ?? '');
+  if (body.includes(AUTO_APPROVE_MARKER)) return false;
   // Empty-body reviews are the containers GitHub creates for thread replies, not AI runs;
   // reviews from maintainer-requested runs do not use up the automatic quota.
   return /Centinela|<!-- centinela-ai/i.test(body) && !body.includes(AI_MANUAL_MARKER);
@@ -1662,6 +1665,16 @@ export function readAiHead(body = '') {
   return body.match(/^<!-- centinela-ai head=([a-f0-9]+) -->/)?.[1] ?? null;
 }
 
+/** Reads the machine-readable status marker from Centinela's AI comment header, or null. */
+export function readAiStatus(body = '') {
+  const match = String(body ?? '')
+    .slice(0, MAX_HEADER_CHARS)
+    .match(
+      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-costs [0-9:.+-]+ -->\r?\n)?(?:<!-- centinela-ai-blobs [A-Za-z0-9_-]+ -->\r?\n)?(?:<!-- centinela-ai-findings [A-Za-z0-9_-]+ -->\r?\n)?<!-- centinela-ai-status (clean|findings|error|too-large) -->/
+    );
+  return match ? match[1] : null;
+}
+
 export function renderAiComment({
   head,
   language,
@@ -1693,6 +1706,14 @@ export function renderAiComment({
   }
   if (blobs) headerLines.push(`${AI_BLOBS_MARKER}${blobs} -->`);
   if (findingsMarker) headerLines.push(`${AI_FINDINGS_MARKER}${findingsMarker} -->`);
+  const status = outcome.tooLarge
+    ? 'too-large'
+    : outcome.error
+      ? 'error'
+      : findingsMarker || validFindings(outcome.result, files).length > 0
+        ? 'findings'
+        : 'clean';
+  headerLines.push(`${AI_STATUS_MARKER}${status} -->`);
   headerLines.push(text.heading(model, head.slice(0, 7)));
 
   const sections = [{ key: 'header', text: headerLines.join('\n') }];

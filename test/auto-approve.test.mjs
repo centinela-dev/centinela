@@ -1,0 +1,1469 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import {
+  AI_MARKER,
+  checkAutoReviewQuota,
+  readAiBlobs,
+  readAiCost,
+  readAiFindings,
+  readAiHead,
+  readAiRunTimestamps,
+  readAiStatus,
+  renderAiComment,
+  serializeBlobMap,
+  serializeFindings,
+} from '../src/lib/ai.mjs';
+import {
+  AUTO_APPROVE_MARKER,
+  activeAutoApprovals,
+  evaluateAutoApprove,
+  hasActiveChangesRequested,
+  hasDismissedAutoApproval,
+  isCentinelaAutoApproveReview,
+  planAutoApproveActions,
+  readAutoApproveBase,
+  renderAutoApproveBody,
+  renderAutoApproveDismissMessage,
+} from '../src/lib/auto-approve.mjs';
+import { MAX_AUTO_APPROVE_PATHS, resolveConfig } from '../src/lib/config.mjs';
+import {
+  MAX_AUTO_APPROVE_GLOB_LENGTH,
+  isOverlyBroadGlob,
+  markerFor,
+  parseMarker,
+  readAutoPending,
+} from '../src/lib/core.mjs';
+import { createClient } from '../src/lib/github.mjs';
+import {
+  nativeReviewApprovalFor,
+  relevantEvent,
+  runAiReview,
+  runCommand,
+  runLabeledAiReview,
+  triagePullRequest,
+} from '../src/centinela.mjs';
+
+const DOC_FILE = {
+  filename: 'docs/guide.md',
+  status: 'modified',
+  sha: 'abcdef1234567890',
+  additions: 5,
+  deletions: 2,
+  changes: 7,
+  patch: '@@ -1,2 +1,5 @@\n-Old line\n+Updated guide line\n+More details',
+};
+
+function autoConfig(overrides = {}) {
+  return resolveConfig({
+    language: { typos: false },
+    autoApprove: { enabled: true, paths: ['docs/**'] },
+    ...overrides,
+  });
+}
+
+function makeClient({
+  prOverrides = {},
+  files = [DOC_FILE],
+  comments = [],
+  reviews = [],
+  threads = [],
+  treeFiles = [],
+  pullImpl = null,
+  reviewsImpl = null,
+  reviewThreadsImpl = null,
+  createReviewImpl = null,
+  dismissReviewImpl = null,
+  collaboratorPermission = 'read',
+} = {}) {
+  const createdReviews = [];
+  const dismissedReviews = [];
+  const statuses = [];
+  const upsertedComments = [];
+  const addedLabels = [];
+  const removedLabels = [];
+  const pr = {
+    number: 77,
+    state: 'open',
+    draft: false,
+    title: 'docs: clarify installation steps',
+    body: '## What\nClarifies installation steps.\n\n## Testing\nVerified markdown links.',
+    user: { login: 'outside-dev' },
+    author_association: 'CONTRIBUTOR',
+    changed_files: files.length,
+    commits: 1,
+    head: {
+      sha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      ref: 'docs-fix',
+      repo: { full_name: 'outside-dev/repo' },
+    },
+    base: {
+      sha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      ref: 'main',
+      repo: { full_name: 'acme/repo', default_branch: 'main' },
+    },
+    labels: [],
+    ...prOverrides,
+  };
+  let storedComments = [...comments];
+  return {
+    pr,
+    createdReviews,
+    dismissedReviews,
+    statuses,
+    upsertedComments,
+    addedLabels,
+    removedLabels,
+    pull: pullImpl ?? (async () => pr),
+    pullFiles: async () => files,
+    pullCommits: async () => [
+      {
+        sha: 'c1',
+        commit: {
+          message: 'docs: clarify installation steps',
+          author: { name: 'Dev', email: 'dev@example.com' },
+          verification: { verified: true },
+        },
+      },
+    ],
+    comments: async () => storedComments,
+    comment: async (_n, body) => {
+      storedComments.push({ id: storedComments.length + 100, user: { login: 'centinela[bot]', type: 'Bot' }, body });
+    },
+    reviewComments: async () => [],
+    reviews: reviewsImpl ?? (async () => reviews),
+    reviewThreads: reviewThreadsImpl ?? (async () => threads),
+    repoIssueComments: async () => [],
+    tree: async () => (treeFiles.length ? treeFiles : files.map(f => f.filename)),
+    fileAt: async () => null,
+    commitTree: async () => 'tree123',
+    repository: async () => ({ default_branch: 'main', private: false }),
+    collaboratorPermission: async () => collaboratorPermission,
+    checkRuns: async () => [],
+    openPulls: async () => [],
+    compare: async () => null,
+    ensureLabel: async () => {},
+    addLabels: async (_n, ls) => addedLabels.push(...ls),
+    removeLabel: async (_n, l) => removedLabels.push(l),
+    react: async () => {},
+    upsertComment: async (_n, existing, body) => {
+      upsertedComments.push(body);
+      if (existing) {
+        existing.body = body;
+      } else {
+        storedComments.push({
+          id: storedComments.length + 1,
+          user: { login: 'centinela[bot]', type: 'Bot' },
+          body,
+        });
+      }
+      return { id: existing?.id ?? storedComments.length, body };
+    },
+    setStatus: async (sha, state, desc) => statuses.push({ sha, state, desc }),
+    createReview:
+      createReviewImpl ??
+      (async (num, review) => {
+        createdReviews.push({ num, review });
+        return { id: 900 + createdReviews.length };
+      }),
+    dismissReview:
+      dismissReviewImpl ??
+      (async (num, id, message) => {
+        dismissedReviews.push({ num, id, message });
+        return { status: 200, data: { id, state: 'DISMISSED' } };
+      }),
+  };
+}
+
+function makeFakeModel(findings = [], { error = null } = {}) {
+  return {
+    provider: 'anthropic',
+    capabilities: { maxInputTokens: 200_000, supportsCaching: false, supportsTools: false },
+    messages: {
+      create: async () => ({
+        content: [{ type: 'text', text: JSON.stringify({ decisions: findings.map((_, i) => ({ index: i, keep: true })) }) }],
+        stop_reason: 'end_turn',
+        usage: { input_tokens: 50, output_tokens: 20 },
+      }),
+    },
+    beta: {
+      messages: {
+        stream: req => ({
+          finalMessage: async () => {
+            if (error) throw new Error(error);
+            return {
+              model: req.model,
+              stop_reason: 'end_turn',
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    summary: findings.length ? 'Found issues.' : 'Looks clean.',
+                    findings,
+                  }),
+                },
+              ],
+              usage: { input_tokens: 100, output_tokens: 50 },
+            };
+          },
+        }),
+      },
+    },
+  };
+}
+
+test('resolveConfig validates autoApprove defaults, keys, limits, and overly-broad globs', () => {
+  const def = resolveConfig({});
+  assert.deepEqual(def.autoApprove, { enabled: false, paths: [] });
+
+  assert.throws(() => resolveConfig({ autoApprove: null }), /autoApprove must be an object/);
+  assert.throws(
+    () => resolveConfig({ autoApprove: { enabled: false, paths: [], extra: 1 } }),
+    /unknown config key "autoApprove\.extra"/
+  );
+  assert.throws(
+    () => resolveConfig({ autoApprove: { enabled: 'yes', paths: ['docs/**'] } }),
+    /autoApprove\.enabled must be a boolean/
+  );
+  assert.throws(
+    () => resolveConfig({ autoApprove: { enabled: true, paths: [] } }),
+    /non-empty list of globs/
+  );
+  assert.throws(
+    () =>
+      resolveConfig({
+        autoApprove: {
+          enabled: true,
+          paths: Array.from({ length: MAX_AUTO_APPROVE_PATHS + 1 }, (_, i) => `docs/d${i}/**`),
+        },
+      }),
+    /at most 20/
+  );
+  assert.throws(
+    () =>
+      resolveConfig({
+        autoApprove: {
+          enabled: true,
+          paths: [`docs/${'a'.repeat(MAX_AUTO_APPROVE_GLOB_LENGTH)}.md`],
+        },
+      }),
+    /200/
+  );
+
+  for (const invalid of ['/docs/**', 'docs/', './docs/**', '../docs/**', 'docs/../a.md', ' docs/**']) {
+    assert.equal(isOverlyBroadGlob(invalid), true, `expected invalid glob rejected: ${invalid}`);
+    assert.throws(() => resolveConfig({ autoApprove: { enabled: true, paths: [invalid] } }));
+  }
+
+  for (const broad of [
+    '**',
+    '*',
+    '**/*',
+    '**/**',
+    '*.*',
+    '**/*.*',
+    '*/**',
+    '*/*',
+    '*/*/*/**',
+    '**/*/*/*/*',
+    '**/.*',
+    '?*',
+    '{**,docs/**}',
+    '{*,README.md}',
+    '*.{md,*}',
+  ]) {
+    assert.equal(isOverlyBroadGlob(broad), true, `expected overly broad glob rejected: ${broad}`);
+    assert.throws(() => resolveConfig({ autoApprove: { enabled: true, paths: [broad] } }));
+  }
+
+  for (const scoped of [
+    'docs/**',
+    '**/*.md',
+    '*.md',
+    'tests/**',
+    '**/*.test.ts',
+    'packages/*/docs/**',
+    'docs/*.{md,png}',
+    'docs/{**,README.md}',
+    'docs/{,sub/}*.md',
+    'src/locales/*.json',
+    'CHANGELOG.md',
+  ]) {
+    assert.equal(isOverlyBroadGlob(scoped), false, `expected scoped glob accepted: ${scoped}`);
+    const resolved = resolveConfig({ autoApprove: { enabled: true, paths: [scoped] } });
+    assert.deepEqual(resolved.autoApprove, { enabled: true, paths: [scoped] });
+  }
+
+  // Linear-time check on 40 brace groups (200 chars exact).
+  const manyBraces = '{a,b}'.repeat(40);
+  const start = performance.now();
+  assert.equal(isOverlyBroadGlob(manyBraces), false);
+  assert.ok(performance.now() - start < 50, '40 brace groups must stay linear and fast');
+});
+
+test('markerFor and readAutoPending preserve parseMarker exact 4-key return shape', () => {
+  const m = markerFor('abcd1234', { approved: '1111', tree: '2222', seen: ['aa'], autoPending: true });
+  assert.match(m, /auto=1/);
+  assert.equal(readAutoPending(m), true);
+  assert.deepEqual(parseMarker(`${m}\nbody`), {
+    key: 'abcd1234',
+    approved: '1111',
+    tree: '2222',
+    seen: ['aa'],
+  });
+
+  const plain = markerFor('abcd1234', { seen: [] });
+  assert.doesNotMatch(plain, /auto=/);
+  assert.equal(readAutoPending(plain), false);
+});
+
+test('schema and package.json expose autoApprove and ./auto-approve', () => {
+  const schema = JSON.parse(readFileSync(new URL('../schema/centinela.schema.json', import.meta.url), 'utf8'));
+  assert.ok(schema.properties.autoApprove);
+  assert.equal(schema.properties.autoApprove.additionalProperties, false);
+  assert.equal(schema.properties.autoApprove.properties.paths.maxItems, 20);
+  assert.equal(schema.properties.autoApprove.properties.paths.items.maxLength, 200);
+
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(pkg.exports['./auto-approve'], './src/lib/auto-approve.mjs');
+});
+
+test('evaluateAutoApprove enforces every deterministic and fail-closed security invariant', () => {
+  const baseInput = () => ({
+    config: autoConfig(),
+    files: [DOC_FILE],
+    totals: { files: 1, commits: 1 },
+    commits: [{ sha: 'c1' }],
+    findings: [],
+    aiStatus: 'not-required',
+    reviews: [],
+    reviewsLoaded: true,
+    openThreads: 0,
+    threadsLoaded: true,
+    incompleteChecks: false,
+    defaultBranch: true,
+    baseRef: 'main',
+    repoDefaultBranch: 'main',
+    eventName: 'pull_request_target',
+    authorIsMaintainer: false,
+    paused: false,
+    draft: false,
+    state: 'open',
+  });
+
+  assert.equal(evaluateAutoApprove(baseInput()).eligible, true);
+  assert.equal(evaluateAutoApprove({ ...baseInput(), config: resolveConfig({}) }).eligible, false);
+
+  // Runtime re-validation rejects invalid/broad paths even if resolveConfig was bypassed.
+  assert.equal(
+    evaluateAutoApprove({
+      ...baseInput(),
+      config: { ...autoConfig(), autoApprove: { enabled: true, paths: ['**'] } },
+    }).eligible,
+    false
+  );
+
+  // Empty, truncated, binary, unread files.
+  assert.equal(evaluateAutoApprove({ ...baseInput(), files: [] }).eligible, false);
+  assert.equal(evaluateAutoApprove({ ...baseInput(), totals: { files: 2, commits: 1 } }).eligible, false);
+  assert.equal(evaluateAutoApprove({ ...baseInput(), totals: { files: 1, commits: 2 } }).eligible, false);
+  assert.equal(
+    evaluateAutoApprove({ ...baseInput(), files: [{ ...DOC_FILE, binary: true }] }).eligible,
+    false
+  );
+  assert.equal(
+    evaluateAutoApprove({ ...baseInput(), files: [{ ...DOC_FILE, patch: undefined, status: 'modified' }] }).eligible,
+    false
+  );
+  assert.equal(
+    evaluateAutoApprove({ ...baseInput(), files: [{ ...DOC_FILE, patch: undefined, status: 'removed' }] }).eligible,
+    true
+  );
+
+  // Renames must match both filename and previous_filename and never touch sensitive paths.
+  assert.equal(
+    evaluateAutoApprove({
+      ...baseInput(),
+      files: [{ ...DOC_FILE, previous_filename: 'src/auth.js' }],
+    }).eligible,
+    false
+  );
+  assert.equal(
+    evaluateAutoApprove({
+      ...baseInput(),
+      config: autoConfig({ autoApprove: { enabled: true, paths: ['**/*.md'] } }),
+      files: [{ ...DOC_FILE, filename: 'docs/x.md', previous_filename: 'SECURITY.md' }],
+    }).eligible,
+    false
+  );
+
+  // SENSITIVE_FLOOR, ai.rules, learnings.localPath, stack sensitive paths immunity.
+  for (const blockedFile of [
+    'SECURITY.md',
+    'AGENTS.md',
+    'CLAUDE.md',
+    '.github/centinela.json',
+    '.github/centinela/learnings.json',
+  ]) {
+    const res = evaluateAutoApprove({
+      ...baseInput(),
+      config: autoConfig({
+        autoApprove: { enabled: true, paths: ['**/*.md', '.github/**', '**/*.json'] },
+      }),
+      files: [{ ...DOC_FILE, filename: blockedFile }],
+    });
+    assert.equal(res.eligible, false, `expected ${blockedFile} to be blocked`);
+    assert.equal(res.reason, 'sensitive-path');
+  }
+
+  // Findings of any severity (including suggestion) block.
+  assert.equal(
+    evaluateAutoApprove({ ...baseInput(), findings: [{ id: 'size', severity: 'suggestion' }] }).eligible,
+    false
+  );
+
+  // Fail-closed API/check/AI states.
+  assert.equal(evaluateAutoApprove({ ...baseInput(), reviewsLoaded: false }).eligible, false);
+  assert.equal(evaluateAutoApprove({ ...baseInput(), threadsLoaded: false }).eligible, false);
+  assert.equal(evaluateAutoApprove({ ...baseInput(), incompleteChecks: true }).eligible, false);
+  assert.equal(evaluateAutoApprove({ ...baseInput(), openThreads: 1 }).eligible, false);
+  assert.equal(evaluateAutoApprove({ ...baseInput(), aiStatus: 'findings' }).eligible, false);
+  assert.equal(evaluateAutoApprove({ ...baseInput(), aiStatus: 'unavailable' }).eligible, false);
+  assert.equal(evaluateAutoApprove({ ...baseInput(), aiStatus: 'clean' }).eligible, true);
+
+  // Default branch confirmation (fails closed when unknown or false).
+  assert.equal(
+    evaluateAutoApprove({ ...baseInput(), repoDefaultBranch: null, defaultBranch: null }).eligible,
+    false
+  );
+  assert.equal(
+    evaluateAutoApprove({ ...baseInput(), repoDefaultBranch: null, defaultBranch: true }).eligible,
+    true
+  );
+  assert.equal(
+    evaluateAutoApprove({ ...baseInput(), baseRef: 'release/1', repoDefaultBranch: 'main' }).eligible,
+    false
+  );
+  assert.equal(
+    evaluateAutoApprove({ ...baseInput(), baseRef: 'main', repoDefaultBranch: 'main', defaultBranch: false }).eligible,
+    false
+  );
+
+  // PR-head-executing events require verified maintainer.
+  for (const ev of ['pull_request', 'pull_request_review', 'pull_request_review_comment']) {
+    assert.equal(
+      evaluateAutoApprove({ ...baseInput(), eventName: ev, authorIsMaintainer: false }).eligible,
+      false
+    );
+    assert.equal(
+      evaluateAutoApprove({ ...baseInput(), eventName: ev, authorIsMaintainer: true }).eligible,
+      true
+    );
+  }
+
+  // Effort & raw line count (including size.ignore files like CHANGELOG.md).
+  assert.equal(
+    evaluateAutoApprove({
+      ...baseInput(),
+      config: autoConfig({ autoApprove: { enabled: true, paths: ['CHANGELOG.md'] } }),
+      files: [{ ...DOC_FILE, filename: 'CHANGELOG.md', additions: 250, deletions: 0 }],
+    }).eligible,
+    false
+  );
+
+  // Human CHANGES_REQUESTED including null-login deleted user.
+  assert.equal(
+    evaluateAutoApprove({
+      ...baseInput(),
+      reviews: [{ id: 1, state: 'CHANGES_REQUESTED', user: null }],
+    }).eligible,
+    false
+  );
+  assert.equal(
+    hasActiveChangesRequested([
+      { id: 1, state: 'CHANGES_REQUESTED', user: null },
+      { id: 2, state: 'APPROVED', user: null },
+    ]),
+    true,
+    'deleted users must not collide on null login'
+  );
+  assert.equal(
+    hasActiveChangesRequested([
+      { id: 1, state: 'CHANGES_REQUESTED', user: { login: 'alice', type: 'User' } },
+      { id: 2, state: 'APPROVED', user: { login: 'alice', type: 'User' } },
+    ]),
+    false
+  );
+});
+
+test('planAutoApproveActions handles stale SHA/base and respects manual dismissal', () => {
+  const bot = 'centinela[bot]';
+  const bodyMain = renderAutoApproveBody({ sha: 'aaaa111', baseRef: 'main' });
+  const bodyRel = renderAutoApproveBody({ sha: 'aaaa111', baseRef: 'release/1' });
+  assert.equal(readAutoApproveBase(bodyMain), 'main');
+  assert.equal(readAutoApproveBase(bodyRel), 'release/1');
+
+  // Matching active approval -> idempotent.
+  const activeMain = { id: 10, state: 'APPROVED', commit_id: 'aaaa111', user: { login: bot, type: 'Bot' }, body: bodyMain };
+  assert.deepEqual(
+    planAutoApproveActions({ reviews: [activeMain], botLogin: bot, headSha: 'aaaa111', baseRef: 'main', eligible: true }),
+    { dismiss: [], approve: false }
+  );
+
+  // Base mismatch -> dismiss old and approve new.
+  const activeRel = { id: 11, state: 'APPROVED', commit_id: 'aaaa111', user: { login: bot, type: 'Bot' }, body: bodyRel };
+  assert.deepEqual(
+    planAutoApproveActions({ reviews: [activeRel], botLogin: bot, headSha: 'aaaa111', baseRef: 'main', eligible: true }),
+    { dismiss: [activeRel], approve: true }
+  );
+
+  // Manual dismissal respected unless recheck === true.
+  const dismissed = { id: 12, state: 'DISMISSED', commit_id: 'aaaa111', user: { login: bot, type: 'Bot' }, body: bodyMain };
+  assert.equal(hasDismissedAutoApproval([dismissed], { botLogin: bot, headSha: 'aaaa111', baseRef: 'main' }), true);
+  assert.deepEqual(
+    planAutoApproveActions({ reviews: [dismissed], botLogin: bot, headSha: 'aaaa111', baseRef: 'main', eligible: true, recheck: false }),
+    { dismiss: [], approve: false }
+  );
+  assert.deepEqual(
+    planAutoApproveActions({ reviews: [dismissed], botLogin: bot, headSha: 'aaaa111', baseRef: 'main', eligible: true, recheck: true }),
+    { dismiss: [], approve: true }
+  );
+});
+
+test('cross-module invariants: AI quota exclusion, AI status marker, nativeReviewApprovalFor, GitHub client', async () => {
+  // 1. checkAutoReviewQuota ignores auto-approve reviews.
+  const now = Date.parse('2026-12-26T12:00:00Z');
+  const approveReview = {
+    id: 1,
+    state: 'APPROVED',
+    commit_id: 'aaa',
+    submitted_at: new Date(now - 60_000).toISOString(),
+    user: { login: 'centinela[bot]', type: 'Bot' },
+    body: renderAutoApproveBody({ sha: 'aaa', baseRef: 'main' }),
+  };
+  const quota = checkAutoReviewQuota({
+    reviews: [approveReview, approveReview, approveReview, approveReview, approveReview],
+    botLogin: 'centinela[bot]',
+    now,
+    config: resolveConfig({ ai: { maxAutoReviewsPerHour: 1, maxAutoReviewsPerPr: 1 } }),
+  });
+  assert.equal(quota.allowed, true);
+  assert.equal(quota.total, 0);
+
+  // 2. renderAiComment + readAiStatus round-trip without breaking existing header readers.
+  const blobs = serializeBlobMap([DOC_FILE]);
+  const findingsMarker = serializeFindings([
+    { file: 'docs/guide.md', line: 2, category: 'correctness', severity: 'maintainer', title: 'Bad link', detail: 'Broken.' },
+  ]);
+  const cleanComment = renderAiComment({
+    head: 'abcdef1234',
+    language: 'en',
+    model: 'claude-sonnet-5-5',
+    outcome: { result: { summary: 'All good', findings: [] } },
+    files: ['docs/guide.md'],
+    blobs,
+    runTimestamps: [now],
+    cost: { month: '2026-12', usd: 0.01, partial: false },
+  });
+  assert.equal(readAiStatus(cleanComment), 'clean');
+  assert.equal(readAiHead(cleanComment), 'abcdef1234');
+  assert.deepEqual(readAiRunTimestamps(cleanComment), [now]);
+  assert.equal(readAiCost(cleanComment)?.month, '2026-12');
+  assert.ok(readAiBlobs(cleanComment));
+
+  const findingsComment = renderAiComment({
+    head: 'abcdef1234',
+    language: 'en',
+    model: 'claude-sonnet-5-5',
+    outcome: { result: { summary: 'Issues', findings: [] } },
+    files: ['docs/guide.md'],
+    findingsMarker,
+  });
+  assert.equal(readAiStatus(findingsComment), 'findings');
+  assert.equal(readAiFindings(findingsComment).length, 1);
+
+  const errorComment = renderAiComment({
+    head: 'abcdef1234',
+    language: 'en',
+    model: 'claude-sonnet-5-5',
+    outcome: { error: 'api' },
+    files: ['docs/guide.md'],
+  });
+  assert.equal(readAiStatus(errorComment), 'error');
+
+  const tooLargeComment = renderAiComment({
+    head: 'abcdef1234',
+    language: 'en',
+    model: 'claude-sonnet-5-5',
+    outcome: { tooLarge: true },
+    files: ['docs/guide.md'],
+  });
+  assert.equal(readAiStatus(tooLargeComment), 'too-large');
+
+  // 3. nativeReviewApprovalFor ignores Centinela's bot APPROVE review.
+  assert.equal(
+    nativeReviewApprovalFor({
+      reviews: [approveReview],
+      headSha: 'aaa',
+      config: resolveConfig({ maintainers: ['centinela[bot]'] }),
+    }),
+    null
+  );
+
+  // 4. createClient dismissReview & fail-closed reviewThreads.
+  const calls = [];
+  const client = createClient({
+    token: 'tok',
+    repo: 'acme/repo',
+    fetchImpl: async (url, init) => {
+      calls.push({ url, method: init.method, body: init.body });
+      if (url.includes('/reviews/10/dismissals')) {
+        return new Response(JSON.stringify({ id: 10, state: 'DISMISSED' }), { status: 200 });
+      }
+      if (url.includes('/reviews/11/dismissals')) {
+        return new Response('Not Found', { status: 404 });
+      }
+      if (url.includes('/reviews/12/dismissals')) {
+        return new Response('Unprocessable', { status: 422 });
+      }
+      if (url.includes('/graphql')) {
+        return new Response(JSON.stringify({ errors: [{ message: 'Forbidden' }] }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    },
+  });
+
+  const ok = await client.dismissReview(5, 10, 'stale');
+  assert.equal(ok.status, 200);
+  assert.equal(calls[0].method, 'PUT');
+  assert.match(calls[0].url, /\/repos\/acme\/repo\/pulls\/5\/reviews\/10\/dismissals$/);
+  assert.deepEqual(JSON.parse(calls[0].body), { message: 'stale' });
+
+  const notFound = await client.dismissReview(5, 11, 'stale');
+  assert.equal(notFound.status, 404);
+
+  await assert.rejects(() => client.dismissReview(5, 12, 'stale'), err => err.status === 422);
+  await assert.rejects(() => client.reviewThreads(5), /Forbidden/);
+  // resolveReviewThreadForComment preserves its false-on-error contract.
+  assert.equal(await client.resolveReviewThreadForComment(5, 123), false);
+
+  // Also test GraphQL 403 throws on reviewThreads.
+  const client403 = createClient({
+    token: 'tok',
+    repo: 'acme/repo',
+    fetchImpl: async () => new Response('Forbidden', { status: 403 }),
+  });
+  await assert.rejects(() => client403.reviewThreads(5), /403/);
+  assert.equal(await client403.resolveReviewThreadForComment(5, 123), false);
+});
+
+test('triagePullRequest auto-approves clean docs PR (EN & ES usted/tu) and is idempotent on re-run', async () => {
+  const client = makeClient();
+  const config = autoConfig();
+  await triagePullRequest({
+    client,
+    config,
+    number: 77,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+
+  assert.equal(client.createdReviews.length, 1);
+  assert.equal(client.createdReviews[0].review.event, 'APPROVE');
+  assert.equal(client.createdReviews[0].review.commit_id, client.pr.head.sha);
+  assert.ok(client.createdReviews[0].review.body.includes(AUTO_APPROVE_MARKER));
+  assert.equal(readAutoApproveBase(client.createdReviews[0].review.body), 'main');
+  assert.equal(readAutoPending(client.upsertedComments[0]), true);
+
+  // Re-run with the active approval present -> unchanged, no second APPROVE.
+  const activeReview = {
+    id: 901,
+    state: 'APPROVED',
+    commit_id: client.pr.head.sha,
+    user: { login: 'centinela[bot]', type: 'Bot' },
+    body: client.createdReviews[0].review.body,
+  };
+  client.reviews = async () => [activeReview];
+  await triagePullRequest({
+    client,
+    config,
+    number: 77,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(client.createdReviews.length, 1);
+
+  // ES usted vs tu copy check.
+  const bodyUsted = renderAutoApproveBody({ language: 'es', formality: 'usted', sha: '1234567', baseRef: 'main' });
+  const bodyTu = renderAutoApproveBody({ language: 'es', formality: 'tu', sha: '1234567', baseRef: 'main' });
+  assert.notEqual(bodyUsted, bodyTu);
+  assert.ok(bodyUsted.includes(AUTO_APPROVE_MARKER) && bodyTu.includes(AUTO_APPROVE_MARKER));
+  const disUsted = renderAutoApproveDismissMessage({ language: 'es', formality: 'usted', reason: 'ineligible' });
+  const disTu = renderAutoApproveDismissMessage({ language: 'es', formality: 'tu', reason: 'ineligible' });
+  assert.notEqual(disUsted, disTu);
+});
+
+test('triagePullRequest handles base-branch retargets, synchronize transitions, early returns, and manual dismissal', async () => {
+  const head = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const prevMainReview = {
+    id: 501,
+    state: 'APPROVED',
+    commit_id: head,
+    user: { login: 'centinela[bot]', type: 'Bot' },
+    body: renderAutoApproveBody({ sha: head, baseRef: 'main' }),
+  };
+
+  // 1. Retarget main -> release/1 dismisses old approval and posts no new approval.
+  const retargetOut = makeClient({
+    prOverrides: {
+      base: { sha: 'bbbb', ref: 'release/1', repo: { full_name: 'acme/repo', default_branch: 'main' } },
+    },
+    reviews: [prevMainReview],
+  });
+  await triagePullRequest({
+    client: retargetOut,
+    config: autoConfig(),
+    number: 77,
+    dryRun: false,
+    force: false,
+    action: 'edited',
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_target',
+    defaultBranch: false,
+    log: () => {},
+  });
+  assert.equal(retargetOut.dismissedReviews.length, 1);
+  assert.equal(retargetOut.dismissedReviews[0].id, 501);
+  assert.equal(retargetOut.createdReviews.length, 0);
+
+  // 2. Retarget release/1 -> main re-evaluates and approves.
+  const retargetIn = makeClient({
+    comments: retargetOut.upsertedComments.map((body, i) => ({
+      id: i + 1,
+      user: { login: 'centinela[bot]', type: 'Bot' },
+      body,
+    })),
+    reviews: [],
+  });
+  await triagePullRequest({
+    client: retargetIn,
+    config: autoConfig(),
+    number: 77,
+    dryRun: false,
+    force: false,
+    action: 'edited',
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(retargetIn.createdReviews.length, 1);
+
+  // 3. Synchronize to a new clean docs commit dismisses old and posts new APPROVE.
+  const oldShaReview = {
+    id: 502,
+    state: 'APPROVED',
+    commit_id: '0000000000000000000000000000000000000000',
+    user: { login: 'centinela[bot]', type: 'Bot' },
+    body: renderAutoApproveBody({ sha: '0000000', baseRef: 'main' }),
+  };
+  const syncClean = makeClient({ reviews: [oldShaReview] });
+  await triagePullRequest({
+    client: syncClean,
+    config: autoConfig(),
+    number: 77,
+    dryRun: false,
+    force: false,
+    action: 'synchronize',
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.deepEqual(syncClean.dismissedReviews.map(d => d.id), [502]);
+  assert.equal(syncClean.createdReviews.length, 1);
+
+  // 4. Synchronize to sensitive/code path dismisses old and posts none.
+  const syncCode = makeClient({
+    files: [{ ...DOC_FILE, filename: 'src/app.js' }],
+    reviews: [oldShaReview],
+  });
+  await triagePullRequest({
+    client: syncCode,
+    config: autoConfig(),
+    number: 77,
+    dryRun: false,
+    force: false,
+    action: 'synchronize',
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.deepEqual(syncCode.dismissedReviews.map(d => d.id), [502]);
+  assert.equal(syncCode.createdReviews.length, 0);
+
+  // 5. Early returns: labeled paused, draft edited, unlabeled optInLabel, and /centinela pause all dismiss.
+  assert.equal(relevantEvent({ action: 'labeled', eventLabel: 'centinela: paused' }, autoConfig()), true);
+  for (const scenario of [
+    { name: 'paused', prOverrides: { labels: [{ name: 'centinela: paused' }] }, action: 'labeled', config: autoConfig() },
+    { name: 'draft', prOverrides: { draft: true }, action: 'edited', config: autoConfig() },
+    { name: 'unlabeled optIn', prOverrides: { labels: [] }, action: 'unlabeled', config: autoConfig({ mode: 'team' }) },
+  ]) {
+    const c = makeClient({ prOverrides: scenario.prOverrides, reviews: [prevMainReview] });
+    await triagePullRequest({
+      client: c,
+      config: scenario.config,
+      number: 77,
+      dryRun: false,
+      force: false,
+      action: scenario.action,
+      repo: 'acme/repo',
+      version: 'v1',
+      botLogin: 'centinela[bot]',
+      env: {},
+      eventName: 'pull_request_target',
+      defaultBranch: true,
+      log: () => {},
+    });
+    assert.deepEqual(c.dismissedReviews.map(d => d.id), [501], `expected dismissal on ${scenario.name}`);
+    assert.equal(c.createdReviews.length, 0);
+  }
+
+  // /centinela pause command dismisses active approval.
+  const pauseClient = makeClient({ reviews: [prevMainReview], collaboratorPermission: 'write' });
+  await runCommand({
+    command: { name: 'pause', login: 'maint', association: 'MEMBER', commentId: 1, language: 'en' },
+    options: { client: pauseClient, config: autoConfig(), number: 77, dryRun: false, botLogin: 'centinela[bot]', log: () => {} },
+    kind: 'pr',
+    env: {},
+  });
+  assert.deepEqual(pauseClient.dismissedReviews.map(d => d.id), [501]);
+
+  // 6. Manual maintainer dismissal respected on routine event, re-approved on /centinela recheck.
+  const dismissedByHuman = { ...prevMainReview, state: 'DISMISSED' };
+  const manualClient = makeClient({ reviews: [dismissedByHuman] });
+  await triagePullRequest({
+    client: manualClient,
+    config: autoConfig(),
+    number: 77,
+    dryRun: false,
+    force: false,
+    action: 'labeled',
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(manualClient.createdReviews.length, 0);
+
+  await triagePullRequest({
+    client: manualClient,
+    config: autoConfig(),
+    number: 77,
+    dryRun: false,
+    force: false,
+    recheck: true,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'issue_comment',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(manualClient.createdReviews.length, 1);
+});
+
+test('triagePullRequest AI gate fails closed and dismisses on defects without double-dismissing', async () => {
+  const head = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const activeReview = {
+    id: 601,
+    state: 'APPROVED',
+    commit_id: head,
+    user: { login: 'centinela[bot]', type: 'Bot' },
+    body: renderAutoApproveBody({ sha: head, baseRef: 'main' }),
+  };
+
+  // 1. alreadyReviewed after error / too-large / persisted findings -> NO APPROVE.
+  for (const prevOutcome of [{ error: 'api' }, { tooLarge: true }]) {
+    const prevComment = renderAiComment({
+      head,
+      language: 'en',
+      model: 'claude-sonnet-5-5',
+      outcome: prevOutcome,
+      files: ['docs/guide.md'],
+    });
+    const c = makeClient({
+      comments: [{ id: 10, user: { login: 'centinela[bot]', type: 'Bot' }, body: prevComment }],
+    });
+    await triagePullRequest({
+      client: c,
+      config: autoConfig({ ai: { autoReview: 'always' } }),
+      number: 77,
+      dryRun: false,
+      force: false,
+      recheck: true,
+      repo: 'acme/repo',
+      version: 'v1',
+      botLogin: 'centinela[bot]',
+      env: {},
+      model: makeFakeModel([]),
+      eventName: 'issue_comment',
+      defaultBranch: true,
+      log: () => {},
+    });
+    assert.equal(c.createdReviews.length, 0);
+  }
+
+  // 2. Auto-AI finding a defect dismisses active approval ONCE (no double dismiss / no false dismissFailed).
+  const defectClient = makeClient({ reviews: [activeReview] });
+  await triagePullRequest({
+    client: defectClient,
+    config: autoConfig({ ai: { autoReview: 'always', inline: false } }),
+    number: 77,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    model: makeFakeModel([
+      {
+        file: 'docs/guide.md',
+        line: 2,
+        category: 'correctness',
+        severity: 'maintainer',
+        title: 'Wrong command',
+        detail: 'Command flag does not exist.',
+      },
+    ]),
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.deepEqual(defectClient.dismissedReviews.map(d => d.id), [601]);
+  assert.equal(defectClient.createdReviews.length, 0);
+  assert.equal(defectClient.statuses.at(-1)?.state, 'success');
+
+  // 3. Auto-AI clean approves.
+  const cleanAiClient = makeClient();
+  await triagePullRequest({
+    client: cleanAiClient,
+    config: autoConfig({ ai: { autoReview: 'always', inline: false } }),
+    number: 77,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    model: makeFakeModel([]),
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(cleanAiClient.createdReviews.length, 1);
+
+  // 4. Auto-AI model throws -> fail closed (no APPROVE).
+  const errorAiClient = makeClient();
+  await triagePullRequest({
+    client: errorAiClient,
+    config: autoConfig({ ai: { autoReview: 'always', inline: false } }),
+    number: 77,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    model: makeFakeModel([], { error: 'provider timeout' }),
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(errorAiClient.createdReviews.length, 0);
+
+  // 5. Auto-AI quota paused -> fail closed (no APPROVE).
+  const quotaClient = makeClient();
+  await triagePullRequest({
+    client: quotaClient,
+    config: autoConfig({ ai: { autoReview: 'always', maxAutoReviewsPerPr: 0 } }),
+    number: 77,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    model: makeFakeModel([]),
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(quotaClient.createdReviews.length, 0);
+
+  // 6. Manual /centinela review and centinela: ai-review label finding a defect dismiss active approval.
+  const manualAiClient = makeClient({ reviews: [activeReview] });
+  await runAiReview({
+    options: {
+      client: manualAiClient,
+      config: autoConfig({ ai: { inline: false } }),
+      number: 77,
+      dryRun: false,
+      botLogin: 'centinela[bot]',
+      repo: 'acme/repo',
+      version: 'v1',
+      log: () => {},
+    },
+    again: true,
+    tier: 'deep',
+    env: {},
+    model: makeFakeModel([
+      {
+        file: 'docs/guide.md',
+        line: 2,
+        category: 'correctness',
+        severity: 'maintainer',
+        title: 'Broken link',
+        detail: 'Target does not exist.',
+      },
+    ]),
+  });
+  assert.deepEqual(manualAiClient.dismissedReviews.map(d => d.id), [601]);
+
+  const labeledAiClient = makeClient({ reviews: [activeReview] });
+  await runLabeledAiReview({
+    client: labeledAiClient,
+    config: autoConfig({ ai: { inline: false } }),
+    number: 77,
+    dryRun: false,
+    botLogin: 'centinela[bot]',
+    repo: 'acme/repo',
+    version: 'v1',
+    env: {},
+    model: makeFakeModel([
+      {
+        file: 'docs/guide.md',
+        line: 2,
+        category: 'security',
+        severity: 'maintainer',
+        title: 'Insecure snippet',
+        detail: 'Avoid eval.',
+      },
+    ]),
+    log: () => {},
+  });
+  assert.deepEqual(labeledAiClient.dismissedReviews.map(d => d.id), [601]);
+});
+
+test('transient retries, dismissal-failure lock across all status paths, 403 handling, and PR-head maintainer guard', async () => {
+  // 1. Transient 5xx on createReview leaves auto=1 so next run retries and approves.
+  let failCreate = true;
+  const retryCreate = makeClient({
+    createReviewImpl: async (num, review) => {
+      if (failCreate) throw Object.assign(new Error('502 Bad Gateway'), { status: 502 });
+      retryCreate.createdReviews.push({ num, review });
+      return { id: 910 };
+    },
+  });
+  await triagePullRequest({
+    client: retryCreate,
+    config: autoConfig(),
+    number: 77,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(retryCreate.createdReviews.length, 0);
+  assert.equal(readAutoPending(retryCreate.upsertedComments[0]), true);
+
+  failCreate = false;
+  await triagePullRequest({
+    client: retryCreate,
+    config: autoConfig(),
+    number: 77,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(retryCreate.createdReviews.length, 1);
+
+  // 2. Transient reviews read failure fails closed with auto=1, then retries on recovery.
+  let failReviews = true;
+  const retryReviews = makeClient({
+    reviewsImpl: async () => {
+      if (failReviews) throw new Error('503 Service Unavailable');
+      return [];
+    },
+  });
+  await triagePullRequest({
+    client: retryReviews,
+    config: autoConfig(),
+    number: 77,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(retryReviews.createdReviews.length, 0);
+  assert.equal(readAutoPending(retryReviews.upsertedComments[0]), true);
+
+  failReviews = false;
+  await triagePullRequest({
+    client: retryReviews,
+    config: autoConfig(),
+    number: 77,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(retryReviews.createdReviews.length, 1);
+
+  // 3. dismissReview returning 422 while review remains APPROVED locks final commit status to 'failure'
+  // across normal triage, skip, and isAutomation paths, and posts no new APPROVE.
+  const staleApproved = {
+    id: 701,
+    state: 'APPROVED',
+    commit_id: '0000000000000000000000000000000000000000',
+    user: { login: 'centinela[bot]', type: 'Bot' },
+    body: renderAutoApproveBody({ sha: '0000000', baseRef: 'main' }),
+  };
+  for (const pathCase of [
+    { name: 'normal', prOverrides: {}, config: autoConfig() },
+    { name: 'skip', prOverrides: { labels: [] }, config: autoConfig({ mode: 'team' }) },
+    { name: 'isAutomation', prOverrides: { user: { login: 'dependabot[bot]' } }, config: autoConfig() },
+  ]) {
+    const logs = [];
+    const c = makeClient({
+      prOverrides: pathCase.prOverrides,
+      reviews: [staleApproved],
+      dismissReviewImpl: async () => {
+        throw Object.assign(new Error('422 Unprocessable Entity'), { status: 422 });
+      },
+    });
+    await triagePullRequest({
+      client: c,
+      config: pathCase.config,
+      number: 77,
+      dryRun: false,
+      force: false,
+      repo: 'acme/repo',
+      version: 'v1',
+      botLogin: 'centinela[bot]',
+      env: {},
+      eventName: 'pull_request_target',
+      defaultBranch: true,
+      log: m => logs.push(m),
+    });
+    assert.equal(c.createdReviews.length, 0, `${pathCase.name} must not post APPROVE after dismissal failure`);
+    assert.equal(c.statuses.at(-1)?.state, 'failure', `${pathCase.name} final status must be failure`);
+    assert.ok(logs.some(l => l.includes('701')), `${pathCase.name} must log failed review ID`);
+  }
+
+  // 4. createReview returning 403 logs warning and completes triage cleanly.
+  const logs403 = [];
+  const client403 = makeClient({
+    createReviewImpl: async () => {
+      throw Object.assign(new Error('403 Forbidden'), { status: 403 });
+    },
+  });
+  const res403 = await triagePullRequest({
+    client: client403,
+    config: autoConfig(),
+    number: 77,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: m => logs403.push(m),
+  });
+  assert.equal(res403.result.state, 'success');
+  assert.ok(logs403.some(l => /could not post automatic approval/i.test(l)));
+
+  // 5. pull_request event by non-maintainer blocked; verified maintainer eligible.
+  const prHeadNonMaint = makeClient({ collaboratorPermission: 'read' });
+  await triagePullRequest({
+    client: prHeadNonMaint,
+    config: autoConfig({ mode: 'all' }),
+    number: 77,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(prHeadNonMaint.createdReviews.length, 0);
+
+  const prHeadMaint = makeClient({
+    prOverrides: {
+      user: { login: 'alice' },
+      author_association: 'MEMBER',
+      head: { sha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ref: 'docs', repo: { full_name: 'acme/repo' } },
+    },
+    collaboratorPermission: 'write',
+  });
+  await triagePullRequest({
+    client: prHeadMaint,
+    config: autoConfig({ mode: 'all' }),
+    number: 77,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(prHeadMaint.createdReviews.length, 1);
+
+  // 6. AGENTS.md under **/*.md is blocked end-to-end.
+  const agentsClient = makeClient({
+    files: [{ ...DOC_FILE, filename: 'AGENTS.md' }],
+  });
+  await triagePullRequest({
+    client: agentsClient,
+    config: autoConfig({ autoApprove: { enabled: true, paths: ['**/*.md'] } }),
+    number: 77,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(agentsClient.createdReviews.length, 0);
+
+  // 7. 422 on dismissReview when review is already DISMISSED does NOT trigger false failure lock.
+  const alreadyDismissed422 = makeClient({
+    reviewsImpl: (() => {
+      let calls = 0;
+      return async () => {
+        calls++;
+        return [
+          {
+            ...staleApproved,
+            state: calls === 1 ? 'APPROVED' : 'DISMISSED',
+          },
+        ];
+      };
+    })(),
+    dismissReviewImpl: async () => {
+      throw Object.assign(new Error('422 already dismissed'), { status: 422 });
+    },
+  });
+  await triagePullRequest({
+    client: alreadyDismissed422,
+    config: autoConfig(),
+    number: 77,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(alreadyDismissed422.statuses.at(-1)?.state, 'success');
+  assert.equal(alreadyDismissed422.createdReviews.length, 1);
+
+  // 8. Incremental carried findings block auto-approve even when new delta has 0 findings.
+  const carriedFile = {
+    filename: 'docs/old.md',
+    status: 'modified',
+    sha: '1111111111112222',
+    additions: 2,
+    deletions: 1,
+    changes: 3,
+    patch: '@@ -1,1 +1,2 @@\n-old\n+new',
+  };
+  const newDocFile = {
+    filename: 'docs/new.md',
+    status: 'modified',
+    sha: '9999999999998888',
+    additions: 2,
+    deletions: 0,
+    changes: 2,
+    patch: '@@ -0,0 +1,2 @@\n+hello\n+world',
+  };
+  const prevAiWithCarried = renderAiComment({
+    head: '0000000000000000000000000000000000000000',
+    language: 'en',
+    model: 'claude-sonnet-5-5',
+    outcome: { result: { summary: 'Has finding', findings: [] } },
+    files: ['docs/old.md'],
+    blobs: serializeBlobMap([carriedFile]),
+    findingsMarker: serializeFindings([
+      {
+        file: 'docs/old.md',
+        line: 1,
+        category: 'correctness',
+        severity: 'maintainer',
+        title: 'Still broken',
+        detail: 'Unresolved on unchanged file.',
+      },
+    ]),
+  });
+  const carriedClient = makeClient({
+    files: [carriedFile, newDocFile],
+    comments: [{ id: 20, user: { login: 'centinela[bot]', type: 'Bot' }, body: prevAiWithCarried }],
+  });
+  await triagePullRequest({
+    client: carriedClient,
+    config: autoConfig({ ai: { autoReview: 'always', inline: false, verify: false, agentic: false } }),
+    number: 77,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    model: makeFakeModel([]),
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(carriedClient.createdReviews.length, 0);
+
+  // 9. Head SHA changing during runAiReview prevents posting stale APPROVE.
+  let pullCount = 0;
+  const raceClient = makeClient({
+    pullImpl: async () => {
+      pullCount++;
+      return {
+        ...raceClient.pr,
+        head: {
+          ...raceClient.pr.head,
+          sha: pullCount >= 4 ? 'cccccccccccccccccccccccccccccccccccccccc' : raceClient.pr.head.sha,
+        },
+      };
+    },
+  });
+  await triagePullRequest({
+    client: raceClient,
+    config: autoConfig({ ai: { autoReview: 'always', inline: false, verify: false, agentic: false } }),
+    number: 77,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    model: makeFakeModel([]),
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(raceClient.createdReviews.length, 0);
+
+  // 10. Suppressed stack-sensitive path (effective.paths.sensitive) still blocks auto-approve.
+  const stackSensitiveClient = makeClient({
+    files: [
+      {
+        filename: 'electron/preload.js',
+        status: 'modified',
+        sha: 'aaaa111122223333',
+        additions: 2,
+        deletions: 1,
+        changes: 3,
+        patch: '@@ -1,1 +1,2 @@\n-const x = 1;\n+const x = 2;',
+      },
+    ],
+    treeFiles: ['electron/preload.js', 'package.json'],
+  });
+  stackSensitiveClient.fileAt = async file => {
+    if (file === 'package.json') {
+      return JSON.stringify({ dependencies: { electron: '^35.0.0' } });
+    }
+    if (file === '.github/centinela/learnings.json') {
+      return JSON.stringify({
+        version: 1,
+        suppressions: [{ ruleId: 'sensitive-paths', path: 'electron/preload.js' }],
+        learnings: [],
+      });
+    }
+    return null;
+  };
+  await triagePullRequest({
+    client: stackSensitiveClient,
+    config: autoConfig({ autoApprove: { enabled: true, paths: ['electron/**'] } }),
+    number: 77,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(stackSensitiveClient.createdReviews.length, 0);
+});

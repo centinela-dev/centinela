@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { askClaude, buildPrompt, createModel, validFindings } from '../src/lib/ai.mjs';
+import { evaluateAutoApprove } from '../src/lib/auto-approve.mjs';
 import { checkIssue, checkPullRequest } from '../src/lib/checks.mjs';
 import { parseConfig, resolveConfig } from '../src/lib/config.mjs';
 import { checkBranchState, checkCiFailures, checkMigrationCollisions, checkPrOverlap } from '../src/lib/hygiene.mjs';
@@ -66,6 +67,62 @@ export function evaluateCase(entry) {
         foundIds.add(`path-instruction:${item.entry.paths.join(',')}`);
       }
     }
+    const mustFind = entry.expect?.mustFind ?? [];
+    const mustNotFind = entry.expect?.mustNotFind ?? [];
+    const truePositives = mustFind.filter(id => foundIds.has(id));
+    const falseNegatives = mustFind.filter(id => !foundIds.has(id));
+    const falsePositives = mustNotFind.filter(id => foundIds.has(id));
+    return {
+      id: entry.id,
+      passed: falseNegatives.length === 0 && falsePositives.length === 0,
+      truePositives,
+      falseNegatives,
+      falsePositives,
+      found: [...foundIds],
+    };
+  }
+  if (entry.kind === 'auto-approve') {
+    const raw = checkPullRequest({
+      totals: entry.totals ?? { files: (entry.files ?? []).length, commits: (entry.commits ?? []).length },
+      title: entry.title ?? 'docs: update guide',
+      body: entry.body ?? '',
+      author: entry.author ?? 'contributor',
+      files: entry.files ?? [],
+      commits: entry.commits ?? [],
+      config,
+      rules,
+      workflows: entry.workflows ?? [],
+      repo: entry.repo ?? 'owner/repo',
+      localeGaps: entry.localeGaps ?? [],
+      dependencies: entry.dependencies ?? [],
+      typos: entry.typos ?? [],
+    });
+    const findings = applySuppressions(raw, entry.suppressions ?? []);
+    const evalResult = evaluateAutoApprove({
+      config,
+      files: entry.files ?? [],
+      totals: entry.totals ?? { files: (entry.files ?? []).length, commits: (entry.commits ?? []).length },
+      commits: entry.commits ?? [],
+      findings,
+      aiStatus: entry.aiStatus ?? 'not-required',
+      reviews: entry.reviews ?? [],
+      reviewsLoaded: entry.reviewsLoaded ?? true,
+      openThreads: entry.openThreads ?? 0,
+      threadsLoaded: entry.threadsLoaded ?? true,
+      incompleteChecks: entry.incompleteChecks ?? false,
+      defaultBranch: entry.defaultBranch ?? true,
+      baseRef: entry.baseRef ?? 'main',
+      repoDefaultBranch: entry.repoDefaultBranch ?? 'main',
+      eventName: entry.eventName ?? 'pull_request_target',
+      authorIsMaintainer: entry.authorIsMaintainer ?? false,
+      paused: entry.paused ?? false,
+      draft: entry.draft ?? false,
+      state: entry.state ?? 'open',
+    });
+    const foundIds = new Set([
+      evalResult.eligible ? 'auto-approve:eligible' : 'auto-approve:blocked',
+      `auto-approve:reason:${evalResult.reason}`,
+    ]);
     const mustFind = entry.expect?.mustFind ?? [];
     const mustNotFind = entry.expect?.mustNotFind ?? [];
     const truePositives = mustFind.filter(id => foundIds.has(id));
@@ -140,6 +197,7 @@ const DEFAULT_FIXTURES = [
   path.join(here, 'fixtures/regression-learning-cases.json'),
   path.join(here, 'fixtures/glob-cases.json'),
   path.join(here, 'fixtures/regex-safety-cases.json'),
+  path.join(here, 'fixtures/auto-approve-cases.json'),
 ];
 
 export function runSuite(fixturePath = DEFAULT_FIXTURES) {
