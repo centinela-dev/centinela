@@ -112,6 +112,7 @@
     "fastModel": "claude-sonnet-5-5",
     "fastEffort": "medium",
     "verifierModel": "claude-sonnet-5-5",
+    "verifierProvider": null,
     "autoReview": "tiered",
     "deepFromSize": "L",
     "deepPaths": [],

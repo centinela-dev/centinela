@@ -150,7 +150,13 @@
           "description": "Estimated cost; null when a model has no known price."
         },
         "models": { "type": "array", "items": { "type": "string", "maxLength": 80 } },
-        "provider": { "type": ["string", "null"], "maxLength": 80 }
+        "provider": { "type": ["string", "null"], "maxLength": 80 },
+        "providers": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "maxLength": 80 },
+          "description": "Distinct providers used when a run calls more than one provider (for example, a separate ai.verifierProvider); absent on single-provider runs."
+        }
       }
     }
   }

@@ -721,3 +721,138 @@ test('runAiReview keeps a paid review when the verifier fails, and prices each e
   assert.equal(step, 3);
   assert.equal(readAiCost(explored).usd, 0.0195);
 });
+
+test('estimateMaxReviewCostUsd and applyReviewCostCap price a separate verifier provider independently', () => {
+  const baseCfg = resolveConfig({
+    ai: {
+      model: 'claude-opus-5-5',
+      fastModel: 'claude-sonnet-5-5',
+      agentic: false,
+      verify: true,
+      promptCaching: false,
+    },
+  });
+  const reviewOnly = estimateMaxReviewCostUsd({
+    promptTokens: 30_000,
+    config: resolveConfig({ ai: { model: 'claude-opus-5-5', agentic: false, verify: false, promptCaching: false } }),
+    provider: 'anthropic',
+    tier: 'deep',
+  });
+  // GitHub Models verifier is $0 so worst-case matches review-only cost.
+  const freeVerifier = estimateMaxReviewCostUsd({
+    promptTokens: 30_000,
+    config: baseCfg,
+    provider: 'anthropic',
+    verifierProvider: 'github-models',
+    verifierModel: 'openai/gpt-4.1-mini',
+    tier: 'deep',
+  });
+  assert.equal(freeVerifier, reviewOnly);
+
+  // OpenAI fast verifier adds OpenAI gpt-4.1-mini pricing ($0.40/M in, $1.60/M out).
+  const openAiVerifier = estimateMaxReviewCostUsd({
+    promptTokens: 30_000,
+    config: baseCfg,
+    provider: 'anthropic',
+    verifierProvider: 'openai',
+    verifierModel: 'gpt-4.1-mini',
+    tier: 'deep',
+  });
+  const expectedOpenAiVerifierCost = estimateCostUsd({
+    model: 'gpt-4.1-mini',
+    provider: 'openai',
+    usage: { input: Math.ceil(60_000 / 2.3) + Math.ceil(30_000 / 2.3), output: 4_096 },
+  }).usd;
+  assert.equal(openAiVerifier, Number((reviewOnly + expectedOpenAiVerifierCost).toFixed(6)));
+
+  // GitHub Models reviewer (7k context cap) with Anthropic verifier (180k cap) does not clamp verifier input to 7k.
+  const ghToAnthropic = estimateMaxReviewCostUsd({
+    promptTokens: 50_000,
+    config: resolveConfig({
+      ai: {
+        provider: 'github-models',
+        verifierProvider: 'anthropic',
+        verifierModel: 'claude-sonnet-5-5',
+        agentic: false,
+        verify: true,
+        promptCaching: false,
+      },
+    }),
+    provider: 'github-models',
+    verifierProvider: 'anthropic',
+    verifierModel: 'claude-sonnet-5-5',
+    tier: 'deep',
+    maxInputTokens: 7_000,
+  });
+  const clampedVerifierCost = estimateCostUsd({
+    model: 'claude-sonnet-5-5',
+    provider: 'anthropic',
+    usage: { input: 7_000, output: 4_096 },
+  }).usd;
+  const unclampedVerifierCost = estimateCostUsd({
+    model: 'claude-sonnet-5-5',
+    provider: 'anthropic',
+    usage: { input: 7_000 + Math.ceil(30_000 / 2.3), output: 4_096 },
+  }).usd;
+  assert.ok(ghToAnthropic > clampedVerifierCost);
+  assert.equal(ghToAnthropic, Number(unclampedVerifierCost.toFixed(6)));
+
+  // Unpriced verifier model on OpenAI fails open in applyReviewCostCap.
+  const unpricedRes = applyReviewCostCap({
+    promptTokens: 10_000,
+    config: resolveConfig({
+      ai: {
+        model: 'claude-opus-5-5',
+        verifierProvider: 'openai',
+        verifierModel: 'openai-unpriced-9',
+        maxCostUsdPerReview: 0.05,
+      },
+    }),
+    provider: 'anthropic',
+    verifierProvider: 'openai',
+    verifierModel: 'openai-unpriced-9',
+    tier: 'deep',
+    agentic: true,
+  });
+  assert.equal(unpricedRes.initialEstimateUsd, null);
+  assert.equal(unpricedRes.downgraded, false);
+});
+
+test('triagePullRequest monthly budget fails closed when verifierProvider resolves an unpriced verifierModel', async () => {
+  const client = makePrClient();
+  const logs = [];
+  const cfg = resolveConfig({
+    ai: {
+      provider: 'anthropic',
+      model: 'claude-opus-5-5',
+      fastModel: 'claude-sonnet-5-5',
+      verifierProvider: 'openai',
+      verifierModel: 'openai-unpriced-9',
+      autoReview: 'tiered',
+      maxCostUsdPerMonth: 10,
+    },
+  });
+  let aiCalled = false;
+  const sharedModel = {
+    provider: 'anthropic',
+    capabilities: { maxInputTokens: 180_000, supportsCaching: true, supportsTools: true },
+    messages: { create: async () => { aiCalled = true; return { content: [], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }; } },
+    beta: { messages: { stream: () => { aiCalled = true; return { finalMessage: async () => ({ model: 'claude-sonnet-5-5', stop_reason: 'end_turn', content: [{ type: 'text', text: '{"summary":"ok","findings":[]}' }], usage: { input_tokens: 1, output_tokens: 1 } }) }; } } },
+  };
+  await triagePullRequest({
+    client,
+    config: cfg,
+    number: 42,
+    dryRun: false,
+    force: true,
+    repo: 'acme/repo',
+    version: 'abcdef12',
+    botLogin: 'github-actions[bot]',
+    env: { ANTHROPIC_API_KEY: 'sk-ant-test', OPENAI_API_KEY: 'sk-openai-test' },
+    aiModel: sharedModel,
+    log: msg => logs.push(msg),
+    clock: () => Date.parse('2026-12-16T09:00:00Z'),
+  });
+  assert.equal(aiCalled, false);
+  assert.ok(logs.some(l => /monthly-budget-unknown|model price not listed/.test(l)));
+});

@@ -287,6 +287,47 @@ test('usage totals add every model call and an unknown price makes the cost unkn
   assert.deepEqual(violations(schema.properties.usage, sanitized), []);
 });
 
+test('summarizeUsage tracks distinct providers when a run calls more than one provider', () => {
+  const single = summarizeUsage([
+    { model: 'claude-opus-5-5', provider: 'anthropic', usage: { input: 1_000, output: 100 } },
+    { model: 'claude-sonnet-5-5', provider: 'anthropic', usage: { input: 500, output: 50 } },
+  ]);
+  assert.equal(single.provider, 'anthropic');
+  assert.equal('providers' in single, false);
+  assert.deepEqual(violations(schema.properties.usage, single), []);
+
+  const anthropicPlusOpenAi = summarizeUsage([
+    { model: 'claude-opus-5-5', provider: 'anthropic', usage: { input: 1_000_000, output: 0 } },
+    { model: 'gpt-4.1-mini', provider: 'openai', usage: { input: 1_000_000, output: 1_000_000 } },
+  ]);
+  assert.equal(anthropicPlusOpenAi.provider, 'anthropic');
+  assert.deepEqual(anthropicPlusOpenAi.providers, ['anthropic', 'openai']);
+  assert.deepEqual(anthropicPlusOpenAi.models, ['claude-opus-5-5', 'gpt-4.1-mini']);
+  assert.equal(anthropicPlusOpenAi.usd, 6);
+  assert.deepEqual(violations(schema.properties.usage, anthropicPlusOpenAi), []);
+
+  const anthropicPlusGh = summarizeUsage([
+    { model: 'claude-opus-5-5', provider: 'anthropic', usage: { input: 1_000_000, output: 0 } },
+    { model: 'openai/gpt-4.1-mini', provider: 'github-models', usage: { input: 1_000_000, output: 1_000_000 } },
+  ]);
+  assert.equal(anthropicPlusGh.provider, 'anthropic');
+  assert.deepEqual(anthropicPlusGh.providers, ['anthropic', 'github-models']);
+  assert.equal(anthropicPlusGh.usd, 4);
+  assert.deepEqual(violations(schema.properties.usage, anthropicPlusGh), []);
+
+  const event = buildRunEvent({
+    ...base,
+    phase: 'ai-review',
+    usage: [
+      { model: 'claude-opus-5-5', provider: 'anthropic', usage: { input: 1_000, output: 100 } },
+      { model: 'gpt-4.1-mini', provider: 'openai', usage: { input: 2_000, output: 200 } },
+    ],
+  });
+  assert.deepEqual(violations(schema, event), []);
+  assert.equal(event.usage.provider, 'anthropic');
+  assert.deepEqual(event.usage.providers, ['anthropic', 'openai']);
+});
+
 function fakeClient({ pr, issue, comments = [] }) {
   const writes = [];
   return {

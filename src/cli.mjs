@@ -10,7 +10,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { parseConfig } from './lib/config.mjs';
+import { parseConfig, verifierModelMismatch } from './lib/config.mjs';
 import { runDoctorCli } from './cli-doctor.mjs';
 import { runInitCli } from './cli-init.mjs';
 import { runReviewCli } from './cli-review.mjs';
@@ -96,6 +96,10 @@ export function runCli(argv = process.argv.slice(2), log = console.log) {
     }
     const target = parsed.positionals[0] || '.github/centinela.json';
     const config = checkConfigFile(target, { warn: log });
+    const pinnedProvider =
+      config.ai.verifierProvider ?? (config.ai.provider !== 'auto' ? config.ai.provider : null);
+    const mismatch = verifierModelMismatch(config, pinnedProvider);
+    if (mismatch) log(`centinela: warning: ${mismatch}`);
     log(`OK ${target} (mode=${config.mode}, ai.provider=${config.ai.provider}, ai.autoReview=${config.ai.autoReview})`);
     return 0;
   }

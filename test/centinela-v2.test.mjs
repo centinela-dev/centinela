@@ -23,16 +23,18 @@ import {
   isCodeBugReport,
 } from '../src/lib/checks.mjs';
 import { matcher } from '../src/lib/core.mjs';
-import { parseRemoteRef, resolveConfig } from '../src/lib/config.mjs';
+import { DEFAULTS, parseRemoteRef, resolveConfig, verifierModelMismatch } from '../src/lib/config.mjs';
 import { withThreadComments } from '../src/lib/github.mjs';
 import {
   askClaude,
   buildPrompt,
   AI_MANUAL_MARKER,
   checkAutoReviewQuota,
+  createModelForProvider,
   executeReadOnlyTool,
   exploreContext,
   formatUsageTelemetry,
+  planVerifierTarget,
   readAiBlobs,
   readAiFindings,
   readAiRunTimestamps,
@@ -44,12 +46,16 @@ import {
   verifyFindings,
 } from '../src/lib/ai.mjs';
 import {
+  VERIFIER_PROVIDERS,
   createFetchProvider,
   estimateCostUsd,
   invalidProviderSetting,
+  matchesProviderModel,
   parseAnthropicSse,
+  providerCredentialHint,
   resolveModelForProvider,
   resolveProvider,
+  resolveVerifierProvider,
   sanitizeGeminiSchema,
   sanitizeOpenAiStrictSchema,
 } from '../src/lib/providers.mjs';
@@ -4618,4 +4624,840 @@ test('tracked files point at the centinela-dev org and never at the unrelated ce
     if (unscopedNpx.test(text)) hits.push(`${file}: unscoped npx`);
   }
   assert.deepEqual(hits, []);
+});
+
+test('ai.verifierProvider config validation and schema stay in lockstep', async () => {
+  assert.equal(resolveConfig({}).ai.verifierProvider, null);
+  for (const p of ['anthropic', 'openai', 'gemini', 'github-models', null]) {
+    assert.equal(resolveConfig({ ai: { verifierProvider: p } }).ai.verifierProvider, p);
+  }
+  for (const bad of ['auto', '', 'bedrock', 123, false]) {
+    assert.throws(
+      () => resolveConfig({ ai: { verifierProvider: bad } }),
+      /ai\.verifierProvider must be anthropic, openai, gemini, github-models or null/
+    );
+  }
+  const schema = JSON.parse(
+    await readFile(new URL('../schema/centinela.schema.json', import.meta.url), 'utf8')
+  );
+  const prop = schema.properties.ai.properties.verifierProvider;
+  assert.ok(prop, 'schema defines ai.verifierProvider');
+  assert.deepEqual(prop.type, ['string', 'null']);
+  assert.deepEqual(prop.enum, ['anthropic', 'openai', 'gemini', 'github-models', null]);
+  assert.equal(prop.default, null);
+  assert.match(prop.description, /diff|rules|comments/i);
+});
+
+test('resolveVerifierProvider, planVerifierTarget, and verifierModelMismatch handle all providers and defaults', async () => {
+  assert.deepEqual(VERIFIER_PROVIDERS, ['anthropic', 'openai', 'gemini', 'github-models']);
+
+  const wifEnv = {
+    ANTHROPIC_FEDERATION_RULE_ID: 'fdrl_1',
+    ANTHROPIC_ORGANIZATION_ID: 'org_1',
+    ANTHROPIC_IDENTITY_TOKEN: 'tok_1',
+  };
+  assert.equal(resolveVerifierProvider({}, resolveConfig({})), null);
+  assert.equal(resolveVerifierProvider(wifEnv, resolveConfig({ ai: { verifierProvider: 'anthropic' } })), 'anthropic-wif');
+  assert.equal(resolveVerifierProvider({ ANTHROPIC_API_KEY: 'sk-ant' }, resolveConfig({ ai: { verifierProvider: 'anthropic' } })), 'anthropic');
+  assert.equal(resolveVerifierProvider({ OPENAI_API_KEY: 'sk-oai' }, resolveConfig({ ai: { verifierProvider: 'openai' } })), 'openai');
+  assert.equal(resolveVerifierProvider({ GEMINI_API_KEY: 'gem' }, resolveConfig({ ai: { verifierProvider: 'gemini' } })), 'gemini');
+  assert.equal(resolveVerifierProvider({ GITHUB_MODELS_TOKEN: 'ghm' }, resolveConfig({ ai: { verifierProvider: 'github-models' } })), 'github-models');
+  assert.equal(resolveVerifierProvider({}, resolveConfig({ ai: { verifierProvider: 'openai' } })), null);
+
+  assert.equal(providerCredentialHint('anthropic'), 'ANTHROPIC_API_KEY or Anthropic WIF');
+  assert.equal(providerCredentialHint('openai'), 'OPENAI_API_KEY');
+  assert.equal(providerCredentialHint('gemini'), 'GEMINI_API_KEY');
+  assert.equal(providerCredentialHint('github-models'), 'GITHUB_MODELS_TOKEN');
+
+  assert.equal(matchesProviderModel('claude-sonnet-5-5', 'anthropic'), true);
+  assert.equal(matchesProviderModel('gpt-4.1-mini', 'anthropic'), false);
+  assert.equal(matchesProviderModel('openai/gpt-4.1-mini', 'github-models'), true);
+  assert.equal(matchesProviderModel('gpt-4.1-mini', 'github-models'), false);
+  assert.equal(matchesProviderModel('gemini-2.5-flash', 'gemini'), true);
+
+  // Same-provider reuse skips env credential checks and keeps anthropic reviewer on anthropic even when WIF env vars exist.
+  const sameNoEnv = planVerifierTarget({
+    config: resolveConfig({ ai: { verifierProvider: 'openai' } }),
+    env: {},
+    reviewerProvider: 'openai',
+  });
+  assert.deepEqual(sameNoEnv, {
+    provider: 'openai',
+    model: 'gpt-4.1-mini',
+    useReviewer: true,
+    fallbackWarning: null,
+    suppressMismatch: false,
+  });
+
+  const sameAnthropicWithWifEnv = planVerifierTarget({
+    config: resolveConfig({ ai: { verifierProvider: 'anthropic' } }),
+    env: wifEnv,
+    reviewerProvider: 'anthropic',
+  });
+  assert.equal(sameAnthropicWithWifEnv.provider, 'anthropic');
+  assert.equal(sameAnthropicWithWifEnv.useReviewer, true);
+
+  const wifReviewer = planVerifierTarget({
+    config: resolveConfig({ ai: { verifierProvider: 'anthropic' } }),
+    env: {},
+    reviewerProvider: 'anthropic-wif',
+  });
+  assert.equal(wifReviewer.provider, 'anthropic-wif');
+  assert.equal(wifReviewer.useReviewer, true);
+
+  // Cross-provider WIF verifier when reviewer is OpenAI.
+  const openAiToWif = planVerifierTarget({
+    config: resolveConfig({ ai: { verifierProvider: 'anthropic' } }),
+    env: wifEnv,
+    reviewerProvider: 'openai',
+  });
+  assert.equal(openAiToWif.provider, 'anthropic-wif');
+  assert.equal(openAiToWif.model, 'claude-sonnet-5-5');
+  assert.equal(openAiToWif.useReviewer, false);
+
+  // verifierModelMismatch: untouched default never warns; explicit foreign model warns; DEFAULTS stays unmutated.
+  const untouched = resolveConfig({ ai: { provider: 'openai' } });
+  assert.equal(verifierModelMismatch(untouched, 'openai'), null);
+  assert.equal(verifierModelMismatch(untouched, 'gemini'), null);
+  assert.equal(verifierModelMismatch(untouched, 'github-models'), null);
+
+  const explicitClaudeOnOpenAi = resolveConfig({ ai: { provider: 'openai', verifierModel: 'claude-sonnet-5-5' } });
+  assert.equal(
+    verifierModelMismatch(explicitClaudeOnOpenAi, 'openai'),
+    'ai.verifierModel "claude-sonnet-5-5" does not belong to provider "openai"; using "gpt-4.1-mini"'
+  );
+  // Non-enumerable marker survives applyStack and does not mutate DEFAULTS.
+  const stacked = applyStack(explicitClaudeOnOpenAi, { packs: [], paths: [] }).config;
+  assert.match(verifierModelMismatch(stacked, 'openai'), /does not belong to provider "openai"/);
+  assert.equal(verifierModelMismatch({ ai: DEFAULTS.ai }, 'openai'), null);
+  assert.equal(Object.keys(explicitClaudeOnOpenAi.ai).includes('explicitVerifierModel'), false);
+
+  const explicitGptOnAnthropic = resolveConfig({ ai: { verifierModel: 'gpt-4.1-mini' } });
+  assert.equal(
+    verifierModelMismatch(explicitGptOnAnthropic, 'anthropic'),
+    'ai.verifierModel "gpt-4.1-mini" does not belong to provider "anthropic"; using "claude-sonnet-5-5"'
+  );
+  assert.equal(verifierModelMismatch(explicitGptOnAnthropic, 'openai'), null);
+  assert.equal(
+    verifierModelMismatch(resolveConfig({ ai: { verify: false, verifierModel: 'gpt-4.1-mini' } }), 'anthropic'),
+    null
+  );
+
+  // createModelForProvider rejects missing provider.
+  await assert.rejects(() => createModelForProvider(null, {}), /no AI provider credentials configured/);
+});
+
+test('runAiReview supports a separate verifier provider, records multi-provider usage, and isolates failures', async () => {
+  const makeClient = () => {
+    const posted = [];
+    const pr = {
+      number: 77,
+      state: 'open',
+      title: 'fix(core): guard input',
+      body: 'Fixes a null bug.',
+      user: { login: 'alice' },
+      author_association: 'CONTRIBUTOR',
+      head: { sha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ref: 'fix', repo: { full_name: 'alice/repo' } },
+      base: { sha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', ref: 'main', repo: { full_name: 'acme/repo' } },
+      labels: [],
+    };
+    const files = [
+      {
+        filename: 'src/app.js',
+        status: 'modified',
+        sha: '1234567890abcdef',
+        additions: 5,
+        deletions: 1,
+        changes: 6,
+        patch: '@@ -1,2 +1,5 @@\n export function run(x) {\n+  return x.trim();\n }',
+      },
+    ];
+    return {
+      posted,
+      pull: async () => pr,
+      pullFiles: async () => files,
+      comments: async () => [],
+      reviewComments: async () => [],
+      checkRuns: async () => [],
+      tree: async () => ['src/app.js'],
+      fileAt: async () => 'export function run(x) {\n  return x.trim();\n}\n',
+      repository: async () => ({ default_branch: 'main', private: false }),
+      upsertComment: async (_n, _e, body) => {
+        posted.push(body);
+        return { id: 1, body };
+      },
+      createReview: async () => ({}),
+    };
+  };
+
+  const sampleFinding = {
+    file: 'src/app.js',
+    startLine: 2,
+    line: 2,
+    category: 'correctness',
+    severity: 'maintainer',
+    title: 'Possible null dereference',
+    detail: 'x may be null.',
+    suggestion: '',
+  };
+
+  // 1. Two mocked clients: Anthropic reviewer + OpenAI verifier.
+  const reviewCalls = [];
+  const verifierCalls = [];
+  const runEvents = [];
+  const logs = [];
+  const anthropicReviewer = {
+    provider: 'anthropic',
+    capabilities: { maxInputTokens: 180_000, supportsCaching: true, supportsTools: false },
+    messages: {
+      create: async req => {
+        reviewCalls.push(req.model);
+        return {
+          model: 'claude-opus-5-5',
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: JSON.stringify({ summary: 'Found 1 issue.', findings: [sampleFinding] }) }],
+          usage: { input_tokens: 1_000_000, output_tokens: 0 },
+        };
+      },
+    },
+    beta: {
+      messages: {
+        stream: req => {
+          reviewCalls.push(req.model);
+          return {
+            finalMessage: async () => ({
+              model: 'claude-opus-5-5',
+              stop_reason: 'end_turn',
+              content: [{ type: 'text', text: JSON.stringify({ summary: 'Found 1 issue.', findings: [sampleFinding] }) }],
+              usage: { input_tokens: 1_000_000, output_tokens: 0 },
+            }),
+          };
+        },
+      },
+    },
+  };
+  const openAiVerifier = {
+    provider: 'openai',
+    capabilities: { maxInputTokens: 120_000, maxOutputTokens: 16_384, supportsCaching: false, supportsTools: true },
+    messages: {
+      create: async req => {
+        verifierCalls.push(req.model);
+        return {
+          model: 'gpt-4.1-mini',
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: JSON.stringify({ decisions: [{ index: 0, keep: true }] }) }],
+          usage: { input_tokens: 1_000_000, output_tokens: 1_000_000 },
+        };
+      },
+    },
+  };
+  await runAiReview({
+    options: {
+      client: makeClient(),
+      config: resolveConfig({ ai: { agentic: false, verifierProvider: 'openai' } }),
+      number: 77,
+      dryRun: false,
+      repo: 'acme/repo',
+      version: 'v1',
+      botLogin: 'github-actions[bot]',
+      log: m => logs.push(m),
+      onRunComplete: e => runEvents.push(e),
+      repositoryIds: { id: 10, ownerId: 20 },
+      clock: () => Date.parse('2026-12-26T10:00:00Z'),
+    },
+    tier: 'deep',
+    env: {},
+    model: anthropicReviewer,
+    verifierModel: openAiVerifier,
+  });
+  assert.deepEqual(reviewCalls, ['claude-opus-5-5']);
+  assert.deepEqual(verifierCalls, ['gpt-4.1-mini']);
+  assert.equal(runEvents.length, 1);
+  assert.equal(runEvents[0].usage.provider, 'anthropic');
+  assert.deepEqual(runEvents[0].usage.providers, ['anthropic', 'openai']);
+  assert.deepEqual(runEvents[0].usage.models, ['claude-opus-5-5', 'gpt-4.1-mini']);
+  assert.equal(runEvents[0].usage.usd, 6);
+
+  // 2. End-to-end with fetchImpl and both ANTHROPIC_API_KEY + OPENAI_API_KEY.
+  const urls = [];
+  const fetchImpl = async (url, init) => {
+    urls.push(String(url));
+    if (String(url).includes('api.anthropic.com')) {
+      const sse = [
+        `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'claude-opus-5-5', usage: { input_tokens: 500, output_tokens: 0 } } })}`,
+        `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}`,
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: JSON.stringify({ summary: 'One issue.', findings: [sampleFinding] }) } })}`,
+        `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 100 } })}`,
+        `event: message_stop\ndata: {"type":"message_stop"}`,
+      ].join('\n\n') + '\n\n';
+      return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }
+    if (String(url).includes('api.openai.com')) {
+      const body = JSON.parse(init.body);
+      assert.equal(body.model, 'gpt-4.1-mini');
+      return new Response(
+        JSON.stringify({
+          model: 'gpt-4.1-mini',
+          choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ decisions: [{ index: 0, keep: true }] }) } }],
+          usage: { prompt_tokens: 200, completion_tokens: 40 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    throw new Error(`unexpected url ${url}`);
+  };
+  await runAiReview({
+    options: {
+      client: makeClient(),
+      config: resolveConfig({ ai: { agentic: false, provider: 'anthropic', verifierProvider: 'openai' } }),
+      number: 77,
+      dryRun: false,
+      repo: 'acme/repo',
+      version: 'v1',
+      botLogin: 'github-actions[bot]',
+      log: () => {},
+      clock: () => Date.parse('2026-12-26T10:00:00Z'),
+    },
+    tier: 'deep',
+    env: { ANTHROPIC_API_KEY: 'sk-ant-test', OPENAI_API_KEY: 'sk-openai-test' },
+    fetchImpl,
+  });
+  assert.equal(urls.length, 2);
+  assert.match(urls[0], /api\.anthropic\.com/);
+  assert.match(urls[1], /api\.openai\.com/);
+
+  // 3. Credential fallback: verifierProvider openai with missing OPENAI_API_KEY logs once, falls back to reviewer, no mismatch warning.
+  const fbLogs = [];
+  const fbModels = [];
+  const fbReviewer = {
+    ...anthropicReviewer,
+    messages: {
+      create: async req => {
+        fbModels.push(req.model);
+        return {
+          model: req.model,
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: JSON.stringify({ decisions: [{ index: 0, keep: true }] }) }],
+          usage: { input_tokens: 100, output_tokens: 20 },
+        };
+      },
+    },
+  };
+  await runAiReview({
+    options: {
+      client: makeClient(),
+      config: resolveConfig({
+        ai: { agentic: false, verifierProvider: 'openai', verifierModel: 'gpt-4.1-mini' },
+      }),
+      number: 77,
+      dryRun: false,
+      repo: 'acme/repo',
+      version: 'v1',
+      botLogin: 'github-actions[bot]',
+      log: m => fbLogs.push(m),
+      clock: () => Date.parse('2026-12-26T10:00:00Z'),
+    },
+    tier: 'deep',
+    env: { ANTHROPIC_API_KEY: 'sk-ant-test' },
+    model: fbReviewer,
+  });
+  assert.equal(fbLogs.filter(m => /OPENAI_API_KEY/.test(m)).length, 1);
+  assert.equal(fbLogs.some(m => /does not belong to provider/.test(m)), false);
+  assert.deepEqual(fbModels, ['claude-sonnet-5-5']);
+
+  // 4. Fallback from github-models with openai/gpt-4.1-mini to OpenAI reviewer strips prefix to gpt-4.1-mini.
+  const ghFbModels = [];
+  const openAiReviewer = {
+    provider: 'openai',
+    capabilities: { maxInputTokens: 120_000, maxOutputTokens: 16_384, supportsCaching: false, supportsTools: false },
+    messages: {
+      create: async req => {
+        ghFbModels.push(req.model);
+        return {
+          model: req.model,
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: JSON.stringify({ decisions: [{ index: 0, keep: true }] }) }],
+          usage: { input_tokens: 100, output_tokens: 20 },
+        };
+      },
+    },
+    beta: {
+      messages: {
+        stream: () => ({
+          finalMessage: async () => ({
+            model: 'gpt-5',
+            stop_reason: 'end_turn',
+            content: [{ type: 'text', text: JSON.stringify({ summary: 'One issue.', findings: [sampleFinding] }) }],
+            usage: { input_tokens: 100, output_tokens: 20 },
+          }),
+        }),
+      },
+    },
+  };
+  await runAiReview({
+    options: {
+      client: makeClient(),
+      config: resolveConfig({
+        ai: {
+          agentic: false,
+          provider: 'openai',
+          verifierProvider: 'github-models',
+          verifierModel: 'openai/gpt-4.1-mini',
+        },
+      }),
+      number: 77,
+      dryRun: false,
+      repo: 'acme/repo',
+      version: 'v1',
+      botLogin: 'github-actions[bot]',
+      log: () => {},
+      clock: () => Date.parse('2026-12-26T10:00:00Z'),
+    },
+    tier: 'deep',
+    env: { OPENAI_API_KEY: 'sk-openai-test' },
+    model: openAiReviewer,
+  });
+  assert.deepEqual(ghFbModels, ['gpt-4.1-mini']);
+
+  // 5. Lazy instantiation: out-of-diff-only findings never instantiate/call second client.
+  let lazyFetchCalled = false;
+  const outOfDiffReviewer = {
+    ...anthropicReviewer,
+    beta: {
+      messages: {
+        stream: () => ({
+          finalMessage: async () => ({
+            model: 'claude-opus-5-5',
+            stop_reason: 'end_turn',
+            content: [{
+              type: 'text',
+              text: JSON.stringify({
+                summary: 'Out of diff.',
+                findings: [{ ...sampleFinding, file: 'src/not-in-diff.js' }],
+              }),
+            }],
+            usage: { input_tokens: 100, output_tokens: 20 },
+          }),
+        }),
+      },
+    },
+  };
+  await runAiReview({
+    options: {
+      client: makeClient(),
+      config: resolveConfig({ ai: { agentic: false, verifierProvider: 'openai' } }),
+      number: 77,
+      dryRun: false,
+      repo: 'acme/repo',
+      version: 'v1',
+      botLogin: 'github-actions[bot]',
+      log: () => {},
+      clock: () => Date.parse('2026-12-26T10:00:00Z'),
+    },
+    tier: 'deep',
+    env: { OPENAI_API_KEY: 'sk-openai-test' },
+    model: outOfDiffReviewer,
+    fetchImpl: async () => {
+      lazyFetchCalled = true;
+      throw new Error('should not be called');
+    },
+  });
+  assert.equal(lazyFetchCalled, false);
+
+  // 6. Same-provider reuse: verifierProvider 'anthropic' with 'anthropic-wif' reviewer reuses activeModel.
+  let wifReuseCalls = 0;
+  const wifReviewer = {
+    ...anthropicReviewer,
+    provider: 'anthropic-wif',
+    messages: {
+      create: async req => {
+        wifReuseCalls++;
+        return {
+          model: req.model,
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: JSON.stringify({ decisions: [{ index: 0, keep: true }] }) }],
+          usage: { input_tokens: 100, output_tokens: 20 },
+        };
+      },
+    },
+  };
+  const wifLogs = [];
+  await runAiReview({
+    options: {
+      client: makeClient(),
+      config: resolveConfig({ ai: { agentic: false, verifierProvider: 'anthropic' } }),
+      number: 77,
+      dryRun: false,
+      repo: 'acme/repo',
+      version: 'v1',
+      botLogin: 'github-actions[bot]',
+      log: m => wifLogs.push(m),
+      clock: () => Date.parse('2026-12-26T10:00:00Z'),
+    },
+    tier: 'deep',
+    env: {},
+    model: wifReviewer,
+  });
+  assert.equal(wifReuseCalls, 1);
+  assert.equal(wifLogs.some(m => /credentials missing/.test(m)), false);
+
+  // 7. Foreign verifierModel with verifierProvider null logs mismatch warning and falls back to fast model.
+  const mismatchLogs = [];
+  const mismatchModels = [];
+  await runAiReview({
+    options: {
+      client: makeClient(),
+      config: resolveConfig({ ai: { agentic: false, verifierModel: 'gpt-4.1-mini' } }),
+      number: 77,
+      dryRun: false,
+      repo: 'acme/repo',
+      version: 'v1',
+      botLogin: 'github-actions[bot]',
+      log: m => mismatchLogs.push(m),
+      clock: () => Date.parse('2026-12-26T10:00:00Z'),
+    },
+    tier: 'deep',
+    env: {},
+    model: {
+      ...anthropicReviewer,
+      messages: {
+        create: async req => {
+          mismatchModels.push(req.model);
+          return {
+            model: req.model,
+            stop_reason: 'end_turn',
+            content: [{ type: 'text', text: JSON.stringify({ decisions: [{ index: 0, keep: true }] }) }],
+            usage: { input_tokens: 100, output_tokens: 20 },
+          };
+        },
+      },
+    },
+  });
+  assert.deepEqual(mismatchModels, ['claude-sonnet-5-5']);
+  assert.ok(mismatchLogs.some(m => /ai\.verifierModel "gpt-4\.1-mini" does not belong to provider "anthropic"; using "claude-sonnet-5-5"/.test(m)));
+});
+
+test('verifyFindings enforces github-models payload-fit boundary and falls back when response.model is empty', async () => {
+  const cfg = resolveConfig({ ai: { verifierProvider: 'github-models', verifierModel: 'openai/gpt-4.1-mini' } });
+  const prompt = { user: 'diff', files: ['src/a.js'] };
+  const ghCaps = { maxInputTokens: 7_000, maxOutputTokens: 16_384, supportsCaching: false, supportsTools: false };
+
+  // 30 findings with ~500-char details exceed 7,000-token budget -> warns (even with suppressMismatch) and skips API call.
+  const bigFindings = Array.from({ length: 30 }, (_, i) => ({
+    file: 'src/a.js',
+    line: i + 1,
+    category: 'correctness',
+    severity: 'maintainer',
+    title: `Finding ${i}`,
+    detail: 'x'.repeat(500),
+  }));
+  let bigCalled = false;
+  const bigWarnings = [];
+  const bigRes = await verifyFindings({
+    model: {
+      provider: 'github-models',
+      capabilities: ghCaps,
+      messages: { create: async () => { bigCalled = true; return {}; } },
+    },
+    prompt,
+    findings: bigFindings,
+    config: cfg,
+    warn: m => bigWarnings.push(m),
+    suppressMismatch: true,
+  });
+  assert.equal(bigCalled, false);
+  assert.equal(bigRes.findings.length, 30);
+  assert.equal(bigRes.model, null);
+  assert.equal(bigRes.provider, 'github-models');
+  assert.equal(bigWarnings.length, 1);
+
+  // 30 short findings fit below threshold -> calls model.messages.create; empty response.model falls back to verifierModel.
+  const shortFindings = Array.from({ length: 30 }, (_, i) => ({
+    file: 'src/a.js',
+    line: i + 1,
+    category: 'correctness',
+    severity: 'maintainer',
+    title: `F${i}`,
+    detail: 'short',
+  }));
+  let shortCalled = false;
+  const shortRes = await verifyFindings({
+    model: {
+      provider: 'github-models',
+      capabilities: ghCaps,
+      messages: {
+        create: async () => {
+          shortCalled = true;
+          return {
+            model: '',
+            content: [{ type: 'text', text: JSON.stringify({ decisions: [{ index: 0, keep: false }] }) }],
+            usage: { input_tokens: 300, output_tokens: 50 },
+          };
+        },
+      },
+    },
+    prompt,
+    findings: shortFindings,
+    config: cfg,
+  });
+  assert.equal(shortCalled, true);
+  assert.equal(shortRes.dropped, 1);
+  assert.equal(shortRes.model, 'openai/gpt-4.1-mini');
+  assert.equal(shortRes.provider, 'github-models');
+});
+
+test('reviewLocalRepo (--ai) honors ai.verifierProvider, fetchImpl, fallback warnings, and error isolation', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'centinela-local-verifier-'));
+  try {
+    const cfgPath = path.join(dir, 'centinela.json');
+    await writeFile(
+      cfgPath,
+      JSON.stringify({ ai: { provider: 'anthropic', verifierProvider: 'openai', agentic: false } })
+    );
+    const localSource = {
+      root: dir,
+      mode: 'working-tree',
+      pullFiles: async () => [
+        {
+          filename: 'src/app.js',
+          status: 'modified',
+          additions: 2,
+          deletions: 0,
+          patch: '@@ -1,0 +1,2 @@\n+const secret = "AKIAIOSFODNN7EXAMPLE";\n+export const y = x.trim();',
+        },
+      ],
+      fileAt: async () => 'const secret = "AKIAIOSFODNN7EXAMPLE";\nexport const y = x.trim();\n',
+      tree: async () => ['src/app.js'],
+    };
+    const finding = {
+      file: 'src/app.js',
+      startLine: 2,
+      line: 2,
+      category: 'correctness',
+      severity: 'maintainer',
+      title: 'x is undefined',
+      detail: 'x is not defined in scope.',
+      suggestion: '',
+    };
+    const reviewer = {
+      provider: 'anthropic',
+      capabilities: { maxInputTokens: 180_000, supportsCaching: true, supportsTools: false },
+      messages: { create: async () => ({ content: [{ type: 'text', text: '{"decisions":[]}' }], usage: { input_tokens: 10, output_tokens: 10 } }) },
+      beta: {
+        messages: {
+          stream: () => ({
+            finalMessage: async () => ({
+              model: 'claude-sonnet-5-5',
+              stop_reason: 'end_turn',
+              content: [{ type: 'text', text: JSON.stringify({ summary: '1 issue', findings: [finding] }) }],
+              usage: { input_tokens: 100, output_tokens: 50 },
+            }),
+          }),
+        },
+      },
+    };
+
+    // 1. Two mocked clients: verifier drops finding.
+    let vCalled = false;
+    const res1 = await reviewLocalRepo({
+      dir,
+      configFile: cfgPath,
+      ai: true,
+      env: {},
+      source: localSource,
+      model: reviewer,
+      verifierModel: {
+        provider: 'openai',
+        capabilities: { maxInputTokens: 120_000 },
+        messages: {
+          create: async req => {
+            vCalled = true;
+            assert.equal(req.model, 'gpt-4.1-mini');
+            return {
+              model: 'gpt-4.1-mini',
+              content: [{ type: 'text', text: JSON.stringify({ decisions: [{ index: 0, keep: false }] }) }],
+              usage: { input_tokens: 50, output_tokens: 10 },
+            };
+          },
+        },
+      },
+      warn: () => {},
+    });
+    assert.equal(vCalled, true);
+    assert.equal(res1.aiFindings.length, 0);
+
+    // 2. Missing second key logs fallback warning and falls back to reviewer.
+    const fbWarnings = [];
+    const res2 = await reviewLocalRepo({
+      dir,
+      configFile: cfgPath,
+      ai: true,
+      env: { ANTHROPIC_API_KEY: 'sk-ant-test' },
+      source: localSource,
+      model: reviewer,
+      warn: m => fbWarnings.push(m),
+    });
+    assert.ok(fbWarnings.some(m => /OPENAI_API_KEY/.test(m)));
+    assert.equal(res2.aiFindings.length, 1);
+
+    // 3. Verifier throws -> warns and preserves both reviewer and deterministic findings.
+    const errWarnings = [];
+    const res3 = await reviewLocalRepo({
+      dir,
+      configFile: cfgPath,
+      ai: true,
+      env: {},
+      source: localSource,
+      model: reviewer,
+      verifierModel: {
+        provider: 'openai',
+        capabilities: { maxInputTokens: 120_000 },
+        messages: { create: async () => { throw new Error('429 rate limited'); } },
+      },
+      warn: m => errWarnings.push(m),
+    });
+    assert.ok(errWarnings.some(m => /429 rate limited/.test(m)));
+    assert.equal(res3.aiFindings.length, 1);
+    assert.ok(res3.findings.some(f => f.source !== 'ai' && f.id === 'secret'));
+
+    // 4. End-to-end fetchImpl hits Anthropic for review and OpenAI for verification.
+    const localUrls = [];
+    const res4 = await reviewLocalRepo({
+      dir,
+      configFile: cfgPath,
+      ai: true,
+      env: { ANTHROPIC_API_KEY: 'sk-ant-test', OPENAI_API_KEY: 'sk-openai-test' },
+      source: localSource,
+      fetchImpl: async url => {
+        localUrls.push(String(url));
+        if (String(url).includes('api.anthropic.com')) {
+          const sse = [
+            `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'claude-sonnet-5-5', usage: { input_tokens: 100, output_tokens: 0 } } })}`,
+            `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}`,
+            `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: JSON.stringify({ summary: '1 issue', findings: [finding] }) } })}`,
+            `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 20 } })}`,
+            `event: message_stop\ndata: {"type":"message_stop"}`,
+          ].join('\n\n') + '\n\n';
+          return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+        }
+        return new Response(
+          JSON.stringify({
+            model: 'gpt-4.1-mini',
+            choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ decisions: [{ index: 0, keep: true }] }) } }],
+            usage: { prompt_tokens: 50, completion_tokens: 10 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      },
+      warn: () => {},
+    });
+    assert.equal(localUrls.length, 2);
+    assert.match(localUrls[0], /api\.anthropic\.com/);
+    assert.match(localUrls[1], /api\.openai\.com/);
+    assert.equal(res4.aiFindings.length, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('diagnoseRepo and check-config report ai.verifierProvider credentials, workflow requirements, and verifierModel mismatches', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'centinela-doctor-verifier-'));
+  try {
+    const ghDir = path.join(dir, '.github');
+    const wfDir = path.join(ghDir, 'workflows');
+    await writeFile(path.join(dir, 'package.json'), '{"name":"demo"}');
+    const { mkdir } = await import('node:fs/promises');
+    await mkdir(wfDir, { recursive: true });
+    const cfgPath = path.join(ghDir, 'centinela.json');
+    const wfPath = path.join(wfDir, 'centinela.yml');
+
+    // 1. Missing local verifier key + explicit foreign verifierModel (caught even while key is absent).
+    await writeFile(
+      cfgPath,
+      JSON.stringify({
+        ai: { provider: 'anthropic', verifierProvider: 'openai', verifierModel: 'claude-sonnet-5-5' },
+      })
+    );
+    await writeFile(
+      wfPath,
+      'on: pull_request_target\npermissions:\n  pull-requests: write\njobs:\n  c:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: centinela-dev/centinela@v1\n'
+    );
+    const r1 = diagnoseRepo({
+      dir,
+      env: { ANTHROPIC_API_KEY: 'sk-ant-test' },
+      nodeVersion: '24.10.0',
+      offline: true,
+    });
+    const v1 = r1.checks.filter(c => c.name === 'ai-verifier');
+    assert.ok(v1.some(c => c.status === 'warn' && /OPENAI_API_KEY/.test(c.detail) && /CI/.test(c.detail)));
+    assert.ok(v1.some(c => c.status === 'warn' && /does not belong to provider "openai"/.test(c.detail)));
+
+    // check-config also warns on pinned verifierModel mismatch.
+    const cliLogs = [];
+    assert.equal(runCli(['check-config', cfgPath], m => cliLogs.push(m)), 0);
+    assert.ok(cliLogs.some(m => /warning: ai\.verifierModel "claude-sonnet-5-5" does not belong to provider "openai"/.test(m)));
+
+    // 2. Present verifier key + untouched default verifierModel on OpenAI -> ok and no mismatch warning.
+    await writeFile(cfgPath, JSON.stringify({ ai: { provider: 'anthropic', verifierProvider: 'openai' } }));
+    const r2 = diagnoseRepo({
+      dir,
+      env: { ANTHROPIC_API_KEY: 'sk-ant-test', OPENAI_API_KEY: 'sk-openai-test' },
+      nodeVersion: '24.10.0',
+      offline: true,
+    });
+    const v2 = r2.checks.filter(c => c.name === 'ai-verifier');
+    assert.equal(v2.length, 1);
+    assert.equal(v2[0].status, 'ok');
+    assert.match(v2[0].detail, /verifier provider: openai/);
+
+    const cliOkLogs = [];
+    assert.equal(runCli(['check-config', cfgPath], m => cliOkLogs.push(m)), 0);
+    assert.equal(cliOkLogs.some(m => /does not belong/.test(m)), false);
+
+    // 3. ai.verify: false -> ok (inactive) and no workflow warning for github-models.
+    await writeFile(
+      cfgPath,
+      JSON.stringify({ ai: { provider: 'anthropic', verifierProvider: 'github-models', verify: false } })
+    );
+    const r3 = diagnoseRepo({
+      dir,
+      env: { ANTHROPIC_API_KEY: 'sk-ant-test' },
+      nodeVersion: '24.10.0',
+      offline: true,
+    });
+    assert.ok(r3.checks.some(c => c.name === 'ai-verifier' && c.status === 'ok' && /inactive/i.test(c.detail)));
+    assert.equal(r3.checks.find(c => c.name === 'workflow')?.status, 'ok');
+
+    // 4. verifierProvider: github-models on direct action without models: read -> workflow warn.
+    await writeFile(
+      cfgPath,
+      JSON.stringify({ ai: { provider: 'anthropic', verifierProvider: 'github-models' } })
+    );
+    const r4 = diagnoseRepo({
+      dir,
+      env: { ANTHROPIC_API_KEY: 'sk-ant-test', GITHUB_MODELS_TOKEN: 'ghp-test' },
+      nodeVersion: '24.10.0',
+      offline: true,
+    });
+    const wf4 = r4.checks.find(c => c.name === 'workflow');
+    assert.equal(wf4?.status, 'warn');
+    assert.match(wf4.detail, /models: read/);
+
+    // 5. verifierProvider: github-models on reusable-centinela.yml -> workflow warn requiring direct action.
+    await writeFile(
+      wfPath,
+      'on: pull_request_target\npermissions:\n  id-token: write\n  models: read\njobs:\n  c:\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n'
+    );
+    const r5 = diagnoseRepo({
+      dir,
+      env: { ANTHROPIC_API_KEY: 'sk-ant-test', GITHUB_MODELS_TOKEN: 'ghp-test' },
+      nodeVersion: '24.10.0',
+      offline: true,
+    });
+    const wf5 = r5.checks.find(c => c.name === 'workflow');
+    assert.equal(wf5?.status, 'warn');
+    assert.match(wf5.detail, /centinela-dev\/centinela@v1|reusable-centinela\.yml/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
