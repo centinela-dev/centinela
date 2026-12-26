@@ -411,7 +411,7 @@ test('wizard handles relative subdir with spaces, invalid inputs, premature EOF,
     assert.equal(res.written, true);
     const out = logs.join('\n');
     assert.match(out, /Detected stack packs: go/);
-    assert.match(out, /centinela doctor --dir "my repo"/);
+    assert.match(out, /centinela doctor --dir 'my repo'/);
     assert.equal(existsSync(path.join(subDir, '.github/centinela.json')), true);
 
     // Premature EOF exits cleanly without hanging or writing files.
@@ -596,7 +596,43 @@ test('wizard and writeInitFiles detect dangling symlinks and refuse to follow sy
   }
 });
 
-test('formatNextSteps formats doctor --dir, escapes POSIX shell expansion chars, and omits event policy warning in team mode', () => {
+test('writeInitFiles creates a non-existent target directory while still rejecting broken dir symlinks and .github symlinks', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'centinela-wizard-newdir-'));
+  try {
+    // 1. Non-existent nested target directory is created and written cleanly.
+    const nonExistentDir = path.join(root, 'nested', 'new-repo');
+    const plan = scaffoldForRepo({ dir: nonExistentDir, provider: 'none' });
+    writeInitFiles(nonExistentDir, plan);
+
+    const cfg = JSON.parse(await readFile(path.join(nonExistentDir, '.github/centinela.json'), 'utf8'));
+    resolveConfig(cfg);
+    assert.equal(existsSync(path.join(nonExistentDir, '.github/workflows/centinela.yml')), true);
+
+    // 2. Non-interactive CLI --dir <new-dir> --write also works end-to-end.
+    const cliNewDir = path.join(root, 'cli-new-repo');
+    runInitCli(['--dir', cliNewDir, '--write'], () => {}, { cwd: root, env: {} });
+    assert.equal(existsSync(path.join(cliNewDir, '.github/centinela.json')), true);
+    assert.equal(existsSync(path.join(cliNewDir, '.github/workflows/centinela.yml')), true);
+
+    // 3. Broken symlink at target dir is still rejected and never creates the link target.
+    const brokenDir = path.join(root, 'broken-dir');
+    await symlink('../does-not-exist', brokenDir);
+    assert.throws(() => writeInitFiles(brokenDir, plan), /symlink/i);
+    assert.equal(existsSync(path.join(root, 'does-not-exist')), false);
+
+    // 4. Symlink target inside .github is still rejected.
+    const symlinkRepo = path.join(root, 'symlink-repo');
+    const outsideConfig = path.join(root, 'outside.json');
+    await mkdir(path.join(symlinkRepo, '.github'), { recursive: true });
+    await symlink('../outside.json', path.join(symlinkRepo, '.github/centinela.json'));
+    assert.throws(() => writeInitFiles(symlinkRepo, plan), /symlink/i);
+    assert.equal(existsSync(outsideConfig), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('formatNextSteps formats doctor --dir with POSIX single-quote escaping and omits event policy warning in team mode', () => {
   const sameDir = formatNextSteps({ provider: 'none', mode: 'team', dir: '/tmp/repo', cwd: '/tmp/repo' });
   assert.match(sameDir, /centinela doctor$/m);
   assert.equal(sameDir.includes(EVENT_POLICY_WARNING), false);
@@ -611,11 +647,28 @@ test('formatNextSteps formats doctor --dir, escapes POSIX shell expansion chars,
   assert.match(subDir, /centinela doctor --dir packages\/app/);
   assert.ok(subDir.includes(EVENT_POLICY_WARNING));
 
+  const spacedDir = formatNextSteps({
+    provider: 'none',
+    mode: 'team',
+    dir: '/tmp/repo/my repo',
+    cwd: '/tmp/repo',
+  });
+  assert.ok(spacedDir.includes("centinela doctor --dir 'my repo'"));
+
   const expansionDir = formatNextSteps({
     provider: 'none',
     mode: 'team',
-    dir: '/tmp/repo/my$foo`bar`$(id)',
+    dir: "/tmp/repo/my$foo`bar`$(id)!$'s",
     cwd: '/tmp/repo',
   });
-  assert.match(expansionDir, /centinela doctor --dir "my\\\$foo\\`bar\\`\\\$\(id\)"/);
+  assert.ok(expansionDir.includes("centinela doctor --dir 'my$foo`bar`$(id)!$'\\''s'"));
+
+  const tabDir = formatNextSteps({
+    provider: 'none',
+    mode: 'team',
+    dir: '/tmp/repo/tab\tdir',
+    cwd: '/tmp/repo',
+  });
+  assert.ok(tabDir.includes("centinela doctor --dir 'tab\tdir'"));
+  assert.equal(tabDir.includes('\\t'), false);
 });

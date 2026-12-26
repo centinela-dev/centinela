@@ -59,7 +59,7 @@ export function shouldRunInitWizard(argv = [], io = {}) {
 function formatShellArg(value) {
   return /^[A-Za-z0-9_./:@-]+$/.test(value)
     ? value
-    : JSON.stringify(value).replace(/[$`]/g, '\\$&');
+    : `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 function pathEntryExists(targetPath) {

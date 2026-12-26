@@ -5,7 +5,16 @@
  *                  [--formality usted|tu] [--output auto|en|es] [--maintainer login] [--shared owner/centinela-memory@main]
  *                  [--extends owner/repo/base.json@main] [--schedule] [--write] [--non-interactive]
  */
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -102,6 +111,29 @@ function assertSafeWriteTarget(targetPath, label, { expectDir = false } = {}) {
 
 /** Writes `.github/centinela.json` and `.github/workflows/centinela.yml` for a scaffold plan. */
 export function writeInitFiles(dir, plan) {
+  let dirStat = null;
+  try {
+    dirStat = lstatSync(dir);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  if (!dirStat) {
+    mkdirSync(dir, { recursive: true });
+  } else if (dirStat.isSymbolicLink()) {
+    try {
+      if (!statSync(dir).isDirectory()) {
+        throw new Error(`centinela init: expected directory at ${dir}`);
+      }
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        throw new Error(`centinela init: refusing to follow broken symlink at ${dir}`);
+      }
+      throw error;
+    }
+  } else if (!dirStat.isDirectory()) {
+    throw new Error(`centinela init: expected directory at ${dir}`);
+  }
+
   const rootReal = realpathSync(dir);
   const githubDir = path.join(rootReal, '.github');
   const workflowsDir = path.join(githubDir, 'workflows');
