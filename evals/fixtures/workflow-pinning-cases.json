@@ -214,5 +214,59 @@
       "mustFind": ["workflow-unpinned-action"],
       "mustNotFind": ["workflow-timeout"]
     }
+  },
+  {
+    "id": "workflow-non-run-block-scalar-and-colon-flow-key-clean",
+    "kind": "pr",
+    "number": 9,
+    "repo": "acme/service",
+    "title": "ci(test): non-run block scalar and colon-in-flow-key produce no false positives",
+    "body": "## What\nAdds step with block scalar description and colon flow key.\n## Why\nReadable workflow metadata.\n## How to test\n1. Push commit.",
+    "files": [
+      {
+        "filename": ".github/workflows/r3-clean.yml",
+        "status": "added",
+        "additions": 10,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,10 @@\n+on: push\n+jobs:\n+  test:\n+    runs-on: ubuntu-latest\n+    timeout-minutes: 5\n+    steps:\n+      - name: |\n+          uses: fake/action@main\n+        run: echo ok\n+      - { uses:evil/action@main: true, uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 }\n"
+      }
+    ],
+    "workflows": [
+      {
+        "file": ".github/workflows/r3-clean.yml",
+        "content": "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - name: |\n          uses: fake/action@main\n        run: echo ok\n      - { uses:evil/action@main: true, uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 }"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["workflow-unpinned-action", "workflow-timeout"]
+    }
+  },
+  {
+    "id": "workflow-block-scalar-next-line-jobs-key-props-and-complex-key-unpinned",
+    "kind": "pr",
+    "number": 10,
+    "repo": "acme/service",
+    "title": "ci(test): catch unpinned uses past block scalar brace, next-line flow jobs, key props, and complex flow keys",
+    "body": "## What\nAdds workflow with YAML edge cases.\n## Why\nCI automation.\n## How to test\n1. Push commit.",
+    "files": [
+      {
+        "filename": ".github/workflows/r3-unpinned.yml",
+        "status": "added",
+        "additions": 10,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,10 @@\n+on: push\n+jobs:\n+  {\n+    env: { uses: evil/reusable/.github/workflows/ci.yml@main },\n+    build: {\n+      runs-on: ubuntu-latest,\n+      timeout-minutes: 5,\n+      steps: [{ [a]: { x: 1 }, !!str uses: evil/action@main }]\n+    }\n+  }\n"
+      }
+    ],
+    "workflows": [
+      {
+        "file": ".github/workflows/r3-unpinned.yml",
+        "content": "on: push\njobs:\n  {\n    env: { uses: evil/reusable/.github/workflows/ci.yml@main },\n    build: {\n      runs-on: ubuntu-latest,\n      timeout-minutes: 5,\n      steps: [{ [a]: { x: 1 }, !!str uses: evil/action@main }]\n    }\n  }"
+      }
+    ],
+    "expect": {
+      "mustFind": ["workflow-unpinned-action"],
+      "mustNotFind": ["workflow-timeout"]
+    }
   }
 ]

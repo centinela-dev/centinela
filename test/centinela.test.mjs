@@ -1762,6 +1762,209 @@ test('workflow-unpinned-action handles multiline flow maps, comments, SKIP_FLOW_
   );
 });
 
+test('workflow-unpinned-action resists non-run block/multiline scalars, next-line flow jobs, key node props, and complex/colon flow keys', async () => {
+  const { checkWorkflows } = await import('../src/lib/workflows.mjs');
+  const sha = '0123456789abcdef0123456789abcdef01234567';
+  const runCheck = (content, file = '.github/workflows/r3.yml') => {
+    const lines = content.split('\n');
+    return checkWorkflows({
+      owner: 'acme',
+      files: [
+        {
+          filename: file,
+          status: 'added',
+          patch: `@@ -0,0 +1,${lines.length} @@\n${lines.map(l => `+${l}`).join('\n')}`,
+        },
+      ],
+      workflows: [{ file, content }],
+    });
+  };
+
+  // 1. Non-run block scalars and multiline quoted/plain scalars must not poison flow state or trigger FPs.
+  const blockScalarBypassWf = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - name: |',
+    '          {',
+    '          uses: fake/action@main',
+    '        run: echo ok',
+    '      - description: &d !!str >2- # folded block scalar',
+    '          {',
+    '',
+    '          uses: fake2/action@main',
+    '        run: echo ok',
+    '      - name: "Step \\"still open\\"',
+    '          {',
+    '          uses: fake3/action@main',
+    '          title\\\\"',
+    '        run: echo ok',
+    "      - name: 'Step ''still open''",
+    '          {',
+    '          uses: fake4/action@main',
+    "          title'''",
+    '        run: echo ok',
+    '      - name:',
+    '          "Next line',
+    '          {',
+    '          title"',
+    '        run: echo ok',
+    '      - name: Plain continuation',
+    '          {',
+    '        uses: evil/action@main',
+    '      - uses: evil/after-scalars@main',
+  ].join('\n');
+  assert.deepEqual(
+    runCheck(blockScalarBypassWf, '.github/workflows/block-scalars.yml').map(
+      f => `${f.id}:${f.line}`
+    ),
+    ['workflow-unpinned-action:33', 'workflow-unpinned-action:34']
+  );
+
+  const blockScalarFpWf = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - name: |',
+    '          uses: fake/action@main',
+    '        run: echo ok',
+    '      - args:',
+    '          - |',
+    '            {',
+    '            uses: fake/action@main',
+    '          - "hello',
+    '            {',
+    '            uses: fake/action@main"',
+    `      - uses: actions/checkout@${sha}`,
+  ].join('\n');
+  assert.deepEqual(runCheck(blockScalarFpWf, '.github/workflows/block-scalar-fp.yml'), []);
+
+  // 2. Next-line flow mapping under `jobs:` must preserve isJobsMap so jobs named env/with/etc. are scanned.
+  const nextLineFlowJobsWf = [
+    'on: push',
+    'jobs:',
+    '  {',
+    '    env: { uses: evil/reusable/.github/workflows/ci.yml@main },',
+    '    with: { uses: evil/reusable/.github/workflows/ci.yml@main },',
+    '    strategy: { uses: evil/reusable/.github/workflows/ci.yml@main },',
+    '    inputs: { uses: evil/reusable/.github/workflows/ci.yml@main },',
+    '    outputs: { uses: evil/reusable/.github/workflows/ci.yml@main },',
+    '    secrets: { uses: evil/reusable/.github/workflows/ci.yml@main },',
+    '    normal: {',
+    '      runs-on: ubuntu-latest,',
+    '      steps: [',
+    `        { uses: actions/checkout@${sha}, with: { steps: [{ uses: fake/action@main }] } }`,
+    '      ]',
+    '    }',
+    '  }',
+  ].join('\n');
+  assert.deepEqual(
+    runCheck(nextLineFlowJobsWf, '.github/workflows/next-line-flow-jobs.yml').map(
+      f => `${f.id}:${f.line}`
+    ),
+    [4, 5, 6, 7, 8, 9].map(n => `workflow-unpinned-action:${n}`)
+  );
+
+  const anchoredNextLineFlowJobsWf = [
+    'on: push',
+    'jobs:',
+    '  # flow map with anchor',
+    '  &j {',
+    '    env: { uses: evil/reusable/.github/workflows/ci.yml@main }',
+    '  }',
+  ].join('\n');
+  assert.deepEqual(
+    runCheck(anchoredNextLineFlowJobsWf, '.github/workflows/anchored-flow-jobs.yml').map(
+      f => `${f.id}:${f.line}`
+    ),
+    ['workflow-unpinned-action:5']
+  );
+
+  // 3. Node properties (&anchor / !tag) and explicit ? keys on `uses` in block and flow mappings.
+  const keyPropsWf = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - !!str uses: evil/action@main',
+    '      - &k uses: evil/action@main',
+    '      - &k !!str uses: evil/action@main',
+    '      - !<tag:yaml.org,2002:str> uses: evil/action@main',
+    '      - !!str "uses": evil/action@main',
+    "      - &k 'uses': evil/action@main",
+    '      - { !!str uses: evil/action@main }',
+    '      - { &k uses: evil/action@main }',
+    '      - { &k !!str "uses": evil/action@main }',
+    '      - { ? uses: evil/action@main }',
+    '      - { ? !!str uses: evil/action@main }',
+    '      - ? uses',
+    '        : evil/action@main',
+    '      - ? !!str uses',
+    '        : evil/action@main',
+    `      - !!str uses: actions/checkout@${sha}`,
+    `      - { &p uses: actions/checkout@${sha} }`,
+  ].join('\n');
+  assert.deepEqual(
+    runCheck(keyPropsWf, '.github/workflows/key-props.yml').map(f => `${f.id}:${f.line}`),
+    [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 21].map(n => `workflow-unpinned-action:${n}`)
+  );
+
+  // 4. Complex flow keys and colons inside plain flow keys must not early-pop or false-positive.
+  const complexFlowKeysWf = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - { [a]: { x: 1 }, uses: evil/action@main }',
+    '      - { { a: 1 }: { x: 1 }, uses: evil/action@main }',
+    '      - { ? [a, b]: { x: 1 }, uses: evil/action@main }',
+    '      - { [a], uses: evil/action@main }',
+    '      - { { [a]: 1 }: { x: 1 }, uses: evil/action@main }',
+    '      - { [a]:{ x: 1 }, uses: evil/action@main }',
+    '      - { a:b: { c: 1 }, uses: evil/action@main }',
+    '      - { a:b:{ c: 1 }, uses: evil/action@main }',
+    '      - { uses:evil/action@main: true }',
+    `      - { uses:evil/action@main: true, uses: actions/checkout@${sha} }`,
+    `      - { uses: actions/checkout@${sha}, with:{ steps: [{ uses: fake/action@main }] } }`,
+  ].join('\n');
+  assert.deepEqual(
+    runCheck(complexFlowKeysWf, '.github/workflows/complex-flow-keys.yml').map(
+      f => `${f.id}:${f.line}`
+    ),
+    [7, 8, 9, 10, 11, 12, 13, 14].map(n => `workflow-unpinned-action:${n}`)
+  );
+
+  // Linear-time guard on adversarial unclosed tag/expr/colon patterns.
+  const pathologicalWf = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    `      - { ${'!< : 1, '.repeat(5000)}uses: evil/action@main }`,
+    `      - { x: ${'${{ '.repeat(5000)}end, uses: evil/action@main }`,
+  ].join('\n');
+  const t0 = performance.now();
+  const pathoFindings = runCheck(pathologicalWf, '.github/workflows/patho-r3.yml');
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 100, `pathological flow scan took ${elapsed.toFixed(1)} ms (expected < 100 ms)`);
+  assert.deepEqual(
+    pathoFindings.map(f => `${f.id}:${f.line}`),
+    ['workflow-unpinned-action:7', 'workflow-unpinned-action:8']
+  );
+});
+
 test('createClient sends GitHub REST API 2026-03-10 and commitPulls degrades cleanly', async () => {
   const { GITHUB_API_VERSION } = await import('../src/lib/github.mjs');
   assert.equal(GITHUB_API_VERSION, '2026-03-10');
