@@ -38,16 +38,16 @@ on:
         required: false
     outputs:
       outcome:
-        description: Review outcome (success, failure, or skipped).
+        description: Review outcome (success, failure, or skipped); empty if job-level filters skip both jobs or a step fails before Centinela runs.
         value: ${{ jobs.review.outputs.outcome || jobs.lifecycle.outputs.outcome }}
       blocking-count:
-        description: Number of blocking findings published in this run.
+        description: Number of blocking findings published in this run (0 when none; empty if both jobs are skipped).
         value: ${{ jobs.review.outputs.blocking-count || jobs.lifecycle.outputs.blocking-count }}
       maintainer-count:
-        description: Number of maintainer-attention findings published in this run.
+        description: Number of maintainer-attention findings published in this run (0 when none; empty if both jobs are skipped).
         value: ${{ jobs.review.outputs.maintainer-count || jobs.lifecycle.outputs.maintainer-count }}
       suggestion-count:
-        description: Number of suggestion findings published in this run.
+        description: Number of suggestion findings published in this run (0 when none; empty if both jobs are skipped).
         value: ${{ jobs.review.outputs.suggestion-count || jobs.lifecycle.outputs.suggestion-count }}
       size-label:
         description: PR size bucket label (e.g. XS, S, M, L, XL); empty for issues, skipped runs, or multi-item runs.

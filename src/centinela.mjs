@@ -339,7 +339,9 @@ function sanitizeActionOutputValue(key, raw) {
     return ACTION_COUNT_RE.test(value) ? value : '0';
   }
   if (key === 'size-label') return ACTION_SIZE_LABEL_RE.test(value) ? value : '';
-  if (key === 'estimated-cost-usd') return ACTION_COST_RE.test(value) && value !== '0' ? value : '';
+  if (key === 'estimated-cost-usd') {
+    return ACTION_COST_RE.test(value) && Number(value) > 0 ? value : '';
+  }
   return '';
 }
 
@@ -1505,6 +1507,7 @@ export async function runCommand({ command, options, kind, env = process.env }) 
       env,
     }).catch(error => {
       log(`AI review failed: ${error.message}`);
+      options.onFailure?.(error);
       return null;
     });
     return react(reviewed ? '+1' : 'confused');
@@ -1513,6 +1516,7 @@ export async function runCommand({ command, options, kind, env = process.env }) 
     if (kind !== 'issue') return react('confused');
     const triaged = await triageIssue({ ...options, runAi: true, env }).catch(error => {
       log(`AI issue triage failed: ${error.message}`);
+      options.onFailure?.(error);
       return null;
     });
     return react(triaged ? '+1' : 'confused');
@@ -1527,6 +1531,7 @@ export async function runCommand({ command, options, kind, env = process.env }) 
     const learned = await runLearn({ options, openPr: !dryRun, language: learnLang, env }).catch(
       error => {
         log(`learning run failed: ${error.message}`);
+        options.onFailure?.(error);
         return null;
       }
     );
@@ -1569,6 +1574,7 @@ export async function runCommand({ command, options, kind, env = process.env }) 
         await client.removeLabel(options.number, pausedName);
       } catch (error) {
         log(`could not remove paused label (${pausedName}): ${error.message}`);
+        options.onFailure?.(error);
         return react('confused');
       }
     }
@@ -2456,8 +2462,11 @@ export async function runBackfill(options, { limit = 10, scan = 50 } = {}) {
     if (ownComment(await client.comments(item.number), botLogin)) continue;
     const triage = item.pull_request ? triagePullRequest : triageIssue;
     // A clean issue keeps no marker, so every pass sees it as new: reporting it would repeat daily.
-    await triage({ ...options, number: item.number, action: null, reportClean: false }).catch(error =>
-      log(`#${item.number} backfill failed: ${error.message}`)
+    await triage({ ...options, number: item.number, action: null, reportClean: false }).catch(
+      error => {
+        log(`#${item.number} backfill failed: ${error.message}`);
+        options.onFailure?.(error);
+      }
     );
     reviewed++;
   }
@@ -2550,6 +2559,7 @@ export async function runLabeledAction(options, labelName, fn) {
     return await fn();
   } catch (error) {
     log(`labeled action (${labelName}) failed: ${error.message}`);
+    options.onFailure?.(error);
     return false;
   } finally {
     if (!dryRun) await client.removeLabel(number, labelName);
@@ -2616,6 +2626,10 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
       ref: target.ref,
       repo,
       log: writeSummary,
+      env,
+      onFailure: () => {
+        failed = true;
+      },
       onRunComplete: combineReporters(reporters),
       repositoryIds: { id: env.GITHUB_REPOSITORY_ID, ownerId: env.GITHUB_REPOSITORY_OWNER_ID },
       defaultBranch: configOnDefaultBranch(target, env),
@@ -2628,9 +2642,10 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
       await runLifecycle({ client, config, dryRun: target.dryRun, botLogin, log: writeSummary });
       await runBackfill(options);
       if (config.learnings?.weeklyPr && new Date().getUTCDay() === 1) {
-        await runLearn({ options, openPr: !target.dryRun, env }).catch(error =>
-          writeSummary(`weekly learning pass failed: ${error.message}`)
-        );
+        await runLearn({ options, openPr: !target.dryRun, env }).catch(error => {
+          writeSummary(`weekly learning pass failed: ${error.message}`);
+          failed = true;
+        });
       }
       return;
     }

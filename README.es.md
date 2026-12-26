@@ -225,7 +225,7 @@ Tanto `centinela-dev/centinela@v1` como `.github/workflows/reusable-centinela.ym
   run: echo "Centinela encontró $BLOCKING hallazgo(s) bloqueante(s) en PR tamaño $SIZE"
 ```
 
-Si usa el workflow reusable, lea las mismas claves desde `needs.<job>.outputs.*` en un job posterior.
+Si usa el workflow reusable, lea las mismas claves desde `needs.<job>.outputs.*` en un job posterior. Si los filtros `if:` a nivel de job omiten tanto `review` como `lifecycle` (por ejemplo en comentarios comunes, comentarios de bots o etiquetas ajenas), o si un paso previo falla antes de que se ejecute Centinela, las seis salidas del workflow reusable quedan vacías (`""`) en lugar de `skipped` o `0`; revise `needs.<job>.result` si necesita distinguir ejecuciones omitidas de fallos de preparación.
 
 ## Versiones
 

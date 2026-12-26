@@ -252,6 +252,17 @@ test('formatActionOutputs and writeActionOutputs defend against GITHUB_OUTPUT in
   assert.equal(parsedDirect.entries['size-label'], '');
   assert.equal(parsedDirect.entries['estimated-cost-usd'], '');
 
+  // Zero-valued decimal strings must emit empty estimated-cost-usd, not '0.0' or '0.00'.
+  for (const zeroCost of ['0', '0.0', '0.00', '0.000000']) {
+    const zeroFormatted = formatActionOutputs({ 'estimated-cost-usd': zeroCost });
+    const parsedZero = parseOutputFile(zeroFormatted);
+    assert.equal(parsedZero.entries['estimated-cost-usd'], '', `zero cost ${zeroCost}`);
+  }
+  assert.equal(
+    parseOutputFile(formatActionOutputs({ 'estimated-cost-usd': '0.000001' })).entries['estimated-cost-usd'],
+    '0.000001'
+  );
+
   // Unset or whitespace-only GITHUB_OUTPUT is a no-op.
   assert.equal(writeActionOutputs(summarizeActionOutputs([]), {}), false);
   assert.equal(writeActionOutputs(summarizeActionOutputs([]), { GITHUB_OUTPUT: '   ' }), false);
@@ -377,6 +388,22 @@ test('main() writes GITHUB_OUTPUT across skipped label, dry-run, PR triage, issu
     const prFiles = [
       { filename: 'src/csv.mjs', status: 'added', additions: 40, deletions: 0, patch: '@@ -0,0 +1 @@\n+export const x = 1;' },
     ];
+    const cleanPr = {
+      number: 13,
+      state: 'open',
+      draft: false,
+      title: 'feat: add csv helper',
+      body: 'Fixes #9\n\nAdds a small helper for CSV export with unit tests.',
+      user: { login: 'ana', type: 'User' },
+      author_association: 'NONE',
+      head: { sha: 'fedcba1234567890', ref: 'feat/csv-clean', repo: { full_name: 'o/r' } },
+      base: { sha: '1234567890abcdef', ref: 'main', repo: { id: 42, owner: { id: 99 }, full_name: 'o/r' } },
+      labels: [],
+    };
+    const cleanPrFiles = [
+      { filename: 'src/csv.mjs', status: 'added', additions: 40, deletions: 0, patch: '@@ -0,0 +1 @@\n+export const x = 1;' },
+      { filename: 'test/csv.test.mjs', status: 'added', additions: 10, deletions: 0, patch: '@@ -0,0 +1 @@\n+import "../src/csv.mjs";' },
+    ];
     let failRepoLookup = false;
     globalThis.fetch = async (url, { method = 'GET' } = {}) => {
       const { pathname } = new URL(url);
@@ -390,6 +417,11 @@ test('main() writes GITHUB_OUTPUT across skipped label, dry-run, PR triage, issu
       if (pathname === '/repos/o/r/pulls/12/commits') return Response.json([]);
       if (pathname === '/repos/o/r/issues/12/comments') return Response.json([]);
       if (pathname === '/repos/o/r/pulls/12/reviews') return Response.json([]);
+      if (pathname === '/repos/o/r/pulls/13') return Response.json(cleanPr);
+      if (pathname === '/repos/o/r/pulls/13/files') return Response.json(cleanPrFiles);
+      if (pathname === '/repos/o/r/pulls/13/commits') return Response.json([]);
+      if (pathname === '/repos/o/r/issues/13/comments') return Response.json([]);
+      if (pathname === '/repos/o/r/pulls/13/reviews') return Response.json([]);
       if (pathname.startsWith('/repos/o/r/git/trees/')) return Response.json({ tree: [{ path: 'src/csv.mjs', type: 'blob' }] });
       return Response.json({ message: 'Not Found' }, { status: 404 });
     };
@@ -452,15 +484,31 @@ test('main() writes GITHUB_OUTPUT across skipped label, dry-run, PR triage, issu
     assert.equal(issueRun.entries.outcome, 'success');
     assert.equal(issueRun.entries['size-label'], '');
 
-    // 4. PR triage -> emits size-label and outcome.
+    // 4a. Failing PR triage (title-lines + title blocking, tests suggestion) -> exact failure and counts.
     const prRun = await runMain({
       eventName: 'pull_request_target',
       payload: { action: 'opened', pull_request: pr, repository: { default_branch: 'main' } },
     });
     assert.equal(prRun.caught, null);
     assert.equal(prRun.lines.length, 6);
-    assert.ok(['success', 'failure'].includes(prRun.entries.outcome));
+    assert.equal(prRun.entries.outcome, 'failure');
+    assert.equal(prRun.entries['blocking-count'], '2');
+    assert.equal(prRun.entries['maintainer-count'], '0');
+    assert.equal(prRun.entries['suggestion-count'], '1');
     assert.equal(prRun.entries['size-label'], 'S');
+
+    // 4b. Clean PR triage -> exact success and zero counts.
+    const cleanPrRun = await runMain({
+      eventName: 'pull_request_target',
+      payload: { action: 'opened', pull_request: cleanPr, repository: { default_branch: 'main' } },
+    });
+    assert.equal(cleanPrRun.caught, null);
+    assert.equal(cleanPrRun.lines.length, 6);
+    assert.equal(cleanPrRun.entries.outcome, 'success');
+    assert.equal(cleanPrRun.entries['blocking-count'], '0');
+    assert.equal(cleanPrRun.entries['maintainer-count'], '0');
+    assert.equal(cleanPrRun.entries['suggestion-count'], '0');
+    assert.equal(cleanPrRun.entries['size-label'], 'S');
 
     // 5. Uncaught error -> writes outcome=failure and rethrows.
     failRepoLookup = true;
@@ -471,6 +519,200 @@ test('main() writes GITHUB_OUTPUT across skipped label, dry-run, PR triage, issu
     assert.ok(errRun.caught instanceof Error);
     assert.equal(errRun.lines.length, 6);
     assert.equal(errRun.entries.outcome, 'failure');
+  } finally {
+    globalThis.fetch = realFetch;
+    if (realTypos === undefined) delete process.env.TYPOS_BIN;
+    else process.env.TYPOS_BIN = realTypos;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('main() writes outcome=failure when labeled actions, slash commands, or backfill catch errors', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'centinela-caught-err-'));
+  const realFetch = globalThis.fetch;
+  const realTypos = process.env.TYPOS_BIN;
+  process.env.TYPOS_BIN = '/nonexistent/typos';
+  try {
+    const issue = {
+      number: 9,
+      state: 'open',
+      title: 'Export daily report as CSV',
+      body: '## Problem\n\nTotals are copied by hand.\n',
+      user: { login: 'ana', type: 'User' },
+      author_association: 'NONE',
+      labels: [],
+    };
+    const pr = {
+      number: 12,
+      state: 'open',
+      draft: false,
+      title: 'feat: add csv helper',
+      body: 'Fixes #9\n\nAdds a small helper for CSV export.',
+      user: { login: 'ana', type: 'User' },
+      author_association: 'NONE',
+      head: { sha: 'abcdef1234567890', ref: 'feat/csv', repo: { full_name: 'o/r' } },
+      base: { sha: '1234567890abcdef', ref: 'main', repo: { id: 42, owner: { id: 99 }, full_name: 'o/r' } },
+      labels: [],
+    };
+    const prFiles = [
+      { filename: 'src/csv.mjs', status: 'added', additions: 40, deletions: 0, patch: '@@ -0,0 +1 @@\n+export const x = 1;' },
+    ];
+    let removedLabels = [];
+    let reactions = [];
+    let openItems = [];
+    let failPull12 = false;
+    let aiHits = 0;
+
+    globalThis.fetch = async (url, { method = 'GET', body } = {}) => {
+      const parsed = new URL(url);
+      if (parsed.hostname === 'mock.ai.invalid') {
+        aiHits++;
+        return Response.json({ error: { message: 'Upstream AI failure' } }, { status: 500 });
+      }
+      const { pathname } = parsed;
+      if (method === 'DELETE' && pathname.startsWith('/repos/o/r/issues/12/labels/')) {
+        removedLabels.push(decodeURIComponent(pathname.split('/').pop()));
+        return Response.json({});
+      }
+      if (method === 'POST' && pathname === '/repos/o/r/issues/comments/77/reactions') {
+        reactions.push(JSON.parse(body).content);
+        return Response.json({});
+      }
+      if (method !== 'GET') return Response.json({});
+      if (pathname === '/repos/o/r') return Response.json({ default_branch: 'main' });
+      if (pathname === '/repos/o/r/collaborators/maint/permission') {
+        return Response.json({ permission: 'admin' });
+      }
+      if (pathname === '/repos/o/r/issues' && parsed.searchParams.has('labels')) {
+        return Response.json([]);
+      }
+      if (pathname === '/repos/o/r/issues') return Response.json(openItems);
+      if (pathname === '/repos/o/r/issues/9') return Response.json(issue);
+      if (pathname === '/repos/o/r/issues/9/comments') return Response.json([]);
+      if (pathname === '/repos/o/r/pulls/12') {
+        if (failPull12) return Response.json({ message: 'Internal Server Error' }, { status: 500 });
+        return Response.json(pr);
+      }
+      if (pathname === '/repos/o/r/pulls/12/files') return Response.json(prFiles);
+      if (pathname === '/repos/o/r/pulls/12/commits') return Response.json([]);
+      if (pathname === '/repos/o/r/issues/12/comments') return Response.json([]);
+      if (pathname === '/repos/o/r/pulls/12/comments') return Response.json([]);
+      if (pathname === '/repos/o/r/pulls/12/reviews') return Response.json([]);
+      if (pathname.startsWith('/repos/o/r/git/trees/')) return Response.json({ tree: [{ path: 'src/csv.mjs', type: 'blob' }] });
+      return Response.json({ message: 'Not Found' }, { status: 404 });
+    };
+
+    const runMain = async ({ eventName, payload, extraEnv = {} }) => {
+      const evtFile = path.join(dir, `evt-${Math.random().toString(36).slice(2)}.json`);
+      const outFile = path.join(dir, `out-${Math.random().toString(36).slice(2)}`);
+      writeFileSync(evtFile, JSON.stringify(payload));
+      writeFileSync(outFile, '');
+      let caught = null;
+      try {
+        await main(
+          [],
+          {
+            GITHUB_EVENT_NAME: eventName,
+            GITHUB_EVENT_PATH: evtFile,
+            GITHUB_REF: 'refs/heads/main',
+            GITHUB_SHA: 'b1',
+            GITHUB_REPOSITORY: 'o/r',
+            GITHUB_REPOSITORY_ID: '42',
+            GITHUB_REPOSITORY_OWNER_ID: '99',
+            GITHUB_TOKEN: 'ghs_test',
+            GITHUB_OUTPUT: outFile,
+            ...extraEnv,
+          },
+          () => {}
+        );
+      } catch (err) {
+        caught = err;
+      }
+      return { caught, ...parseOutputFile(readFileSync(outFile, 'utf8')) };
+    };
+
+    const aiEnv = {
+      CENTINELA_AI_PROVIDER: 'openai',
+      OPENAI_API_KEY: 'sk-test',
+      OPENAI_BASE_URL: 'https://mock.ai.invalid/v1',
+    };
+
+    // (a) pull_request_target labeled 'centinela: ai-review' when AI model throws.
+    removedLabels = [];
+    aiHits = 0;
+    const labeledRun = await runMain({
+      eventName: 'pull_request_target',
+      payload: {
+        action: 'labeled',
+        label: { name: 'centinela: ai-review' },
+        pull_request: pr,
+        repository: { default_branch: 'main' },
+      },
+      extraEnv: aiEnv,
+    });
+    assert.equal(labeledRun.caught, null);
+    assert.ok(aiHits > 0, 'expected custom env AI provider to be invoked');
+    assert.deepEqual(removedLabels, ['centinela: ai-review']);
+    assert.equal(labeledRun.entries.outcome, 'failure');
+
+    // (b) issue_comment '/centinela review' when AI model throws.
+    reactions = [];
+    aiHits = 0;
+    const cmdRun = await runMain({
+      eventName: 'issue_comment',
+      payload: {
+        action: 'created',
+        issue: { number: 12, user: { login: 'ana' }, pull_request: {} },
+        comment: {
+          id: 77,
+          body: '/centinela review',
+          user: { login: 'maint', type: 'User' },
+          author_association: 'OWNER',
+        },
+        repository: { default_branch: 'main' },
+      },
+      extraEnv: aiEnv,
+    });
+    assert.equal(cmdRun.caught, null);
+    assert.ok(aiHits > 0, 'expected AI provider to be invoked for /centinela review');
+    assert.deepEqual(reactions, ['eyes', 'confused']);
+    assert.equal(cmdRun.entries.outcome, 'failure');
+
+    // (c1) schedule backfill when the only open item throws -> outcome=failure, non-throwing.
+    failPull12 = true;
+    openItems = [
+      {
+        number: 12,
+        pull_request: {},
+        user: { login: 'ana', type: 'User' },
+        author_association: 'NONE',
+        labels: [],
+      },
+    ];
+    const backfillFailOnly = await runMain({
+      eventName: 'schedule',
+      payload: {},
+    });
+    assert.equal(backfillFailOnly.caught, null);
+    assert.equal(backfillFailOnly.entries.outcome, 'failure');
+
+    // (c2) schedule backfill when one item passes and another throws -> outcome=failure, non-throwing.
+    openItems = [
+      { ...issue },
+      {
+        number: 12,
+        pull_request: {},
+        user: { login: 'ana', type: 'User' },
+        author_association: 'NONE',
+        labels: [],
+      },
+    ];
+    const backfillMixed = await runMain({
+      eventName: 'schedule',
+      payload: {},
+    });
+    assert.equal(backfillMixed.caught, null);
+    assert.equal(backfillMixed.entries.outcome, 'failure');
   } finally {
     globalThis.fetch = realFetch;
     if (realTypos === undefined) delete process.env.TYPOS_BIN;

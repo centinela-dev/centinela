@@ -306,7 +306,7 @@ Both `centinela-dev/centinela@v1` and `.github/workflows/reusable-centinela.yml`
   run: echo "Centinela found $BLOCKING blocking issue(s) on PR size $SIZE"
 ```
 
-When calling the reusable workflow, read the same keys from `needs.<job>.outputs.*` in a downstream job.
+When calling the reusable workflow, read the same keys from `needs.<job>.outputs.*` in a downstream job. If job-level `if:` filters skip both `review` and `lifecycle` (for example on ordinary comments, bot comments, or unrelated labels), or if a setup step fails before Centinela runs, all six reusable workflow outputs are empty (`""`) rather than `skipped` or `0`; check `needs.<job>.result` if you need to tell skipped runs apart from setup failures.
 
 ## Versions
 
