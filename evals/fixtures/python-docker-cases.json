@@ -52,9 +52,9 @@
       {
         "filename": "app/safe.py",
         "status": "added",
-        "additions": 14,
+        "additions": 15,
         "deletions": 0,
-        "patch": "@@ -0,0 +1,14 @@\n+import ast, json, subprocess, yaml\n+subprocess.run([\"ls\", \"-la\"])\n+yaml.safe_load(raw)\n+yaml.load(raw, Loader=yaml.SafeLoader)\n+yaml.load(\"a: #1\", Loader=yaml.SafeLoader)\n+json.loads(payload)\n+ast.literal_eval(expr)\n+model.eval()\n+def eval(self, expr):\n+cursor.execute(\"SELECT * FROM jobs WHERE id = %s\", (job_id,))\n+# subprocess.run(cmd, shell=True)\n+# yaml.load(raw)\n+# pickle.loads(payload)\n+# cursor.execute(f\"SELECT {job_id}\")\n"
+        "patch": "@@ -0,0 +1,15 @@\n+import ast, json, subprocess, yaml\n+subprocess.run([\"ls\", \"-la\"])\n+yaml.safe_load(raw)\n+yaml.load(raw, Loader=yaml.SafeLoader)\n+yaml.load(\"a: #1\", Loader=yaml.SafeLoader)\n+yaml.load(io.StringIO(text.strip()), Loader=yaml.SafeLoader)\n+json.loads(payload)\n+ast.literal_eval(expr)\n+model.eval()\n+def eval(self, expr):\n+cursor.execute(\"SELECT * FROM jobs WHERE id = %s\", (job_id,))\n+# subprocess.run(cmd, shell=True)\n+# yaml.load(raw)\n+# pickle.loads(payload)\n+# cursor.execute(f\"SELECT {job_id}\")\n"
       },
       {
         "filename": "tests/test_safe.py",

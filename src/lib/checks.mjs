@@ -34,7 +34,7 @@ const SUSPICIOUS = [
     id: 'dynamic-code',
     severity: 'maintainer',
     pattern: /(?<![\w.])eval\s*\(|\bnew\s+Function\s*\(/,
-    unless: /^\s*(?:async\s+)?def\s+eval\b/,
+    unless: /^\s*(?:async\s+)?def\s+eval\s*\((?![^\n]*(?:(?<![\w.])eval\s*\(|\bnew\s+Function\s*\())/,
   },
   {
     id: 'process-spawn',

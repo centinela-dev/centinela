@@ -250,7 +250,7 @@ export const PACKS = {
         severity: 'maintainer',
         paths: ['**/*.py'],
         pattern:
-          /\byaml\.(?:unsafe_load(?:_all)?\s*\(|load(?:_all)?\s*\((?!(?:\s*Loader\s*=\s*|(?:[^()\n]|\([^()\n]*\)){0,200},\s*(?:Loader\s*=\s*)?)(?:yaml\.)?(?:C?SafeLoader|C?BaseLoader)\b))/,
+          /\byaml\.(?:unsafe_load(?:_all)?\s*\(|load(?:_all)?\s*\((?!(?:\s*Loader\s*=\s*|(?:[^()\n]|\((?:[^()\n]|\([^()\n]*\))*\)){0,200},\s*(?:Loader\s*=\s*)?)(?:yaml\.)?(?:C?SafeLoader|C?BaseLoader)\s*[,)]))/,
         unless: /^\s*#/,
       },
       {
@@ -268,7 +268,7 @@ export const PACKS = {
         paths: ['**/*.py'],
         pattern:
           /(?<![\w.])(?:eval|exec)\s*\((?!\s*(?:(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*)?\))/,
-        unless: /^\s*(?:#|(?:async\s+)?def\s+(?:eval|exec)\b)/,
+        unless: /^\s*(?:#|(?:async\s+)?def\s+(?:eval|exec)\s*\((?![^\n]*(?<![\w.])(?:eval|exec)\s*\())/,
       },
       {
         id: 'python-sql-fstring',

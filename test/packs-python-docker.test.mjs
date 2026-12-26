@@ -144,7 +144,12 @@ test('python pack rules flag hazards, resist comment bypasses, run in tests, and
         'yaml.unsafe_load_all(stream)',
         'yaml.load(raw); log(x, SafeLoader)',
         'yaml.load(a, SafeLoader); yaml.load(b)',
+        'yaml.load(a); yaml.load(b, Loader=SafeLoader)',
         'yaml.load(foo(a, SafeLoader))',
+        'fn(yaml.load(raw), SafeLoader)',
+        'yaml.load(raw, Loader=SafeLoader if False else yaml.UnsafeLoader)',
+        'yaml.load(raw, SafeLoader or yaml.FullLoader)',
+        'yaml.load(Loader=SafeLoader if False else yaml.UnsafeLoader, stream=raw)',
         'pickle.load(fp)',
         'pickle.loads(data)',
         '_pickle.loads(data)',
@@ -155,6 +160,8 @@ test('python pack rules flag hazards, resist comment bypasses, run in tests, and
         'eval("a" + x)',
         'eval(x) # eval("1")',
         'exec("a", ns)',
+        'def eval(self, x): return eval(x)',
+        'def exec(self, x): exec(x)',
         'cursor.execute(f"SELECT * FROM users WHERE id = {uid}")',
         'cursor.executemany(f"INSERT INTO t VALUES ({x})", rows)',
         'session.execute(text(f"SELECT * FROM t WHERE a = {x}"))',
@@ -178,9 +185,9 @@ test('python pack rules flag hazards, resist comment bypasses, run in tests, and
 
   const byId = id => positive.filter(f => f.id === id);
   assert.equal(byId('python-subprocess-shell').length, 6);
-  assert.equal(byId('python-unsafe-yaml').length, 11);
+  assert.equal(byId('python-unsafe-yaml').length, 16);
   assert.equal(byId('python-unsafe-deserialization').length, 5);
-  assert.equal(byId('python-dynamic-exec').length, 7);
+  assert.equal(byId('python-dynamic-exec').length, 9);
   assert.equal(byId('python-sql-fstring').length, 11);
   assert.ok(positive.every(f => f.severity === 'maintainer'));
 
@@ -202,6 +209,8 @@ test('python pack rules flag hazards, resist comment bypasses, run in tests, and
         'yaml.load(raw, Loader=yaml.SafeLoader) # note',
         'yaml.load("a: #1", Loader=yaml.SafeLoader)',
         'yaml.load(f.read(), Loader=yaml.SafeLoader)',
+        'yaml.load(io.StringIO(text.strip()), Loader=yaml.SafeLoader)',
+        'yaml.load(open(get_path(name)), Loader=yaml.SafeLoader)',
         '# yaml.load(raw)',
         'pickle.dumps(obj)',
         'json.loads(data)',
@@ -303,6 +312,8 @@ test('built-in python and docker rules stay linear on adversarial long lines', (
     ['app/long.py', `shell=True;${'Popen('.repeat(25000)}`, []],
     ['app/long.py', 'yaml.load('.repeat(25000), ['python-unsafe-yaml:maintainer']],
     ['app/long.py', 'yaml.load(x, SafeLoader); '.repeat(25000), []],
+    ['app/long.py', `yaml.load(${'('.repeat(10000)}`, ['python-unsafe-yaml:maintainer']],
+    ['app/long.py', `def eval(x): ${'eval '.repeat(25000)}`, []],
     ['Dockerfile', 'curl '.repeat(25000), []],
     ['Dockerfile', `${'curl '.repeat(25000)}| echo | sh`, []],
   ];
@@ -332,11 +343,20 @@ test('global dynamic-code skips method calls and def eval while catching eval() 
   const risky = checkSensitive({
     config: defaults,
     files: [
-      file('app/runner.py', ['eval(user_input)']),
+      file('app/runner.py', [
+        'eval(user_input)',
+        'def eval(self, x): return eval(x)',
+        'def eval(x): new Function(x)',
+      ]),
       file('app/index.js', ['const fn = new Function("return 1")']),
     ],
   });
-  assert.deepEqual(ids(risky), ['dynamic-code:maintainer', 'dynamic-code:maintainer']);
+  assert.deepEqual(ids(risky), [
+    'dynamic-code:maintainer',
+    'dynamic-code:maintainer',
+    'dynamic-code:maintainer',
+    'dynamic-code:maintainer',
+  ]);
 });
 
 test('python and docker pack regexes pass regexRisk and render in en, es usted, and es tu', () => {
