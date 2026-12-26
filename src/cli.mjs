@@ -20,7 +20,7 @@ const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url),
 const USAGE = `centinela v${pkg.version}
 
 Usage:
-  centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|github-models|wif|none]
+  centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|wif|none]
                  [--formality usted|tu] [--output auto|en|es] [--maintainer <login>]
                  [--shared <owner/repo@ref>] [--extends <owner/repo/path.json@ref>] [--schedule] [--write]
   centinela review [--dir .] [--staged | --base <ref>] [--format text|json|prompt] [--ai] [--config <path>] [--no-fail]

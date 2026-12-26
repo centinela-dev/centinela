@@ -9,7 +9,17 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseConfig, resolveConfig } from './lib/config.mjs';
-import { invalidProviderSetting, resolveProvider } from './lib/providers.mjs';
+import {
+  AI_PROVIDERS,
+  DATED_MODEL_SNAPSHOT_RE,
+  RETIRED_PROVIDERS,
+  configuredModelsForProvider,
+  invalidProviderSetting,
+  listProviderModels,
+  resolveProvider,
+  retiredModelsForConfig,
+  retiredProviderMessage,
+} from './lib/providers.mjs';
 
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
@@ -135,8 +145,13 @@ function checkWorkflowFile({ root, config }) {
   if (config?.mode === 'team' && /\bpull_request_target\b/.test(text)) {
     warnings.push('uses `pull_request_target` with `mode: "team"`; prefer standard `pull_request` for internal repos');
   }
-  if (config?.ai?.provider === 'github-models' && !/(?:^|\s)models\s*:\s*read(?=\s|$)/.test(text)) {
-    warnings.push('`ai.provider` is `github-models` but workflow is missing `models: read` permission');
+  if (
+    /(?:^|\s)github-models-token\s*:/m.test(text) ||
+    /(?:^|\s)ai-provider\s*:\s*['"]?github-models['"]?(?=\s|$)/m.test(text)
+  ) {
+    warnings.push(
+      'references retired GitHub Models (`github-models` / `github-models-token`); migrate to `anthropic`, `openai`, or `gemini`'
+    );
   }
   if ((config?.rules?.astGrep?.length ?? 0) > 0) {
     const hasQuotedTrue = /(?:^|\s)ast-grep\s*:\s*['"]true['"](?=\s|$)/i.test(text);
@@ -318,10 +333,7 @@ export function checkEventPolicy({ workflow, gh }) {
   };
 }
 
-/**
- * Runs deterministic diagnostics for a repository and local environment without reading or printing secrets.
- */
-export function diagnoseRepo({
+function diagnoseRepoInternal({
   dir = '.',
   configFile = null,
   env = process.env,
@@ -329,6 +341,7 @@ export function diagnoseRepo({
   execImpl = defaultExec,
   repo = null,
   offline = false,
+  now = Date.now(),
 } = {}) {
   const checks = [];
   const runExec = (bin, args, opts = {}) => execImpl(bin, args, { env, ...opts });
@@ -357,7 +370,12 @@ export function diagnoseRepo({
     checks.push({ name: 'dir', status: 'fail', detail: `cannot inspect directory "${dir}": ${error.message}` });
   }
   if (!resolvedDir) {
-    return { version: pkg.version, ok: false, checks };
+    return {
+      report: { version: pkg.version, ok: false, checks },
+      config: null,
+      resolvedProvider: null,
+      configValid: false,
+    };
   }
 
   // 2. Git repository detection.
@@ -382,8 +400,10 @@ export function diagnoseRepo({
 
   // 3. Centinela config validation.
   let config = resolveConfig({});
+  let configValid = true;
   const explicitConfig = configFile !== null && configFile !== undefined;
   if (explicitConfig && String(configFile).trim() === '') {
+    configValid = false;
     checks.push({ name: 'config', status: 'fail', detail: 'config file path is empty' });
   } else {
     const targetConfig = explicitConfig
@@ -405,6 +425,7 @@ export function diagnoseRepo({
           checks.push({ name: 'config-regex', status: 'warn', detail: msg });
         }
       } else if (explicitConfig) {
+        configValid = false;
         checks.push({ name: 'config', status: 'fail', detail: `config file not found: ${configFile}` });
       } else {
         checks.push({
@@ -414,18 +435,22 @@ export function diagnoseRepo({
         });
       }
     } catch (error) {
+      configValid = false;
       checks.push({ name: 'config', status: 'fail', detail: error.message });
     }
   }
 
   // 4. AI provider resolution (never echoes secret values).
   const badEnv = invalidProviderSetting(env);
+  const retiredEnv = badEnv ? retiredProviderMessage(badEnv) : null;
   const resolvedProvider = resolveProvider(env, config);
   if (badEnv && (!config.ai?.provider || config.ai.provider === 'auto')) {
     checks.push({
       name: 'ai-provider',
       status: 'fail',
-      detail: `invalid CENTINELA_AI_PROVIDER "${badEnv}" (expected auto, anthropic, openai, gemini, or github-models)`,
+      detail: retiredEnv
+        ? `CENTINELA_AI_PROVIDER "${badEnv}" is no longer supported — ${retiredEnv}`
+        : `invalid CENTINELA_AI_PROVIDER "${badEnv}" (expected ${AI_PROVIDERS.join(', ')})`,
     });
   } else if (resolvedProvider) {
     checks.push({
@@ -443,8 +468,39 @@ export function diagnoseRepo({
     checks.push({
       name: 'ai-provider',
       status: 'warn',
-      detail: 'no local BYOK credentials in env (set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, or GITHUB_MODELS_TOKEN for `centinela review --ai`; CI uses GitHub secrets).',
+      detail:
+        'no local BYOK credentials in env (set ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY for `centinela review --ai`; CI uses GitHub secrets).',
     });
+  }
+
+  if (env.GITHUB_MODELS_TOKEN) {
+    checks.push({
+      name: 'ai-provider-legacy',
+      status: 'warn',
+      detail: `GITHUB_MODELS_TOKEN is set but ignored — ${RETIRED_PROVIDERS['github-models']}`,
+    });
+  }
+
+  if (configValid) {
+    const envProviderName =
+      !badEnv && env.CENTINELA_AI_PROVIDER
+        ? String(env.CENTINELA_AI_PROVIDER).trim().toLowerCase()
+        : null;
+    const lifecycleProvider =
+      resolvedProvider ??
+      (config.ai?.provider && config.ai.provider !== 'auto'
+        ? config.ai.provider
+        : envProviderName && envProviderName !== 'auto'
+          ? envProviderName
+          : null);
+    const retiredModels = retiredModelsForConfig(config, { provider: lifecycleProvider, now });
+    if (retiredModels.length) {
+      checks.push({
+        name: 'ai-models-lifecycle',
+        status: 'warn',
+        detail: retiredModels.map(w => w.message).join('; '),
+      });
+    }
   }
 
   // 5. Optional local `typos` binary.
@@ -511,7 +567,66 @@ export function diagnoseRepo({
   }
 
   const ok = checks.every(c => c.status !== 'fail');
-  return { version: pkg.version, ok, checks };
+  return {
+    report: { version: pkg.version, ok, checks },
+    config,
+    resolvedProvider,
+    configValid,
+  };
+}
+
+/**
+ * Runs deterministic diagnostics for a repository and local environment without reading or printing secrets.
+ */
+export function diagnoseRepo(opts = {}) {
+  return diagnoseRepoInternal(opts).report;
+}
+
+/**
+ * Probes the active provider's model listing endpoint to confirm configured models exist.
+ * Returns `null` for `anthropic-wif` (uses Actions OIDC tokens unavailable locally).
+ */
+export async function checkProviderModels({
+  provider,
+  config = {},
+  env = {},
+  fetchImpl = fetch,
+} = {}) {
+  if (!provider || provider === 'anthropic-wif') return null;
+  const configured = configuredModelsForProvider(config, provider);
+  if (!configured.length) return null;
+  const result = await listProviderModels({ provider, env, fetchImpl });
+  if (result === null) return null;
+  if (!result.ok) {
+    return {
+      name: 'ai-models',
+      status: 'warn',
+      detail: `could not verify ${provider} models (${result.error}).`,
+    };
+  }
+  const available = new Set(result.models);
+  const missing = configured.filter(id => {
+    if (available.has(id)) return false;
+    if (DATED_MODEL_SNAPSHOT_RE.test(id)) return true;
+    return !result.models.some(
+      avail =>
+        avail.startsWith(`${id}-`) &&
+        DATED_MODEL_SNAPSHOT_RE.test(avail) &&
+        avail.replace(DATED_MODEL_SNAPSHOT_RE, '') === id
+    );
+  });
+  if (missing.length) {
+    return {
+      name: 'ai-models',
+      status: 'warn',
+      detail: `${provider} did not list configured model(s): ${missing.join(', ')}.`,
+    };
+  }
+  return {
+    name: 'ai-models',
+    status: 'ok',
+    detail: `${provider} lists all configured models (${configured.join(', ')}).`,
+  };
 }
 
 export function formatDoctorReport(report, asJson = false) {
@@ -534,7 +649,7 @@ export function formatDoctorReport(report, asJson = false) {
   return lines.join('\n');
 }
 
-export function runDoctorCli(argv = process.argv.slice(2), log = console.log, extra = {}) {
+export async function runDoctorCli(argv = process.argv.slice(2), log = console.log, extra = {}) {
   let values;
   try {
     ({ values } = parseArgs({
@@ -553,22 +668,35 @@ export function runDoctorCli(argv = process.argv.slice(2), log = console.log, ex
   if (values.repo !== undefined && !REPO_PATTERN.test(values.repo)) {
     throw new Error(`centinela doctor: invalid --repo "${values.repo}" (expected owner/name)`);
   }
-  const report = diagnoseRepo({
+  const offline = Boolean(extra.offline ?? values.offline);
+  const { report, config, resolvedProvider, configValid } = diagnoseRepoInternal({
     dir: values.dir || '.',
     configFile: values.config ?? null,
     repo: values.repo ?? null,
-    offline: Boolean(values.offline),
     ...extra,
+    offline,
   });
+  if (!offline && configValid && resolvedProvider) {
+    const modelCheck = await checkProviderModels({
+      provider: resolvedProvider,
+      config,
+      env: extra.env ?? process.env,
+      fetchImpl: extra.fetchImpl ?? fetch,
+    });
+    if (modelCheck) {
+      report.checks.push(modelCheck);
+      report.ok = report.checks.every(c => c.status !== 'fail');
+    }
+  }
   log(formatDoctorReport(report, Boolean(values.json)));
   return report.ok ? 0 : 1;
 }
 
 if (isDirectExecution(import.meta.url)) {
-  try {
-    process.exit(runDoctorCli());
-  } catch (error) {
-    console.error(error.message);
-    process.exit(1);
-  }
+  runDoctorCli()
+    .then(code => process.exit(code))
+    .catch(error => {
+      console.error(error.message);
+      process.exit(1);
+    });
 }

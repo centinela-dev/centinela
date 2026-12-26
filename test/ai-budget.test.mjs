@@ -555,10 +555,10 @@ test('worst-case estimate adds the explorer, review and verifier calls', () => {
   // The OpenAI adapter never asks for more than 16,384 output tokens.
   const openai = estimateMaxReviewCostUsd({
     promptTokens: 20_000,
-    config: resolveConfig({ ai: { model: 'gpt-5', agentic: false, verify: false } }),
+    config: resolveConfig({ ai: { model: 'gpt-6.2-sol', agentic: false, verify: false } }),
     provider: 'openai',
   });
-  assert.equal(openai, estimateCostUsd({ model: 'gpt-5', usage: { input: 20_000, output: 16_384 } }).usd);
+  assert.equal(openai, estimateCostUsd({ model: 'gpt-6.2-sol', usage: { input: 20_000, output: 16_384 } }).usd);
   // Two explorer steps re-send the 30k prompt, and the second also carries the first one's output.
   assert.ok(estimate({ agentic: true, verify: false }) > review + (2 * 30_000 * 2 + 2 * 2_048 * 10) / 1e6);
 });

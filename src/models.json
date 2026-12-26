@@ -1,0 +1,135 @@
+{
+  "updatedAt": "2026-12-26",
+  "providers": {
+    "anthropic-wif": {
+      "defaultModel": "claude-opus-5-5",
+      "defaultFastModel": "claude-sonnet-5-5"
+    },
+    "anthropic": {
+      "defaultModel": "claude-opus-5-5",
+      "defaultFastModel": "claude-sonnet-5-5"
+    },
+    "openai": {
+      "defaultModel": "gpt-6.2-sol",
+      "defaultFastModel": "gpt-6-luna"
+    },
+    "gemini": {
+      "defaultModel": "gemini-2.5-pro",
+      "defaultFastModel": "gemini-2.5-flash"
+    }
+  },
+  "models": {
+    "claude-opus-5-5": {
+      "provider": "anthropic",
+      "pricing": { "in": 4, "out": 20, "cacheRead": 0.05 }
+    },
+    "claude-sonnet-5-5": {
+      "provider": "anthropic",
+      "pricing": { "in": 2, "out": 10, "cacheRead": 0.05 }
+    },
+    "claude-haiku-5-5": {
+      "provider": "anthropic",
+      "pricing": {
+        "in": 0.1,
+        "out": 0.5,
+        "cacheRead": 0.1,
+        "long": { "over": 100000, "in": 0.5, "out": 2.5 }
+      }
+    },
+    "gpt-6.2-sol": {
+      "provider": "openai",
+      "pricing": {
+        "in": 2,
+        "out": 10,
+        "cacheRead": 0.05,
+        "long": { "over": 272000, "in": 4, "out": 15 }
+      },
+      "chatCompletionsTools": false
+    },
+    "gpt-6.1-terra": {
+      "provider": "openai",
+      "pricing": {
+        "in": 1,
+        "out": 5,
+        "cacheRead": 0.05,
+        "long": { "over": 272000, "in": 2, "out": 7.5 }
+      },
+      "chatCompletionsTools": false,
+      "lowReasoningEffort": "low"
+    },
+    "gpt-6-luna": {
+      "provider": "openai",
+      "pricing": {
+        "in": 0.1,
+        "out": 0.5,
+        "cacheRead": 0.1,
+        "long": { "over": 272000, "in": 0.2, "out": 0.75 }
+      },
+      "chatCompletionsTools": "none-effort",
+      "lowReasoningEffort": "low"
+    },
+    "gemini-2.5-pro": {
+      "provider": "gemini",
+      "pricing": { "in": 1.25, "out": 10, "cacheRead": 0.25 }
+    },
+    "gemini-2.5-flash": {
+      "provider": "gemini",
+      "pricing": { "in": 0.3, "out": 2.5, "cacheRead": 0.25 }
+    },
+    "gpt-5": {
+      "provider": "openai",
+      "pricing": { "in": 2.5, "out": 10, "cacheRead": 0.5 },
+      "retiredOn": "2026-12-11",
+      "replacement": "gpt-6.2-sol"
+    },
+    "gpt-5-mini": {
+      "provider": "openai",
+      "pricing": { "in": 2.5, "out": 10, "cacheRead": 0.5 },
+      "retiredOn": "2026-12-11",
+      "replacement": "gpt-6.1-terra"
+    },
+    "gpt-5-nano": {
+      "provider": "openai",
+      "pricing": { "in": 2.5, "out": 10, "cacheRead": 0.5 },
+      "retiredOn": "2026-12-11",
+      "replacement": "gpt-6-luna"
+    },
+    "gpt-5-pro": {
+      "provider": "openai",
+      "pricing": { "in": 2.5, "out": 10, "cacheRead": 0.5 },
+      "retiredOn": "2026-12-11",
+      "replacement": "gpt-6.2-sol",
+      "replacementNote": "pro mode requires the Responses API and is not a drop-in on Chat Completions"
+    },
+    "gpt-4.1-nano": {
+      "provider": "openai",
+      "pricing": { "in": 2.5, "out": 10, "cacheRead": 0.5 },
+      "retiredOn": "2026-10-23",
+      "replacement": "gpt-6-luna"
+    },
+    "gpt-4.1": {
+      "provider": "openai",
+      "pricing": { "in": 2.5, "out": 10, "cacheRead": 0.5 },
+      "retiredOn": "2027-01-14",
+      "replacement": "gpt-6-luna"
+    },
+    "gpt-4.1-mini": {
+      "provider": "openai",
+      "pricing": { "in": 0.4, "out": 1.6, "cacheRead": 0.5 },
+      "retiredOn": "2027-01-14",
+      "replacement": "gpt-6-luna"
+    },
+    "gpt-4o": {
+      "provider": "openai",
+      "pricing": { "in": 2.5, "out": 10, "cacheRead": 0.5 },
+      "retiredOn": "2027-01-14",
+      "replacement": "gpt-6-luna"
+    },
+    "gpt-4o-mini": {
+      "provider": "openai",
+      "pricing": { "in": 0.4, "out": 1.6, "cacheRead": 0.5 },
+      "retiredOn": "2027-01-14",
+      "replacement": "gpt-6-luna"
+    }
+  }
+}

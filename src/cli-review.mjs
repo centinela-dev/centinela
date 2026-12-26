@@ -30,6 +30,12 @@ import {
 import { parseConfig, resolveConfig } from './lib/config.mjs';
 import { dependencyChanges, findAstGrepFindings, findTypos, localeGaps } from './lib/enrich.mjs';
 import { applyStack, detectStack } from './lib/packs.mjs';
+import {
+  RETIRED_PROVIDERS,
+  resolveProvider,
+  retiredModelsForConfig,
+  retiredProviderMessage,
+} from './lib/providers.mjs';
 import { resolveUiLanguage } from './lib/render.mjs';
 import { buildAgentPrompt, buildWalkthrough, estimateEffort } from './lib/walkthrough.mjs';
 import { checkWorkflows, isWorkflow } from './lib/workflows.mjs';
@@ -465,9 +471,28 @@ export async function reviewLocalRepo({
     const activeModel =
       model ?? (aiConfigured(env, effective) ? await createModel(env, fetch, effective) : null);
     if (!activeModel) {
+      const retired =
+        retiredProviderMessage(effective?.ai?.provider) ??
+        (!effective?.ai?.provider || effective.ai.provider === 'auto'
+          ? retiredProviderMessage(env.CENTINELA_AI_PROVIDER)
+          : null);
+      if (retired) {
+        throw new Error(`centinela review --ai: ${retired}`);
+      }
+      if (env.GITHUB_MODELS_TOKEN) {
+        throw new Error(
+          `centinela review --ai: GITHUB_MODELS_TOKEN is no longer supported — ${RETIRED_PROVIDERS['github-models']} Set ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY.`
+        );
+      }
       throw new Error(
-        'centinela review --ai: no AI provider credentials configured (set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, or GITHUB_MODELS_TOKEN)'
+        'centinela review --ai: no AI provider credentials configured (set ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY)'
       );
+    }
+    const activeProvider = activeModel.provider ?? resolveProvider(env, effective);
+    if (activeProvider && typeof warn === 'function') {
+      for (const warning of retiredModelsForConfig(effective, { provider: activeProvider })) {
+        warn(`warning: centinela: ${warning.message}`);
+      }
     }
     const language = resolveUiLanguage({ title: '', body: '', config: effective });
     const projectRules = await loadProjectRules({

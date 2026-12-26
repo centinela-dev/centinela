@@ -165,7 +165,7 @@ test('doctor asks gh for the repository of the checkout or --repo, honors --offl
     assert.deepEqual(ghCalls, [{ args: ['api', REPO], cwd: dir, repo: undefined, timeout: 10000 }]);
 
     ghCalls.length = 0;
-    assert.equal(runDoctorCli(['--dir', dir, '--repo', 'x/y'], () => {}, base), 0);
+    assert.equal(await runDoctorCli(['--dir', dir, '--repo', 'x/y'], () => {}, base), 0);
     assert.equal(ghCalls[0].repo, 'x/y');
 
     ghCalls.length = 0;
@@ -173,7 +173,11 @@ test('doctor asks gh for the repository of the checkout or --repo, honors --offl
     assert.equal(ghCalls.length, 0);
 
     for (const invalid of ['not a repo', 'o/..', 'o/r/x', 'host/o/r']) {
-      assert.throws(() => runDoctorCli(['--dir', dir, `--repo=${invalid}`], () => {}, base), /invalid --repo/, invalid);
+      await assert.rejects(
+        () => runDoctorCli(['--dir', dir, `--repo=${invalid}`], () => {}, base),
+        /invalid --repo/,
+        invalid
+      );
     }
   } finally {
     await rm(dir, { recursive: true, force: true });

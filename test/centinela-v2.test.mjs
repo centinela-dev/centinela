@@ -1666,11 +1666,11 @@ test('prompt caching avoids one-shot diff surcharge, caches large exploreContext
   assert.doesNotMatch(verifierPayload, /UNRELATED/);
 });
 
-test('zero-SDK multi-provider adapters (anthropic, openai, github-models, gemini) use header auth and cost telemetry', async () => {
+test('zero-SDK multi-provider adapters (anthropic, openai, gemini) use header auth and cost telemetry', async () => {
   assert.equal(resolveProvider({ ANTHROPIC_API_KEY: 'sk-ant-1' }), 'anthropic');
   assert.equal(resolveProvider({ GEMINI_API_KEY: 'gem-1' }), 'gemini');
   assert.equal(resolveProvider({ OPENAI_API_KEY: 'sk-1' }), 'openai');
-  assert.equal(resolveProvider({ GITHUB_MODELS_TOKEN: 'ghs-1' }), 'github-models');
+  assert.equal(resolveProvider({ GITHUB_MODELS_TOKEN: 'ghs-1' }), null);
   assert.equal(
     resolveProvider({ ANTHROPIC_API_KEY: 'sk-ant-1', GEMINI_API_KEY: 'gem-1' }, { ai: { provider: 'gemini' } }),
     'gemini'
@@ -1713,40 +1713,41 @@ test('zero-SDK multi-provider adapters (anthropic, openai, github-models, gemini
   assert.equal(gemRes.usage.cache_read_input_tokens, 500);
   assert.equal(sanitizeGeminiSchema({ a: 1, additionalProperties: false }).additionalProperties, undefined);
 
-  // GitHub Models adapter enforces 7k token ceiling and disables multi-turn tools.
-  const ghModels = createFetchProvider({
-    provider: 'github-models',
-    env: { GITHUB_MODELS_TOKEN: 'ghs-token' },
+  // OpenAI adapter uses Bearer header auth and maps Claude defaults to GPT-6 defaults.
+  const openai = createFetchProvider({
+    provider: 'openai',
+    env: { OPENAI_API_KEY: 'sk-token' },
     fetchImpl: async (url, init) => {
       calls.push({ url, headers: init.headers, body: JSON.parse(init.body) });
       return {
         ok: true,
         json: async () => ({
-          model: 'openai/gpt-4.1-mini',
+          model: 'gpt-6.2-sol',
           choices: [{ finish_reason: 'stop', message: { content: '{"summary":"ok","findings":[]}' } }],
           usage: { prompt_tokens: 400, completion_tokens: 60 },
         }),
       };
     },
   });
-  assert.equal(ghModels.capabilities.maxInputTokens, 7000);
-  assert.equal(ghModels.capabilities.supportsTools, false);
-  const ghRes = await ghModels.messages.create({
+  assert.equal(openai.capabilities.defaultModel, 'gpt-6.2-sol');
+  assert.equal(openai.capabilities.defaultFastModel, 'gpt-6-luna');
+  const oaRes = await openai.messages.create({
     model: 'claude-opus-5-5',
     system: 'Review',
     messages: [{ role: 'user', content: 'diff' }],
   });
-  assert.equal(ghRes.model, 'openai/gpt-4.1-mini');
+  assert.equal(oaRes.model, 'gpt-6.2-sol');
+  assert.equal(calls.at(-1).headers.authorization, 'Bearer sk-token');
 
-  // Cost estimator accounts for cache read/write multipliers and $0 GitHub Models.
+  // Cost estimator accounts for cache read/write multipliers and new GPT-6 rates.
   const opusCost = estimateCostUsd({
     model: 'claude-opus-5-5',
     usage: { input: 1000, output: 100, cacheRead: 10_000, cacheWrite: 2_000 },
   });
   assert.ok(opusCost.usd > 0.015 && opusCost.usd < 0.02);
   assert.equal(
-    estimateCostUsd({ model: 'openai/gpt-4.1-mini', provider: 'github-models', usage: { input: 5000, output: 500 } }).usd,
-    0
+    estimateCostUsd({ model: 'gpt-6-luna', provider: 'openai', usage: { input: 10_000, output: 1000 } }).usd,
+    0.0015
   );
   assert.match(formatUsageTelemetry({ model: 'claude-sonnet-5-5', usage: { input: 1000, output: 200 } }), /~\$0\.0040/);
 });
@@ -1775,8 +1776,8 @@ test('adversarial review regressions: null quotas, env provider override, SSE st
     resolveProvider({ ANTHROPIC_API_KEY: 'sk-1', GEMINI_API_KEY: 'g-1', CENTINELA_AI_PROVIDER: 'gemini' }, defaults),
     'gemini'
   );
-  assert.equal(resolveModelForProvider('claude-sonnet-5-5', { provider: 'openai' }), 'gpt-4.1-mini');
-  assert.equal(resolveModelForProvider('gpt-5', { provider: 'gemini' }), 'gemini-2.5-pro');
+  assert.equal(resolveModelForProvider('claude-sonnet-5-5', { provider: 'openai' }), 'gpt-6-luna');
+  assert.equal(resolveModelForProvider('gpt-6.2-sol', { provider: 'gemini' }), 'gemini-2.5-pro');
 
   // 3. Anthropic SSE stream parser assembles text and usage without SDK.
   const sseText = [
@@ -1859,13 +1860,13 @@ test('adversarial review regressions: null quotas, env provider override, SSE st
     fetchImpl: async () => ({
       ok: true,
       json: async () => ({
-        model: 'gpt-4.1-mini',
+        model: 'gpt-6-luna',
         choices: [{ finish_reason: 'stop', message: { content: null, refusal: 'policy' } }],
         usage: { prompt_tokens: 500, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 300 } },
       }),
     }),
   });
-  const oaRes = await openai.messages.create({ model: 'gpt-4.1-mini', messages: [{ role: 'user', content: 'x' }] });
+  const oaRes = await openai.messages.create({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'x' }] });
   assert.equal(oaRes.stop_reason, 'refusal');
   assert.equal(oaRes.usage.input_tokens, 200);
 
@@ -2261,15 +2262,15 @@ test('Phase 2: audience modes, team relaxation, pull_request base.sha safety, pa
     assert.match(tuComment, /responde abajo/);
 
     // 6. CLI init risk-appropriate workflows (team -> pull_request, no daily schedule unless --schedule) + check-config.
-    const teamPlan = scaffoldForRepo({ dir: tmpDir, mode: 'team', provider: 'github-models', formality: 'tu' });
+    const teamPlan = scaffoldForRepo({ dir: tmpDir, mode: 'team', provider: 'openai', formality: 'tu' });
     assert.equal(teamPlan.config.$schema, SCHEMA_URL);
     assert.equal(teamPlan.config.mode, 'team');
-    assert.equal(teamPlan.config.ai.provider, 'github-models');
+    assert.equal(teamPlan.config.ai.provider, 'openai');
     assert.equal(teamPlan.config.language.formality, 'tu');
     assert.match(teamPlan.workflow, /\n  pull_request:\n/);
     assert.doesNotMatch(teamPlan.workflow, /pull_request_target/);
     assert.doesNotMatch(teamPlan.workflow, /schedule:/);
-    assert.match(teamPlan.workflow, /models: read/);
+    assert.match(teamPlan.workflow, /OPENAI_API_KEY:/);
     resolveConfig(teamPlan.config);
 
     const extPlan = scaffoldForRepo({ dir: tmpDir, mode: 'all', provider: 'anthropic', schedule: true });
@@ -2343,11 +2344,15 @@ test('Phase 2 adversarial regressions: symlink CLI, strict parseArgs, fork PR gu
     assert.match(planEq.workflow, /reusable-centinela\.yml@v1/);
     assert.match(planEq.workflow, /id-token: write/);
 
-    const ghModelsPlan = scaffoldForRepo({ dir: tmpDir, mode: 'team', provider: 'github-models' });
-    assert.match(ghModelsPlan.workflow, /uses: centinela-dev\/centinela@v1/);
-    assert.match(ghModelsPlan.workflow, /models: read/);
-    assert.match(ghModelsPlan.workflow, /github-models-token: \$\{\{ secrets\.GITHUB_TOKEN \}\}/);
-    assert.match(ghModelsPlan.workflow, /head\.repo\.full_name == github\.repository/);
+    assert.throws(
+      () => scaffoldForRepo({ dir: tmpDir, mode: 'team', provider: 'github-models' }),
+      /July 30, 2026/i
+    );
+    const openaiPlan = scaffoldForRepo({ dir: tmpDir, mode: 'team', provider: 'openai' });
+    assert.match(openaiPlan.workflow, /reusable-centinela\.yml@v1/);
+    assert.match(openaiPlan.workflow, /OPENAI_API_KEY: \$\{\{ secrets\.OPENAI_API_KEY \}\}/);
+    const reusableWf = await readFile(new URL('../.github/workflows/reusable-centinela.yml', import.meta.url), 'utf8');
+    assert.match(reusableWf, /head\.repo\.full_name == github\.repository/);
 
     assert.throws(() => runInitCli(['--mde', 'team']), /Unknown option/);
     assert.throws(() => runInitCli(['--maintainer', '--write']), /--maintainer/);
@@ -2563,11 +2568,15 @@ test('audience modes keep untrusted authors gated and maintainers out of reminde
   assert.match(issueLogs[0], /skipped: maintainer without opt-in label/);
 });
 
-test('init and check-config reject what would fail at runtime', () => {
-  const { workflow } = scaffoldForRepo({ dir: '.', mode: 'team', provider: 'github-models', schedule: true });
-  assert.match(workflow, /concurrency:\n {6}group: centinela-/);
-  assert.match(workflow, /github\.event_name == 'schedule' \|\|/);
-  assert.match(workflow, /github\.event\.pull_request\.head\.repo\.full_name == github\.repository/);
+test('init and check-config reject what would fail at runtime', async () => {
+  const { workflow } = scaffoldForRepo({ dir: '.', mode: 'team', provider: 'openai', schedule: true });
+  assert.match(workflow, /\n  pull_request:\n/);
+  assert.match(workflow, /\n  schedule:\n/);
+  assert.match(workflow, /OPENAI_API_KEY: \$\{\{ secrets\.OPENAI_API_KEY \}\}/);
+  const reusable = await readFile(new URL('../.github/workflows/reusable-centinela.yml', import.meta.url), 'utf8');
+  assert.match(reusable, /concurrency:\n {6}group: centinela-/);
+  assert.match(reusable, /github\.event\.pull_request\.head\.repo\.full_name == github\.repository/);
+  assert.throws(() => scaffoldForRepo({ dir: '.', provider: 'github-models' }), /July 30, 2026/i);
   assert.throws(() => scaffoldForRepo({ dir: '.', extendsRef: 'garbage' }), /centinela init: extends must look like/);
   assert.throws(() => checkConfigFile('.'), /not a config file/);
   assert.throws(() => resolveConfig({ maintainers: 'alice' }), /maintainers must be a list of logins/);
@@ -3655,7 +3664,7 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
     assert.equal(broken.checks.find(c => c.name === 'ast-grep').status, 'warn');
 
     const jsonLogs = [];
-    const exitCode = runDoctorCli(['--dir', tmpDir, '--json'], msg => jsonLogs.push(msg), {
+    const exitCode = await runDoctorCli(['--dir', tmpDir, '--json'], msg => jsonLogs.push(msg), {
       env: {},
       nodeVersion: '26.14.0',
       execImpl: bin => {
@@ -3668,7 +3677,7 @@ test('Phase 4: required ast-grep mode, Action SHA256 installer, centinela doctor
     assert.equal(parsedJson.ok, false);
 
     const helpLogs = [];
-    assert.equal(runCli(['doctor', '--help'], msg => helpLogs.push(msg)), 0);
+    assert.equal(await runCli(['doctor', '--help'], msg => helpLogs.push(msg)), 0);
     assert.match(helpLogs[0], /centinela doctor/);
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
@@ -4603,7 +4612,7 @@ test('tracked files point at the centinela-dev org and never at the unrelated ce
       assert.equal(owner, REPO.split('/')[0], `${rel} uses ${owner}/centinela`);
     }
   }
-  assert.ok(refs >= 7, 'found the template references');
+  assert.ok(refs >= 6, 'found the template references');
 
   const oldOwner = new RegExp(`${['johnny4young', 'centinela'].join('/')}(?!-memory)`);
   const unscopedNpx = new RegExp(`npx ${'centinela'}(?![-\\w])`);

@@ -1,5 +1,5 @@
 name: Centinela AI Code Review
-description: Zero-checkout PR & issue reviewer with deterministic checks and $0/seat BYOK AI (Anthropic, OpenAI, Gemini, GitHub Models).
+description: Zero-checkout PR & issue reviewer with deterministic checks and $0/seat BYOK AI (Anthropic, OpenAI, Gemini).
 author: centinela-dev
 branding:
   icon: shield
@@ -62,7 +62,7 @@ inputs:
     required: false
     default: ''
   ai-provider:
-    description: AI provider override (auto, anthropic, openai, gemini, github-models).
+    description: AI provider override (auto, anthropic, openai, gemini).
     required: false
     default: ''
   anthropic-api-key:
@@ -82,7 +82,7 @@ inputs:
     required: false
     default: ''
   github-models-token:
-    description: Optional GitHub token with models:read permission for GitHub Models inference.
+    description: 'Deprecated: GitHub Models was permanently retired on July 30, 2026; this input is ignored. Migrate to anthropic, openai, or gemini.'
     required: false
     default: ''
 

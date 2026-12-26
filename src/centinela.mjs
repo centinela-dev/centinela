@@ -108,9 +108,12 @@ import {
 import { lastActivity, lifecycleAction, lifecycleComment, reminderAt } from './lib/lifecycle.mjs';
 import {
   AI_PROVIDERS,
+  RETIRED_PROVIDERS,
   invalidProviderSetting,
   resolveModelForProvider,
   resolveProvider,
+  retiredModelsForConfig,
+  retiredProviderMessage,
 } from './lib/providers.mjs';
 import { buildWalkthrough } from './lib/walkthrough.mjs';
 
@@ -165,7 +168,7 @@ const runContext = ({
  * The project config, read from the base branch through the API so a pull request can never
  * change its own rules. Supports `"extends": "owner/repo/path.json[@ref]"` for fleet sharing.
  */
-export async function loadConfig({ client, file, ref, warn = null }) {
+export async function loadConfig({ client, file, ref, warn = null, onRetiredProvider = null }) {
   let rawText;
   if (file) {
     rawText = readFileSync(file, 'utf8');
@@ -173,7 +176,7 @@ export async function loadConfig({ client, file, ref, warn = null }) {
     const base = ref ?? (await client.repository()).default_branch;
     rawText = await client.fileAt(CONFIG_PATH, base);
   }
-  if (!rawText) return resolveConfig({});
+  if (!rawText) return resolveConfig({}, { warn, onRetiredProvider });
   let parsed;
   try {
     parsed = JSON.parse(rawText);
@@ -196,7 +199,29 @@ export async function loadConfig({ client, file, ref, warn = null }) {
       }
     }
   }
-  return parseConfig(JSON.stringify(parsed), { warn });
+  return parseConfig(JSON.stringify(parsed), { warn, onRetiredProvider });
+}
+
+/** Emits deduplicated warnings when any configured model is retired or within 30 days of retirement. */
+export function warnRetiredModels({
+  config,
+  provider,
+  env = {},
+  now = Date.now(),
+  log = console.log,
+  warned = new Set(),
+} = {}) {
+  if (!provider) return [];
+  const warnings = retiredModelsForConfig(config, { provider, now });
+  const prefix = env?.GITHUB_ACTIONS === 'true' ? '::warning::' : 'warning: ';
+  const emitted = [];
+  for (const warning of warnings) {
+    if (warned.has(warning.model)) continue;
+    warned.add(warning.model);
+    log(`${prefix}centinela: ${warning.message}`);
+    emitted.push(warning);
+  }
+  return emitted;
 }
 
 /** Changes whenever Centinela or the project config changes, so open items are reviewed once more. */
@@ -599,6 +624,7 @@ export async function triagePullRequest({
   defaultBranch = null,
   engineVersion = null,
   clock = Date.now,
+  warnedModels = new Set(),
 }) {
   const startedAt = clock();
   const pr = await client.pull(number);
@@ -1089,6 +1115,7 @@ export async function triagePullRequest({
           engineVersion,
           authorIsMaintainer,
           clock,
+          warnedModels,
         },
         tier,
         env,
@@ -1596,6 +1623,17 @@ export async function runAiReview({
     .map(r => ({ name: r.name, conclusion: r.conclusion, summary: r.output?.title ?? null }));
 
   const activeModel = model ?? (!dryRun && aiConfigured(env, config) ? await createModel(env, fetch, config) : null);
+  const activeProvider = activeModel?.provider ?? resolveProvider(env, config);
+  if (activeProvider) {
+    warnRetiredModels({
+      config,
+      provider: activeProvider,
+      env,
+      now: clock(),
+      log,
+      warned: options.warnedModels ?? new Set(),
+    });
+  }
   const providerMaxTokens = activeModel?.capabilities?.maxInputTokens ?? null;
   const effectiveMaxTokens = Math.min(config.ai.maxInputTokens, providerMaxTokens ?? config.ai.maxInputTokens);
 
@@ -1658,7 +1696,22 @@ export async function runAiReview({
   );
   if (dryRun && !model) return { prompt };
   if (!prompt.tooLarge && !activeModel) {
-    log('no AI provider is configured; set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, GITHUB_MODELS_TOKEN or Anthropic WIF variables');
+    const retired =
+      retiredProviderMessage(config?.ai?.provider) ??
+      ((config?.ai?.provider ?? 'auto') === 'auto'
+        ? retiredProviderMessage(env.CENTINELA_AI_PROVIDER)
+        : null);
+    if (retired) {
+      log(`centinela: ${retired}`);
+    } else if (env.GITHUB_MODELS_TOKEN) {
+      log(
+        `no AI provider is configured; GITHUB_MODELS_TOKEN is ignored — ${RETIRED_PROVIDERS['github-models']} Set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, or Anthropic WIF variables`
+      );
+    } else {
+      log(
+        'no AI provider is configured; set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, or Anthropic WIF variables'
+      );
+    }
     return false;
   }
 
@@ -2445,15 +2498,45 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
   const target = parseTarget(argv, env);
   const repo = env.GITHUB_REPOSITORY;
   const token = env.GITHUB_TOKEN ?? env.GH_TOKEN;
+  const errorPrefix = env.GITHUB_ACTIONS === 'true' ? '::error::' : '';
+  const warnPrefix = env.GITHUB_ACTIONS === 'true' ? '::warning::' : 'warning: ';
   const config = await loadConfig({
     client: createClient({ token, repo }),
     file: target.configFile,
     ref: target.ref,
     warn: log,
+    onRetiredProvider: (provider, message) => {
+      log(
+        `${errorPrefix}centinela: ai.provider "${provider}" is no longer supported — ${message} AI stays off while deterministic triage continues.`
+      );
+    },
   });
   const badProvider = invalidProviderSetting(env);
   if (badProvider && (config.ai?.provider ?? 'auto') === 'auto') {
-    log(`centinela: CENTINELA_AI_PROVIDER="${badProvider}" is not one of ${AI_PROVIDERS.join(', ')}; AI stays off until it is fixed`);
+    const retired = retiredProviderMessage(badProvider);
+    if (retired) {
+      log(
+        `${errorPrefix}centinela: CENTINELA_AI_PROVIDER="${badProvider}" is no longer supported — ${retired} AI stays off until it is fixed.`
+      );
+    } else {
+      log(
+        `centinela: CENTINELA_AI_PROVIDER="${badProvider}" is not one of ${AI_PROVIDERS.join(', ')}; AI stays off until it is fixed`
+      );
+    }
+  }
+  if (env.GITHUB_MODELS_TOKEN) {
+    log(
+      `${warnPrefix}centinela: GITHUB_MODELS_TOKEN is deprecated and ignored — ${RETIRED_PROVIDERS['github-models']}`
+    );
+  }
+  const warnedModels = new Set();
+  const resolvedProvider = resolveProvider(env, config);
+  const aiEnabled =
+    config.ai?.autoReview !== 'off' ||
+    Boolean(config.issues?.aiTriage) ||
+    Boolean(config.conversation?.enabled);
+  if (resolvedProvider && aiEnabled) {
+    warnRetiredModels({ config, provider: resolvedProvider, env, log, warned: warnedModels });
   }
   const client = createClient({ token, repo, statusContext: config.statusContext });
   const botLogin =
@@ -2493,6 +2576,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     repositoryIds: { id: env.GITHUB_REPOSITORY_ID, ownerId: env.GITHUB_REPOSITORY_OWNER_ID },
     defaultBranch: configOnDefaultBranch(target, env),
     engineVersion: engineVersion(),
+    warnedModels,
   };
   if (target.kind === 'learn') {
     return runLearn({ options, openPr: !target.dryRun, env });

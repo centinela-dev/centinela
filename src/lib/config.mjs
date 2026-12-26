@@ -1,6 +1,6 @@
 import defaults from '../defaults.json' with { type: 'json' };
 import { regexRisk } from './core.mjs';
-import { AI_PROVIDERS } from './providers.mjs';
+import { AI_PROVIDERS, retiredProviderMessage } from './providers.mjs';
 
 export const DEFAULTS = defaults;
 
@@ -45,7 +45,7 @@ export function parseRemoteRef(spec) {
 
 const ALLOWED_TOP_LEVEL_KEYS = new Set(Object.keys(DEFAULTS));
 
-export function resolveConfig(project = {}, { warn = null } = {}) {
+export function resolveConfig(project = {}, { warn = null, onRetiredProvider = null } = {}) {
   if (!isObject(project)) throw new Error('centinela: the config must be a JSON object');
   const { $schema: _schema, ...rest } = project;
   for (const key of Object.keys(rest)) {
@@ -112,9 +112,15 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
     }
     config.rules.astGrep = config.rules.astGrep.map(validateAstGrepRule);
   }
-  if (
-    !AI_PROVIDERS.includes(config.ai.provider ?? 'auto')
-  ) {
+  const retiredProvider = retiredProviderMessage(config.ai.provider);
+  if (retiredProvider) {
+    if (onRetiredProvider) onRetiredProvider(config.ai.provider, retiredProvider);
+    else {
+      throw new Error(
+        `centinela: ai.provider "${config.ai.provider}" is no longer supported — ${retiredProvider}`
+      );
+    }
+  } else if (!AI_PROVIDERS.includes(config.ai.provider ?? 'auto')) {
     throw new Error(`centinela: ai.provider must be ${AI_PROVIDERS.join(', ')}`);
   }
   for (const key of ['effort', 'fastEffort']) {
@@ -309,10 +315,10 @@ function validateAstGrepRule(rule, index) {
   return rule;
 }
 
-export function parseConfig(text, { warn = null } = {}) {
-  if (!text) return resolveConfig({}, { warn });
+export function parseConfig(text, { warn = null, onRetiredProvider = null } = {}) {
+  if (!text) return resolveConfig({}, { warn, onRetiredProvider });
   try {
-    return resolveConfig(JSON.parse(text), { warn });
+    return resolveConfig(JSON.parse(text), { warn, onRetiredProvider });
   } catch (error) {
     throw new Error(`centinela: invalid config: ${error.message}`);
   }
