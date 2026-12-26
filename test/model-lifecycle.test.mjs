@@ -175,6 +175,9 @@ test('findRetiredModelsOnLine precision, recall, and edge cases', () => {
   assert.deepEqual(ids('def complete(prompt: str, /, model: str = "openai/gpt-4o"):'), ['gpt-4o']);
   assert.deepEqual(ids('def complete(prompt: str, /, model: str = "gpt-4o", ratio: float = 1 / 2):'), ['gpt-4o']);
   assert.deepEqual(ids('<img src=/logo.png><Chat model="gpt-4o" />'), ['gpt-4o']);
+  assert.deepEqual(ids('<div data-url=/api model="gpt-4o">hi</div>'), ['gpt-4o']);
+  assert.deepEqual(ids('<svg data-url=/api model="gpt-4o"></svg>'), ['gpt-4o']);
+  assert.deepEqual(ids('<img data-url=/api model="gpt-4o"></img>'), ['gpt-4o']);
   assert.deepEqual(ids('<p>Don\'t</p><Chat model="gpt-4o" />'), ['gpt-4o']);
   assert.deepEqual(ids('A=/foo MODEL="gpt-4o" B=/bar', { isConfig: true }), ['gpt-4o']);
 
@@ -237,6 +240,9 @@ test('findRetiredModelsOnLine precision, recall, and edge cases', () => {
     ['/* note */ # was "gpt-5"'],
     ['<!-- note --> # was "gpt-5"'],
     ['const obj = { msg: \'do not use "gpt-5"\', model: \'gpt-6.2-sol\' };'],
+    ['const obj = { msg: \'deprecated, do not use "gpt-5"\', model: \'gpt-6.2-sol\' };'],
+    ['warn(\'id\', \'old, use "gpt-6" not "gpt-5"\');'],
+    ['const s = ok ? \'ok\' : \'old + "gpt-5"\';'],
     ['<Chat model="gpt-6.2-sol" /><!-- was "gpt-5" -->'],
     ['- gpt-5', { isConfig: false, isYaml: false }],
   ];
@@ -301,6 +307,71 @@ test('checkRetiredModels flags retired Anthropic alias claude-sonnet-4-0 as bloc
   assert.equal(findings[0].severity, 'blocking');
   assert.equal(findings[0].params.model, 'claude-sonnet-4-0');
   assert.equal(findings[0].params.provider, 'anthropic');
+});
+
+test('checkRetiredModels gates Rust lifetimes to .rs and handles Vue/HTML closing tags', () => {
+  const now = Date.parse('2026-12-26T00:00:00Z');
+  const config = resolveConfig({});
+
+  // Non-.rs prose single-quoted strings with punctuation must not desync into inner quotes.
+  const tsProse = checkRetiredModels({
+    files: [
+      {
+        filename: 'src/app.ts',
+        status: 'added',
+        patch: patchFor([
+          'const obj = { msg: \'deprecated, do not use "gpt-5"\', model: \'gpt-6.2-sol\' };',
+          'warn(\'id\', \'old, use "gpt-6" not "gpt-5"\');',
+          'const s = ok ? \'ok\' : \'old + "gpt-5"\';',
+          'const t = ok ? \'ok\' : \'a + "gpt-5"\';',
+        ]),
+      },
+    ],
+    config,
+    now,
+  });
+  assert.deepEqual(tsProse, []);
+
+  // .rs files still skip Rust lifetimes cleanly and detect retired models.
+  const rsFindings = checkRetiredModels({
+    files: [
+      {
+        filename: 'src/client.rs',
+        status: 'added',
+        patch: patchFor([
+          'fn f<T: \'static>() { const M: &\'static str = "gpt-5"; } // don\'t',
+          'fn g<T: \'ctx + Send>() { const M: &str = "gpt-4o"; } // don\'t',
+        ]),
+      },
+    ],
+    config,
+    now,
+  });
+  assert.deepEqual(
+    rsFindings.map(f => f.params.model),
+    ['gpt-5', 'gpt-4o']
+  );
+
+  // .vue/.svelte/.astro unquoted attrs before flag-letter closing tags (</div>, </svg>, </img>).
+  const vueFindings = checkRetiredModels({
+    files: [
+      {
+        filename: 'src/App.vue',
+        status: 'added',
+        patch: patchFor([
+          '<div data-url=/api model="gpt-4o">hi</div>',
+          '<svg data-url=/api model="gpt-5"></svg>',
+          '<img data-url=/api model="gpt-4.1-mini"></img>',
+        ]),
+      },
+    ],
+    config,
+    now,
+  });
+  assert.deepEqual(
+    vueFindings.map(f => f.params.model),
+    ['gpt-4o', 'gpt-5', 'gpt-4.1-mini']
+  );
 });
 
 test('checkRetiredModels path exclusions, config validation, and suppressions', async () => {

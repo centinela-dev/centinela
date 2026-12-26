@@ -241,5 +241,23 @@
       "mustFind": ["model-retired"],
       "mustNotFind": []
     }
+  },
+  {
+    "id": "model-lifecycle-ts-prose-single-quotes-ignored",
+    "now": "2026-12-26T00:00:00Z",
+    "title": "feat(ui): warn on deprecated choices",
+    "body": "Adds warning copy.\n\n## Why\nUser guidance.\n\n## How to test\nRun tests.",
+    "author": "contributor",
+    "files": [
+      {
+        "filename": "src/app.ts",
+        "status": "added",
+        "patch": "@@ -0,0 +1,4 @@\n+const obj = { msg: 'deprecated, do not use \"gpt-5\"', model: 'gpt-6.2-sol' };\n+warn('id', 'old, use \"gpt-6\" not \"gpt-5\"');\n+const s = ok ? 'ok' : 'old + \"gpt-5\"';\n"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["model-retired"]
+    }
   }
 ]

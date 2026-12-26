@@ -123,6 +123,8 @@ const REGEX_FLAGS_RE = /^[dgimsuvy]*$/;
 const REGEX_FOLLOW_KEYWORDS = new Set(['in', 'instanceof', 'of']);
 const RUST_LIFETIME_PREV = new Set(['&', '<', ':', '+', ',']);
 const RUST_LIFETIME_AFTER = new Set(['>', ')', ',', '+', ';', '{', '}', ']', '=']);
+const RUST_LIFETIME_HEURISTIC_AFTER = new Set(['>', ')', '+']);
+const RUST_LIFETIME_COMMON_RE = /^(?:static|_[0-9]*|[a-z])$/;
 const REGEX_LITERAL_EXTENSIONS = [
   '.js',
   '.mjs',
@@ -273,18 +275,23 @@ function isSingleQuotePrefixBlocked(text, i) {
   return !PY_STRING_PREFIXES.has(text.slice(start, i).toLowerCase());
 }
 
-function rustLifetimeEnd(text, i, prevNonSpace) {
+function rustLifetimeEnd(text, i, prevNonSpace, strictRust) {
   if (!RUST_LIFETIME_PREV.has(prevNonSpace)) return -1;
   const first = text[i + 1];
   if (!first || !/[A-Za-z_]/.test(first)) return -1;
   let end = i + 2;
   while (end < text.length && /[A-Za-z0-9_]/.test(text[end])) end++;
+  const name = text.slice(i + 1, end);
+  const allowAll = strictRust || prevNonSpace === '&' || prevNonSpace === '<';
+  if (!allowAll && !RUST_LIFETIME_COMMON_RE.test(name)) return -1;
+  const afterSet = allowAll ? RUST_LIFETIME_AFTER : RUST_LIFETIME_HEURISTIC_AFTER;
   const next = text[end];
-  if (!next || RUST_LIFETIME_AFTER.has(next)) return end;
+  if (!next) return allowAll ? end : -1;
+  if (afterSet.has(next)) return end;
   if (next === ' ' || next === '\t') {
     let k = end;
     while (k < text.length && (text[k] === ' ' || text[k] === '\t')) k++;
-    if (k >= text.length || RUST_LIFETIME_AFTER.has(text[k])) return end;
+    if ((k >= text.length && allowAll) || afterSet.has(text[k])) return end;
   }
   return -1;
 }
@@ -335,6 +342,9 @@ function tryScanRegexLiteral(text, i, prevNonSpace) {
   }
   let after = f;
   while (after < text.length && (text[after] === ' ' || text[after] === '\t')) after++;
+  if (text[j - 1] === '<' && text[after] === '>') {
+    return { end: -1, scanned: after - i, unclosed: false };
+  }
   if (after < text.length && /[0-9]/.test(text[after])) {
     return { end: -1, scanned: after - i, unclosed: false };
   }
@@ -351,7 +361,7 @@ function tryScanRegexLiteral(text, i, prevNonSpace) {
 /** Linear-time scanner for quoted literals, skipping comments/regexes and recovering from lone quotes. */
 function extractQuotedLiterals(
   text,
-  { isConfig = false, isYaml = false, allowRegex = !isConfig && !isYaml } = {}
+  { isConfig = false, isYaml = false, allowRegex = !isConfig && !isYaml, allowRustLifetime } = {}
 ) {
   const literals = [];
   const unclosed = new Set();
@@ -464,7 +474,10 @@ function extractQuotedLiterals(
           prevNonSpace = ch;
           continue;
         }
-        const lifetimeEnd = !isConfig && !isYaml ? rustLifetimeEnd(text, i, prevNonSpace) : -1;
+        const lifetimeEnd =
+          allowRustLifetime !== false && !isConfig && !isYaml
+            ? rustLifetimeEnd(text, i, prevNonSpace, allowRustLifetime === true)
+            : -1;
         if (lifetimeEnd > i) {
           inWord = false;
           lastWordStart = -1;
@@ -589,11 +602,17 @@ export function findRetiredModelsOnLine(
     isConfig = false,
     isYaml = false,
     allowRegex = !isConfig && !isYaml,
+    allowRustLifetime,
     byId = MODEL_LIFECYCLE_BY_ID,
   } = {}
 ) {
   if (!text || (isConfig || isYaml ? CONFIG_COMMENT_LINE : COMMENT_LINE).test(text)) return [];
-  const candidates = extractQuotedLiterals(text, { isConfig, isYaml, allowRegex });
+  const candidates = extractQuotedLiterals(text, {
+    isConfig,
+    isYaml,
+    allowRegex,
+    allowRustLifetime,
+  });
   if (isConfig || isYaml) {
     candidates.push(...extractConfigTokens(text, isYaml));
   }
@@ -634,8 +653,15 @@ export function checkRetiredModels({
     const isConfig = isConfigFile(file.filename);
     const isYaml = isYamlFile(file.filename);
     const allowRegex = !isConfig && !isYaml && isRegexLiteralFile(file.filename);
+    const allowRustLifetime = basenameLower(file.filename).endsWith('.rs');
     for (const { line, text } of addedLines(file.patch)) {
-      const matches = findRetiredModelsOnLine(text, { isConfig, isYaml, allowRegex, byId });
+      const matches = findRetiredModelsOnLine(text, {
+        isConfig,
+        isYaml,
+        allowRegex,
+        allowRustLifetime,
+        byId,
+      });
       for (const matched of matches) {
         const { severity, daysUntil } = modelRetirementSeverity(matched.retiresOn, nowMs);
         results.push({
