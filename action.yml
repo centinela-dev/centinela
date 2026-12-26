@@ -26,7 +26,7 @@ inputs:
     required: false
     default: 'true'
   ast-grep:
-    description: Install ast-grep (0.51.3, SHA256-verified) to evaluate optional rules.astGrep structural rules.
+    description: Install SHA256-verified ast-grep to evaluate optional rules.astGrep structural rules.
     required: false
     default: 'false'
   shared-memory-repo:
@@ -184,7 +184,7 @@ runs:
         archive="$RUNNER_TEMP/ast-grep.zip"
         curl -fsSL -o "$archive" "https://github.com/ast-grep/ast-grep/releases/download/${AST_GREP_VERSION}/app-${target}.zip"
         if command -v sha256sum >/dev/null 2>&1; then
-          echo "${expected}  $archive" | sha256sum -c
+          echo "${expected}  $archive" | sha256sum --check --strict
         else
           echo "${expected}  $archive" | shasum -a 256 -c
         fi

@@ -4,6 +4,13 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Automated dependency and binary pin updates (`.github/dependabot.yml`, `scripts/update-binaries.mjs`, `.github/workflows/update-binaries.yml`):** added weekly grouped Dependabot updates (14-day cooldown, ignoring self-references) for `github-actions` and `npm`, plus a weekly/manual workflow and zero-dependency Node script that checks `crate-ci/typos` and `ast-grep/ast-grep` releases, verifies all four platform archive SHA256 digests, runs the verification suite, and opens or updates a PR.
+- **SHA-pinning and Dependabot guidance (`README.md`, `README.es.md`):** documented the immutability difference between pinning the reusable workflow vs calling the action directly by commit SHA, alongside a minimal `.github/dependabot.yml` setup for consuming repositories.
+
+### Changed
+- **Strict `ast-grep` checksum check (`action.yml`):** switched `sha256sum -c` to `sha256sum --check --strict` (matching `typos`) and removed the duplicated version number from the `ast-grep` input description.
+
 ## [1.16.2] - 2026-12-25
 
 ### Security

@@ -283,7 +283,22 @@ From code, pass `onRunComplete(event)` to `triagePullRequest`, `triageIssue` or 
 
 ## Versions
 
-Pin `centinela-dev/centinela@v1` for the latest compatible release, or a full commit SHA to review every update yourself.
+Pin `centinela-dev/centinela@v1` for the latest compatible release, or pin a full 40-character commit SHA with a version comment to review every update yourself:
+
+- **Reusable workflow** (`uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@<commit-sha> # v1.16.2`): pins the reusable workflow definition, while its internal steps still track `centinela-dev/centinela@v1`.
+- **Direct action** (`uses: centinela-dev/centinela@<commit-sha> # v1.16.2`, as in [examples/centinela.yml](./examples/centinela.yml)): pins both the workflow and the exact action code end to end with no moving `@v1` reference.
+
+To keep SHA pins up to date automatically, enable Dependabot for `github-actions` in `.github/dependabot.yml`:
+
+```yaml
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+```
+
 A new rule or message changes the rules version, so each open contribution is reviewed once more after you update.
 
 ## License
