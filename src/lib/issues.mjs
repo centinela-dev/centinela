@@ -1,5 +1,6 @@
 import { sha256 } from './core.mjs';
 import { resolveReviewLanguage } from './ai.mjs';
+import { structuredOutputStopError } from './providers.mjs';
 
 export const ISSUE_AI_MARKER = '<!-- centinela-issue-ai';
 
@@ -246,7 +247,8 @@ export async function triageIssueWithAi({
       : {}),
   };
   const usedModel = response.model ?? chosenModel;
-  if (response.stop_reason === 'max_tokens') return { error: 'truncated', usage, model: usedModel };
+  const stopError = structuredOutputStopError(response.stop_reason);
+  if (stopError) return { error: stopError, stopReason: response.stop_reason, usage, model: usedModel };
   const text = (response.content?.find(b => b.type === 'text')?.text ?? '')
     .trim()
     .replace(/^```(?:json)?\s*/i, '')

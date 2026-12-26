@@ -1,5 +1,5 @@
 import { resolveReviewLanguage } from './ai.mjs';
-import { resolveModelForProvider } from './providers.mjs';
+import { resolveModelForProvider, structuredOutputStopError } from './providers.mjs';
 
 export const FEEDBACK_MARKER = '<!-- centinela-feedback';
 
@@ -97,6 +97,8 @@ export async function answerThread({
     },
     messages: [{ role: 'user', content: user }],
   });
+  const stopError = structuredOutputStopError(response.stop_reason);
+  if (stopError) return { error: stopError };
   const text = response.content?.find(b => b.type === 'text')?.text ?? '';
   try {
     const result = JSON.parse(text);
@@ -370,6 +372,8 @@ async function verifyThreadBatch({
           : {}),
       }
     : null;
+  const stopError = structuredOutputStopError(response.stop_reason);
+  if (stopError) return { resolved: [], stillOpen: threads, usage, model: usedModel, error: stopError };
   const text = response.content?.find(b => b.type === 'text')?.text ?? '';
   let parsed;
   try {

@@ -91,6 +91,28 @@ function stripYamlComments(text = '') {
     .join('\n');
 }
 
+/** Warns when Claude Opus 5.6 is configured without explicitly pinning a non-Anthropic provider. */
+export function checkClaudeRetention({ config = {}, env = {} } = {}) {
+  const pinned =
+    (config.ai?.provider && config.ai.provider !== 'auto' ? config.ai.provider : null) ??
+    (String(env.CENTINELA_AI_PROVIDER ?? '').trim().toLowerCase() || 'auto');
+  if (pinned !== 'auto' && pinned !== 'anthropic') return null;
+  const configured = [
+    config.ai?.model,
+    config.ai?.fastModel,
+    config.ai?.verifierModel,
+    config.conversation?.model,
+    config.issues?.aiModel,
+  ];
+  const opus56Models = [...new Set(configured.filter(m => typeof m === 'string' && /opus-5[-.]6/i.test(m)))];
+  if (!opus56Models.length) return null;
+  return {
+    name: 'claude-retention',
+    status: 'warn',
+    detail: `${opus56Models.join(', ')} requires 30-day data retention enabled on your Anthropic org/workspace (returns HTTP 400 on Claude API for ZDR workspaces without an exemption) when CI uses Anthropic; use claude-opus-5-5 if you require Zero Data Retention.`,
+  };
+}
+
 function checkWorkflowFile({ root, config }) {
   const wfDir = path.join(root, '.github/workflows');
   const candidateNames = ['centinela.yml', 'centinela.yaml'];
@@ -446,6 +468,9 @@ export function diagnoseRepo({
       detail: 'no local BYOK credentials in env (set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, or GITHUB_MODELS_TOKEN for `centinela review --ai`; CI uses GitHub secrets).',
     });
   }
+
+  const retentionCheck = checkClaudeRetention({ config, env });
+  if (retentionCheck) checks.push(retentionCheck);
 
   // 5. Optional local `typos` binary.
   const typosBin = env.TYPOS_BIN || 'typos';

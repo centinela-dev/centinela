@@ -560,7 +560,21 @@ test('worst-case estimate adds the explorer, review and verifier calls', () => {
   });
   assert.equal(openai, estimateCostUsd({ model: 'gpt-5', usage: { input: 20_000, output: 16_384 } }).usd);
   // Two explorer steps re-send the 30k prompt, and the second also carries the first one's output.
-  assert.ok(estimate({ agentic: true, verify: false }) > review + (2 * 30_000 * 2 + 2 * 2_048 * 10) / 1e6);
+  assert.ok(estimate({ agentic: true, verify: false }) > review + (2 * 30_000 * 2 + 2 * 4_096 * 10) / 1e6);
+
+  // Near-threshold cap ($2.45 sits between the old 2,048 estimate ~$2.38 and the new 4,096 estimate ~$2.57)
+  // downgrades deep -> fast under the raised 4,096 explorer output cap.
+  const decision = applyReviewCostCap({
+    promptTokens: 10_000,
+    config: resolveConfig({
+      ai: { promptCaching: false, maxToolSteps: 6, agentic: true, verify: false, maxCostUsdPerReview: 2.45 },
+    }),
+    provider: 'anthropic',
+    tier: 'deep',
+  });
+  assert.equal(decision.downgraded, true);
+  assert.equal(decision.tier, 'fast');
+  assert.ok(decision.initialEstimateUsd > 2.45, `expected 6-step 4,096-token estimate > $2.45, got ${decision.initialEstimateUsd}`);
 });
 
 test('runAiReview uses the injected clock and the labeled route honors the per-review cap', async () => {

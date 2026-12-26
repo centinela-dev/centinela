@@ -85,6 +85,25 @@ List only the events your workflow uses. If you also run the Tier 2 template, ac
 
 A dedicated workspace with a monthly spend limit caps what reviews can cost.
 
+### Claude 5.6 models and 30-day data retention
+
+Centinela defaults to `claude-opus-5-5` and `claude-sonnet-5-5` so Zero Data Retention (ZDR) workspaces keep working without interruption. To opt into Claude 5.6, set the model fields in `.github/centinela.json`:
+
+```json
+{
+  "ai": {
+    "model": "claude-opus-5-6",
+    "fastModel": "claude-sonnet-5-6",
+    "verifierModel": "claude-sonnet-5-6"
+  },
+  "conversation": { "model": "claude-sonnet-5-6" },
+  "issues": { "aiModel": "claude-sonnet-5-6" }
+}
+```
+
+- **30-day data retention for `claude-opus-5-6`:** Anthropic requires 30-day data retention enabled on your organization or workspace (or an Enterprise Frontier Safeguards / approved Legacy ZDR exemption). Workspaces without it receive HTTP `400` on the Claude API (and HTTP `403` on Google-managed GCP). `claude-sonnet-5-6` does not require this setting.
+- **ZDR workspaces:** keep `"model": "claude-opus-5-5"` (or pair it with `"fastModel": "claude-sonnet-5-6"`). `centinela doctor` warns whenever `claude-opus-5-6` is configured and Anthropic is not excluded.
+
 Once a day it also gives a first review to open contributions it never saw, such as those opened before Centinela was installed, up to ten per run. It looks at items waiting on their author (`status: waiting-on-author` or `needs-info`). After `lifecycle.remindAfterDays` without activity from the author (14 by default) it posts one reminder in the author's language. Closing is off by default; set `lifecycle.closeAfterDays` to close the item that many days after the reminder, with a message that invites the author to come back. Approved items, items waiting on a maintainer, drafts and maintainer items are never touched.
 
 ## How it stays safe

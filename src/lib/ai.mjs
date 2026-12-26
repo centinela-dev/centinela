@@ -6,6 +6,9 @@ import {
   providerCapabilities,
   resolveModelForProvider,
   resolveProvider,
+  structuredOutputStopError,
+  supportsEffortForModel,
+  wrapAnthropicClientErrors,
 } from './providers.mjs';
 import { buildAgentPrompt, enforceCommentBudget, MAX_COMMENT_CHARS } from './walkthrough.mjs';
 
@@ -17,7 +20,7 @@ export const AI_COSTS_MARKER = '<!-- centinela-ai-costs ';
 export const AI_MANUAL_MARKER = '<!-- centinela-ai-manual -->';
 const FAST_MAX_OUTPUT_TOKENS = 16_000;
 const DEEP_MAX_OUTPUT_TOKENS = 64_000;
-const EXPLORE_STEP_MAX_OUTPUT_TOKENS = 2_048;
+const EXPLORE_STEP_MAX_OUTPUT_TOKENS = 4_096;
 const VERIFIER_MAX_OUTPUT_TOKENS = 4_096;
 const EXPLORE_MAX_TOOL_CALLS_PER_STEP = 4;
 const EXPLORE_MAX_SUMMARY_CHARS = 16_000;
@@ -1043,7 +1046,7 @@ export async function createModel(env = process.env, fetchImpl = fetch, config =
   const client = new Anthropic({ timeout: 8 * 60_000, maxRetries: 1 });
   client.provider = 'anthropic-wif';
   client.capabilities = providerCapabilities('anthropic-wif');
-  return client;
+  return wrapAnthropicClientErrors(client);
 }
 
 /**
@@ -1083,19 +1086,31 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
         : explorePayload,
     },
   ];
+  const sendEffort = supportsEffortForModel(exploreModel, model?.capabilities);
   let steps = 0;
   // One entry per request: some models price each request by its own prompt length.
   const usages = [];
   let summary = '';
 
   for (let i = 0; i < maxSteps; i++) {
-    const response = await model.messages.create({
-      model: exploreModel,
-      max_tokens: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
-      system: EXPLORER_SYSTEM,
-      tools: AGENTIC_TOOLS,
-      messages,
-    });
+    let response;
+    try {
+      response = await model.messages.create({
+        model: exploreModel,
+        max_tokens: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
+        system: EXPLORER_SYSTEM,
+        ...(sendEffort ? { output_config: { effort: 'low' } } : {}),
+        tools: AGENTIC_TOOLS,
+        messages,
+      });
+    } catch (err) {
+      return {
+        context: summary.slice(0, EXPLORE_MAX_SUMMARY_CHARS),
+        steps,
+        usages,
+        error: err?.message ?? String(err),
+      };
+    }
     usages.push({
       input: response.usage?.input_tokens ?? 0,
       output: response.usage?.output_tokens ?? 0,
@@ -1309,6 +1324,8 @@ export async function verifyFindings({
     cacheRead: response.usage?.cache_read_input_tokens ?? 0,
     cacheWrite: response.usage?.cache_creation_input_tokens ?? 0,
   };
+  const stopError = structuredOutputStopError(response.stop_reason);
+  if (stopError) return { findings, dropped: 0, usage, error: stopError };
   const text = response.content?.find(b => b.type === 'text')?.text ?? '';
   try {
     const parsed = JSON.parse(text);
@@ -1385,9 +1402,9 @@ export async function askClaude({ model, prompt, config, tier = 'deep' }) {
     cacheWrite: response.usage?.cache_creation_input_tokens ?? 0,
   };
   const usedModel = response.model ?? chosenModel;
-  if (response.stop_reason === 'refusal') return { error: 'refusal', usage, model: usedModel };
-  if (response.stop_reason === 'max_tokens') return { error: 'truncated', usage, model: usedModel };
-  const text = response.content.find(block => block.type === 'text')?.text ?? '';
+  const stopError = structuredOutputStopError(response.stop_reason);
+  if (stopError) return { error: stopError, usage, model: usedModel };
+  const text = response.content?.find(block => block.type === 'text')?.text ?? '';
   try {
     return { result: JSON.parse(text), usage, model: usedModel, tier };
   } catch {
@@ -1508,6 +1525,8 @@ const TEXT = {
       refusal: 'The model declined to review this diff. A maintainer needs to review it by hand.',
       truncated:
         'The review ran out of room before finishing. Try again after splitting the pull request.',
+      'schema-failed':
+        'The model could not finish the review in the required format (`schema_enforcement_failed`). Ask again with `/centinela review --again`, or switch models if it keeps happening.',
       unreadable:
         'The review came back in an unexpected shape. Ask again with `/centinela review --again`.',
     },
@@ -1545,6 +1564,8 @@ const TEXT = {
       refusal: 'El modelo no quiso revisar este diff. Un mantenedor debe revisarlo a mano.',
       truncated:
         'La revisión se quedó sin espacio antes de terminar. Inténtelo de nuevo después de dividir la pull request.',
+      'schema-failed':
+        'El modelo no pudo terminar la revisión con el formato requerido (`schema_enforcement_failed`). Pídala de nuevo con `/centinela review --again`, o cambie de modelo si sigue ocurriendo.',
       unreadable:
         'La revisión volvió con un formato inesperado. Pídala de nuevo con `/centinela review --again`.',
     },
@@ -1560,6 +1581,8 @@ const TEXT_ES_TU = {
     ...TEXT.es.error,
     truncated:
       'La revisión se quedó sin espacio antes de terminar. Inténtalo de nuevo después de dividir la pull request.',
+    'schema-failed':
+      'El modelo no pudo terminar la revisión con el formato requerido (`schema_enforcement_failed`). Pídela de nuevo con `/centinela review --again`, o cambia de modelo si sigue ocurriendo.',
     unreadable:
       'La revisión volvió con un formato inesperado. Pídela de nuevo con `/centinela review --again`.',
   },
@@ -1699,7 +1722,7 @@ export function renderAiComment({
   if (outcome.tooLarge) {
     sections.push({ key: 'status', text: text.tooLarge(tokens) });
   } else if (outcome.error) {
-    sections.push({ key: 'status', text: text.error[outcome.error] });
+    sections.push({ key: 'status', text: text.error[outcome.error] ?? text.error.unreadable });
   } else {
     const findings = validFindings(outcome.result, files);
     const assessedIssues = validLinkedIssues(outcome.result, linkedIssues);

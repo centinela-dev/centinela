@@ -297,6 +297,10 @@ export async function parseAnthropicSse(response) {
         b.text = `${b.text ?? ''}${evt.delta.text}`;
       } else if (evt.delta.type === 'input_json_delta' && typeof evt.delta.partial_json === 'string') {
         b._json = `${b._json ?? ''}${evt.delta.partial_json}`;
+      } else if (evt.delta.type === 'thinking_delta' && typeof evt.delta.thinking === 'string') {
+        b.thinking = `${b.thinking ?? ''}${evt.delta.thinking}`;
+      } else if (evt.delta.type === 'signature_delta' && typeof evt.delta.signature === 'string') {
+        b.signature = `${b.signature ?? ''}${evt.delta.signature}`;
       }
     } else if (evt.type === 'message_delta') {
       if (evt.delta?.stop_reason) stop_reason = evt.delta.stop_reason;
@@ -335,6 +339,90 @@ export async function parseAnthropicSse(response) {
   return { model, stop_reason, content, usage };
 }
 
+/** Maps non-parseable structured-output stop reasons to Centinela error codes, or null. */
+export function structuredOutputStopError(stopReason) {
+  if (stopReason === 'refusal') return 'refusal';
+  if (stopReason === 'max_tokens') return 'truncated';
+  if (stopReason === 'schema_enforcement_failed') return 'schema-failed';
+  return null;
+}
+
+const UNSUPPORTED_EFFORT_MODELS =
+  /^claude-(?:3|haiku-4[-.]5|sonnet-4[-.]5|(?:opus|sonnet)-4(?:[-.][01]\b|-20\d{6}|[@:]|$))/i;
+
+/** True when the provider and resolved model both accept `output_config.effort`. */
+export function supportsEffortForModel(modelName, capabilities) {
+  if (!capabilities?.supportsEffort) return false;
+  return !UNSUPPORTED_EFFORT_MODELS.test(String(modelName ?? ''));
+}
+
+const RETENTION_GUIDANCE =
+  ' (Claude Opus 5.6 requires 30-day data retention enabled on your Anthropic organization/workspace, or an Enterprise Frontier Safeguards / Legacy ZDR exemption. Enable 30-day retention in the Claude Console or pin "ai": { "model": "claude-opus-5-5" } in .github/centinela.json for ZDR workspaces.)';
+
+/** True when an Anthropic HTTP 400 error indicates missing 30-day data retention. */
+export function isAnthropicDataRetentionError(status, bodyOrMessage) {
+  return status === 400 && /data retention/i.test(String(bodyOrMessage ?? ''));
+}
+
+/** Formats an Anthropic HTTP failure, appending 30-day retention guidance when applicable. */
+export function formatAnthropicHttpError({ endpoint, status, body }) {
+  const base = `centinela: Anthropic API ${endpoint} failed with ${status}: ${body}`;
+  return isAnthropicDataRetentionError(status, body) ? `${base}${RETENTION_GUIDANCE}` : base;
+}
+
+function withAnthropicRetentionGuidance(err) {
+  if (
+    err &&
+    isAnthropicDataRetentionError(err.status, err.message) &&
+    !String(err.message ?? '').includes(RETENTION_GUIDANCE)
+  ) {
+    return Object.assign(new Error(`${err.message}${RETENTION_GUIDANCE}`, { cause: err }), {
+      status: err.status,
+    });
+  }
+  return err;
+}
+
+/** Non-mutating wrapper for `@anthropic-ai/sdk` clients that annotates 30-day retention HTTP 400 errors. */
+export function wrapAnthropicClientErrors(client) {
+  const wrapCall = fn => async (...args) => {
+    try {
+      return await fn(...args);
+    } catch (err) {
+      throw withAnthropicRetentionGuidance(err);
+    }
+  };
+  const messages = {
+    create: wrapCall((...args) => client.messages.create(...args)),
+    ...(typeof client.messages?.countTokens === 'function'
+      ? { countTokens: wrapCall((...args) => client.messages.countTokens(...args)) }
+      : {}),
+  };
+  const wrapped = {
+    provider: client.provider,
+    capabilities: client.capabilities,
+    messages,
+  };
+  if (typeof client.beta?.messages?.stream === 'function') {
+    wrapped.beta = {
+      messages: {
+        stream: (...args) => {
+          let stream;
+          try {
+            stream = client.beta.messages.stream(...args);
+          } catch (err) {
+            throw withAnthropicRetentionGuidance(err);
+          }
+          return {
+            finalMessage: wrapCall(() => stream.finalMessage()),
+          };
+        },
+      },
+    };
+  }
+  return wrapped;
+}
+
 /** Zero-SDK Anthropic HTTP adapter using `x-api-key` header and real SSE streaming. */
 export function createAnthropicFetchModel({ apiKey, baseUrl = ANTHROPIC_API, fetchImpl = fetch }) {
   const headers = (betas = []) => ({
@@ -352,7 +440,9 @@ export function createAnthropicFetchModel({ apiKey, baseUrl = ANTHROPIC_API, fet
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     if (!response.ok) {
-      throw new Error(`centinela: Anthropic API ${endpoint} failed with ${response.status}: ${await response.text()}`);
+      throw new Error(
+        formatAnthropicHttpError({ endpoint, status: response.status, body: await response.text() })
+      );
     }
     return stream ? parseAnthropicSse(response) : response.json();
   }
