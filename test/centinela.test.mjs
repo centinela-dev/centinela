@@ -2992,12 +2992,32 @@ test('resolveConfig protects default and configured ai.rules paths via sensitive
   );
 
   const customCfg = resolveConfig({
-    ai: { rules: ['docs/custom-rules.md', './docs/{v2}/guide.md', ' /leading/rules.md '] },
+    ai: {
+      rules: [
+        'docs/custom-rules.md',
+        './docs/{v1,v2}/guide.md',
+        ' /leading/rules.md ',
+        'docs/rule*.md',
+        'docs/rule?.md',
+        '.github/triage/REVIEW.md',
+      ],
+    },
   });
+  assert.deepEqual(customCfg.ai.rules, [
+    'docs/custom-rules.md',
+    'docs/{v1,v2}/guide.md',
+    'leading/rules.md',
+    'docs/rule*.md',
+    'docs/rule?.md',
+    '.github/triage/REVIEW.md',
+  ]);
   for (const sensitivePath of [
     'docs/custom-rules.md',
-    'docs/{v2}/guide.md',
+    'docs/{v1,v2}/guide.md',
     'leading/rules.md',
+    'docs/rule*.md',
+    'docs/rule?.md',
+    '.github/triage/REVIEW.md',
     'REVIEW.md',
     'AGENTS.md',
     'CLAUDE.md',
@@ -3009,12 +3029,31 @@ test('resolveConfig protects default and configured ai.rules paths via sensitive
       `${sensitivePath} is protected`
     );
   }
+  for (const nonMatchingPath of [
+    'docs/v1/guide.md',
+    'docs/v2/guide.md',
+    'docs/rule-other.md',
+    'docs/rule1.md',
+  ]) {
+    assert.ok(
+      !checkSensitive({ config: customCfg, files: [file(nonMatchingPath)] }).some(
+        f => f.id === 'sensitive-paths'
+      ),
+      `glob metacharacters in ai.rules do not expand to match ${nonMatchingPath}`
+    );
+  }
+
+  // Tenant isolation: custom ai.rules must never mutate DEFAULTS.paths.sensitive or leak across calls.
+  resolveConfig({ ai: { rules: ['tenant-a/r.md'] } });
   assert.ok(
-    !checkSensitive({ config: customCfg, files: [file('docs/v2/guide.md')] }).some(
-      f => f.id === 'sensitive-paths'
-    ),
-    'glob metacharacters in ai.rules are escaped literally'
+    !DEFAULTS.paths.sensitive.includes('tenant-a/r.md'),
+    'DEFAULTS.paths.sensitive is never mutated by resolveConfig'
   );
+  assert.ok(
+    !resolveConfig({}).paths.sensitive.includes('tenant-a/r.md'),
+    'subsequent resolveConfig({}) calls do not inherit another repo ai.rules'
+  );
+  assert.deepEqual(DEFAULTS.ai.rules, ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md']);
 
   const emptyRulesCfg = resolveConfig({ ai: { rules: [] } });
   assert.ok(
@@ -3037,12 +3076,30 @@ test('resolveConfig protects default and configured ai.rules paths via sensitive
     'fast'
   );
 
-  assert.throws(
-    () => resolveConfig({ ai: { rules: 'REVIEW.md' } }),
-    /ai\.rules must be a list of repository paths/
-  );
-  assert.throws(
-    () => resolveConfig({ ai: { rules: [123] } }),
-    /ai\.rules must be a list of repository paths/
-  );
+  for (const badRules of [
+    'REVIEW.md',
+    [123],
+    [''],
+    ['   '],
+    ['/'],
+    ['./'],
+    ['docs/./r1.md'],
+    ['docs//r2.md'],
+    ['//docs/r2.md'],
+    ['././docs/r1.md'],
+    ['docs/a/../r3.md'],
+    ['../r3.md'],
+    ['docs/..'],
+    ['docs/rules/'],
+    ['docs\\rules.md'],
+    ['REVIEW.md\n'],
+    ['REVIEW.md\r'],
+    ['REVIEW.md\0'],
+  ]) {
+    assert.throws(
+      () => resolveConfig({ ai: { rules: badRules } }),
+      /ai\.rules must be a list of repository paths/,
+      `rejects invalid ai.rules: ${JSON.stringify(badRules)}`
+    );
+  }
 });

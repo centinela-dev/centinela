@@ -46,6 +46,15 @@ export function parseRemoteRef(spec) {
 
 const ALLOWED_TOP_LEVEL_KEYS = new Set(Object.keys(DEFAULTS));
 
+function normalizeRulePath(raw) {
+  if (typeof raw !== 'string' || /[\0\r\n\\]/.test(raw)) return null;
+  const normalized = raw.trim().replace(/^(?:\.\/|\/)/, '');
+  if (!normalized) return null;
+  const segments = normalized.split('/');
+  if (segments.some(s => !s || s === '.' || s === '..')) return null;
+  return normalized;
+}
+
 export function resolveConfig(project = {}, { warn = null } = {}) {
   if (!isObject(project)) throw new Error('centinela: the config must be a JSON object');
   const { $schema: _schema, ...rest } = project;
@@ -64,7 +73,10 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
   if (!isObject(config.language)) {
     throw new Error('centinela: language must be an object');
   }
-  config.paths.sensitive = [...new Set([...SENSITIVE_FLOOR, ...(config.paths.sensitive ?? [])])];
+  config.paths = {
+    ...config.paths,
+    sensitive: [...new Set([...SENSITIVE_FLOOR, ...(config.paths.sensitive ?? [])])],
+  };
   validateStack(config.stack);
   const sections = config.pullRequest.sections;
   if (sections !== 'template' && !Array.isArray(sections))
@@ -155,13 +167,19 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
     if (!(Number.isInteger(config.ai[key]) && config.ai[key] >= 0))
       throw new Error(`centinela: ai.${key} must be zero or a positive number`);
   }
-  if (!Array.isArray(config.ai.rules) || !config.ai.rules.every(p => typeof p === 'string'))
+  if (!Array.isArray(config.ai.rules)) {
     throw new Error('centinela: ai.rules must be a list of repository paths');
-  const rulePaths = config.ai.rules
-    .map(p => p.trim().replace(/^(?:\.\/|\/)+/, ''))
-    .filter(Boolean)
-    .map(escapeGlob);
-  config.paths.sensitive = [...new Set([...config.paths.sensitive, ...rulePaths])];
+  }
+  const normalizedRules = config.ai.rules.map(normalizeRulePath);
+  if (normalizedRules.some(p => p === null)) {
+    throw new Error('centinela: ai.rules must be a list of repository paths');
+  }
+  const uniqueRules = [...new Set(normalizedRules)];
+  config.ai = { ...config.ai, rules: uniqueRules };
+  config.paths = {
+    ...config.paths,
+    sensitive: [...new Set([...config.paths.sensitive, ...uniqueRules.map(escapeGlob)])],
+  };
   if (config.ai.pathInstructions !== undefined) {
     if (!Array.isArray(config.ai.pathInstructions)) {
       throw new Error('centinela: ai.pathInstructions must be a list of { paths, instructions } entries');
