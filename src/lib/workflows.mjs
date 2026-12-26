@@ -139,11 +139,14 @@ function foldLineBreak(raw, i) {
 /** Decodes YAML double-quoted escapes (`\xHH`, `\uHHHH`, `\UHHHHHHHH`, line continuations) and folds line breaks. */
 function decodeDoubleQuoted(raw) {
   let out = '';
-  let trailingWsStart = -1;
+  let pendingWs = '';
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
     if (ch === '\\') {
-      trailingWsStart = -1;
+      if (pendingWs) {
+        out += pendingWs;
+        pendingWs = '';
+      }
       if (i + 1 >= raw.length) return null;
       const next = raw[++i];
       if (next === '\n') {
@@ -164,56 +167,59 @@ function decodeDoubleQuoted(raw) {
       continue;
     }
     if (ch === '\n') {
-      if (trailingWsStart >= 0) {
-        out = out.slice(0, trailingWsStart);
-        trailingWsStart = -1;
-      }
+      pendingWs = '';
       const folded = foldLineBreak(raw, i);
       out += folded.text;
       i = folded.nextIndex;
       continue;
     }
     if (isWs(ch)) {
-      if (trailingWsStart < 0) trailingWsStart = out.length;
+      pendingWs += ch;
     } else {
-      trailingWsStart = -1;
+      if (pendingWs) {
+        out += pendingWs;
+        pendingWs = '';
+      }
+      out += ch;
     }
-    out += ch;
   }
-  return out;
+  return out + pendingWs;
 }
 
 /** Decodes YAML single-quoted `''` escapes and folds multiline breaks. */
 function decodeSingleQuoted(raw) {
   if (!raw.includes('\n')) return raw.replace(/''/g, "'");
   let out = '';
-  let trailingWsStart = -1;
+  let pendingWs = '';
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
     if (ch === "'" && raw[i + 1] === "'") {
-      trailingWsStart = -1;
+      if (pendingWs) {
+        out += pendingWs;
+        pendingWs = '';
+      }
       out += "'";
       i++;
       continue;
     }
     if (ch === '\n') {
-      if (trailingWsStart >= 0) {
-        out = out.slice(0, trailingWsStart);
-        trailingWsStart = -1;
-      }
+      pendingWs = '';
       const folded = foldLineBreak(raw, i);
       out += folded.text;
       i = folded.nextIndex;
       continue;
     }
     if (isWs(ch)) {
-      if (trailingWsStart < 0) trailingWsStart = out.length;
+      pendingWs += ch;
     } else {
-      trailingWsStart = -1;
+      if (pendingWs) {
+        out += pendingWs;
+        pendingWs = '';
+      }
+      out += ch;
     }
-    out += ch;
   }
-  return out;
+  return out + pendingWs;
 }
 
 function scanQuotedOnLine(str, pos, quote, limit = str.length) {
@@ -384,7 +390,7 @@ function readQuotedScalar(lines, startLine, startPos, collect) {
   return { value: null, endLine: lines.length - 1 };
 }
 
-/** Advances past a multiline YAML value (block scalar, quoted scalar, or flow collection) starting at `valueStart`. */
+/** Advances past a multiline YAML value (block scalar, quoted scalar, flow collection, or plain scalar). */
 function consumeYamlValue(lines, startLine, parentCol, valueStart) {
   const line = lines[startLine];
   const vPos = skipYamlProperties(line, valueStart);
@@ -395,7 +401,15 @@ function consumeYamlValue(lines, startLine, parentCol, valueStart) {
   }
   if (ch === '"' || ch === "'") return readQuotedScalar(lines, startLine, vPos, false).endLine;
   if (ch === '{' || ch === '[') return scanFlowCollection(lines, startLine, vPos).endLine;
-  return startLine;
+  let endLine = startLine;
+  for (let j = startLine + 1; j < lines.length; j++) {
+    const trimmed = lines[j].trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('#')) break;
+    if (indent(lines[j]) <= parentCol) break;
+    endLine = j;
+  }
+  return endLine;
 }
 
 /** Reads a scalar value for `uses:` or `secrets:` (inline, multiline plain/quoted, or block scalar). */
@@ -662,6 +676,14 @@ function applyFlowJobBody(lines, span, job) {
   });
 }
 
+function parseFlowJobsMap(lines, span, result) {
+  parseFlowMapEntries(lines, span, (name, _val, keyLine, _vl, body) => {
+    const job = makeJob(name, keyLine);
+    if (body) applyFlowJobBody(lines, body, job);
+    result.push(job);
+  });
+}
+
 function makeJob(name, line) {
   return { name, line, runsOn: null, timeout: false, uses: null, secretsInherit: null };
 }
@@ -682,7 +704,23 @@ export function jobs(content) {
     const col = indent(line);
 
     if (!inJobs) {
-      let p = col;
+      if (col === 0 && (trimmed === '...' || /^\.\.\.[ \t]/.test(line))) continue;
+      let startCol = col;
+      if (col === 0 && (trimmed === '---' || /^---[ \t]/.test(line))) {
+        startCol = skipWs(line, 3);
+        if (startCol >= line.length || line[startCol] === '#') continue;
+      }
+      if (col === 0) {
+        const rootPos = skipYamlProperties(line, startCol);
+        if (rootPos < line.length && line[rootPos] === '{') {
+          const span = scanFlowCollection(lines, i, rootPos);
+          parseFlowMapEntries(lines, { startLine: i, startPos: rootPos, ...span }, (key, _val, _kl, _vl, nestedMap) => {
+            if (key === 'jobs' && nestedMap) parseFlowJobsMap(lines, nestedMap, result);
+          });
+          break;
+        }
+      }
+      let p = startCol;
       while (line[p] === '-' && (p + 1 === line.length || isWs(line[p + 1]))) p = skipWs(line, p + 1);
       const entry = parseBlockMappingEntry(line, p);
       if (col === 0 && entry && entry.key === 'jobs') {
@@ -693,17 +731,15 @@ export function jobs(content) {
         }
         if (line[vPos] === '{') {
           const span = scanFlowCollection(lines, i, vPos);
-          parseFlowMapEntries(lines, { startLine: i, startPos: vPos, ...span }, (name, _val, keyLine, _vl, body) => {
-            const job = makeJob(name, keyLine);
-            if (body) applyFlowJobBody(lines, body, job);
-            result.push(job);
-          });
+          parseFlowJobsMap(lines, { startLine: i, startPos: vPos, ...span }, result);
           break;
         }
         i = consumeYamlValue(lines, i, 0, entry.valueStart);
         continue;
       }
-      i = entry ? consumeYamlValue(lines, i, col, entry.valueStart) : consumeYamlValue(lines, i, col, p);
+      i = entry
+        ? consumeYamlValue(lines, i, p, entry.valueStart)
+        : consumeYamlValue(lines, i, p === col && col > 0 ? col - 1 : col, p);
       continue;
     }
 
@@ -712,6 +748,12 @@ export function jobs(content) {
     if (col < jobIndent) break;
 
     if (col === jobIndent) {
+      const vPos = skipYamlProperties(line, col);
+      if (!result.length && vPos < line.length && line[vPos] === '{') {
+        const span = scanFlowCollection(lines, i, vPos);
+        parseFlowJobsMap(lines, { startLine: i, startPos: vPos, ...span }, result);
+        break;
+      }
       const entry = parseBlockMappingEntry(line, col);
       if (!entry) {
         i = consumeYamlValue(lines, i, col, col);
@@ -720,20 +762,31 @@ export function jobs(content) {
       current = makeJob(entry.key, i + 1);
       childIndent = null;
       result.push(current);
-      const vPos = skipYamlProperties(line, entry.valueStart);
-      if (vPos < line.length && line[vPos] === '{') {
-        const span = scanFlowCollection(lines, i, vPos);
-        applyFlowJobBody(lines, { startLine: i, startPos: vPos, ...span }, current);
+      const valPos = skipYamlProperties(line, entry.valueStart);
+      if (valPos < line.length && line[valPos] === '{') {
+        const span = scanFlowCollection(lines, i, valPos);
+        applyFlowJobBody(lines, { startLine: i, startPos: valPos, ...span }, current);
         i = span.endLine;
-      } else if (vPos < line.length && line[vPos] !== '#') {
+        current = null;
+      } else if (valPos < line.length && line[valPos] !== '#') {
         i = consumeYamlValue(lines, i, col, entry.valueStart);
+        current = null;
       }
       continue;
     }
 
     if (!current) continue;
+    const isFirstChild = childIndent === null;
     childIndent ??= col;
     if (col === childIndent) {
+      const vPos = skipYamlProperties(line, col);
+      if (isFirstChild && vPos < line.length && line[vPos] === '{') {
+        const span = scanFlowCollection(lines, i, vPos);
+        applyFlowJobBody(lines, { startLine: i, startPos: vPos, ...span }, current);
+        i = span.endLine;
+        current = null;
+        continue;
+      }
       const entry = parseBlockMappingEntry(line, col);
       if (!entry) {
         i = consumeYamlValue(lines, i, col, col);
@@ -759,7 +812,9 @@ export function jobs(content) {
     let p = col;
     while (line[p] === '-' && (p + 1 === line.length || isWs(line[p + 1]))) p = skipWs(line, p + 1);
     const entry = parseBlockMappingEntry(line, p);
-    i = entry ? consumeYamlValue(lines, i, col, entry.valueStart) : consumeYamlValue(lines, i, col, p);
+    i = entry
+      ? consumeYamlValue(lines, i, p, entry.valueStart)
+      : consumeYamlValue(lines, i, p === col && col > 0 ? col - 1 : col, p);
   }
   return result;
 }
