@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { normalizeRulePath } from './config.mjs';
 import { matcher, sha256 } from './core.mjs';
 import {
   createFetchProvider,
@@ -33,6 +34,9 @@ const PROSE_CHARS_PER_TOKEN = 3.5;
 const MIN_CACHE_CHARS_FAST = Math.ceil(2_048 * PROSE_CHARS_PER_TOKEN);
 const MIN_CACHE_CHARS_DEEP = Math.ceil(4_096 * PROSE_CHARS_PER_TOKEN);
 const MAX_RULES_CHARS = 40_000;
+const MAX_RULE_FILES = 20;
+const MAX_RULE_FETCHES = 60;
+const MAX_FRONTMATTER_CHARS = 4096;
 const MAX_FILE_CHARS = 120_000;
 const MAX_FILES = 40;
 const MAX_FINDINGS = 30;
@@ -350,16 +354,639 @@ export function selectReviewTier({ files = [], sizeLabel = 'S', config }) {
   return isLarge || touchesCritical ? 'deep' : 'fast';
 }
 
+const isGlobPattern = pattern => /[*?{]/.test(pattern);
+const isSkillFile = file => /(?:^|\/)SKILL\.md$/i.test(String(file ?? ''));
+const hasTopLevelScopeKey = chunk => /(?:^|\r?\n)(?:paths|globs)[ \t]*:/.test(chunk);
+const isYamlNull = value => value === '~' || /^null$/i.test(value);
+
+function isSafeRelativeGlob(raw) {
+  if (typeof raw !== 'string') return null;
+  if (/[\x00-\x1f\x7f\\]/.test(raw)) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('/')) return null;
+  const normalized = trimmed.replace(/^\.\//, '');
+  if (!normalized) return null;
+  const segments = normalized.split('/');
+  if (segments.some(segment => segment === '..' || segment === '.' || segment === '')) return null;
+  return normalized;
+}
+
+function stripInlineComment(line) {
+  let quote = null;
+  let atTokenStart = true;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote === "'") {
+      if (ch === "'") {
+        if (line[i + 1] === "'") i++;
+        else quote = null;
+      }
+    } else if (quote === '"') {
+      if (ch === '\\') i++;
+      else if (ch === '"') quote = null;
+    } else if ((ch === "'" || ch === '"') && atTokenStart) {
+      quote = ch;
+      atTokenStart = false;
+    } else if (ch === '#' && (i === 0 || line[i - 1] === ' ' || line[i - 1] === '\t')) {
+      return line.slice(0, i).trimEnd();
+    } else if (ch === ',' || ch === '[' || ch === ':') {
+      atTokenStart = true;
+    } else if (ch !== ' ' && ch !== '\t') {
+      atTokenStart = false;
+    }
+  }
+  return line;
+}
+
+function unquoteYamlScalar(raw) {
+  const value = String(raw ?? '').trim();
+  if (!value) return { ok: true, value: '', quoted: false };
+  if (value[0] === "'") {
+    let out = '';
+    for (let i = 1; i < value.length; i++) {
+      if (value[i] === "'") {
+        if (value[i + 1] === "'") {
+          out += "'";
+          i++;
+        } else {
+          return value.slice(i + 1).trim() === ''
+            ? { ok: true, value: out, quoted: true }
+            : { ok: false };
+        }
+      } else {
+        out += value[i];
+      }
+    }
+    return { ok: false };
+  }
+  if (value[0] === '"') {
+    let out = '';
+    for (let i = 1; i < value.length; i++) {
+      if (value[i] === '\\') {
+        if (i + 1 >= value.length) return { ok: false };
+        const next = value[++i];
+        if (next === 'n') out += '\n';
+        else if (next === 'r') out += '\r';
+        else if (next === 't') out += '\t';
+        else if (next === '"' || next === '\\') out += next;
+        else out += `\\${next}`;
+      } else if (value[i] === '"') {
+        return value.slice(i + 1).trim() === ''
+          ? { ok: true, value: out, quoted: true }
+          : { ok: false };
+      } else {
+        out += value[i];
+      }
+    }
+    return { ok: false };
+  }
+  return { ok: true, value, quoted: false };
+}
+
+function splitCommaGlobs(raw) {
+  const parts = [];
+  let current = '';
+  let braceDepth = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '{') {
+      braceDepth++;
+      current += ch;
+    } else if (ch === '}') {
+      if (braceDepth > 0) braceDepth--;
+      current += ch;
+    } else if (ch === ',' && braceDepth === 0) {
+      parts.push(current);
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  parts.push(current);
+  return parts.map(part => part.trim()).filter(Boolean);
+}
+
+function splitGlobList(raw) {
+  const parts = [];
+  let current = '';
+  let quote = null;
+  let braceDepth = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote === "'") {
+      current += ch;
+      if (ch === "'") {
+        if (raw[i + 1] === "'") {
+          current += "'";
+          i++;
+        } else {
+          quote = null;
+        }
+      }
+    } else if (quote === '"') {
+      current += ch;
+      if (ch === '\\' && i + 1 < raw.length) {
+        current += raw[++i];
+      } else if (ch === '"') {
+        quote = null;
+      }
+    } else if ((ch === "'" || ch === '"') && current.trim() === '') {
+      quote = ch;
+      current += ch;
+    } else if (ch === '{') {
+      braceDepth++;
+      current += ch;
+    } else if (ch === '}') {
+      if (braceDepth > 0) braceDepth--;
+      current += ch;
+    } else if (ch === ',' && braceDepth === 0) {
+      parts.push(current);
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  if (quote !== null) return null;
+  parts.push(current);
+  const items = [];
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const unquoted = unquoteYamlScalar(trimmed);
+    if (!unquoted.ok) return null;
+    if (!unquoted.quoted && isYamlNull(unquoted.value)) return null;
+    if (unquoted.value) items.push(unquoted.value);
+  }
+  return items;
+}
+
+function parseFlowArray(buffer) {
+  let quote = null;
+  let depth = 0;
+  let closeIdx = -1;
+  let atItemStart = false;
+  for (let i = 0; i < buffer.length; i++) {
+    const ch = buffer[i];
+    if (quote === "'") {
+      if (ch === "'") {
+        if (buffer[i + 1] === "'") i++;
+        else quote = null;
+      }
+    } else if (quote === '"') {
+      if (ch === '\\') i++;
+      else if (ch === '"') quote = null;
+    } else if ((ch === "'" || ch === '"') && atItemStart) {
+      quote = ch;
+      atItemStart = false;
+    } else if (ch === '[') {
+      depth++;
+      atItemStart = true;
+    } else if (ch === ']') {
+      depth--;
+      atItemStart = false;
+      if (depth === 0) {
+        closeIdx = i;
+        break;
+      }
+      if (depth < 0) return { ok: false, complete: true };
+    } else if (ch === ',') {
+      atItemStart = true;
+    } else if (!/\s/.test(ch)) {
+      atItemStart = false;
+    }
+  }
+  if (closeIdx < 0) return { ok: true, complete: false };
+  const trailing = stripInlineComment(buffer.slice(closeIdx + 1)).trim();
+  if (trailing) return { ok: false, complete: true };
+  const inner = buffer.slice(1, closeIdx).trim();
+  if (!inner) return { ok: true, complete: true, items: [] };
+  const items = splitGlobList(inner);
+  if (items === null) return { ok: false, complete: true };
+  return { ok: true, complete: true, items };
+}
+
+function finalizeBlockScalar({ style, chomp, lines }) {
+  const copy = [...lines];
+  if (chomp !== '+') {
+    while (copy.length && copy[copy.length - 1] === '') copy.pop();
+  }
+  if (style === '|') return copy.join('\n').trim();
+  const out = [];
+  let paragraph = [];
+  for (const line of copy) {
+    if (line === '') {
+      if (paragraph.length) {
+        out.push(paragraph.join(' '));
+        paragraph = [];
+      }
+    } else {
+      paragraph.push(line.trim());
+    }
+  }
+  if (paragraph.length) out.push(paragraph.join(' '));
+  return out.join('\n').trim();
+}
+
+/**
+ * Parses YAML frontmatter on Agent Skills (`SKILL.md`) files, stripping harness keys,
+ * emitting a compact `Skill:` header, and extracting optional `paths`/`globs` scope.
+ * Fails closed (`invalidScope: true`) if a scoped skill cannot be parsed cleanly.
+ */
+export function parseSkillMarkdown(raw, file) {
+  if (!isSkillFile(file)) return { text: raw };
+  const cleaned = String(raw ?? '').replace(/^\uFEFF/, '');
+  const openMatch = cleaned.match(/^---[ \t]*(?:\r?\n|$)/);
+  if (!openMatch) return { text: cleaned };
+
+  let pos = openMatch[0].length;
+  let closeStart = -1;
+  let closeEnd = -1;
+  while (pos <= cleaned.length) {
+    const nl = cleaned.indexOf('\n', pos);
+    const lineEnd = nl < 0 ? cleaned.length : nl;
+    const rawLine = cleaned.slice(pos, lineEnd).replace(/\r$/, '');
+    if (/^---[ \t]*$/.test(rawLine)) {
+      closeStart = pos;
+      closeEnd = nl < 0 ? cleaned.length : nl + 1;
+      break;
+    }
+    if (nl < 0) break;
+    pos = nl + 1;
+  }
+
+  if (closeStart < 0) {
+    if (hasTopLevelScopeKey(cleaned.slice(0, MAX_FRONTMATTER_CHARS))) {
+      return { text: '', invalidScope: true };
+    }
+    return { text: raw };
+  }
+
+  const frontmatter = cleaned.slice(openMatch[0].length, closeStart);
+  if (closeEnd > MAX_FRONTMATTER_CHARS || frontmatter.length > MAX_FRONTMATTER_CHARS) {
+    if (
+      hasTopLevelScopeKey(frontmatter) ||
+      hasTopLevelScopeKey(cleaned.slice(0, MAX_FRONTMATTER_CHARS))
+    ) {
+      return { text: '', invalidScope: true };
+    }
+    return { text: raw };
+  }
+
+  const fallback = () =>
+    hasTopLevelScopeKey(frontmatter) ? { text: '', invalidScope: true } : { text: raw };
+
+  const fmLines = frontmatter.split(/\r?\n/);
+  let name = '';
+  let description = '';
+  let hasScopeKey = false;
+  const rawScopes = [];
+  let currentKey = null;
+  let blockScalar = null;
+  let flowArray = null;
+
+  const commitBlockScalar = () => {
+    if (!blockScalar) return true;
+    const scalar = blockScalar;
+    blockScalar = null;
+    if (scalar.key === 'paths' || scalar.key === 'globs') {
+      for (const rawLine of scalar.lines) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) continue;
+        const items = splitGlobList(trimmed);
+        if (items === null) return false;
+        rawScopes.push(...items);
+      }
+      return true;
+    }
+    const value = finalizeBlockScalar(scalar);
+    if (scalar.key === 'name') name = value;
+    else if (scalar.key === 'description') description = value;
+    return true;
+  };
+
+  for (const line of fmLines) {
+    if (blockScalar) {
+      if (/^[ \t]*$/.test(line)) {
+        blockScalar.lines.push('');
+        continue;
+      }
+      const indent = line.match(/^[ ]*/)[0].length;
+      if (indent === 0) {
+        if (!commitBlockScalar()) return fallback();
+      } else {
+        if (blockScalar.indent === null) blockScalar.indent = indent;
+        if (indent < blockScalar.indent) return fallback();
+        blockScalar.lines.push(line.slice(blockScalar.indent));
+        continue;
+      }
+    }
+
+    if (flowArray) {
+      const cleanedLine = stripInlineComment(line).trim();
+      if (!cleanedLine) continue;
+      flowArray.buffer += ` ${cleanedLine}`;
+      const parsed = parseFlowArray(flowArray.buffer);
+      if (!parsed.ok) return fallback();
+      if (parsed.complete) {
+        if (flowArray.key === 'paths' || flowArray.key === 'globs') {
+          rawScopes.push(...parsed.items);
+        }
+        flowArray = null;
+      }
+      continue;
+    }
+
+    if (/^[ \t]*$/.test(line) || /^[ \t]*#/.test(line)) continue;
+
+    if (/^[ \t]+/.test(line)) {
+      if (!currentKey) return fallback();
+      if (currentKey === 'paths' || currentKey === 'globs') {
+        const trimmed = line.trim();
+        const itemMatch = trimmed.match(/^-(?:[ \t]+(.*)|[ \t]*)$/);
+        if (!itemMatch) return fallback();
+        const itemRaw = stripInlineComment(itemMatch[1] ?? '').trim();
+        if (itemRaw) {
+          const unquoted = unquoteYamlScalar(itemRaw);
+          if (!unquoted.ok) return fallback();
+          if (!unquoted.quoted && isYamlNull(unquoted.value)) return fallback();
+          if (unquoted.value) rawScopes.push(unquoted.value);
+        }
+      }
+      continue;
+    }
+
+    const col0Item = line.match(/^-(?:[ \t]+(.*)|[ \t]*)$/);
+    if (col0Item) {
+      if (!currentKey) return fallback();
+      if (currentKey === 'paths' || currentKey === 'globs') {
+        const itemRaw = stripInlineComment(col0Item[1] ?? '').trim();
+        if (itemRaw) {
+          const unquoted = unquoteYamlScalar(itemRaw);
+          if (!unquoted.ok) return fallback();
+          if (!unquoted.quoted && isYamlNull(unquoted.value)) return fallback();
+          if (unquoted.value) rawScopes.push(unquoted.value);
+        }
+      }
+      continue;
+    }
+
+    const keyMatch = line.match(/^([A-Za-z0-9_-]+)[ \t]*:(.*)$/);
+    if (!keyMatch) return fallback();
+    const key = keyMatch[1];
+    currentKey = key;
+    if (key === 'paths' || key === 'globs') hasScopeKey = true;
+
+    const val = stripInlineComment(keyMatch[2]).trim();
+    if (!val) continue;
+
+    const blockMatch = val.match(/^([>|])(?:([+-])([1-9])?|([1-9])([+-])?)?$/);
+    if (blockMatch) {
+      const style = blockMatch[1];
+      const chomp = blockMatch[2] || blockMatch[5] || '';
+      const indentStr = blockMatch[3] || blockMatch[4] || '';
+      blockScalar = {
+        key,
+        style,
+        chomp,
+        indent: indentStr ? Number(indentStr) : null,
+        lines: [],
+      };
+      continue;
+    }
+
+    if (val.startsWith('[')) {
+      const parsed = parseFlowArray(val);
+      if (!parsed.ok) return fallback();
+      if (parsed.complete) {
+        if (key === 'paths' || key === 'globs') rawScopes.push(...parsed.items);
+      } else {
+        flowArray = { key, buffer: val };
+      }
+      continue;
+    }
+
+    if (key === 'name' || key === 'description') {
+      const unquoted = unquoteYamlScalar(val);
+      if (!unquoted.ok) return fallback();
+      const resolved = !unquoted.quoted && isYamlNull(unquoted.value) ? '' : unquoted.value;
+      if (key === 'name') name = resolved;
+      else description = resolved;
+      continue;
+    }
+
+    if (key === 'paths' || key === 'globs') {
+      let items;
+      if (val[0] === "'" || val[0] === '"') {
+        const single = unquoteYamlScalar(val);
+        items = single.ok ? splitCommaGlobs(single.value) : splitGlobList(val);
+      } else {
+        items = splitGlobList(val);
+      }
+      if (items === null) return fallback();
+      rawScopes.push(...items);
+    }
+  }
+
+  if (!commitBlockScalar()) return fallback();
+  if (flowArray) return fallback();
+
+  const scopedPaths = [...new Set(rawScopes.map(isSafeRelativeGlob).filter(Boolean))];
+  if (hasScopeKey && scopedPaths.length === 0) {
+    return { text: '', invalidScope: true };
+  }
+
+  const body = cleaned.slice(closeEnd).trimStart();
+  if (!body && !description) return { text: '' };
+
+  const header = name
+    ? description
+      ? `Skill: ${name} — ${description}`
+      : `Skill: ${name}`
+    : description
+      ? `Skill: ${description}`
+      : '';
+  const text = header && body ? `${header}\n\n${body}` : header || body;
+
+  return {
+    text,
+    ...(name ? { name } : {}),
+    ...(description ? { description } : {}),
+    ...(scopedPaths.length ? { paths: scopedPaths } : {}),
+  };
+}
+
+const PROMPT_XML_TAG_RE =
+  /<(\s*(?:\/\s*)?(?:project_rules|file_evidence|patch|code_context|explored_context|existing_reviews|pull_request|untrusted_issue_data|diff|files|file|related_files|path_instructions|project_learnings|glossary|ci_failures|unchanged_pr_files|candidates|item|centinela_comment|user_reply|issue|cited_code_on_main|similar_items|recent_merged_prs|file_tree)\b)/gi;
+
+function sanitizeRuleFile(file) {
+  return String(file ?? '').replace(/[\x00-\x1f\x7f"<>]/g, '');
+}
+
+function sanitizePromptRuleText(text) {
+  return String(text ?? '')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+    .replace(PROMPT_XML_TAG_RE, '&lt;$1');
+}
+
+/** Formats a `<project_rules>` prompt block while neutralizing delimiter breakouts. */
+export function formatProjectRuleBlock(rule, maxChars = null) {
+  const safeFile = sanitizeRuleFile(rule?.file);
+  const safeText = sanitizePromptRuleText(rule?.text);
+  const body = maxChars === null ? safeText : safeText.slice(0, maxChars);
+  return `<project_rules file="${safeFile}">\n${body}\n</project_rules>`;
+}
+
+function formatVerifierRulesBlock(activeRules, budget) {
+  if (!activeRules.length || budget <= 0) return '';
+  const headers = activeRules.map(r => `[${sanitizeRuleFile(r.file)}]\n`);
+  const separatorChars = Math.max(0, activeRules.length - 1);
+  const headerChars = headers.reduce((sum, h) => sum + h.length, 0) + separatorChars;
+  const bodyBudget = Math.max(0, budget - headerChars);
+  const perRule = Math.min(1500, Math.floor(bodyBudget / activeRules.length));
+  const compactRules = activeRules
+    .map((r, i) => `${headers[i]}${sanitizePromptRuleText(r.text).slice(0, perRule)}`)
+    .join('\n')
+    .slice(0, budget);
+  return compactRules ? `<project_rules>\n${compactRules}\n</project_rules>` : '';
+}
+
+/** Filters loaded project rules by path scope and enforces the aggregate character budget. */
+export function selectProjectRules({ rules = [], files = null, maxChars = MAX_RULES_CHARS } = {}) {
+  const names =
+    files === null
+      ? null
+      : files.map(f => (typeof f === 'string' ? f : f?.filename)).filter(Boolean);
+  const selected = [];
+  let left = maxChars;
+  for (const rule of rules) {
+    if (left <= 0) break;
+    if (names !== null && rule.paths?.length) {
+      if (!names.length || !names.some(matcher(rule.paths))) continue;
+    }
+    const text = String(rule.text ?? '');
+    if (!text) continue;
+    const clipped = text.slice(0, left);
+    selected.push(clipped === text ? rule : { ...rule, text: clipped });
+    left -= clipped.length;
+  }
+  return selected;
+}
+
 /** The project rules a reviewer should know, read from the base branch. */
-export async function loadProjectRules({ client, ref, paths }) {
+export async function loadProjectRules({
+  client,
+  ref,
+  paths = [],
+  tracked = null,
+  files = null,
+  config = null,
+  warn = null,
+}) {
+  const entries = [];
+  for (const rawEntry of paths) {
+    const normalized = normalizeRulePath(rawEntry);
+    if (!normalized) {
+      warn?.(`centinela: skipped unsafe ai.rules entry "${rawEntry}"`);
+      continue;
+    }
+    entries.push(normalized);
+  }
+  if (!entries.length) return [];
+
+  const scopedFiles =
+    files !== null &&
+    config &&
+    Array.isArray(files) &&
+    files.some(f => typeof f === 'object' && f !== null)
+      ? reviewable(files, config)
+      : files;
+  const scopedNames =
+    scopedFiles === null
+      ? null
+      : scopedFiles.map(f => (typeof f === 'string' ? f : f?.filename)).filter(Boolean);
+
+  let baseTree = null;
+  if (entries.some(isGlobPattern)) {
+    if (Array.isArray(tracked)) {
+      baseTree = tracked;
+    } else if (typeof client?.tree === 'function') {
+      baseTree = await client.tree(ref).catch(error => {
+        warn?.(`centinela: could not list base tree for ai.rules globs: ${error.message}`);
+        return [];
+      });
+    } else {
+      baseTree = [];
+    }
+  }
+
+  const seen = new Set();
+  const candidates = [];
+  for (const entry of entries) {
+    if (!isGlobPattern(entry)) {
+      if (!seen.has(entry)) {
+        seen.add(entry);
+        candidates.push({ file: entry, fromGlob: false });
+      }
+      continue;
+    }
+    const matches = (baseTree ?? [])
+      .filter(matcher([entry]))
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    if (!matches.length) {
+      warn?.(`centinela: ai.rules glob "${entry}" matched 0 files on ${ref}`);
+      continue;
+    }
+    for (const file of matches) {
+      if (!seen.has(file)) {
+        seen.add(file);
+        candidates.push({ file, fromGlob: true });
+      }
+    }
+  }
+
   const rules = [];
   let left = MAX_RULES_CHARS;
-  for (const file of paths) {
+  let globAccepted = 0;
+  let globFetches = 0;
+  let warnedFileCap = false;
+  let warnedFetchCap = false;
+
+  for (const { file, fromGlob } of candidates) {
     if (left <= 0) break;
-    const text = await client.fileAt(file, ref).catch(() => null);
-    if (!text) continue;
-    rules.push({ file, text: text.slice(0, left) });
+    if (fromGlob && globAccepted >= MAX_RULE_FILES) {
+      if (!warnedFileCap) {
+        warn?.(`centinela: ai.rules glob cap (${MAX_RULE_FILES} files) reached; skipping extra glob rules`);
+        warnedFileCap = true;
+      }
+      continue;
+    }
+    if (fromGlob && globFetches >= MAX_RULE_FETCHES) {
+      if (!warnedFetchCap) {
+        warn?.(`centinela: ai.rules glob fetch cap (${MAX_RULE_FETCHES} files) reached; skipping extra glob reads`);
+        warnedFetchCap = true;
+      }
+      continue;
+    }
+    if (fromGlob) globFetches++;
+    const raw = await client.fileAt(file, ref).catch(() => null);
+    if (!raw) continue;
+    const parsed = parseSkillMarkdown(raw, file);
+    if (parsed.invalidScope) {
+      warn?.(`centinela: skipped ${file} because its paths/globs frontmatter scope is invalid`);
+      continue;
+    }
+    if (!parsed.text) continue;
+    if (scopedNames !== null && parsed.paths?.length) {
+      if (!scopedNames.length || !scopedNames.some(matcher(parsed.paths))) continue;
+    }
+    const text = parsed.text.slice(0, left);
+    rules.push({
+      file,
+      text,
+      ...(parsed.paths?.length ? { paths: parsed.paths } : {}),
+    });
     left -= text.length;
+    if (fromGlob) globAccepted++;
   }
   return rules;
 }
@@ -900,8 +1527,9 @@ export function buildPrompt({
     p => `<path_instructions paths="${p.paths.join(', ')}">\n${p.instructions}\n</path_instructions>`
   );
 
+  const activeRules = selectProjectRules({ rules, files: reviewed });
   const staticParts = [
-    ...rules.map(r => `<project_rules file="${r.file}">\n${r.text}\n</project_rules>`),
+    ...activeRules.map(r => formatProjectRuleBlock(r)),
     ...pathInstructionBlocks,
     learningLines.length
       ? `<project_learnings>\n${learningLines.join('\n')}\n</project_learnings>`
@@ -1149,7 +1777,7 @@ function extractRelevantPatchHunks(patch = '', targetFindings = [], maxChars = 4
   return source.slice(0, maxChars);
 }
 
-function buildVerifierEvidence({
+export function buildVerifierEvidence({
   findings,
   files = [],
   contents = new Map(),
@@ -1199,14 +1827,13 @@ function buildVerifierEvidence({
     used += block.length;
   }
 
-  if (rules.length && used < maxChars) {
-    const compactRules = rules
-      .map(r => `[${r.file}]\n${String(r.text ?? '').slice(0, 1500)}`)
-      .join('\n')
-      .slice(0, Math.min(3000, maxChars - used));
-    if (compactRules) {
-      blocks.push(`<project_rules>\n${compactRules}\n</project_rules>`);
-      used += compactRules.length;
+  const activeRules = selectProjectRules({ rules, files });
+  if (activeRules.length && used < maxChars) {
+    const budget = Math.min(3000, maxChars - used);
+    const rulesBlock = formatVerifierRulesBlock(activeRules, budget);
+    if (rulesBlock) {
+      blocks.push(rulesBlock);
+      used += rulesBlock.length;
     }
   }
   if (exploredContext && used < maxChars) {

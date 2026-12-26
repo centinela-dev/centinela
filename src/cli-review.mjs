@@ -17,6 +17,7 @@ import {
   loadFileContents,
   loadProjectRules,
   loadRelatedFiles,
+  selectProjectRules,
   validFindings,
   verifyFindings,
 } from './lib/ai.mjs';
@@ -261,11 +262,20 @@ export function createGitLocalSource({ dir = '.', staged = false, base = null } 
     }
   };
 
+  const hasBase = Boolean(baseCommit || hasHead);
+
   return {
     root,
     mode,
-    async tree() {
+    hasBase,
+    async tree(ref = 'head') {
       try {
+        if (ref === 'base') {
+          if (!hasBase) return [];
+          const target = baseCommit || 'HEAD';
+          const raw = runGit(root, ['-c', 'core.quotepath=false', 'ls-tree', '-r', '--name-only', '-z', target]);
+          return raw.split('\0').filter(Boolean);
+        }
         const raw = runGit(root, ['-c', 'core.quotepath=false', 'ls-files', '-z']);
         return raw.split('\0').filter(Boolean);
       } catch {
@@ -395,9 +405,10 @@ export async function reviewLocalRepo({
     };
   }
 
+  const hasBase = localSource.hasBase !== false;
   const stack = await detectStack({
     client: localSource,
-    ref: 'base',
+    ref: hasBase ? 'base' : 'head',
     setting: config.stack,
     legacy: config.rules,
   });
@@ -474,6 +485,10 @@ export async function reviewLocalRepo({
       client: localSource,
       ref: 'base',
       paths: effective.ai.rules,
+      tracked: hasBase && stack.paths?.length ? stack.paths : null,
+      files,
+      config: effective,
+      warn,
     });
     const providerMaxTokens = activeModel?.capabilities?.maxInputTokens ?? null;
     const effectiveMaxTokens = Math.min(
@@ -512,6 +527,7 @@ export async function reviewLocalRepo({
         `centinela review --ai: diff (~${prompt.tokens} tokens) exceeds ai.maxInputTokens (${effectiveMaxTokens})`
       );
     }
+    const activeRules = selectProjectRules({ rules: projectRules, files: prompt.files });
     const outcome = await askClaude({ model: activeModel, prompt, config: effective, tier: 'fast' });
     if (outcome.error) {
       throw new Error(`centinela review --ai: model returned "${outcome.error}"`);
@@ -525,7 +541,7 @@ export async function reviewLocalRepo({
           findings: verified,
           files,
           contents,
-          rules: projectRules,
+          rules: activeRules,
           config: effective,
         });
         verified = audit.findings;

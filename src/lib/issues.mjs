@@ -1,5 +1,5 @@
 import { sha256 } from './core.mjs';
-import { resolveReviewLanguage } from './ai.mjs';
+import { formatProjectRuleBlock, resolveReviewLanguage } from './ai.mjs';
 
 export const ISSUE_AI_MARKER = '<!-- centinela-issue-ai';
 
@@ -212,7 +212,7 @@ export async function triageIssueWithAi({
     mergedPrs.length
       ? `<recent_merged_prs>\n${mergedPrs.map(p => `#${p.number} (merged ${p.mergedAt.slice(0, 10)}): ${p.title}`).join('\n')}\n</recent_merged_prs>`
       : '',
-    ...rules.map(r => `<project_rules file="${r.file}">\n${r.text.slice(0, 12_000)}\n</project_rules>`),
+    ...rules.map(r => formatProjectRuleBlock(r, 12_000)),
     learnings.length
       ? `<project_learnings>\n${learnings.slice(0, 15).map(l => `- (${l.id}): ${l.rule}`).join('\n')}\n</project_learnings>`
       : '',

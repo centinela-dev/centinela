@@ -25,6 +25,27 @@ export const SENSITIVE_FLOOR = [
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
+/** Validates and normalizes a repository-relative POSIX rule path or glob. */
+export function parseRulePath(raw) {
+  if (typeof raw !== 'string') return { ok: false, reason: 'type' };
+  if (/[\x00-\x1f\x7f\\]/.test(raw)) return { ok: false, reason: 'chars' };
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: null };
+  const normalized = trimmed.replace(/^(?:\.\/|\/)/, '');
+  if (!normalized) return { ok: true, value: null };
+  const segments = normalized.split('/');
+  if (segments.some(segment => segment === '..')) return { ok: false, reason: 'traversal' };
+  if (segments.some(segment => segment === '.' || segment === '')) {
+    return { ok: false, reason: 'segments' };
+  }
+  return { ok: true, value: normalized };
+}
+
+export function normalizeRulePath(raw) {
+  const parsed = parseRulePath(raw);
+  return parsed.ok ? parsed.value : null;
+}
+
 /** Objects merge key by key; arrays and scalars from the project replace the defaults. */
 export function merge(base, override) {
   if (!isObject(base) || !isObject(override)) return override === undefined ? base : override;
@@ -63,7 +84,10 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
   if (!isObject(config.language)) {
     throw new Error('centinela: language must be an object');
   }
-  config.paths.sensitive = [...new Set([...SENSITIVE_FLOOR, ...(config.paths.sensitive ?? [])])];
+  config.paths = {
+    ...config.paths,
+    sensitive: [...new Set([...SENSITIVE_FLOOR, ...(config.paths.sensitive ?? [])])],
+  };
   validateStack(config.stack);
   const sections = config.pullRequest.sections;
   if (sections !== 'template' && !Array.isArray(sections))
@@ -154,8 +178,35 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
     if (!(Number.isInteger(config.ai[key]) && config.ai[key] >= 0))
       throw new Error(`centinela: ai.${key} must be zero or a positive number`);
   }
-  if (!Array.isArray(config.ai.rules) || !config.ai.rules.every(p => typeof p === 'string'))
+  if (!Array.isArray(config.ai.rules)) {
     throw new Error('centinela: ai.rules must be a list of repository paths');
+  }
+  const normalizedRules = [];
+  for (const entry of config.ai.rules) {
+    const parsed = parseRulePath(entry);
+    if (!parsed.ok) {
+      if (parsed.reason === 'type') {
+        throw new Error('centinela: ai.rules must be a list of repository paths');
+      }
+      if (parsed.reason === 'traversal') {
+        throw new Error(`centinela: ai.rules entry "${entry}" must not traverse parent directories`);
+      }
+      throw new Error(
+        `centinela: ai.rules entry "${entry}" must be a canonical relative POSIX path or glob`
+      );
+    }
+    if (!parsed.value) {
+      warn?.('centinela: ignored empty entry in ai.rules');
+      continue;
+    }
+    normalizedRules.push(parsed.value);
+  }
+  config.ai = { ...config.ai, rules: [...new Set(normalizedRules)] };
+  // Any file matched by ai.rules steers future AI reviews, so guard it like SENSITIVE_FLOOR.
+  config.paths = {
+    ...config.paths,
+    sensitive: [...new Set([...config.paths.sensitive, ...config.ai.rules])],
+  };
   if (config.ai.pathInstructions !== undefined) {
     if (!Array.isArray(config.ai.pathInstructions)) {
       throw new Error('centinela: ai.pathInstructions must be a list of { paths, instructions } entries');

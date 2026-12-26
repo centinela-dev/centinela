@@ -174,25 +174,34 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
     closedPulls: (limit = 30) =>
       paginate('/{repo}/pulls?state=closed&sort=updated&direction=desc', limit),
     async tree(ref) {
-      const { data } = await request('GET', `/{repo}/git/trees/${ref}?recursive=1`);
+      const { data } = await request(
+        'GET',
+        `/{repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`
+      );
       return data.tree.filter(entry => entry.type === 'blob').map(entry => entry.path);
     },
     async listDir(dirPath, ref) {
       const clean = String(dirPath ?? '').replace(/^\/+|\/+$/g, '');
       const encoded = clean ? clean.split('/').map(encodeURIComponent).join('/') : '';
       const suffix = encoded ? `/${encoded}` : '';
-      const { data } = await request('GET', `/{repo}/contents${suffix}?ref=${ref}`, {
-        allow: [404],
-      });
+      const { data } = await request(
+        'GET',
+        `/{repo}/contents${suffix}?ref=${encodeURIComponent(ref)}`,
+        { allow: [404] }
+      );
       if (!Array.isArray(data)) return [];
       return data.map(entry => ({ name: entry.name, path: entry.path, type: entry.type }));
     },
     async fileAt(path, ref) {
       const encoded = path.split('/').map(encodeURIComponent).join('/');
-      const { data } = await request('GET', `/{repo}/contents/${encoded}?ref=${ref}`, {
-        accept: 'application/vnd.github.raw+json',
-        allow: [404],
-      });
+      const { data } = await request(
+        'GET',
+        `/{repo}/contents/${encoded}?ref=${encodeURIComponent(ref)}`,
+        {
+          accept: 'application/vnd.github.raw+json',
+          allow: [404],
+        }
+      );
       return data;
     },
     async externalFileAt(ownerRepo, filePath, ref = 'main') {

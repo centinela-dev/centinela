@@ -10,7 +10,7 @@ Un mantenedor revisa igualmente cada contribución.
 
 ## Por qué Centinela
 
-- **Traiga su propia clave (BYOK):** Centinela no cobra por asiento. Los chequeos determinísticos cuestan $0 y las revisiones opcionales con IA se facturan directamente a su proveedor de modelos configurado según el consumo de tokens, con topes opcionales en USD.
+- **$0 por asiento y control de costos BYOK:** sin cobros por asiento ni recargos de créditos de IA en un SaaS. Los chequeos determinísticos cuestan $0 y las revisiones opcionales con IA se facturan directamente a su proveedor de modelos configurado según el consumo de tokens, con topes opcionales por revisión y mensuales en USD.
 - **Cero custodia de su código, cero checkout:** los diffs privados viajan directo desde su runner de GitHub a su proveedor de modelos sin pasar por un SaaS intermediario, y el código contribuido nunca se descarga ni se ejecuta.
 - **Señal sin ruido:** los chequeos determinísticos filtran falta de contexto, riesgos en workflows y dependencias antes de gastar un solo token; una pasada crítica descarta falsos positivos antes de publicar y los hilos de sugerencias se cierran solos al subir el arreglo, mientras que los hallazgos para un mantenedor quedan abiertos hasta que este los confirme.
 
@@ -61,7 +61,7 @@ Un mantenedor aplica la etiqueta `centinela: ai-review` a una pull request, o co
 
 - Solo los mantenedores pueden pedirla y corre una vez por commit, así que el gasto queda en sus manos.
 - El diff y la descripción se pasan como datos no confiables, el modelo no tiene herramientas y sus hallazgos nunca cambian el estado de Centinela.
-- Lee los archivos de `ai.rules` (`AGENTS.md` y `CLAUDE.md` por defecto) de la rama base como reglas del proyecto.
+- Lee los archivos y patrones glob de `ai.rules` (`AGENTS.md` y `CLAUDE.md` por defecto) de la rama base como reglas del proyecto. Agregue patrones de Agent Skills como `.agents/skills/*/SKILL.md` o `.claude/skills/*/SKILL.md` para reutilizar habilidades existentes: Centinela quita el frontmatter del arnés, respeta el alcance opcional de `paths`/`globs` para cargar cada habilidad solo cuando cambian archivos coincidentes y lee únicamente `SKILL.md` (no archivos hermanos en `references/` o `scripts/`).
 - Los archivos completos se agregan hasta `ai.maxFileTokens` (60.000 por defecto); un diff por encima de `ai.maxInputTokens` (180.000) no se envía. Revisar una pull request mediana cuesta algunos centavos de dólar.
 - Una revisión posterior nunca repite un comentario en línea que ya publicó.
 
@@ -144,8 +144,8 @@ La política es una lista de permitidos para ese archivo: debe incluir todos los
 ## Configuración
 
 `.github/centinela.json` se combina sobre [src/defaults.json](./src/defaults.json) y ofrece autocompletado con `"$schema": "https://raw.githubusercontent.com/centinela-dev/centinela/v1/schema/centinela.schema.json"`: los objetos se combinan clave por clave y las listas reemplazan la lista por defecto.
-La excepción es `paths.sensitive`, que siempre conserva la base incluida (workflows, lockfiles, `CODEOWNERS`, licencias, política de seguridad, `.npmrc`).
-También soporta `ai.pathInstructions` (instrucciones por glob), `ai.profile` (`chill` colapsa sugerencias menores y `assertive` comenta todo en línea), `ai.agentPrompt` (prompt estructurado para agentes en `mode: "team"`), `pullRequest.walkthrough` (recorrido colapsable por capas con esfuerzo `1–5` y diagrama Mermaid validado), verificación de issues enlazados (`Closes #123` del mismo repositorio), comandos `/centinela pause|resume|resolve`, aprendizaje desde regresiones post-merge (`learnings.harvestRegressions` y `learnings.regressionLookbackDays`), reglas estructurales `rules.astGrep` (active `ast-grep: 'true'` en el workflow para instalar `ast-grep` verificado con SHA256; marcan para un mantenedor los archivos que `ast-grep` no pudo revisar) y `language.output` / `language.formality` (`usted` o `tu`) / `language.reviewLanguage`.
+La excepción es `paths.sensitive`, que siempre conserva la base incluida (workflows, lockfiles, `CODEOWNERS`, licencias, política de seguridad, `.npmrc`) junto con cada ruta o patrón glob configurado en `ai.rules` (así, editar `AGENTS.md`, `CLAUDE.md` o reglas `SKILL.md` pide un mantenedor y escala `ai.autoReview: "tiered"` a `deep`).
+También soporta globs de Agent Skills (`SKILL.md` con frontmatter y alcance `paths`/`globs`) en `ai.rules`, `ai.pathInstructions` (instrucciones por glob), `ai.profile` (`chill` colapsa sugerencias menores y `assertive` comenta todo en línea), `ai.agentPrompt` (prompt estructurado para agentes en `mode: "team"`), `pullRequest.walkthrough` (recorrido colapsable por capas con esfuerzo `1–5` y diagrama Mermaid validado), verificación de issues enlazados (`Closes #123` del mismo repositorio), comandos `/centinela pause|resume|resolve`, aprendizaje desde regresiones post-merge (`learnings.harvestRegressions` y `learnings.regressionLookbackDays`), reglas estructurales `rules.astGrep` (active `ast-grep: 'true'` en el workflow para instalar `ast-grep` verificado con SHA256; marcan para un mantenedor los archivos que `ast-grep` no pudo revisar) y `language.output` / `language.formality` (`usted` o `tu`) / `language.reviewLanguage`.
 La tabla completa de claves está en el [README en inglés](./README.md#configuration).
 
 Las secciones obligatorias salen de su plantilla de pull request: una sección con un comentario que guía al autor es obligatoria, y las listas de verificación o secciones como Screenshots o Notes son opcionales. Se aceptan sinónimos (Verification o Checks llenan Testing) y títulos en español.

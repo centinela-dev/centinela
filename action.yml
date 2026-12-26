@@ -1,5 +1,5 @@
 name: Centinela AI Code Review
-description: Zero-checkout PR & issue reviewer with deterministic checks and $0/seat BYOK AI (Anthropic, OpenAI, Gemini, GitHub Models).
+description: Zero-checkout, zero-custody PR & issue reviewer — $0/seat checks and BYOK AI with optional USD spend caps.
 author: centinela-dev
 branding:
   icon: shield
