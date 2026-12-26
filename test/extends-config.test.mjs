@@ -459,6 +459,29 @@ test('resolveExtendedConfig handles merged-only validity, warning buffering, and
     assert.doesNotMatch(warnings[0], /SECRET_BROKEN_KEY/);
   }
 
+  // Healthy remote base + invalid local non-envelope field -> throws local error with 0 remote warnings
+  {
+    const warnings = [];
+    await assert.rejects(
+      () =>
+        resolveExtendedConfig({
+          rawText: JSON.stringify({
+            extends: 'org/policy/base.json@v1',
+            mode: 'bogus',
+          }),
+          client: {
+            externalFileStatus: async () => ({
+              status: 200,
+              data: JSON.stringify({ license: 'MIT' }),
+            }),
+          },
+          warn: m => warnings.push(m),
+        }),
+      /centinela: invalid config:.*mode/
+    );
+    assert.equal(warnings.length, 0);
+  }
+
   // Invalid local envelope fails fast with 0 remote fetch calls
   for (const badLocal of [{ unknownLocal: true }, { extendsRequired: 'true' }]) {
     let fetched = 0;
@@ -903,6 +926,112 @@ test('cli-doctor checkExtendsBase and diagnoseRepo verify extends reachability, 
       },
     });
     assert.equal(pathlessReqReport.checks.find(c => c.name === 'config')?.status, 'fail');
+
+    // Merged-only extends config: valid when merged with remote base -> ok: true, config: ok, extends: ok
+    const mergedOnlyCfg = path.join(dir, 'merged-only.json');
+    writeFileSync(
+      mergedOnlyCfg,
+      JSON.stringify({
+        extends: 'org/policy/base.json@v1',
+        size: { justifyFrom: 'HUGE' },
+      })
+    );
+    let mergedGhCalls = 0;
+    const mergedOnlineReport = diagnoseRepo({
+      dir,
+      configFile: mergedOnlyCfg,
+      offline: false,
+      nodeVersion: '26.13.1',
+      execImpl: (bin, args) => {
+        if (bin === 'gh') {
+          mergedGhCalls++;
+          assert.ok(args.includes('api'));
+          return JSON.stringify({
+            labels: { size: { HUGE: { max: 5000, color: 'ff0000' } } },
+          });
+        }
+        throw Object.assign(new Error('not found'), { code: 'ENOENT' });
+      },
+    });
+    assert.equal(mergedGhCalls, 1);
+    assert.equal(mergedOnlineReport.ok, true);
+    assert.equal(mergedOnlineReport.checks.find(c => c.name === 'config')?.status, 'ok');
+    assert.equal(mergedOnlineReport.checks.find(c => c.name === 'extends')?.status, 'ok');
+
+    // Merged-only extends config when offline -> 0 gh calls, config: fail, ok: false
+    mergedGhCalls = 0;
+    const mergedOfflineReport = diagnoseRepo({
+      dir,
+      configFile: mergedOnlyCfg,
+      offline: true,
+      nodeVersion: '26.13.1',
+      execImpl: bin => {
+        if (bin === 'gh') mergedGhCalls++;
+        throw Object.assign(new Error('not found'), { code: 'ENOENT' });
+      },
+    });
+    assert.equal(mergedGhCalls, 0);
+    assert.equal(mergedOfflineReport.ok, false);
+    assert.equal(mergedOfflineReport.checks.find(c => c.name === 'config')?.status, 'fail');
+
+    // Merged-only extends config when remote fetch fails -> config: fail, extends: warn, ok: false
+    const merged404Report = diagnoseRepo({
+      dir,
+      configFile: mergedOnlyCfg,
+      offline: false,
+      nodeVersion: '26.13.1',
+      execImpl: bin => {
+        if (bin === 'gh') {
+          throw Object.assign(new Error('gh failed'), { stderr: 'gh: Not Found (HTTP 404)' });
+        }
+        throw Object.assign(new Error('not found'), { code: 'ENOENT' });
+      },
+    });
+    assert.equal(merged404Report.ok, false);
+    assert.equal(merged404Report.checks.find(c => c.name === 'config')?.status, 'fail');
+    assert.equal(merged404Report.checks.find(c => c.name === 'extends')?.status, 'warn');
+
+    // Invalid local non-envelope field with healthy remote -> config: fail, extends: ok (no false remote blame)
+    const badLocalCfg = path.join(dir, 'bad-local.json');
+    writeFileSync(
+      badLocalCfg,
+      JSON.stringify({ extends: 'org/policy/base.json@v1', mode: 'bogus' })
+    );
+    const badLocalReport = diagnoseRepo({
+      dir,
+      configFile: badLocalCfg,
+      offline: false,
+      nodeVersion: '26.13.1',
+      execImpl: bin => {
+        if (bin === 'gh') return JSON.stringify({ license: 'MIT' });
+        throw Object.assign(new Error('not found'), { code: 'ENOENT' });
+      },
+    });
+    assert.equal(badLocalReport.ok, false);
+    assert.equal(badLocalReport.checks.find(c => c.name === 'config')?.status, 'fail');
+    assert.match(badLocalReport.checks.find(c => c.name === 'config')?.detail ?? '', /mode/);
+    assert.equal(badLocalReport.checks.find(c => c.name === 'extends')?.status, 'ok');
+
+    // Invalid local envelope -> 0 gh calls, config: fail
+    let badEnvGhCalls = 0;
+    const badEnvCfg = path.join(dir, 'bad-env.json');
+    writeFileSync(
+      badEnvCfg,
+      JSON.stringify({ extends: 'org/policy/base.json@v1', unknownLocalKey: true })
+    );
+    const badEnvReport = diagnoseRepo({
+      dir,
+      configFile: badEnvCfg,
+      offline: false,
+      nodeVersion: '26.13.1',
+      execImpl: bin => {
+        if (bin === 'gh') badEnvGhCalls++;
+        throw Object.assign(new Error('not found'), { code: 'ENOENT' });
+      },
+    });
+    assert.equal(badEnvGhCalls, 0);
+    assert.equal(badEnvReport.ok, false);
+    assert.equal(badEnvReport.checks.find(c => c.name === 'config')?.status, 'fail');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -993,9 +1122,44 @@ test('action.yml bash repo-list logic, fallback token wiring, and reusable/examp
   assert.equal((reusable.match(/extends-repo:\s*\$\{\{\s*inputs\.extends-repo \|\| vars\.CENTINELA_EXTENDS_REPO\s*\}\}/g) ?? []).length, 2);
   assert.equal((example.match(/extends-repo:\s*\$\{\{\s*vars\.CENTINELA_EXTENDS_REPO\s*\}\}/g) ?? []).length, 2);
 
-  const wfFindings = checkWorkflows([
-    { file: '.github/workflows/reusable-centinela.yml', content: reusable },
-    { file: '.github/workflows/centinela.yml', content: example },
-  ]);
+  const asAddedWorkflowFile = (filename, content) => {
+    const lines = content.split('\n');
+    return {
+      filename,
+      status: 'added',
+      patch: `@@ -0,0 +1,${lines.length} @@\n${lines.map(line => `+${line}`).join('\n')}`,
+    };
+  };
+  const wfFindings = checkWorkflows({
+    files: [
+      asAddedWorkflowFile('.github/workflows/reusable-centinela.yml', reusable),
+      asAddedWorkflowFile('.github/workflows/centinela.yml', example),
+    ],
+    workflows: [
+      { file: '.github/workflows/reusable-centinela.yml', content: reusable },
+      { file: '.github/workflows/centinela.yml', content: example },
+    ],
+    owner: 'centinela-dev',
+  });
   assert.deepEqual(wfFindings, []);
+
+  // Negative control: ensure checkWorkflows flags an injected workflow so the assertion above cannot be vacuous
+  const injected = [
+    'on: pull_request_target',
+    'jobs:',
+    '  bad:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - run: echo ${{ github.event.pull_request.title }}',
+  ].join('\n');
+  const injectedFindings = checkWorkflows({
+    files: [asAddedWorkflowFile('.github/workflows/injected.yml', injected)],
+    workflows: [{ file: '.github/workflows/injected.yml', content: injected }],
+    owner: 'centinela-dev',
+  });
+  assert.ok(
+    injectedFindings.some(f => f.id === 'workflow-injection'),
+    `expected workflow-injection finding, got: ${JSON.stringify(injectedFindings)}`
+  );
 });

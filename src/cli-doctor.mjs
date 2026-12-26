@@ -12,6 +12,7 @@ import {
   parseConfig,
   parseRemoteRef,
   resolveConfig,
+  validateLocalExtendsEnvelope,
   validateMergedRemoteBase,
 } from './lib/config.mjs';
 import { invalidProviderSetting, resolveProvider } from './lib/providers.mjs';
@@ -219,7 +220,15 @@ function ghFailure(error) {
 }
 
 /** Verifies `extends` reachability and merged validity via read-only `gh api` calls. */
-export function checkExtendsBase({ config, localRaw = {}, ghRaw, offline = false }) {
+export function checkExtendsBase({
+  config,
+  localRaw = {},
+  ghRaw,
+  offline = false,
+  warn = null,
+  onResolved = null,
+  localInvalid = false,
+}) {
   if (!config?.extends) return null;
   const spec = String(config.extends).trim();
   const remote = parseRemoteRef(spec);
@@ -245,8 +254,10 @@ export function checkExtendsBase({ config, localRaw = {}, ghRaw, offline = false
       detail: `could not read extends "${spec}" via gh (${ghFailure(error)}). Confirm the file exists, your gh login can read ${remote.repo}, and CI has App access + extends-repo / CENTINELA_EXTENDS_REPO.`,
     };
   }
-  const validation = validateMergedRemoteBase(rawText, localRaw);
-  if (!validation.ok) {
+  const validation = validateMergedRemoteBase(rawText, localRaw, { warn });
+  if (validation.ok) {
+    onResolved?.(validation.config);
+  } else if (!(localInvalid && validation.code === 'invalid-config' && validation.baseValid)) {
     const why =
       validation.code === 'invalid-json'
         ? 'is not valid JSON'
@@ -438,6 +449,13 @@ export function diagnoseRepo({
   // 3. Centinela config validation.
   let config = resolveConfig({});
   let localRaw = {};
+  let deferredExtendsCheck = null;
+  const ghRaw = apiPath =>
+    runExec('gh', ['api', '-H', 'Accept:application/vnd.github.raw+json', apiPath], {
+      cwd: repoRoot,
+      env,
+      timeout: GH_TIMEOUT_MS,
+    });
   const explicitConfig = configFile !== null && configFile !== undefined;
   if (explicitConfig && String(configFile).trim() === '') {
     checks.push({ name: 'config', status: 'fail', detail: 'config file path is empty' });
@@ -448,16 +466,53 @@ export function diagnoseRepo({
     try {
       if (existsSync(targetConfig) && statSync(targetConfig).isFile()) {
         const rawConfigText = readFileSync(targetConfig, 'utf8');
-        const configWarnings = [];
-        config = parseConfig(rawConfigText, {
-          warn: msg => configWarnings.push(msg),
-          suppressExtendsPathWarn: true,
-        });
-        const parsedRaw = JSON.parse(rawConfigText);
-        if (parsedRaw && typeof parsedRaw === 'object' && !Array.isArray(parsedRaw)) {
-          localRaw = parsedRaw;
-        }
         const relCfg = path.relative(repoRoot, targetConfig) || path.basename(targetConfig);
+        const configWarnings = [];
+        let validated = false;
+        try {
+          config = parseConfig(rawConfigText, {
+            warn: msg => configWarnings.push(msg),
+            suppressExtendsPathWarn: true,
+          });
+          const parsedRaw = JSON.parse(rawConfigText);
+          if (parsedRaw && typeof parsedRaw === 'object' && !Array.isArray(parsedRaw)) {
+            localRaw = parsedRaw;
+          }
+          validated = true;
+        } catch (localError) {
+          configWarnings.length = 0;
+          let parsedRaw = null;
+          let remote = null;
+          try {
+            parsedRaw = JSON.parse(rawConfigText);
+            remote = validateLocalExtendsEnvelope(parsedRaw);
+          } catch {
+            remote = null;
+          }
+          if (remote?.path && !offline) {
+            let mergedConfig = null;
+            deferredExtendsCheck = checkExtendsBase({
+              config: {
+                extends: parsedRaw.extends,
+                extendsRequired: parsedRaw.extendsRequired === true,
+              },
+              localRaw: parsedRaw,
+              ghRaw,
+              offline,
+              warn: msg => configWarnings.push(msg),
+              onResolved: resolved => {
+                mergedConfig = resolved;
+              },
+              localInvalid: true,
+            });
+            if (mergedConfig) {
+              config = mergedConfig;
+              localRaw = parsedRaw;
+              validated = true;
+            }
+          }
+          if (!validated) throw localError;
+        }
         checks.push({
           name: 'config',
           status: 'ok',
@@ -573,13 +628,9 @@ export function diagnoseRepo({
   }
 
   // 9. Remote `extends` base config reachability and merged validation (runs even without a workflow file).
-  if (config.extends) {
-    const ghRaw = apiPath =>
-      runExec('gh', ['api', '-H', 'Accept:application/vnd.github.raw+json', apiPath], {
-        cwd: repoRoot,
-        env,
-        timeout: GH_TIMEOUT_MS,
-      });
+  if (deferredExtendsCheck) {
+    checks.push(deferredExtendsCheck);
+  } else if (config.extends) {
     const extendsCheck = checkExtendsBase({ config, localRaw, ghRaw, offline });
     if (extendsCheck) checks.push(extendsCheck);
   }

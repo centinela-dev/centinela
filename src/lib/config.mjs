@@ -349,16 +349,49 @@ export function parseRemoteBaseObject(text) {
   return { ok: true, object: parsed };
 }
 
-export function validateMergedRemoteBase(baseText, localObj = {}) {
+export function validateMergedRemoteBase(baseText, localObj = {}, { warn = null } = {}) {
   const parsed = parseRemoteBaseObject(baseText);
   if (!parsed.ok) return parsed;
+  const warnings = [];
   try {
     const merged = isObject(localObj) ? merge(parsed.object, localObj) : parsed.object;
-    resolveConfig(merged);
-    return { ok: true, object: parsed.object };
+    const config = resolveConfig(merged, { warn: msg => warnings.push(msg) });
+    for (const msg of warnings) warn?.(msg);
+    return { ok: true, object: parsed.object, config };
   } catch {
-    return { ok: false, code: 'invalid-config' };
+    let baseValid = false;
+    try {
+      resolveConfig(parsed.object, { suppressExtendsPathWarn: true });
+      baseValid = true;
+    } catch {
+      baseValid = false;
+    }
+    return { ok: false, code: 'invalid-config', baseValid };
   }
+}
+
+/** Validates local config keys and `extends`/`extendsRequired` shape before any remote fetch. */
+export function validateLocalExtendsEnvelope(parsed) {
+  if (!isObject(parsed)) return null;
+  for (const key of Object.keys(parsed)) {
+    if (key !== '$schema' && !ALLOWED_TOP_LEVEL_KEYS.has(key)) {
+      throw new Error(`centinela: unknown config key "${key}"`);
+    }
+  }
+  if (parsed.extendsRequired !== undefined && typeof parsed.extendsRequired !== 'boolean') {
+    throw new Error('centinela: extendsRequired must be a boolean');
+  }
+  if (parsed.extends !== undefined && parsed.extends !== null) {
+    if (typeof parsed.extends !== 'string') {
+      throw new Error('centinela: extends must look like owner/repo/path.json[@ref]');
+    }
+    const remote = parseRemoteRef(parsed.extends);
+    if (!remote) {
+      throw new Error('centinela: extends must look like owner/repo/path.json[@ref]');
+    }
+    return remote;
+  }
+  return null;
 }
 
 export function formatExtendsWarningMessage(warning, causeOverride = null) {
@@ -415,21 +448,15 @@ export async function resolveExtendedConfig({ rawText, client = null, warn = nul
     }
   }
   // Fail fast on malformed local envelopes before making any remote network request.
-  for (const key of Object.keys(parsed)) {
-    if (key !== '$schema' && !ALLOWED_TOP_LEVEL_KEYS.has(key)) {
-      throw wrapLocalError(new Error(`centinela: unknown config key "${key}"`));
-    }
-  }
-  if (parsed.extendsRequired !== undefined && typeof parsed.extendsRequired !== 'boolean') {
-    throw wrapLocalError(new Error('centinela: extendsRequired must be a boolean'));
-  }
-  if (parsed.extends !== undefined && parsed.extends !== null && typeof parsed.extends !== 'string') {
-    throw wrapLocalError(new Error('centinela: extends must look like owner/repo/path.json[@ref]'));
+  let remote = null;
+  try {
+    remote = validateLocalExtendsEnvelope(parsed);
+  } catch (error) {
+    throw wrapLocalError(error);
   }
 
   let baseObj = null;
   let extendsWarning = null;
-  let remote = null;
   const required = parsed.extendsRequired === true;
 
   const makeWarning = code => ({
@@ -448,11 +475,7 @@ export async function resolveExtendedConfig({ rawText, client = null, warn = nul
     extendsWarning = warning;
   };
 
-  if (parsed.extends !== undefined && parsed.extends !== null) {
-    remote = parseRemoteRef(parsed.extends);
-    if (!remote) {
-      throw wrapLocalError(new Error('centinela: extends must look like owner/repo/path.json[@ref]'));
-    }
+  if (remote) {
     if (!remote.path) {
       handleFailure('missing-path');
     } else if (
@@ -519,7 +542,15 @@ export async function resolveExtendedConfig({ rawText, client = null, warn = nul
           suppressExtendsPathWarn: true,
         });
       } catch (localError) {
-        warn?.(`centinela: warning: ${formatExtendsWarningMessage(makeWarning('invalid-config'))}`);
+        let remoteInvalid = false;
+        try {
+          resolveConfig(baseObj, { suppressExtendsPathWarn: true });
+        } catch {
+          remoteInvalid = true;
+        }
+        if (remoteInvalid) {
+          warn?.(`centinela: warning: ${formatExtendsWarningMessage(makeWarning('invalid-config'))}`);
+        }
         throw wrapLocalError(localError);
       }
       handleFailure('invalid-config');
