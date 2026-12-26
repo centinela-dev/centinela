@@ -1,5 +1,6 @@
 import { escapeGlob, highestSeverity, matcher, regexRisk, sha256 } from './core.mjs';
 import { parseRemoteRef } from './config.mjs';
+import { structuredOutputStopError } from './providers.mjs';
 
 export const EMPTY_LEARNINGS = {
   version: 1,
@@ -1078,6 +1079,8 @@ export async function distillSignalsWithAi({
     input: response.usage?.input_tokens ?? 0,
     output: response.usage?.output_tokens ?? 0,
   };
+  const stopError = structuredOutputStopError(response.stop_reason);
+  if (stopError) return { candidates: null, usage, error: stopError };
   const text = (response.content?.find(b => b.type === 'text')?.text ?? '')
     .trim()
     .replace(/^```(?:json)?\s*/i, '')
@@ -1353,6 +1356,16 @@ export async function distillRegressionsWithAi({
     input: response.usage?.input_tokens ?? 0,
     output: response.usage?.output_tokens ?? 0,
   };
+  const stopError = structuredOutputStopError(response.stop_reason);
+  if (stopError) {
+    return {
+      learnings: null,
+      astGrepCandidates: [],
+      pathInstructionCandidates: [],
+      usage,
+      error: stopError,
+    };
+  }
   const text = (response.content?.find(b => b.type === 'text')?.text ?? '')
     .trim()
     .replace(/^```(?:json)?\s*/i, '')

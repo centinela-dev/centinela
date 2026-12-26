@@ -1723,6 +1723,7 @@ export async function runAiReview({
       tier: 'fast',
     });
     for (const usage of explored.usages) logUsage('explore', exploreModel, usage);
+    if (explored.error) log(`agentic exploration stopped early: ${explored.error}`);
     if (explored.context) {
       exploredSummary = explored.context;
       log(`agentic exploration: ${explored.steps} tool call(s)`);
@@ -1777,6 +1778,7 @@ export async function runAiReview({
       log(`verifier failed, keeping every finding: ${error.message}`);
       return { findings: validFindings(outcome.result, prompt.files), dropped: 0, usage: null };
     });
+    if (verified.error) log(`verifier stopped (${verified.error}), keeping every finding`);
     if (verified.dropped > 0) log(`verifier filtered ${verified.dropped} low-signal finding(s)`);
     logUsage(
       'verify',
@@ -1849,7 +1851,7 @@ export async function runAiReview({
         previousBlobs: delta.incremental ? previousBlobs : null,
       })
     : null;
-  // Refused, truncated and unreadable outcomes are still paid calls, so they count toward the quota.
+  // Refused, truncated, schema-failed and unreadable outcomes are still paid calls, so they count toward the quota.
   const finishedAt = clock();
   const runTimestamps = automatic && (outcome.result || outcome.error)
     ? [...readAiRunTimestamps(existing?.body), finishedAt]
@@ -2049,7 +2051,9 @@ export async function runConversation({
     language: conversation.language,
     config,
   });
-  if (!response.result) return log('could not generate thread reply');
+  if (!response.result) {
+    return log(`could not generate thread reply${response.error ? ` (${response.error})` : ''}`);
+  }
   // Never let a non-maintainer conversationally auto-resolve a maintainer-severity thread.
   const ownRoot =
     rootComment?.user?.type === 'Bot' &&
@@ -2174,6 +2178,7 @@ export async function runLearn({
       if (res.usage?.input) {
         log(`learn distiller usage: ${res.usage.input} input, ${res.usage.output} output tokens`);
       }
+      if (res.error) log(`learn distiller stopped (${res.error}), falling back to heuristic routing`);
       if (Array.isArray(res.candidates)) distilled = res.candidates;
     }
     if (signals.regressions?.length) {
@@ -2194,6 +2199,9 @@ export async function runLearn({
         log(
           `regression distiller usage: ${regRes.usage.input} input, ${regRes.usage.output} output tokens`
         );
+      }
+      if (regRes?.error) {
+        log(`regression distiller stopped (${regRes.error}), keeping deterministic summary`);
       }
       if (regRes && !regRes.error) regressionCandidates = regRes;
     }

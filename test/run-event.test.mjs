@@ -1104,6 +1104,8 @@ test('a failed ai-triage call still reports its outcome and what it cost', async
   };
   for (const [reply, outcome] of [
     [{ stop_reason: 'max_tokens', content: [] }, 'truncated'],
+    [{ stop_reason: 'schema_enforcement_failed', content: [{ type: 'text', text: '{}' }] }, 'schema-failed'],
+    [{ stop_reason: 'refusal', content: [] }, 'refusal'],
     [{ stop_reason: 'end_turn', content: [{ type: 'text', text: 'not json' }] }, 'unreadable'],
   ]) {
     const events = [];
@@ -1135,4 +1137,51 @@ test('a failed ai-triage call still reports its outcome and what it cost', async
     assert.equal(aiTriage.usage.input, 300);
     assert.equal(aiTriage.usage.models.length, 1);
   }
+});
+
+test('schema-failed outcome validates against run-event schema and is emitted by runAiReview with paid usage', async () => {
+  const directEvent = buildRunEvent({ ...base, phase: 'ai-review', outcome: 'schema-failed' });
+  assert.equal(directEvent.outcome, 'schema-failed');
+  assert.deepEqual(violations(schema, directEvent), []);
+
+  const events = [];
+  const client = fakeClient({ pr: pullRequest() });
+  client.reviewComments = async () => [];
+  const model = {
+    provider: 'anthropic',
+    capabilities: { maxInputTokens: 180_000, supportsCaching: true, supportsEffort: true, supportsTools: true },
+    beta: {
+      messages: {
+        stream: () => ({
+          finalMessage: async () => ({
+            model: 'claude-opus-5-6',
+            stop_reason: 'schema_enforcement_failed',
+            content: [{ type: 'text', text: '{}' }],
+            usage: { input_tokens: 5_000, output_tokens: 400 },
+          }),
+        }),
+      },
+    },
+  };
+  await runAiReview({
+    options: {
+      client,
+      config: { ...config, ai: { ...config.ai, agentic: false } },
+      number: 9,
+      dryRun: false,
+      repo: 'o/r',
+      version: 'v1',
+      botLogin: null,
+      log: () => {},
+      onRunComplete: event => events.push(event),
+    },
+    tier: 'deep',
+    model,
+    env: {},
+  });
+  assert.equal(events.length, 1);
+  assert.deepEqual(violations(schema, events[0]), []);
+  assert.equal(events[0].outcome, 'schema-failed');
+  assert.equal(events[0].usage.input, 5_000);
+  assert.equal(events[0].usage.output, 400);
 });

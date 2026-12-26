@@ -81,7 +81,7 @@
     "profile": { "type": ["string", "null"], "maxLength": 80 },
     "state": { "enum": ["success", "failure", "pending", null] },
     "outcome": {
-      "enum": ["ok", "too-large", "refusal", "truncated", "unreadable"],
+      "enum": ["ok", "too-large", "refusal", "truncated", "schema-failed", "unreadable"],
       "description": "Whether the run completed normally or published an oversized or model-error notice."
     },
     "approved": { "type": "boolean" },

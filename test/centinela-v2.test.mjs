@@ -44,14 +44,18 @@ import {
   verifyFindings,
 } from '../src/lib/ai.mjs';
 import {
+  createAnthropicFetchModel,
   createFetchProvider,
   estimateCostUsd,
   invalidProviderSetting,
   parseAnthropicSse,
+  providerCapabilities,
   resolveModelForProvider,
   resolveProvider,
   sanitizeGeminiSchema,
   sanitizeOpenAiStrictSchema,
+  supportsEffortForModel,
+  wrapAnthropicClientErrors,
 } from '../src/lib/providers.mjs';
 import { isVerifiedMaintainer, parseCommand, wantsAll, wantsFull } from '../src/lib/commands.mjs';
 import { findAstGrepFindings } from '../src/lib/enrich.mjs';
@@ -114,7 +118,7 @@ import {
   suggestCustomRulesFromMarkdown,
 } from '../src/cli-init.mjs';
 import { checkConfigFile, runCli } from '../src/cli.mjs';
-import { diagnoseRepo, formatDoctorReport, runDoctorCli } from '../src/cli-doctor.mjs';
+import { checkClaudeRetention, diagnoseRepo, formatDoctorReport, runDoctorCli } from '../src/cli-doctor.mjs';
 import { createGitLocalSource, parseUnifiedDiff, reviewLocalRepo, runReviewCli, unquoteGitPath } from '../src/cli-review.mjs';
 import {
   applyTeamRelaxation,
@@ -4618,4 +4622,673 @@ test('tracked files point at the centinela-dev org and never at the unrelated ce
     if (unscopedNpx.test(text)) hits.push(`${file}: unscoped npx`);
   }
   assert.deepEqual(hits, []);
+});
+
+test('parseAnthropicSse accumulates thinking_delta and signature_delta, preserves redacted_thinking and stop_reason', async () => {
+  const sseStream = events => {
+    const text = events
+      .map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`)
+      .join('');
+    return new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(text));
+        controller.close();
+      },
+    });
+  };
+
+  const full = await parseAnthropicSse({
+    body: sseStream([
+      ['message_start', { type: 'message_start', message: { model: 'claude-opus-5-6', usage: { input_tokens: 120, output_tokens: 1 } } }],
+      ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'Step 1. ' } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'Step 2.' } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig_part1_' } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'part2' } }],
+      ['content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'redacted_thinking', data: 'opaque_blob_xyz' } }],
+      ['content_block_start', { type: 'content_block_start', index: 2, content_block: { type: 'text', text: '' } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 2, delta: { type: 'text_delta', text: 'Answer' } }],
+      ['content_block_start', { type: 'content_block_start', index: 3, content_block: { type: 'tool_use', id: 'toolu_1', name: 'read_file', input: {} } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 3, delta: { type: 'input_json_delta', partial_json: '{"path":"a.js"}' } }],
+      ['message_delta', { type: 'message_delta', delta: { stop_reason: 'schema_enforcement_failed' }, usage: { output_tokens: 45 } }],
+    ]),
+  });
+
+  assert.equal(full.model, 'claude-opus-5-6');
+  assert.equal(full.stop_reason, 'schema_enforcement_failed');
+  assert.deepEqual(full.content, [
+    { type: 'thinking', thinking: 'Step 1. Step 2.', signature: 'sig_part1_part2' },
+    { type: 'redacted_thinking', data: 'opaque_blob_xyz' },
+    { type: 'text', text: 'Answer' },
+    { type: 'tool_use', id: 'toolu_1', name: 'read_file', input: { path: 'a.js' } },
+  ]);
+  assert.equal('_json' in full.content[3], false);
+  assert.equal('signature' in full.content[2], false);
+
+  // Claude 5.6 omitted-thinking stream shape: empty thinking block with signature_delta only.
+  const omitted = await parseAnthropicSse({
+    body: sseStream([
+      ['message_start', { type: 'message_start', message: { model: 'claude-sonnet-5-6', usage: { input_tokens: 10, output_tokens: 1 } } }],
+      ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig_56_omitted' } }],
+      ['content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'ok' } }],
+      ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } }],
+    ]),
+  });
+  assert.deepEqual(omitted.content, [
+    { type: 'thinking', thinking: '', signature: 'sig_56_omitted' },
+    { type: 'text', text: 'ok' },
+  ]);
+});
+
+test('parseAnthropicSse ignores mismatched thinking/signature deltas targeting redacted_thinking blocks', async () => {
+  const sseStream = events => {
+    const text = events
+      .map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`)
+      .join('');
+    return new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(text));
+        controller.close();
+      },
+    });
+  };
+
+  const res = await parseAnthropicSse({
+    body: sseStream([
+      ['message_start', { type: 'message_start', message: { model: 'claude-opus-5-6', usage: { input_tokens: 10, output_tokens: 1 } } }],
+      ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'redacted_thinking', data: 'opaque' } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'corrupted' } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'corrupted_sig' } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'corrupted_text' } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{}' } }],
+      ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } }],
+    ]),
+  });
+
+  assert.deepEqual(res.content, [{ type: 'redacted_thinking', data: 'opaque' }]);
+});
+
+test('all 7 structured-output callers handle schema_enforcement_failed, refusal, and max_tokens before JSON.parse', async () => {
+  const cfg = resolveConfig({});
+  const stopCases = [
+    ['schema_enforcement_failed', 'schema-failed'],
+    ['refusal', 'refusal'],
+    ['max_tokens', 'truncated'],
+  ];
+
+  for (const [stopReason, expectedError] of stopCases) {
+    // 1. askClaude: both empty text and valid-but-incomplete JSON `{}` must fail with expectedError.
+    for (const content of [[], [{ type: 'text', text: '{}' }]]) {
+      const model = {
+        provider: 'anthropic',
+        capabilities: providerCapabilities('anthropic'),
+        beta: {
+          messages: {
+            stream: () => ({
+              finalMessage: async () => ({
+                model: 'claude-opus-5-6',
+                stop_reason: stopReason,
+                content,
+                usage: { input_tokens: 100, output_tokens: 20 },
+              }),
+            }),
+          },
+        },
+      };
+      const out = await askClaude({
+        model,
+        prompt: { system: 'sys', user: 'diff' },
+        config: cfg,
+      });
+      assert.equal(out.error, expectedError, `askClaude ${stopReason}`);
+      assert.equal(out.result, undefined);
+      assert.equal(out.usage.input, 100);
+    }
+
+    // 2. verifyFindings: harmful valid JSON trying to drop a finding must be ignored.
+    const findings = [{ file: 'src/a.js', line: 5, category: 'correctness', severity: 'maintainer', title: 'Bug', detail: 'Real bug.' }];
+    for (const content of [[], [{ type: 'text', text: '{"decisions":[{"index":0,"keep":false}]}' }]]) {
+      const model = {
+        provider: 'anthropic',
+        messages: {
+          create: async () => ({
+            stop_reason: stopReason,
+            content,
+            usage: { input_tokens: 50, output_tokens: 10 },
+          }),
+        },
+      };
+      const verified = await verifyFindings({
+        model,
+        prompt: { user: 'diff' },
+        findings,
+        config: cfg,
+      });
+      assert.equal(verified.error, expectedError, `verifyFindings ${stopReason}`);
+      assert.equal(verified.dropped, 0);
+      assert.equal(verified.findings.length, 1);
+    }
+
+    // 3. triageIssueWithAi: both empty text and valid JSON `{}` must return expectedError.
+    for (const content of [[], [{ type: 'text', text: '{"kind":"spam","labels":[],"duplicateOf":0,"fixedByPr":0,"closeIfFixed":false,"needsClarification":false,"questions":[],"relevantFiles":[],"contributionBrief":"","summary":"bad"}' }]]) {
+      const model = {
+        provider: 'anthropic',
+        messages: {
+          create: async () => ({
+            model: 'claude-sonnet-5-6',
+            stop_reason: stopReason,
+            content,
+            usage: { input_tokens: 60, output_tokens: 15 },
+          }),
+        },
+      };
+      const triaged = await triageIssueWithAi({
+        model,
+        client: { searchIssues: async () => [], recentMergedPrs: async () => [] },
+        issue: { number: 10, title: 'Crash', body: 'boom', user: { login: 'u' } },
+        language: 'en',
+        config: cfg,
+      });
+      assert.equal(triaged.error, expectedError, `triageIssueWithAi ${stopReason}`);
+      assert.equal(triaged.stopReason, stopReason);
+      assert.equal(triaged.result, undefined);
+    }
+
+    // 4. answerThread: both empty text and valid JSON must return expectedError.
+    for (const content of [[], [{ type: 'text', text: '{"reply":"hi","outcome":"dismissed"}' }]]) {
+      const model = {
+        provider: 'anthropic',
+        messages: {
+          create: async () => ({
+            stop_reason: stopReason,
+            content,
+          }),
+        },
+      };
+      const answered = await answerThread({
+        model,
+        item: { number: 1, title: 'PR' },
+        comment: { body: 'why?', user: { login: 'dev' } },
+        language: 'en',
+        config: cfg,
+      });
+      assert.equal(answered.error, expectedError, `answerThread ${stopReason}`);
+      assert.equal(answered.result, undefined);
+    }
+
+    // 5. verifyOpenThreads: harmful valid JSON resolving a thread must be ignored.
+    const threads = [{ id: 'T1', path: 'src/a.js', line: 5, body: 'Bug here', isOutdated: false, replies: [] }];
+    for (const content of [[], [{ type: 'text', text: '{"decisions":[{"threadId":"T1","status":"addressed","reason":"fixed"}]}' }]]) {
+      const model = {
+        provider: 'anthropic',
+        messages: {
+          create: async () => ({
+            model: 'claude-sonnet-5-6',
+            stop_reason: stopReason,
+            content,
+            usage: { input_tokens: 40, output_tokens: 12 },
+          }),
+        },
+      };
+      const checked = await verifyOpenThreads({
+        model,
+        pr: { number: 1, title: 'PR', head: { sha: 'abc1234' } },
+        threads,
+        files: [],
+        language: 'en',
+        config: cfg,
+      });
+      assert.equal(checked.error, expectedError, `verifyOpenThreads ${stopReason}`);
+      assert.deepEqual(checked.resolved, []);
+      assert.equal(checked.stillOpen.length, 1);
+    }
+
+    // 6. distillSignalsWithAi: both empty text and valid JSON must return expectedError.
+    for (const content of [[], [{ type: 'text', text: '{"candidates":[{"id":"bad","scope":"repo","stacks":[],"paths":[],"category":"convention","severity":"suggestion","rule":"bogus","sourcePr":1}]}' }]]) {
+      const model = {
+        provider: 'anthropic',
+        messages: {
+          create: async () => ({
+            stop_reason: stopReason,
+            content,
+            usage: { input_tokens: 30, output_tokens: 10 },
+          }),
+        },
+      };
+      const distilled = await distillSignalsWithAi({
+        model,
+        signals: { maintainerComments: [{ pr: 1, path: 'a.js', body: 'Fix this.' }] },
+        config: cfg,
+      });
+      assert.equal(distilled.error, expectedError, `distillSignalsWithAi ${stopReason}`);
+      assert.equal(distilled.candidates, null);
+    }
+
+    // 7. distillRegressionsWithAi: both empty text and valid JSON must return expectedError.
+    for (const content of [[], [{ type: 'text', text: '{"learnings":[],"astGrep":[],"pathInstructions":[]}' }]]) {
+      const model = {
+        provider: 'anthropic',
+        messages: {
+          create: async () => ({
+            stop_reason: stopReason,
+            content,
+            usage: { input_tokens: 35, output_tokens: 10 },
+          }),
+        },
+      };
+      const reg = await distillRegressionsWithAi({
+        model,
+        regressions: [{ pr: 5, kind: 'revert', title: 'Revert', body: 'broke', files: [] }],
+        config: cfg,
+      });
+      assert.equal(reg.error, expectedError, `distillRegressionsWithAi ${stopReason}`);
+      assert.equal(reg.learnings, null);
+      assert.deepEqual(reg.astGrepCandidates, []);
+      assert.deepEqual(reg.pathInstructionCandidates, []);
+    }
+  }
+
+  // askClaude with missing response.content must return unreadable without throwing TypeError.
+  const noContentOut = await askClaude({
+    model: {
+      provider: 'anthropic',
+      capabilities: providerCapabilities('anthropic'),
+      beta: {
+        messages: {
+          stream: () => ({
+            finalMessage: async () => ({
+              model: 'claude-opus-5-6',
+              stop_reason: 'end_turn',
+              content: undefined,
+              usage: { input_tokens: 10, output_tokens: 0 },
+            }),
+          }),
+        },
+      },
+    },
+    prompt: { system: 'sys', user: 'diff' },
+    config: cfg,
+  });
+  assert.equal(noContentOut.error, 'unreadable');
+
+  // renderAiComment renders distinct schema-failed copy in en, es (usted), es (tu) and falls back safely.
+  for (const [language, formality, expectedPhrase] of [
+    ['en', 'usted', 'schema_enforcement_failed'],
+    ['es', 'usted', 'Pídala de nuevo'],
+    ['es', 'tu', 'Pídela de nuevo'],
+  ]) {
+    const schemaMsg = renderAiComment({
+      head: 'abcdef1234',
+      model: 'claude-opus-5-6',
+      outcome: { error: 'schema-failed' },
+      files: [],
+      inline: [],
+      language,
+      formality,
+    });
+    const unreadableMsg = renderAiComment({
+      head: 'abcdef1234',
+      model: 'claude-opus-5-6',
+      outcome: { error: 'unreadable' },
+      files: [],
+      inline: [],
+      language,
+      formality,
+    });
+    assert.match(schemaMsg, /schema_enforcement_failed/);
+    assert.ok(schemaMsg.includes(expectedPhrase), `${language}/${formality} missing ${expectedPhrase}`);
+    assert.notEqual(schemaMsg, unreadableMsg);
+  }
+  const unknownErrorMsg = renderAiComment({
+    head: 'abcdef1234',
+    model: 'claude-opus-5-6',
+    outcome: { error: 'unknown-future-error' },
+    files: [],
+    inline: [],
+    language: 'en',
+  });
+  assert.match(unknownErrorMsg, /unexpected shape/);
+});
+
+test('supportsEffortForModel gates exploreContext effort, raises explorer max_tokens to 4096, and degrades gracefully on errors', async () => {
+  const anthropicCaps = providerCapabilities('anthropic');
+  const openaiCaps = providerCapabilities('openai');
+
+  for (const unsupported of [
+    'claude-3-7-sonnet-20250219',
+    'claude-haiku-4-5',
+    'claude-sonnet-4-5',
+    'claude-sonnet-4-20250514',
+    'claude-opus-4-20250514',
+    'claude-opus-4@20250514',
+    'claude-opus-4-1',
+  ]) {
+    assert.equal(
+      supportsEffortForModel(unsupported, anthropicCaps),
+      false,
+      `expected ${unsupported} to omit output_config.effort`
+    );
+  }
+  for (const supported of [
+    'claude-opus-4-5',
+    'claude-opus-4-6',
+    'claude-opus-4-8',
+    'claude-sonnet-4-6',
+    'claude-sonnet-5-5',
+    'claude-sonnet-5-6',
+    'claude-opus-5-6',
+  ]) {
+    assert.equal(
+      supportsEffortForModel(supported, anthropicCaps),
+      true,
+      `expected ${supported} to support output_config.effort`
+    );
+    assert.equal(supportsEffortForModel(supported, openaiCaps), false);
+    assert.equal(supportsEffortForModel(supported, null), false);
+  }
+
+  const fakeClient = { fileAt: async () => 'code' };
+  const pr = { number: 1, base: { sha: 'base' }, head: { sha: 'head' } };
+
+  // Supported Anthropic models send output_config.effort='low' and max_tokens=4096.
+  for (const fastModel of ['claude-sonnet-5-5', 'claude-sonnet-5-6']) {
+    const calls = [];
+    const model = {
+      provider: 'anthropic',
+      capabilities: anthropicCaps,
+      messages: {
+        create: async req => {
+          calls.push(req);
+          return { content: [{ type: 'text', text: 'context note' }], stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 5 } };
+        },
+      },
+    };
+    await exploreContext({
+      model,
+      prompt: { user: 'diff' },
+      client: fakeClient,
+      pr,
+      config: resolveConfig({ ai: { fastModel } }),
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].max_tokens, 4096);
+    assert.deepEqual(calls[0].output_config, { effort: 'low' });
+  }
+
+  // Unsupported legacy models and non-effort providers omit output_config.
+  for (const [provider, capabilities, fastModel] of [
+    ['anthropic', anthropicCaps, 'claude-haiku-4-5'],
+    ['anthropic', anthropicCaps, 'claude-sonnet-4-20250514'],
+    ['openai', openaiCaps, 'gpt-4.1-mini'],
+  ]) {
+    const calls = [];
+    const model = {
+      provider,
+      capabilities,
+      messages: {
+        create: async req => {
+          calls.push(req);
+          return { content: [{ type: 'text', text: 'note' }], stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 5 } };
+        },
+      },
+    };
+    await exploreContext({
+      model,
+      prompt: { user: 'diff' },
+      client: fakeClient,
+      pr,
+      config: resolveConfig({ ai: { fastModel } }),
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].max_tokens, 4096);
+    assert.equal('output_config' in calls[0], false, `${provider}/${fastModel} must omit output_config`);
+  }
+
+  // Mid-loop explorer error degrades cleanly and returns collected summary, steps, usages, and error.
+  let turn = 0;
+  const flakyModel = {
+    provider: 'anthropic',
+    capabilities: anthropicCaps,
+    messages: {
+      create: async () => {
+        turn++;
+        if (turn === 1) {
+          return {
+            stop_reason: 'tool_use',
+            content: [
+              { type: 'text', text: 'x'.repeat(20_000) },
+              { type: 'tool_use', id: 't1', name: 'read_file', input: { path: 'a.js' } },
+            ],
+            usage: { input_tokens: 50, output_tokens: 20 },
+          };
+        }
+        throw new Error('400 invalid_request_error: temporary explorer error');
+      },
+    },
+  };
+  const degraded = await exploreContext({
+    model: flakyModel,
+    prompt: { user: 'diff' },
+    client: fakeClient,
+    pr,
+    config: resolveConfig({ ai: { maxToolSteps: 3 } }),
+  });
+  assert.equal(degraded.steps, 1);
+  assert.equal(degraded.usages.length, 1);
+  assert.equal(degraded.context.length, 16_000);
+  assert.match(degraded.error, /temporary explorer error/);
+});
+
+test('Anthropic 30-day data retention HTTP 400 guidance works on fetch and WIF SDK wrappers without leaking secrets', async () => {
+  const secretKey = 'test-fake-anthropic-key-never-echo-86';
+  const retentionBody = JSON.stringify({
+    type: 'error',
+    error: {
+      type: 'invalid_request_error',
+      message: 'In order to access this model, your organization or workspace must have data retention enabled.',
+    },
+  });
+
+  // Fetch adapter: retention 400 appends actionable guidance; unrelated 400 does not.
+  const retentionModel = createAnthropicFetchModel({
+    apiKey: secretKey,
+    fetchImpl: async () => ({ ok: false, status: 400, text: async () => retentionBody }),
+  });
+  await assert.rejects(
+    () => retentionModel.messages.create({ model: 'claude-opus-5-6', messages: [] }),
+    err => {
+      assert.match(err.message, /30-day data retention/i);
+      assert.match(err.message, /claude-opus-5-5/);
+      assert.doesNotMatch(err.message, new RegExp(secretKey));
+      return true;
+    }
+  );
+
+  const other400Model = createAnthropicFetchModel({
+    apiKey: secretKey,
+    fetchImpl: async () => ({ ok: false, status: 400, text: async () => 'invalid max_tokens' }),
+  });
+  await assert.rejects(
+    () => other400Model.messages.create({ model: 'claude-opus-5-6', messages: [] }),
+    err => {
+      assert.doesNotMatch(err.message, /30-day data retention/i);
+      assert.doesNotMatch(err.message, new RegExp(secretKey));
+      return true;
+    }
+  );
+
+  // Class-based fake @anthropic-ai/sdk client that requires `this._client` binding on every resource.
+  class FakeResource {
+    constructor(parent) {
+      this._client = parent;
+    }
+  }
+  class FakeMessages extends FakeResource {
+    async create(params) {
+      if (!this._client?.tag) throw new Error('unbound messages.create');
+      if (params.fail === 'retention') {
+        throw Object.assign(
+          new Error('400 In order to access this model, your organization or workspace must have data retention enabled.'),
+          { status: 400 }
+        );
+      }
+      if (params.fail === 'other') {
+        throw Object.assign(new Error('400 bad request'), { status: 400 });
+      }
+      return { ok: this._client.tag, content: [] };
+    }
+    async countTokens(params) {
+      if (!this._client?.tag) throw new Error('unbound messages.countTokens');
+      if (params.fail === 'retention') {
+        throw Object.assign(new Error('400 must have data retention enabled'), { status: 400 });
+      }
+      return { input_tokens: 42 };
+    }
+  }
+  class FakeBetaMessages extends FakeResource {
+    stream(params) {
+      if (!this._client?.tag) throw new Error('unbound beta.messages.stream');
+      return {
+        finalMessage: async () => {
+          if (params.fail === 'retention') {
+            throw Object.assign(
+              new Error('400 In order to access this model, your organization or workspace must have data retention enabled.'),
+              { status: 400 }
+            );
+          }
+          return { ok: this._client.tag, content: [] };
+        },
+      };
+    }
+  }
+  class FakeAnthropicSdk {
+    constructor() {
+      this.tag = 'wif-ok';
+      this.provider = 'anthropic-wif';
+      this.capabilities = providerCapabilities('anthropic-wif');
+      this.messages = new FakeMessages(this);
+      this.beta = { messages: new FakeBetaMessages(this) };
+    }
+  }
+
+  const rawSdk = new FakeAnthropicSdk();
+  const wrapped = wrapAnthropicClientErrors(rawSdk);
+  assert.notEqual(wrapped, rawSdk);
+  assert.equal((await wrapped.messages.create({})).ok, 'wif-ok');
+  assert.equal((await wrapped.messages.countTokens({})).input_tokens, 42);
+  assert.equal((await wrapped.beta.messages.stream({}).finalMessage()).ok, 'wif-ok');
+
+  for (const call of [
+    () => wrapped.messages.create({ fail: 'retention' }),
+    () => wrapped.messages.countTokens({ fail: 'retention' }),
+    () => wrapped.beta.messages.stream({ fail: 'retention' }).finalMessage(),
+  ]) {
+    await assert.rejects(call, err => {
+      assert.equal(err.status, 400);
+      assert.match(err.message, /30-day data retention/i);
+      assert.match(err.message, /claude-opus-5-5/);
+      return true;
+    });
+  }
+  await assert.rejects(
+    () => wrapped.messages.create({ fail: 'other' }),
+    err => {
+      assert.equal(err.status, 400);
+      assert.doesNotMatch(err.message, /30-day data retention/i);
+      return true;
+    }
+  );
+});
+
+test('diagnoseRepo warns on claude-opus-5-6 30-day retention requirement only when Anthropic can be used', async () => {
+  const tmpDir = await mkdtemp(path.join(tmpdir(), 'centinela-doctor-56-'));
+  try {
+    const fsPromises = await import('node:fs/promises');
+    await fsPromises.mkdir(path.join(tmpDir, '.github'), { recursive: true });
+    const execStub = bin => {
+      if (bin === 'git') return `${tmpDir}\n`;
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    };
+    const runDoc = async (cfgObj, env = {}) => {
+      await writeFile(path.join(tmpDir, '.github/centinela.json'), JSON.stringify(cfgObj));
+      return diagnoseRepo({ dir: tmpDir, env, offline: true, nodeVersion: '26.14.0', execImpl: execStub });
+    };
+
+    // Warns for claude-opus-5-6 with auto + no creds, auto + only GEMINI_API_KEY, autoReview off, and secondary model fields.
+    for (const [label, cfgObj, env] of [
+      ['auto + no creds', { ai: { model: 'claude-opus-5-6' } }, {}],
+      ['auto + only GEMINI_API_KEY', { ai: { model: 'claude-opus-5-6' } }, { GEMINI_API_KEY: 'fake-gem' }],
+      ['autoReview off', { ai: { model: 'claude-opus-5-6', autoReview: 'off' } }, {}],
+      ['issues.aiModel', { issues: { aiModel: 'claude-opus-5-6' } }, {}],
+      ['conversation.model', { conversation: { model: 'claude-opus-5-6' } }, {}],
+    ]) {
+      const report = await runDoc(cfgObj, env);
+      const check = report.checks.find(c => c.name === 'claude-retention');
+      assert.ok(check, `expected claude-retention warning for ${label}`);
+      assert.equal(check.status, 'warn');
+      assert.match(check.detail, /30-day data retention/i);
+      assert.match(check.detail, /claude-opus-5-5/);
+      assert.doesNotMatch(check.detail, /fake-gem/);
+    }
+
+    // Omits warning for opus-5-5, sonnet-5-6, explicit gemini provider, or CENTINELA_AI_PROVIDER=openai.
+    for (const [label, cfgObj, env] of [
+      ['default opus-5-5', { ai: { model: 'claude-opus-5-5' } }, {}],
+      ['sonnet-5-6 only', { ai: { model: 'claude-opus-5-5', fastModel: 'claude-sonnet-5-6' } }, {}],
+      ['config provider gemini', { ai: { provider: 'gemini', model: 'claude-opus-5-6' } }, {}],
+      ['env provider openai', { ai: { model: 'claude-opus-5-6' } }, { CENTINELA_AI_PROVIDER: 'openai' }],
+    ]) {
+      const report = await runDoc(cfgObj, env);
+      const check = report.checks.find(c => c.name === 'claude-retention');
+      assert.equal(check, undefined, `expected no claude-retention check for ${label}`);
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('checkClaudeRetention matches strictly and sanitizes terminal control characters in model labels', () => {
+  // Valid Claude Opus 5.6 identifiers warn cleanly.
+  for (const model of [
+    'claude-opus-5-6',
+    'claude-opus-5-6-20260601',
+    'claude-opus-5.6',
+    'anthropic/claude-opus-5-6',
+    '  claude-opus-5-6  ',
+  ]) {
+    const check = checkClaudeRetention({ config: { ai: { model } } });
+    assert.ok(check, `expected claude-retention warning for ${JSON.stringify(model)}`);
+    assert.equal(check.status, 'warn');
+    assert.match(check.detail, /30-day data retention/i);
+  }
+
+  // Non-Anthropic and non-5.6 identifiers do not false-positive.
+  for (const model of ['openai/opus-5-6', 'claude-opus-5-60']) {
+    const check = checkClaudeRetention({ config: { ai: { model } } });
+    assert.equal(check, null, `expected no warning for ${JSON.stringify(model)}`);
+  }
+
+  // Escape/newline payload without delimiter does not match or emit raw control chars.
+  const directInject = 'claude-opus-5-6\x1b]52;c;cHduZWQ=\x07\n[OK  ] spoofed';
+  const directCheck = checkClaudeRetention({ config: { ai: { model: directInject } } });
+  if (directCheck) {
+    assert.doesNotMatch(directCheck.detail, /[\u0000-\u001f\u007f-\u009f]/);
+  } else {
+    assert.equal(directCheck, null);
+  }
+
+  // Suffix-injected payload that matches still sanitizes C0/C1 control chars and newlines.
+  for (const malicious of [
+    'claude-opus-5-6-\x1b]52;c;cHduZWQ=\x07\n[OK  ] spoofed',
+    'claude-opus-5-6-\u009b31mred',
+  ]) {
+    const check = checkClaudeRetention({ config: { ai: { model: malicious } } });
+    assert.ok(check, `expected warning for ${JSON.stringify(malicious)}`);
+    assert.doesNotMatch(check.detail, /[\u0000-\u001f\u007f-\u009f]/);
+    const rendered = formatDoctorReport({ version: '1.0.0', ok: true, checks: [check] });
+    assert.doesNotMatch(rendered, /[\x1b\x07\x9b]/);
+    assert.equal(rendered.split('\n').some(line => line.startsWith('[OK  ] spoofed')), false);
+  }
 });

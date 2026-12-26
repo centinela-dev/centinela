@@ -76,6 +76,25 @@ claims.event_name in ["pull_request_target", "issue_comment", "issues", "pull_re
 
 Incluya solo los eventos que use su workflow. Si también usa la plantilla de Nivel 2, acepte además `centinela-execute.yml`. Si cambia el nombre del archivo o de la rama principal, Claude responde 401 hasta que actualice la regla.
 
+### Modelos Claude 5.6 y retención de datos de 30 días
+
+Centinela mantiene por defecto `claude-opus-5-5` y `claude-sonnet-5-5` para que los espacios de trabajo con Zero Data Retention (ZDR) sigan funcionando sin interrupciones. Para activar Claude 5.6, configure los modelos en `.github/centinela.json`:
+
+```json
+{
+  "ai": {
+    "model": "claude-opus-5-6",
+    "fastModel": "claude-sonnet-5-6",
+    "verifierModel": "claude-sonnet-5-6"
+  },
+  "conversation": { "model": "claude-sonnet-5-6" },
+  "issues": { "aiModel": "claude-sonnet-5-6" }
+}
+```
+
+- **Retención de 30 días para `claude-opus-5-6`:** Anthropic exige habilitar la retención de datos de 30 días en su organización o espacio de trabajo (o contar con una exención Enterprise Frontier Safeguards / Legacy ZDR aprobada). Sin este ajuste, la API de Claude responde HTTP `400` (y HTTP `403` en GCP administrado por Google). `claude-sonnet-5-6` no exige este requisito.
+- **Espacios de trabajo ZDR:** mantenga `"model": "claude-opus-5-5"` (puede combinarlo con `"fastModel": "claude-sonnet-5-6"`). `centinela doctor` muestra una advertencia cuando `claude-opus-5-6` está configurado y Anthropic no ha sido excluido.
+
 Una vez al día también da una primera revisión a las contribuciones abiertas que nunca vio, como las abiertas antes de instalar Centinela, hasta diez por ejecución. Revisa lo que espera al autor (`status: waiting-on-author` o `needs-info`). Tras `lifecycle.remindAfterDays` sin actividad del autor (14 por defecto) publica un único recordatorio en su idioma. El cierre está apagado por defecto; con `lifecycle.closeAfterDays` cierra la contribución esos días después del recordatorio, con un mensaje que invita a retomarla. Nunca toca contribuciones aprobadas, que esperan a un mantenedor, borradores ni las de mantenedores.
 
 ## Cómo se mantiene seguro

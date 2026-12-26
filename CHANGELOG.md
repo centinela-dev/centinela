@@ -4,6 +4,15 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Claude 5.6 runtime readiness (`src/lib/providers.mjs`, `src/lib/ai.mjs`, `src/lib/issues.mjs`, `src/lib/conversation.mjs`, `src/lib/learnings.mjs`, `src/lib/run-event.mjs`, `schema/run-event.schema.json`, `src/cli-doctor.mjs`, `README.md`, `README.es.md`):**
+  - Handles `stop_reason: "schema_enforcement_failed"` across all 7 structured-output callers (`askClaude`, `verifyFindings`, `triageIssueWithAi`, `answerThread`, `verifyOpenThreads`, `distillSignalsWithAi`, `distillRegressionsWithAi`) before `JSON.parse`, adds `"schema-failed"` to `RUN_EVENT_OUTCOMES` and `schema/run-event.schema.json`, and renders dedicated EN / ES (`usted` and `tú`) retry notices.
+  - Accumulates `thinking_delta` and `signature_delta` events in `parseAnthropicSse` while preserving `redacted_thinking` blocks and exact block ordering.
+  - Annotates Anthropic HTTP `400` 30-day data retention errors with actionable remediation on both `createAnthropicFetchModel` (`anthropic`) and `@anthropic-ai/sdk` (`anthropic-wif`), and adds a `claude-retention` check to `centinela doctor` when `claude-opus-5-6` is configured. Defaults stay on `claude-opus-5-5` / `claude-sonnet-5-5` for Zero Data Retention compatibility.
+
+### Changed
+- **Explorer budget, effort, and fallback (`src/lib/ai.mjs`, `src/lib/providers.mjs`):** raised `EXPLORE_STEP_MAX_OUTPUT_TOKENS` from `2_048` to `4_096`, gated `output_config: { effort: "low" }` via `supportsEffortForModel` so adaptive-thinking models stay fast while legacy models omit `output_config`, and added graceful degradation on mid-loop explorer errors. Note: raising the explorer output cap increases `estimateMaxReviewCostUsd` worst-case estimates by up to ~$0.18 (at 6 steps on Sonnet pricing), so repos with `ai.maxCostUsdPerReview` right near the threshold may downgrade from `deep` to `fast`; default 5.5 explorers also shift from Anthropic's default `high` to `low` effort.
+
 ### Fixed
 - **Pull request checkouts started by a comment (`src/lib/workflows.mjs`, `src/lib/render.mjs`):** `workflow-pr-target-checkout` now covers `issue_comment` workflows, which run with the base repository's token and secrets. Fetching `refs/pull/N`, `pull/N/head` or `gh pr checkout` blocks, and a `ref` computed in an earlier step needs a maintainer. Before, only `pull_request_target` and `workflow_run` were checked.
 - **Actions in the workflow checks (`src/lib/workflows.mjs`, `src/centinela.mjs`, `src/cli-review.mjs`):** changed `action.yml` files get the script injection, pull request checkout and pinning checks. Before, moving a step from a workflow to a composite action hid it from them.
