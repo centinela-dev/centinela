@@ -87,6 +87,8 @@ A dedicated workspace with a monthly spend limit caps what reviews can cost.
 
 Once a day it also gives a first review to open contributions it never saw, such as those opened before Centinela was installed, up to ten per run. It looks at items waiting on their author (`status: waiting-on-author` or `needs-info`). After `lifecycle.remindAfterDays` without activity from the author (14 by default) it posts one reminder in the author's language. Closing is off by default; set `lifecycle.closeAfterDays` to close the item that many days after the reminder, with a message that invites the author to come back. Approved items, items waiting on a maintainer, drafts and maintainer items are never touched.
 
+When `queue.enabled` is `true`, the same daily scheduled job also maintains a single pinned open issue that ranks open pull requests in scope using deterministic signals (blocking and maintainer findings, sensitive paths, diff size, dependency alerts, first-time contributors, and waiting days) and existing Centinela comments, with zero LLM calls. Optional `queue.suggestLabel` adds a non-blocking suggestion in the queue table when multiple signals combine (never applied automatically and never blocking). Pinning (`queue.pin`) is best-effort and subject to GitHub's 3-pin cap and token permissions; if you switch bot identities (for example from `github-actions[bot]` to the GitHub App), close the previous queue issue so the new identity owns a single clean issue. You can also run the queue manually with `--queue` (or `--queue --dry-run --force` to preview while `queue.enabled` is `false`) or via `workflow_dispatch` (`mode: queue`).
+
 ## How it stays safe
 
 - It runs on `pull_request_target`, `issues`, `issue_comment` and a daily `schedule`, and never checks out or executes contributed code. It reads the pull request only through the GitHub API.
@@ -182,6 +184,7 @@ The exception is `paths.sensitive`, which always keeps the built-in floor (workf
 | `ai.maxInputTokens`, `maxFileTokens`, `maxRelatedTokens` | Input limit, and how much of it changed and imported files may use                          |
 | `learnings.harvestRegressions`, `regressionLookbackDays` | Harvest recent merged revert/hotfix PRs (`true`, `30` days default, `1–180`) into review-gated learning, `rules.astGrep`, and `ai.pathInstructions` proposals |
 | `lifecycle.remindAfterDays`, `closeAfterDays`            | Days before the reminder (`null` turns it off) and before closing after it (off by default) |
+| `queue.enabled`, `pin`, `maxPrs`, `title`, `suggestLabel`, `weights` | Prioritized open-PR queue issue updated by the daily schedule (`false` by default, zero LLM calls); `pin` (`true`, best-effort under GitHub's 3-pin cap), `maxPrs` (`100`, up to `200`), custom `title` (string or `{ en, es }` map), non-blocking `suggestLabel` suggestion when `>= 2` signals combine, and numeric `weights` (`blocking`, `maintainer`, `sensitivePath`, `size`, `dependency`, `firstContribution`, `daysWithoutResponse`) |
 | `links.security`, `rules`, `contributing`                | Repository paths, one string or one per language, linked from the comment                   |
 | `labels`, `optInLabel`, `overrideLabel`, `statusContext` | Names and colors Centinela uses                                                             |
 

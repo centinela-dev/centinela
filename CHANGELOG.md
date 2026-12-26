@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Prioritized open PR queue (`src/lib/queue.mjs`, `src/lib/core.mjs`, `src/lib/render.mjs`, `src/lib/github.mjs`, `src/centinela.mjs`):** added optional `queue` configuration (`enabled: false` by default, `pin`, `maxPrs`, `title`, `suggestLabel`, `weights`) that maintains a single pinned open issue ranking open pull requests using deterministic signals and existing Centinela comments with zero LLM calls. Emits a line-2 `<!-- centinela-state ... -->` marker on PR comments, guards Centinela's own queue issue against self-triage and backfill, supports `--queue` and `workflow_dispatch` `mode: queue`, and publishes localized EN/ES (`usted`/`tú`) tables under a row-aware character budget.
+
 ## [1.16.2] - 2026-12-25
 
 ### Security

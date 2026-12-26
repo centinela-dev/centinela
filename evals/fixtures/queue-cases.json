@@ -1,0 +1,260 @@
+[
+  {
+    "id": "queue-ranking-priority-and-approval-demotion",
+    "kind": "queue",
+    "config": {
+      "queue": {
+        "enabled": true
+      }
+    },
+    "items": [
+      {
+        "pr": {
+          "number": 102,
+          "title": "feat: large first-time PR waiting 35 days",
+          "body": "## What\nLarge clean change.",
+          "user": { "login": "newbie" },
+          "author_association": "FIRST_TIME_CONTRIBUTOR",
+          "created_at": "2026-11-20T00:00:00Z"
+        },
+        "state": {
+          "reviewed": true,
+          "approved": false,
+          "headStale": false,
+          "sizeLabel": "XXL",
+          "blocking": 0,
+          "maintainer": 0,
+          "suggestion": 0,
+          "aiMaintainer": 0,
+          "rules": []
+        },
+        "daysWaiting": 35
+      },
+      {
+        "pr": {
+          "number": 104,
+          "title": "feat: already approved long ago",
+          "body": "## What\nApproved change.",
+          "user": { "login": "approved-author" },
+          "author_association": "FIRST_TIME_CONTRIBUTOR",
+          "created_at": "2026-11-15T00:00:00Z"
+        },
+        "state": {
+          "reviewed": true,
+          "approved": true,
+          "headStale": false,
+          "sizeLabel": "XL",
+          "blocking": 2,
+          "maintainer": 1,
+          "suggestion": 0,
+          "aiMaintainer": 1,
+          "rules": ["sensitive-paths"]
+        },
+        "daysWaiting": 40
+      },
+      {
+        "pr": {
+          "number": 103,
+          "title": "docs: fix typo",
+          "body": "## What\nSmall typo fix.",
+          "user": { "login": "reader" },
+          "author_association": "NONE",
+          "created_at": "2026-12-25T00:00:00Z"
+        },
+        "state": {
+          "reviewed": true,
+          "approved": false,
+          "headStale": false,
+          "sizeLabel": "XS",
+          "blocking": 0,
+          "maintainer": 0,
+          "suggestion": 0,
+          "aiMaintainer": 0,
+          "rules": []
+        },
+        "daysWaiting": 1
+      },
+      {
+        "pr": {
+          "number": 101,
+          "title": "ci: update workflow permissions",
+          "body": "## What\nWorkflow update.",
+          "user": { "login": "ext1" },
+          "author_association": "NONE",
+          "created_at": "2026-12-25T00:00:00Z"
+        },
+        "state": {
+          "reviewed": true,
+          "approved": false,
+          "headStale": false,
+          "sizeLabel": "S",
+          "blocking": 1,
+          "maintainer": 1,
+          "suggestion": 0,
+          "aiMaintainer": 0,
+          "rules": ["workflow-write-all", "sensitive-paths"]
+        },
+        "daysWaiting": 1
+      }
+    ],
+    "expect": {
+      "mustFind": ["order:101,102,103,104", "rank1:#101", "rank4:#104"],
+      "mustNotFind": ["rank1:#102", "rank1:#104"]
+    }
+  },
+  {
+    "id": "queue-mass-generated-precision-recall",
+    "kind": "queue",
+    "config": {
+      "queue": {
+        "enabled": true,
+        "suggestLabel": "needs-human-check"
+      }
+    },
+    "items": [
+      {
+        "pr": {
+          "number": 201,
+          "title": "fix: guard null pointer",
+          "body": "Fixes #12\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
+          "user": { "login": "valid-short" },
+          "author_association": "NONE",
+          "created_at": "2026-12-25T10:00:00Z"
+        },
+        "state": {
+          "reviewed": true,
+          "approved": false,
+          "headStale": false,
+          "sizeLabel": "XS",
+          "blocking": 0,
+          "maintainer": 0,
+          "suggestion": 0,
+          "aiMaintainer": 0,
+          "rules": []
+        },
+        "daysWaiting": 1
+      },
+      {
+        "pr": {
+          "number": 202,
+          "title": "fix: retry timeout handling",
+          "body": "## What\nFix retry timeout.\n## Checklist\n- [ ] Added tests\n\nCo-Authored-By: Claude",
+          "user": { "login": "valid-partial" },
+          "author_association": "NONE",
+          "created_at": "2026-12-25T10:00:00Z"
+        },
+        "state": {
+          "reviewed": true,
+          "approved": false,
+          "headStale": false,
+          "sizeLabel": "S",
+          "blocking": 0,
+          "maintainer": 0,
+          "suggestion": 0,
+          "aiMaintainer": 0,
+          "rules": []
+        },
+        "daysWaiting": 1
+      },
+      {
+        "pr": {
+          "number": 203,
+          "title": "chore: update readme 1",
+          "body": "<!-- template -->\n## What\n_No response_\n- [ ] Tests",
+          "user": { "login": "burst-author" },
+          "author_association": "FIRST_TIME_CONTRIBUTOR",
+          "created_at": "2026-12-25T10:00:00Z"
+        },
+        "state": {
+          "reviewed": false,
+          "approved": false,
+          "headStale": false,
+          "sizeLabel": "S",
+          "blocking": 0,
+          "maintainer": 0,
+          "suggestion": 0,
+          "aiMaintainer": 0,
+          "rules": []
+        },
+        "daysWaiting": 1
+      },
+      {
+        "pr": {
+          "number": 204,
+          "title": "chore: update readme 2",
+          "body": "<!-- template -->\n## What\nN/A",
+          "user": { "login": "burst-author" },
+          "author_association": "FIRST_TIME_CONTRIBUTOR",
+          "created_at": "2026-12-25T11:00:00Z"
+        },
+        "state": {
+          "reviewed": false,
+          "approved": false,
+          "headStale": false,
+          "sizeLabel": "S",
+          "blocking": 0,
+          "maintainer": 0,
+          "suggestion": 0,
+          "aiMaintainer": 0,
+          "rules": []
+        },
+        "daysWaiting": 1
+      },
+      {
+        "pr": {
+          "number": 205,
+          "title": "chore: update readme 3",
+          "body": "<!-- template -->\n## What\nNone",
+          "user": { "login": "burst-author" },
+          "author_association": "FIRST_TIME_CONTRIBUTOR",
+          "created_at": "2026-12-25T12:00:00Z"
+        },
+        "state": {
+          "reviewed": false,
+          "approved": false,
+          "headStale": false,
+          "sizeLabel": "S",
+          "blocking": 0,
+          "maintainer": 0,
+          "suggestion": 0,
+          "aiMaintainer": 0,
+          "rules": []
+        },
+        "daysWaiting": 1
+      },
+      {
+        "pr": {
+          "number": 206,
+          "title": "feat: auto generated change",
+          "body": "<!-- empty -->\n## Summary\n- [ ] Checked",
+          "user": { "login": "tool-only-empty" },
+          "author_association": "NONE",
+          "created_at": "2026-12-25T10:00:00Z"
+        },
+        "state": {
+          "reviewed": false,
+          "approved": false,
+          "headStale": false,
+          "sizeLabel": "M",
+          "blocking": 0,
+          "maintainer": 0,
+          "suggestion": 0,
+          "aiMaintainer": 0,
+          "rules": []
+        },
+        "commits": [{ "commit": { "message": "feat: change\n\nGenerated with Claude Code" } }],
+        "daysWaiting": 1
+      }
+    ],
+    "expect": {
+      "mustFind": [
+        "suggest:#203:needs-human-check",
+        "suggest:#206:needs-human-check"
+      ],
+      "mustNotFind": [
+        "suggest:#201:needs-human-check",
+        "suggest:#202:needs-human-check"
+      ]
+    }
+  }
+]

@@ -591,6 +591,77 @@ export function parseMarker(text = '') {
   };
 }
 
+export const QUEUE_MARKER = '<!-- centinela-queue -->';
+
+const STATE_HEAD = /^[a-f0-9]{7,40}$/;
+const STATE_SIZE = /^[A-Za-z0-9_-]{1,16}$/;
+const STATE_RULE = /^[a-z0-9][a-z0-9-]*$/;
+const STATE_MARKER_LINE = new RegExp(
+  `^<!-- ${MARKER} [^\\n]*-->\\r?\\n<!-- centinela-state ([A-Za-z0-9_=, -]*) -->`
+);
+
+/** Structured line-2 state marker emitted beneath line 1 on PR comments for queue scoring. */
+export function stateMarkerFor({
+  head = null,
+  size = null,
+  blocking = 0,
+  maintainer = 0,
+  suggestion = 0,
+  rules = [],
+} = {}) {
+  const fields = [];
+  const cleanHead = typeof head === 'string' ? head.trim().toLowerCase() : '';
+  if (STATE_HEAD.test(cleanHead)) fields.push(`head=${cleanHead}`);
+  const cleanSize = typeof size === 'string' ? size.trim() : '';
+  if (STATE_SIZE.test(cleanSize)) fields.push(`size=${cleanSize}`);
+  const count = n => (Number.isInteger(n) && n >= 0 ? n : 0);
+  fields.push(`blocking=${count(blocking)}`);
+  fields.push(`maintainer=${count(maintainer)}`);
+  fields.push(`suggestion=${count(suggestion)}`);
+  const cleanRules = [
+    ...new Set(
+      (Array.isArray(rules) ? rules : []).filter(r => typeof r === 'string' && STATE_RULE.test(r))
+    ),
+  ]
+    .sort()
+    .slice(0, 50);
+  fields.push(`rules=${cleanRules.join(',')}`);
+  return `<!-- centinela-state ${fields.join(' ')} -->`;
+}
+
+/** Parses the structured state marker anchored immediately after line 1, or returns null. */
+export function parseStateMarker(text = '') {
+  const match = String(text ?? '').match(STATE_MARKER_LINE);
+  if (!match) return null;
+  const fields = Object.fromEntries(
+    match[1]
+      .trim()
+      .split(' ')
+      .filter(Boolean)
+      .map(pair => {
+        const eq = pair.indexOf('=');
+        return eq < 0 ? [pair, ''] : [pair.slice(0, eq), pair.slice(eq + 1)];
+      })
+  );
+  const head = STATE_HEAD.test(fields.head ?? '') ? fields.head : null;
+  const size = STATE_SIZE.test(fields.size ?? '') ? fields.size : null;
+  const parseCount = raw => (/^\d+$/.test(raw ?? '') ? Number(raw) : 0);
+  const rules = fields.rules
+    ? fields.rules
+        .split(',')
+        .filter(r => STATE_RULE.test(r))
+        .slice(0, 50)
+    : [];
+  return {
+    head,
+    size,
+    blocking: parseCount(fields.blocking),
+    maintainer: parseCount(fields.maintainer),
+    suggestion: parseCount(fields.suggestion),
+    rules,
+  };
+}
+
 export function readMarker(text = '') {
   return parseMarker(text)?.key ?? null;
 }

@@ -12,6 +12,12 @@ import { parseConfig, resolveConfig } from '../src/lib/config.mjs';
 import { checkBranchState, checkCiFailures, checkMigrationCollisions, checkPrOverlap } from '../src/lib/hygiene.mjs';
 import { applySuppressions, detectRegressionPulls, planLearningUpdates } from '../src/lib/learnings.mjs';
 import { applyStack } from '../src/lib/packs.mjs';
+import {
+  countAuthorBursts,
+  detectMassGeneratedSignals,
+  rankPullRequests,
+  scorePullRequest,
+} from '../src/lib/queue.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -23,6 +29,43 @@ export function evaluateCase(entry) {
   });
 
   let actual = [];
+  if (entry.kind === 'queue') {
+    const items = entry.items ?? [];
+    const burstCounts = countAuthorBursts(items.map(item => item.pr));
+    const scored = items.map(item => {
+      const massSignals = detectMassGeneratedSignals({
+        pr: item.pr,
+        authorBurstCount: burstCounts.get(item.pr.number) ?? 1,
+        commits: item.commits ?? [],
+      });
+      return scorePullRequest({
+        pr: item.pr,
+        state: item.state,
+        daysWaiting: item.daysWaiting ?? 0,
+        massSignals,
+        config,
+      });
+    });
+    const ranked = rankPullRequests(scored);
+    const foundIds = new Set([`order:${ranked.map(e => e.number).join(',')}`]);
+    ranked.forEach((item, index) => {
+      foundIds.add(`rank${index + 1}:#${item.number}`);
+      if (item.suggestedLabel) foundIds.add(`suggest:#${item.number}:${item.suggestedLabel}`);
+    });
+    const mustFind = entry.expect?.mustFind ?? [];
+    const mustNotFind = entry.expect?.mustNotFind ?? [];
+    const truePositives = mustFind.filter(id => foundIds.has(id));
+    const falseNegatives = mustFind.filter(id => !foundIds.has(id));
+    const falsePositives = mustNotFind.filter(id => foundIds.has(id));
+    return {
+      id: entry.id,
+      passed: falseNegatives.length === 0 && falsePositives.length === 0,
+      truePositives,
+      falseNegatives,
+      falsePositives,
+      found: [...foundIds],
+    };
+  }
   if (entry.kind === 'regression-learn') {
     const detected =
       config.learnings?.harvestRegressions === false
@@ -140,6 +183,7 @@ const DEFAULT_FIXTURES = [
   path.join(here, 'fixtures/regression-learning-cases.json'),
   path.join(here, 'fixtures/glob-cases.json'),
   path.join(here, 'fixtures/regex-safety-cases.json'),
+  path.join(here, 'fixtures/queue-cases.json'),
 ];
 
 export function runSuite(fixturePath = DEFAULT_FIXTURES) {

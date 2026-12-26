@@ -20,7 +20,17 @@ import { collectHygiene } from './lib/hygiene.mjs';
 import { applyStack, detectStack } from './lib/packs.mjs';
 import { findContributing, loadTemplateSections } from './lib/template.mjs';
 import { isWorkflow } from './lib/workflows.mjs';
-import { renderComment, resolveUiLanguage } from './lib/render.mjs';
+import { queueTitle, renderComment, renderQueue, resolveUiLanguage } from './lib/render.mjs';
+import {
+  countAuthorBursts,
+  daysWithoutResponse,
+  detectMassGeneratedSignals,
+  isOwnQueueIssue,
+  ownQueueIssue,
+  parsePrState,
+  rankPullRequests,
+  scorePullRequest,
+} from './lib/queue.mjs';
 import { cloudReporter } from './lib/cloud.mjs';
 import { buildRunEvent, summarizeUsage } from './lib/run-event.mjs';
 import {
@@ -267,6 +277,7 @@ export function parseTarget(argv, env) {
   const manual = { dryRun, force, configFile, action: null, ref: null };
   if (argv.includes('--lifecycle')) return { kind: 'lifecycle', ...manual };
   if (argv.includes('--learn')) return { kind: 'learn', ...manual };
+  if (argv.includes('--queue')) return { kind: 'queue', ...manual };
   // A manual AI review; with --dry-run it only reports the prompt size and calls nothing.
   if (flag('--pr') && argv.includes('--review')) {
     return {
@@ -303,6 +314,9 @@ export function parseTarget(argv, env) {
     const dispatchDry = dryRun || inputs.dry_run === 'true' || inputs.dry_run === true;
     if (mode === 'learn') {
       return { kind: 'learn', dryRun: dispatchDry, force: dispatchDry, configFile, action: null, ref: null };
+    }
+    if (mode === 'queue') {
+      return { kind: 'queue', dryRun: dispatchDry, force: dispatchDry, configFile, action: null, ref: null };
     }
     if (mode === 'review' && num) {
       return {
@@ -959,6 +973,14 @@ export async function triagePullRequest({
   }
 
   const walkthrough = buildWalkthrough({ files, config: effective, language });
+  const stateSummary = {
+    head: pr.head.sha,
+    size: size.label,
+    blocking: findings.filter(f => f.severity === 'blocking').length,
+    maintainer: findings.filter(f => f.severity === 'maintainer').length,
+    suggestion: findings.filter(f => f.severity === 'suggestion').length,
+    rules: [...new Set(findings.map(f => f.id))],
+  };
   const body = renderComment({
     kind: 'pr',
     repo,
@@ -978,6 +1000,7 @@ export async function triagePullRequest({
     welcome,
     walkthrough,
     aiBudgetNotice,
+    stateSummary,
   });
   const description =
     result.state === 'success'
@@ -1126,6 +1149,9 @@ export async function triageIssue({
   const startedAt = clock();
   const issue = await client.issue(number);
   if (issue.pull_request) return log(`#${number} is a pull request; skipped`);
+  if (isOwnQueueIssue(issue, botLogin)) {
+    return log(`#${number} is Centinela's queue issue; skipped`);
+  }
   if (issue.state !== 'open' && !force) return log(`#${number} is ${issue.state}; nothing to do`);
   const labels = issue.labels.map(label => (typeof label === 'string' ? label : label.name));
   const authorIsMaintainer = await isVerifiedMaintainer({
@@ -2313,6 +2339,7 @@ export async function runBackfill(options, { limit = 10, scan = 50 } = {}) {
     const author = item.user?.login;
     const itemLabels = (item.labels ?? []).map(l => (typeof l === 'string' ? l : l.name));
     if (item.draft === true) continue;
+    if (isOwnQueueIssue(item, botLogin)) continue;
     const lowerAuthor = String(author ?? '').toLowerCase();
     if ((config.skipAuthors ?? []).some(a => String(a).toLowerCase() === lowerAuthor)) continue;
     const authorIsMaintainer = await isVerifiedMaintainer({
@@ -2401,6 +2428,172 @@ export async function runLifecycle({ client, config, dryRun, botLogin, log, now 
   return actions;
 }
 
+/**
+ * Builds and publishes the single-repository prioritized open PR queue issue.
+ * Uses only deterministic signals and existing Centinela comments (zero LLM calls).
+ */
+export async function runQueue({
+  client,
+  config,
+  repo,
+  dryRun = false,
+  force = false,
+  botLogin = null,
+  log = () => {},
+  now = Date.now(),
+}) {
+  if (!config.queue?.enabled && !(force && dryRun)) {
+    log('queue is off');
+    return null;
+  }
+
+  const scanLimit = 1000;
+  const rawPulls = await client.openPulls(scanLimit + 1, { sort: 'created', direction: 'asc' });
+  const scanTruncated = rawPulls.length > scanLimit;
+  const candidates = rawPulls.slice(0, scanLimit);
+
+  const skipAuthors = new Set((config.skipAuthors ?? []).map(a => String(a).toLowerCase()));
+  const maintainerCache = new Map();
+  const filtered = [];
+
+  for (const pr of candidates) {
+    if (pr.draft === true) continue;
+    const login = pr.user?.login;
+    const lowerLogin = String(login ?? '').toLowerCase();
+    if (skipAuthors.has(lowerLogin)) continue;
+    if ((config.mode ?? 'external') !== 'all') {
+      let isMaint = maintainerCache.get(lowerLogin);
+      if (isMaint === undefined) {
+        isMaint = await isVerifiedMaintainer({
+          client,
+          login,
+          association: pr.author_association,
+          config,
+        });
+        maintainerCache.set(lowerLogin, isMaint);
+      }
+      const prLabels = (pr.labels ?? []).map(l => (typeof l === 'string' ? l : l.name));
+      if (
+        shouldSkip({
+          author: login,
+          association: pr.author_association,
+          labels: prLabels,
+          draft: false,
+          config,
+          isMaintainerOverride: isMaint,
+        })
+      ) {
+        continue;
+      }
+    }
+    filtered.push(pr);
+  }
+
+  const burstCounts = countAuthorBursts(filtered);
+  const truncated = filtered.length > config.queue.maxPrs || scanTruncated;
+  const pulls = filtered.slice(0, config.queue.maxPrs);
+
+  const entries = [];
+  for (const pr of pulls) {
+    let timeline = [];
+    let commentEvents = [];
+    if (typeof client.timeline === 'function') {
+      timeline = await client.timeline(pr.number);
+      commentEvents = timeline
+        .filter(ev => ev?.event === 'commented')
+        .map(ev => ({ ...ev, user: ev.user ?? ev.actor }));
+    } else if (typeof client.comments === 'function') {
+      commentEvents = await client.comments(pr.number);
+    }
+
+    const triageComment = ownComment(commentEvents, botLogin);
+    const aiComment =
+      commentEvents.findLast(
+        c =>
+          c.user?.type === 'Bot' &&
+          (!botLogin || c.user.login === botLogin) &&
+          c.body?.startsWith(`${AI_MARKER} `)
+      ) ?? null;
+
+    const state = parsePrState({ pr, triageComment, aiComment, config });
+    const daysWaiting = daysWithoutResponse({
+      pr,
+      timeline,
+      comments: commentEvents,
+      config,
+      botLogin,
+      now,
+    });
+    const authorBurstCount = burstCounts.get(pr.number) ?? 1;
+    let massSignals = detectMassGeneratedSignals({ pr, authorBurstCount });
+    if (
+      config.queue.suggestLabel &&
+      massSignals.length === 1 &&
+      !massSignals.includes('tool-signature') &&
+      typeof client.pullCommits === 'function'
+    ) {
+      const commits = await client.pullCommits(pr.number).catch(() => []);
+      massSignals = detectMassGeneratedSignals({ pr, authorBurstCount, commits });
+    }
+    entries.push(scorePullRequest({ pr, state, daysWaiting, massSignals, config }));
+  }
+
+  const ranked = rankPullRequests(entries);
+  const language = config.language?.output === 'es' ? 'es' : 'en';
+  const formality = config.language?.formality === 'tu' ? 'tu' : 'usted';
+  const title = queueTitle({ config, language });
+  const body = renderQueue({
+    entries: ranked,
+    repo,
+    config,
+    language,
+    formality,
+    now,
+    truncated,
+  });
+
+  if (dryRun) {
+    log(body);
+    return { entries: ranked, title, body, issueNumber: null, action: 'dry-run' };
+  }
+
+  const { issues, complete } = await client.openIssues(2000, {
+    stopWhen: issue => isOwnQueueIssue(issue, botLogin),
+  });
+  const existing = ownQueueIssue(issues, botLogin);
+
+  if (existing) {
+    await client.updateIssue(existing.number, { title, body });
+    if (config.queue.pin && !existing.pinned && existing.node_id) {
+      const pinned = await client.pinIssue(existing.node_id);
+      if (!pinned) log(`queue: could not pin #${existing.number} (3-pin cap or token permissions)`);
+    }
+    log(`queue: updated #${existing.number} (${ranked.length} PR(s))`);
+    return { entries: ranked, title, body, issueNumber: existing.number, action: 'updated' };
+  }
+
+  if (!complete) {
+    log(
+      'queue lookup incomplete (exceeded 2,000 open issues or API fallback truncated); skipping create to avoid duplicates'
+    );
+    return { entries: ranked, title, body, issueNumber: null, action: 'skipped-incomplete' };
+  }
+
+  const created = await client.createIssue({ title, body });
+  if (config.queue.pin && created?.node_id) {
+    const pinned = await client.pinIssue(created.node_id);
+    if (!pinned) log(`queue: could not pin #${created.number} (3-pin cap or token permissions)`);
+  }
+  log(`queue: created #${created?.number ?? '?'} (${ranked.length} PR(s))`);
+  return {
+    entries: ranked,
+    title,
+    body,
+    issueNumber: created?.number ?? null,
+    action: 'created',
+  };
+}
+
 /** Label events matter only for opt-in, approval, bug and action-request labels. */
 export function relevantEvent(target, config) {
   if (target.action !== 'labeled' && target.action !== 'unlabeled') return true;
@@ -2461,6 +2654,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
   if (
     target.kind !== 'lifecycle' &&
     target.kind !== 'learn' &&
+    target.kind !== 'queue' &&
     !relevantEvent(target, config)
   )
     return log(`label ${target.eventLabel} does not affect the review`);
@@ -2497,9 +2691,25 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
   if (target.kind === 'learn') {
     return runLearn({ options, openPr: !target.dryRun, env });
   }
+  if (target.kind === 'queue') {
+    return runQueue({
+      client,
+      config,
+      repo,
+      dryRun: target.dryRun,
+      force: target.force,
+      botLogin,
+      log: writeSummary,
+    });
+  }
   if (target.kind === 'lifecycle') {
     await runLifecycle({ client, config, dryRun: target.dryRun, botLogin, log: writeSummary });
     await runBackfill(options);
+    if (config.queue?.enabled) {
+      await runQueue({ client, config, repo, dryRun: target.dryRun, botLogin, log: writeSummary }).catch(
+        error => writeSummary(`queue update failed: ${error.message}`)
+      );
+    }
     if (config.learnings?.weeklyPr && new Date().getUTCDay() === 1) {
       await runLearn({ options, openPr: !target.dryRun, env }).catch(error =>
         writeSummary(`weekly learning pass failed: ${error.message}`)

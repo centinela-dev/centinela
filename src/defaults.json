@@ -155,6 +155,22 @@
     "remindAfterDays": 14,
     "closeAfterDays": null
   },
+  "queue": {
+    "enabled": false,
+    "pin": true,
+    "maxPrs": 100,
+    "title": null,
+    "suggestLabel": null,
+    "weights": {
+      "blocking": 30,
+      "maintainer": 20,
+      "sensitivePath": 25,
+      "size": 5,
+      "dependency": 15,
+      "firstContribution": 10,
+      "daysWithoutResponse": 2
+    }
+  },
   "issues": {
     "productName": null,
     "bugLabel": "bug",
