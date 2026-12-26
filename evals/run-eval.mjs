@@ -85,6 +85,7 @@ export function evaluateCase(entry) {
       title: entry.title,
       body: entry.body,
       labels: entry.labels ?? [],
+      issueType: entry.issueType ?? null,
       config,
     });
   } else {
