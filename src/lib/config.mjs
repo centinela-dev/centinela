@@ -208,6 +208,17 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
   ) {
     throw new Error('centinela: conversation.maxAuthorReplies must be zero, a positive number or null');
   }
+  if (!isObject(config.issues)) {
+    throw new Error('centinela: issues must be an object');
+  }
+  for (const key of ['maxAiTriagePerHour', 'maxAiTriagePerIssue']) {
+    if (
+      config.issues[key] !== null &&
+      !(Number.isInteger(config.issues[key]) && config.issues[key] >= 0 && config.issues[key] <= 50)
+    ) {
+      throw new Error(`centinela: issues.${key} must be an integer between 0 and 50, or null`);
+    }
+  }
   for (const key of ['maintainers', 'skipAuthors']) {
     if (!Array.isArray(config[key]) || !config[key].every(login => typeof login === 'string'))
       throw new Error(`centinela: ${key} must be a list of logins`);

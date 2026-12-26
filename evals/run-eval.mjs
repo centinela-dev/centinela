@@ -10,6 +10,7 @@ import { askClaude, buildPrompt, createModel, validFindings } from '../src/lib/a
 import { checkIssue, checkPullRequest } from '../src/lib/checks.mjs';
 import { parseConfig, resolveConfig } from '../src/lib/config.mjs';
 import { checkBranchState, checkCiFailures, checkMigrationCollisions, checkPrOverlap } from '../src/lib/hygiene.mjs';
+import { checkIssueAiTriageQuota } from '../src/lib/issues.mjs';
 import { applySuppressions, detectRegressionPulls, planLearningUpdates } from '../src/lib/learnings.mjs';
 import { applyStack } from '../src/lib/packs.mjs';
 
@@ -66,6 +67,27 @@ export function evaluateCase(entry) {
         foundIds.add(`path-instruction:${item.entry.paths.join(',')}`);
       }
     }
+    const mustFind = entry.expect?.mustFind ?? [];
+    const mustNotFind = entry.expect?.mustNotFind ?? [];
+    const truePositives = mustFind.filter(id => foundIds.has(id));
+    const falseNegatives = mustFind.filter(id => !foundIds.has(id));
+    const falsePositives = mustNotFind.filter(id => foundIds.has(id));
+    return {
+      id: entry.id,
+      passed: falseNegatives.length === 0 && falsePositives.length === 0,
+      truePositives,
+      falseNegatives,
+      falsePositives,
+      found: [...foundIds],
+    };
+  }
+  if (entry.kind === 'issue-ai-quota') {
+    const quota = checkIssueAiTriageQuota({
+      runTimestamps: entry.runTimestamps ?? [],
+      now: entry.now ?? 1_700_000_000_000,
+      config,
+    });
+    const foundIds = new Set([quota.allowed ? 'allowed' : quota.reason]);
     const mustFind = entry.expect?.mustFind ?? [];
     const mustNotFind = entry.expect?.mustNotFind ?? [];
     const truePositives = mustFind.filter(id => foundIds.has(id));
@@ -140,6 +162,7 @@ const DEFAULT_FIXTURES = [
   path.join(here, 'fixtures/regression-learning-cases.json'),
   path.join(here, 'fixtures/glob-cases.json'),
   path.join(here, 'fixtures/regex-safety-cases.json'),
+  path.join(here, 'fixtures/issue-ai-quota-cases.json'),
 ];
 
 export function runSuite(fixturePath = DEFAULT_FIXTURES) {

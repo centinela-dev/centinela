@@ -320,6 +320,8 @@
         "bugLabel": { "type": "string" },
         "aiTriage": { "type": "boolean" },
         "aiModel": { "type": "string" },
+        "maxAiTriagePerHour": { "type": ["integer", "null"], "minimum": 0, "maximum": 50 },
+        "maxAiTriagePerIssue": { "type": ["integer", "null"], "minimum": 0, "maximum": 50 },
         "autoLabel": { "type": "boolean" },
         "detectDuplicates": { "type": "boolean" },
         "detectFixedInMain": { "type": "boolean" },

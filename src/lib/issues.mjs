@@ -2,6 +2,8 @@ import { sha256 } from './core.mjs';
 import { resolveReviewLanguage } from './ai.mjs';
 
 export const ISSUE_AI_MARKER = '<!-- centinela-issue-ai';
+export const ISSUE_AI_RUNS_MARKER = '<!-- centinela-issue-ai-runs ';
+export const MAX_ISSUE_RUN_TIMESTAMPS = 50;
 
 export const ISSUE_TRIAGE_SCHEMA = {
   type: 'object',
@@ -283,6 +285,86 @@ export const issueAiKey = issue =>
 export const readIssueAiKey = (body = '') =>
   body.match(/^<!-- centinela-issue-ai key=([a-f0-9]+) -->/)?.[1] ?? null;
 
+const sanitizeRunTimestamps = (runTimestamps = []) =>
+  (Array.isArray(runTimestamps) ? runTimestamps : [])
+    .map(ts => (typeof ts === 'number' && Number.isFinite(ts) && ts > 0 ? Math.trunc(ts) : 0))
+    .filter(ts => ts > 0)
+    .slice(-MAX_ISSUE_RUN_TIMESTAMPS);
+
+/** Reads automated AI issue triage epoch-ms timestamps anchored beneath the top AI marker. */
+export function readIssueAiRunTimestamps(body = '') {
+  const header = String(body ?? '').slice(0, 1200);
+  const match = header.match(
+    /^<!-- centinela-issue-ai [^\r\n]*-->\r?\n<!-- centinela-issue-ai-runs ([0-9,]*) -->(?=\r?\n|$)/
+  );
+  if (!match || !match[1]) return [];
+  return sanitizeRunTimestamps(match[1].split(',').map(n => Number(n)));
+}
+
+/** Inserts, updates, or clears the anchored line-2 AI issue triage runs marker in place. */
+export function stampIssueAiRunTimestamps(body = '', runTimestamps = []) {
+  const text = String(body ?? '');
+  const line1Match = text.match(/^(<!-- centinela-issue-ai [^\r\n]*-->)(\r?\n|$)/);
+  if (!line1Match) return text;
+  const recentRuns = sanitizeRunTimestamps(runTimestamps);
+  const line1 = line1Match[1];
+  const eol = line1Match[2] || '\n';
+  const rest = text.slice(line1Match[0].length);
+  const existingLine2 = rest.match(/^<!-- centinela-issue-ai-runs [0-9,]* -->(?:\r?\n|$)/);
+  const afterLine2 = existingLine2 ? rest.slice(existingLine2[0].length) : rest;
+  if (!recentRuns.length) {
+    if (!existingLine2) return text;
+    return afterLine2 ? `${line1}${eol}${afterLine2}` : line1;
+  }
+  const runsLine = `${ISSUE_AI_RUNS_MARKER}${recentRuns.join(',')} -->`;
+  if (existingLine2) {
+    const line2Eol = existingLine2[0].endsWith('\r\n')
+      ? '\r\n'
+      : existingLine2[0].endsWith('\n')
+        ? '\n'
+        : '';
+    return `${line1}${eol}${runsLine}${line2Eol}${afterLine2}`;
+  }
+  return line1Match[2] ? `${line1}${eol}${runsLine}${eol}${rest}` : `${line1}\n${runsLine}`;
+}
+
+/** Enforces per-issue hourly and total automatic AI issue triage caps. */
+export function checkIssueAiTriageQuota({ runTimestamps = [], now = Date.now(), config = {} } = {}) {
+  const maxPerHour =
+    config.issues?.maxAiTriagePerHour === undefined ? 3 : config.issues.maxAiTriagePerHour;
+  const maxPerIssue =
+    config.issues?.maxAiTriagePerIssue === undefined ? 5 : config.issues.maxAiTriagePerIssue;
+  const runs = sanitizeRunTimestamps(runTimestamps);
+  const hourAgo = now - 3_600_000;
+  const inLastHour = runs.filter(ts => ts >= hourAgo).length;
+  const total = runs.length;
+  if (maxPerHour !== null && inLastHour >= maxPerHour) {
+    return { allowed: false, reason: 'hourly-limit', inLastHour, total };
+  }
+  if (maxPerIssue !== null && total >= maxPerIssue) {
+    return { allowed: false, reason: 'issue-limit', inLastHour, total };
+  }
+  return { allowed: true, reason: null, inLastHour, total };
+}
+
+/** Renders the pre-call placeholder comment used to persist attempt history before model execution. */
+export function renderPendingIssueAiComment({
+  runTimestamps = [],
+  language = 'en',
+  formality: _formality = 'usted',
+} = {}) {
+  const es = language === 'es';
+  const recentRuns = sanitizeRunTimestamps(runTimestamps);
+  const out = [`${ISSUE_AI_MARKER} key=pending -->`];
+  if (recentRuns.length) out.push(`${ISSUE_AI_RUNS_MARKER}${recentRuns.join(',')} -->`);
+  out.push(
+    es
+      ? 'El triage con IA ha comenzado y su resultado aparecerá aquí. Si no aparece, un mantenedor puede comentar `/centinela triage`.'
+      : 'AI triage has started and its result will appear here. If it does not, a maintainer can comment `/centinela triage`.'
+  );
+  return out.join('\n');
+}
+
 const clean = (text = '', max = 900) =>
   String(text)
     .slice(0, max)
@@ -297,10 +379,13 @@ export function renderIssueAiComment({
   closed = false,
   language = 'en',
   formality = 'usted',
+  runTimestamps = [],
 }) {
   const es = language === 'es';
   const tu = es && formality === 'tu';
   const out = [`${ISSUE_AI_MARKER} key=${issueAiKey(issue)} -->`];
+  const recentRuns = sanitizeRunTimestamps(runTimestamps);
+  if (recentRuns.length) out.push(`${ISSUE_AI_RUNS_MARKER}${recentRuns.join(',')} -->`);
   out.push(clean(result.summary, 900), '');
 
   if (result.fixedByPr) {

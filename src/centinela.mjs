@@ -73,10 +73,14 @@ import {
 } from './lib/ai.mjs';
 import {
   ISSUE_AI_MARKER,
+  checkIssueAiTriageQuota,
   issueAiKey,
   loadLinkedIssues,
   readIssueAiKey,
+  readIssueAiRunTimestamps,
   renderIssueAiComment,
+  renderPendingIssueAiComment,
+  stampIssueAiRunTimestamps,
   triageIssueWithAi,
 } from './lib/issues.mjs';
 import {
@@ -1234,16 +1238,32 @@ export async function triageIssue({
     (runAi || config.issues?.aiTriage !== false) && (model || aiConfigured(env, config));
   if (shouldRunAi) {
     const aiStartedAt = clock();
+    const manualAi = Boolean(runAi || force);
     const existingAi =
       comments.findLast(
         c =>
           c.user?.type === 'Bot' &&
           (!botLogin || c.user.login === botLogin) &&
-          c.body?.startsWith(ISSUE_AI_MARKER)
+          c.body?.startsWith(`${ISSUE_AI_MARKER} `)
       ) ?? null;
-    if (existingAi && readIssueAiKey(existingAi.body) === issueAiKey(issue) && !runAi && !force) {
+    if (existingAi && readIssueAiKey(existingAi.body) === issueAiKey(issue) && !manualAi) {
       return { findings };
     }
+    const previousRuns = readIssueAiRunTimestamps(existingAi?.body);
+    if (!manualAi) {
+      const quota = checkIssueAiTriageQuota({
+        runTimestamps: previousRuns,
+        now: aiStartedAt,
+        config,
+      });
+      if (!quota.allowed) {
+        log(
+          `#${number} auto AI issue triage paused (${quota.reason}: ${quota.inLastHour}/hr, ${quota.total} total); comment /centinela triage when ready`
+        );
+        return { findings };
+      }
+    }
+    const nextRuns = manualAi ? previousRuns : [...previousRuns, aiStartedAt];
     const baseRef = ref ?? (await client.repository().catch(() => ({ default_branch: 'main' }))).default_branch;
     const [rules, stack] = await Promise.all([
       loadProjectRules({ client, ref: baseRef, paths: config.ai.rules }),
@@ -1260,6 +1280,35 @@ export async function triageIssue({
     });
     const language = resolveUiLanguage({ title: issue.title, body: issue.body ?? '', config });
     const aiModel = model ?? (await createModel(env, fetch, config));
+    let aiComment = existingAi;
+    if (!dryRun && !manualAi) {
+      const preCallBody = existingAi
+        ? stampIssueAiRunTimestamps(existingAi.body, nextRuns)
+        : renderPendingIssueAiComment({
+            runTimestamps: nextRuns,
+            language,
+            formality: config.language?.formality,
+          });
+      if (!readIssueAiRunTimestamps(preCallBody).includes(aiStartedAt)) {
+        log(`#${number} could not record AI issue triage attempt (invalid marker); skipping`);
+        return { findings };
+      }
+      try {
+        const res = await client.upsertComment(number, existingAi, preCallBody);
+        if (res && typeof res === 'object' && 'data' in res && !res.data?.id) {
+          log(`#${number} could not record AI issue triage attempt (missing comment id); skipping`);
+          return { findings };
+        }
+        aiComment = res?.data?.id
+          ? { ...(existingAi ?? {}), id: res.data.id, body: preCallBody }
+          : existingAi
+            ? { ...existingAi, body: preCallBody }
+            : null;
+      } catch (error) {
+        log(`#${number} could not record AI issue triage attempt (${error.message}); skipping`);
+        return { findings };
+      }
+    }
     const outcome = await triageIssueWithAi({
       model: aiModel,
       client,
@@ -1291,7 +1340,7 @@ export async function triageIssue({
       );
     if (outcome.error) {
       log(`#${number} AI triage failed: ${outcome.error}${outcome.stopReason ? ` (${outcome.stopReason})` : ''}${outcome.preview ? ` · ${outcome.preview}` : ''}`);
-      // A failed call publishes nothing but was still paid for.
+      // The attempt was already recorded before the call; report failure outcome and cost.
       if (!dryRun) await reportAiTriage(outcome.error);
     }
     if (outcome.result) {
@@ -1312,12 +1361,13 @@ export async function triageIssue({
         closed: shouldClose,
         language,
         formality: config.language?.formality,
+        runTimestamps: nextRuns,
       });
       if (dryRun) {
         log(commentBody);
         if (shouldClose) log(`#${number} would close as completed (fixed by #${outcome.result.fixedByPr})`);
       } else {
-        await client.upsertComment(number, existingAi, commentBody);
+        await client.upsertComment(number, aiComment, commentBody);
         if (config.issues?.autoLabel !== false && outcome.result.labels?.length) {
           const toAdd = outcome.result.labels.filter(l => !labels.includes(l));
           for (const name of toAdd) {

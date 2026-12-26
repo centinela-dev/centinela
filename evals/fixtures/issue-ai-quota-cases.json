@@ -1,0 +1,32 @@
+[
+  {
+    "id": "issue-ai-quota-allowed-within-limits",
+    "kind": "issue-ai-quota",
+    "now": 1700000000000,
+    "runTimestamps": [1699999400000, 1699999700000],
+    "expect": {
+      "mustFind": ["allowed"],
+      "mustNotFind": ["hourly-limit", "issue-limit"]
+    }
+  },
+  {
+    "id": "issue-ai-quota-blocked-by-hourly-limit",
+    "kind": "issue-ai-quota",
+    "now": 1700000000000,
+    "runTimestamps": [1699999100000, 1699999400000, 1699999700000],
+    "expect": {
+      "mustFind": ["hourly-limit"],
+      "mustNotFind": ["allowed", "issue-limit"]
+    }
+  },
+  {
+    "id": "issue-ai-quota-blocked-by-issue-limit-after-hour",
+    "kind": "issue-ai-quota",
+    "now": 1700000000000,
+    "runTimestamps": [1699978400000, 1699982000000, 1699985600000, 1699989200000, 1699999700000],
+    "expect": {
+      "mustFind": ["issue-limit"],
+      "mustNotFind": ["allowed", "hourly-limit"]
+    }
+  }
+]

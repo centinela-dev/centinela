@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Rate limits for automatic AI issue triage (`src/defaults.json`, `schema/centinela.schema.json`, `src/lib/config.mjs`, `src/lib/issues.mjs`, `src/centinela.mjs`):** added `issues.maxAiTriagePerHour` (default `3`) and `issues.maxAiTriagePerIssue` (default `5`), accepting integers `0–50` or `null` to disable (`0` pauses automatic AI triage while keeping manual `/centinela triage` available). Automatic runs record their attempt timestamp in an anchored `<!-- centinela-issue-ai-runs ... -->` marker before calling the model (posting a short placeholder comment on the first run and failing closed if the attempt cannot be recorded), so repeated edits, failures, or cancelled runs cannot bypass the cap; manual `/centinela triage`, the `centinela: triage` label, and `--force` bypass the cap while preserving prior run history.
+
 ### Fixed
 - **Pull request checkouts started by a comment (`src/lib/workflows.mjs`, `src/lib/render.mjs`):** `workflow-pr-target-checkout` now covers `issue_comment` workflows, which run with the base repository's token and secrets. Fetching `refs/pull/N`, `pull/N/head` or `gh pr checkout` blocks, and a `ref` computed in an earlier step needs a maintainer. Before, only `pull_request_target` and `workflow_run` were checked.
 - **Actions in the workflow checks (`src/lib/workflows.mjs`, `src/centinela.mjs`, `src/cli-review.mjs`):** changed `action.yml` files get the script injection, pull request checkout and pinning checks. Before, moving a step from a workflow to a composite action hid it from them.

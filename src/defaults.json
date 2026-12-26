@@ -160,6 +160,8 @@
     "bugLabel": "bug",
     "aiTriage": true,
     "aiModel": "claude-sonnet-5-5",
+    "maxAiTriagePerHour": 3,
+    "maxAiTriagePerIssue": 5,
     "autoLabel": true,
     "detectDuplicates": true,
     "detectFixedInMain": true,
