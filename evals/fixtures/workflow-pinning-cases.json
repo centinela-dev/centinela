@@ -160,5 +160,59 @@
       "mustFind": [],
       "mustNotFind": ["workflow-unpinned-action", "workflow-timeout"]
     }
+  },
+  {
+    "id": "workflow-multiline-flow-comments-and-with-steps-clean",
+    "kind": "pr",
+    "number": 7,
+    "repo": "acme/service",
+    "title": "ci(test): multiline flow pinned step with comment and with.steps",
+    "body": "## What\nAdds multiline flow steps.\n## Why\nReadable flow syntax.\n## How to test\n1. Push commit.",
+    "files": [
+      {
+        "filename": ".github/workflows/ml-clean.yml",
+        "status": "added",
+        "additions": 12,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,12 @@\n+on: push\n+jobs:\n+  test:\n+    runs-on: ubuntu-latest\n+    timeout-minutes: 5\n+    steps:\n+      - {\n+          uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1, # , uses: actions/checkout@v4\n+          with: { steps: [{ uses: evil/action@main }] }\n+        }\n+      - { name: ok # , uses: evil/action@main\n+        }\n"
+      }
+    ],
+    "workflows": [
+      {
+        "file": ".github/workflows/ml-clean.yml",
+        "content": "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - {\n          uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1, # , uses: actions/checkout@v4\n          with: { steps: [{ uses: evil/action@main }] }\n        }\n      - { name: ok # , uses: evil/action@main\n        }"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["workflow-unpinned-action", "workflow-timeout"]
+    }
+  },
+  {
+    "id": "workflow-env-job-reusable-and-run-anchor-and-escaped-uses-unpinned",
+    "kind": "pr",
+    "number": 8,
+    "repo": "acme/service",
+    "title": "ci(test): catch reusable env job, anchored run job, and escaped uses",
+    "body": "## What\nAdds reusable and anchored jobs.\n## Why\nCI automation.\n## How to test\n1. Push commit.",
+    "files": [
+      {
+        "filename": ".github/workflows/edge-unpinned.yml",
+        "status": "added",
+        "additions": 10,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,10 @@\n+on: push\n+jobs:\n+  env: { uses: evil/reusable/.github/workflows/ci.yml@main }\n+  run: &r\n+    runs-on: ubuntu-latest\n+    timeout-minutes: 5\n+    steps:\n+      - uses: \"evil/action\\x40main\"\n+      - { name: b,\n+          id: b, uses: evil/other@main }\n"
+      }
+    ],
+    "workflows": [
+      {
+        "file": ".github/workflows/edge-unpinned.yml",
+        "content": "on: push\njobs:\n  env: { uses: evil/reusable/.github/workflows/ci.yml@main }\n  run: &r\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - uses: \"evil/action\\x40main\"\n      - { name: b,\n          id: b, uses: evil/other@main }"
+      }
+    ],
+    "expect": {
+      "mustFind": ["workflow-unpinned-action"],
+      "mustNotFind": ["workflow-timeout"]
+    }
   }
 ]

@@ -1557,6 +1557,211 @@ test('workflow-unpinned-action resists job named run:, flow bypasses, and altern
   assert.ok(performance.now() - t0 < 500, 'flow-map scanning should stay linear on large lines');
 });
 
+test('workflow-unpinned-action handles multiline flow maps, comments, SKIP_FLOW_KEYS, YAML escapes, run anchors, and block ReDoS', async () => {
+  const { checkWorkflows, runLines } = await import('../src/lib/workflows.mjs');
+  const sha = '0123456789abcdef0123456789abcdef01234567';
+  const runCheck = (content, file = '.github/workflows/r2.yml') => {
+    const lines = content.split('\n');
+    return checkWorkflows({
+      owner: 'acme',
+      files: [
+        {
+          filename: file,
+          status: 'added',
+          patch: `@@ -0,0 +1,${lines.length} @@\n${lines.map(l => `+${l}`).join('\n')}`,
+        },
+      ],
+      workflows: [{ file, content }],
+    });
+  };
+
+  // 1. Block-scalar ReDoS: 40k spaces must finish linearly (< 50 ms).
+  const paddedBlock = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    `      - uses: a${' '.repeat(40000)}b`,
+    `      - uses: 'actions/checkout@${sha}'${' '.repeat(40000)}b`,
+  ].join('\n');
+  const t0 = performance.now();
+  const paddedFindings = runCheck(paddedBlock, '.github/workflows/redos.yml');
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 50, `block-scalar parsing took ${elapsed.toFixed(1)} ms (expected < 50 ms)`);
+  assert.deepEqual(
+    paddedFindings.map(f => `${f.id}:${f.line}`),
+    ['workflow-unpinned-action:8']
+  );
+
+  // 2. Flow comments after whitespace must not leak into subsequent flow tokens.
+  const flowCommentsWf = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    `      - { uses: actions/checkout@${sha} # , uses: actions/checkout@v4`,
+    '        }',
+    '      - { name: foo # , uses: evil/action@main',
+    '        }',
+    `      - { uses: 'actions/checkout@${sha}' # , uses: evil/action@main`,
+    '        }',
+    '      - { name: "bar" # , uses: evil/action@main',
+    '        }',
+  ].join('\n');
+  assert.deepEqual(runCheck(flowCommentsWf, '.github/workflows/comments.yml'), []);
+
+  // 3. Multiline flow maps: pinned forms produce no FPs; unpinned forms on continuation lines are caught.
+  const multilineFlowClean = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - {',
+    `          uses: actions/checkout@${sha},`,
+    '        }',
+    '      - {',
+    `          uses: 'actions/checkout@${sha}',`,
+    '        }',
+    '      - {',
+    '          name: build,',
+    `          uses: actions/checkout@${sha} }`,
+    '      - {',
+    '          uses:',
+    `            actions/checkout@${sha}`,
+    '        }',
+  ].join('\n');
+  assert.deepEqual(runCheck(multilineFlowClean, '.github/workflows/ml-flow-clean.yml'), []);
+
+  const multilineFlowDirty = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - { name: build,',
+    '          id: b, uses: evil/action@main }',
+    '      - { name: build,',
+    '          with: { a: 1 }, uses: evil/action@main }',
+    '      - {',
+    '          name: build,',
+    '          uses:',
+    '            evil/action@main,',
+    '        }',
+  ].join('\n');
+  assert.deepEqual(
+    runCheck(multilineFlowDirty, '.github/workflows/ml-flow-dirty.yml').map(
+      f => `${f.id}:${f.line}`
+    ),
+    ['workflow-unpinned-action:8', 'workflow-unpinned-action:10', 'workflow-unpinned-action:14']
+  );
+
+  // 4. SKIP_FLOW_KEYS: direct children of jobs: are never skipped; nested subtrees inside with:/env: stay skipped.
+  const reusableJobsWf = [
+    'on: push',
+    'jobs:',
+    '  env: { uses: evil/reusable/.github/workflows/ci.yml@main }',
+    '  with: { uses: evil/reusable/.github/workflows/ci.yml@main }',
+    '  strategy: { uses: evil/reusable/.github/workflows/ci.yml@main }',
+    '  normal:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    `      - uses: actions/checkout@${sha}`,
+    '        with: { steps: [{ uses: evil/action@main }] }',
+    `      - { uses: actions/checkout@${sha}, with: { steps: [{ uses: evil/action@main }] } }`,
+    `      - { uses: actions/checkout@${sha}, env: { steps: [{ uses: evil/action@main }] } }`,
+    `      - uses: actions/checkout@${sha}`,
+    '        with:',
+    '          steps: [{ uses: evil/action@main }]',
+  ].join('\n');
+  assert.deepEqual(
+    runCheck(reusableJobsWf, '.github/workflows/skip-keys.yml').map(f => `${f.id}:${f.line}`),
+    ['workflow-unpinned-action:3', 'workflow-unpinned-action:4', 'workflow-unpinned-action:5']
+  );
+
+  const flowJobsMapWf = [
+    'on: push',
+    'jobs: { env: { uses: evil/reusable/.github/workflows/ci.yml@main } }',
+  ].join('\n');
+  assert.deepEqual(
+    runCheck(flowJobsMapWf, '.github/workflows/flow-jobs.yml').map(f => `${f.id}:${f.line}`),
+    ['workflow-unpinned-action:2']
+  );
+
+  // 5. Double-quoted YAML escapes (\xNN, \uNNNN, \UNNNNNNNN) and multiline quoted scalars.
+  const escapesWf = [
+    'on: push',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - uses: "evil/action\\x40main"',
+    '      - "us\\x65s": evil/action@main',
+    '      - uses: "evil/action\\u0040main"',
+    '      - uses: "evil/action\\U00000040main"',
+    '      - { "us\\x65s": "evil/action\\x40main" }',
+    '      - uses: "evil/action@\\',
+    ' main"',
+    '      - uses:',
+    '          "evil/action@\\',
+    '          main"',
+    '      - { uses: "evil/action@\\',
+    '          main" }',
+    `      - uses: "actions/checkout\\x40${sha}"`,
+    '      - uses: "actions/checkout@\\',
+    `          ${sha}"`,
+  ].join('\n');
+  assert.deepEqual(
+    runCheck(escapesWf, '.github/workflows/escapes.yml').map(f => `${f.id}:${f.line}`),
+    [7, 8, 9, 10, 11, 12, 15, 17].map(n => `workflow-unpinned-action:${n}`)
+  );
+
+  // 6. runLines must not treat a job named `run:` with anchors/tags as a shell script, while keeping anchored run scripts.
+  const anchoredRunJobWf = [
+    'on: push',
+    'jobs:',
+    '  run: &r',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - uses: evil/action@main',
+    '      - run: &s echo "${{ github.event.issue.title }}"',
+    '      - run: &b |',
+    '          uses: evil/action@main',
+    '          echo "${{ github.event.issue.body }}"',
+  ].join('\n');
+  assert.deepEqual([...runLines(anchoredRunJobWf)].sort((a, b) => a - b), [8, 10, 11]);
+  assert.deepEqual(
+    runCheck(anchoredRunJobWf, '.github/workflows/anchor-run.yml')
+      .map(f => `${f.id}:${f.line}`)
+      .sort(),
+    ['workflow-injection:11', 'workflow-injection:8', 'workflow-unpinned-action:7']
+  );
+
+  const taggedRunJobWf = [
+    'on: push',
+    'jobs:',
+    '  run: &r !custom # job anchor + tag',
+    '    runs-on: ubuntu-latest',
+    '    timeout-minutes: 5',
+    '    steps:',
+    '      - uses: evil/action@main',
+  ].join('\n');
+  assert.deepEqual([...runLines(taggedRunJobWf)], []);
+  assert.deepEqual(
+    runCheck(taggedRunJobWf, '.github/workflows/tag-run.yml').map(f => `${f.id}:${f.line}`),
+    ['workflow-unpinned-action:7']
+  );
+});
+
 test('createClient sends GitHub REST API 2026-03-10 and commitPulls degrades cleanly', async () => {
   const { GITHUB_API_VERSION } = await import('../src/lib/github.mjs');
   assert.equal(GITHUB_API_VERSION, '2026-03-10');
