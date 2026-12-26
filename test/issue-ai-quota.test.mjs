@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
-import { runCommand, runLabeledAction, triageIssue } from '../src/centinela.mjs';
+import { main, parseTarget, runCommand, runLabeledAction, triageIssue } from '../src/centinela.mjs';
 import { DEFAULTS, resolveConfig } from '../src/lib/config.mjs';
 import {
   ISSUE_AI_MARKER,
@@ -848,5 +850,182 @@ test('dryRun performs zero upsertComment writes with or without existing AI comm
     });
     assert.equal(model.calls, 1);
     assert.equal(client.writes.filter(w => w[0] === 'upsertComment').length, 0);
+  }
+});
+
+test('centinela: triage label in main() blocks non-maintainer triage collaborators and allows verified maintainers', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'centinela-label-auth-'));
+  const eventFile = path.join(dir, 'event.json');
+  const now = Date.now();
+  const priorRuns = [now - 30_000, now - 20_000, now - 10_000];
+  const issue = {
+    number: 69,
+    state: 'open',
+    title: 'Crash when exporting CSV',
+    body: 'Steps to reproduce: open app, click export, crash.',
+    labels: [{ name: 'bug' }, { name: 'centinela: triage' }],
+    user: { login: 'contributor', type: 'User' },
+    author_association: 'FIRST_TIME_CONTRIBUTOR',
+  };
+  const existingComment = {
+    id: 77,
+    user: { type: 'Bot', login: 'github-actions[bot]' },
+    body: `${ISSUE_AI_MARKER} key=deadbeefdeadbeef -->\n${ISSUE_AI_RUNS_MARKER}${priorRuns.join(',')} -->\nPrevious triage`,
+  };
+  const permissions = {
+    triager: 'triage',
+    writer: 'write',
+    maintainer: 'maintain',
+    owner: 'admin',
+    contributor: 'none',
+  };
+
+  async function runLabelEvent({ sender }) {
+    const payload = {
+      action: 'labeled',
+      issue,
+      label: { name: 'centinela: triage' },
+      repository: { default_branch: 'main' },
+      ...(sender !== undefined ? { sender } : {}),
+    };
+    writeFileSync(eventFile, JSON.stringify(payload));
+    const logs = [];
+    let aiCalls = 0;
+    let labelRemovals = 0;
+    let lastPatchedBody = null;
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+      const parsed = new URL(url);
+      const method = (init.method ?? 'GET').toUpperCase();
+      if (parsed.hostname === 'api.openai.com' && parsed.pathname.endsWith('/chat/completions')) {
+        aiCalls++;
+        return Response.json({
+          model: 'gpt-5-mini',
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  kind: 'code-bug',
+                  labels: ['bug'],
+                  duplicateOf: 0,
+                  fixedByPr: 0,
+                  closeIfFixed: false,
+                  needsClarification: false,
+                  questions: [],
+                  relevantFiles: ['src/export.mjs'],
+                  contributionBrief: '',
+                  summary: 'Manual maintainer triage succeeded.',
+                }),
+              },
+            },
+          ],
+          usage: { prompt_tokens: 200, completion_tokens: 80 },
+        });
+      }
+      const permMatch = parsed.pathname.match(/^\/repos\/o\/r\/collaborators\/([^/]+)\/permission$/);
+      if (method === 'GET' && permMatch) {
+        const login = decodeURIComponent(permMatch[1]);
+        return Response.json({ permission: permissions[login] ?? 'none' });
+      }
+      if (method === 'GET' && parsed.pathname === '/repos/o/r/issues/69') {
+        return Response.json(issue);
+      }
+      if (method === 'GET' && parsed.pathname === '/repos/o/r/issues/69/comments') {
+        return Response.json([existingComment]);
+      }
+      if (method === 'GET' && parsed.pathname === '/repos/o/r') {
+        return Response.json({ id: 1001, owner: { id: 77 }, default_branch: 'main' });
+      }
+      if (method === 'GET' && parsed.pathname.startsWith('/repos/o/r/git/trees/')) {
+        return Response.json({ tree: [] });
+      }
+      if (method === 'GET' && parsed.pathname === '/search/issues') {
+        return Response.json({ items: [] });
+      }
+      if (method === 'GET' && (parsed.pathname === '/repos/o/r/issues' || parsed.pathname === '/repos/o/r/pulls')) {
+        return Response.json([]);
+      }
+      if (method === 'PATCH' && parsed.pathname === '/repos/o/r/issues/comments/77') {
+        lastPatchedBody = JSON.parse(init.body).body;
+        return Response.json({ id: 77 });
+      }
+      if (method === 'DELETE' && parsed.pathname.startsWith('/repos/o/r/issues/69/labels/')) {
+        labelRemovals++;
+        return Response.json({});
+      }
+      if (method !== 'GET') return Response.json({});
+      return Response.json({ message: 'Not Found' }, { status: 404 });
+    };
+    try {
+      await main(
+        [],
+        {
+          GITHUB_EVENT_NAME: 'issues',
+          GITHUB_EVENT_PATH: eventFile,
+          GITHUB_ACTIONS: 'true',
+          GITHUB_REPOSITORY: 'o/r',
+          GITHUB_SHA: 'base-sha',
+          GITHUB_TOKEN: 'ghs_test',
+          OPENAI_API_KEY: 'sk-test',
+          CENTINELA_AI_PROVIDER: 'openai',
+        },
+        msg => logs.push(msg)
+      );
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    return { logs, aiCalls, labelRemovals, lastPatchedBody };
+  }
+
+  try {
+    // 1. parseTarget captures actor when sender is present and null when omitted.
+    writeFileSync(
+      eventFile,
+      JSON.stringify({
+        action: 'labeled',
+        issue,
+        label: { name: 'centinela: triage' },
+        sender: { login: 'triager', type: 'User' },
+      })
+    );
+    const withSender = parseTarget([], { GITHUB_EVENT_NAME: 'issues', GITHUB_EVENT_PATH: eventFile });
+    assert.deepEqual(withSender.actor, { login: 'triager', type: 'User' });
+
+    writeFileSync(
+      eventFile,
+      JSON.stringify({
+        action: 'labeled',
+        issue,
+        label: { name: 'centinela: triage' },
+      })
+    );
+    const withoutSender = parseTarget([], { GITHUB_EVENT_NAME: 'issues', GITHUB_EVENT_PATH: eventFile });
+    assert.equal(withoutSender.actor, null);
+
+    // 2. Triage-role collaborator cannot bypass quota via `centinela: triage` label.
+    const triagerRun = await runLabelEvent({ sender: { login: 'triager', type: 'User' } });
+    assert.equal(triagerRun.aiCalls, 0);
+    assert.equal(triagerRun.labelRemovals, 0);
+    assert.equal(triagerRun.lastPatchedBody, null);
+    assert.ok(
+      triagerRun.logs.some(l => l.includes('ignoring') && l.includes('triager')),
+      `expected ignore log for triager, got: ${JSON.stringify(triagerRun.logs)}`
+    );
+
+    // 3. Verified maintainers (write, maintain, admin) still run manual AI triage cleanly and preserve history.
+    for (const login of ['writer', 'maintainer', 'owner']) {
+      const maintRun = await runLabelEvent({ sender: { login, type: 'User' } });
+      assert.equal(maintRun.aiCalls, 1, `expected verified maintainer ${login} to invoke AI triage`);
+      assert.equal(maintRun.labelRemovals, 1, `expected label removal for ${login}`);
+      assert.deepEqual(readIssueAiRunTimestamps(maintRun.lastPatchedBody), priorRuns);
+    }
+
+    // 4. Legacy payloads omitting event.sender continue to work without breaking.
+    const legacyRun = await runLabelEvent({ sender: undefined });
+    assert.equal(legacyRun.aiCalls, 1);
+    assert.equal(legacyRun.labelRemovals, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

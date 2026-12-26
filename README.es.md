@@ -168,7 +168,7 @@ Centinela usa módulos nativos de Node.js y el SDK oficial de Claude, que solo s
 ## Eventos de ejecución
 
 Defina el input `run-events-file` (o `CENTINELA_RUN_EVENTS_FILE`) con una ruta y Centinela agrega una línea JSON cada vez que una ejecución publica un resultado: los chequeos determinísticos, la revisión con IA o el triage de issues con IA.
-El triage automático de issues con IA registra un breve comentario de intento antes de llamar al modelo, así que las ejecuciones que fallan o se cancelan igual cuentan para el tope y reportan su resultado y su costo.
+El triage automático de issues con IA registra un breve comentario de intento antes de llamar al modelo, así que las ejecuciones que fallan o se cancelan igual cuentan para el tope; los errores devueltos por el modelo siguen reportando su resultado y su costo en los eventos de ejecución.
 Un issue que pasa los chequeos también se reporta, aunque Centinela no deje un comentario en él; la revisión diaria de pendientes omite esos casos.
 Las ejecuciones en seco y las contribuciones omitidas no reportan nada.
 

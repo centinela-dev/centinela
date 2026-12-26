@@ -413,6 +413,9 @@ export function parseTarget(argv, env) {
     // The head the maintainer saw when they applied a label, immune to a later push.
     eventHeadSha: event.pull_request?.head?.sha ?? null,
     eventLabel: event.label?.name ?? null,
+    actor: event.sender
+      ? { login: event.sender.login ?? null, type: event.sender.type ?? null }
+      : null,
   };
 }
 
@@ -2569,10 +2572,19 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     target.kind === 'issue' &&
     target.action === 'labeled' &&
     target.eventLabel === config.labels.aiTriage?.name
-  )
+  ) {
+    if (
+      target.actor &&
+      !(await isVerifiedMaintainer({ client, login: target.actor.login, config }))
+    ) {
+      return writeSummary(
+        `#${target.number} ignoring ${config.labels.aiTriage.name} from non-maintainer ${target.actor.login || 'unknown'}`
+      );
+    }
     return runLabeledAction(options, config.labels.aiTriage.name, () =>
       triageIssue({ ...options, runAi: true, env, labelEvent: target })
     );
+  }
   if (target.action === 'labeled' && target.eventLabel === config.labels.learn?.name)
     return runLabeledAction(options, config.labels.learn.name, () =>
       runLearn({ options, openPr: !target.dryRun, env })

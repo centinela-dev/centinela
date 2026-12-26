@@ -249,7 +249,7 @@ Centinela uses Node.js built-ins plus the official Claude SDK, which is installe
 ## Run events
 
 Set the `run-events-file` input (or `CENTINELA_RUN_EVENTS_FILE`) to a path and Centinela appends one JSON line each time a run publishes a result: the deterministic checks, the AI review or the AI issue triage.
-Automatic AI issue triage records a short attempt comment before calling the model, so failed or cancelled runs still count toward the cap and report their outcome and cost.
+Automatic AI issue triage records a short attempt comment before calling the model, so failed or cancelled runs still count toward the cap; returned model errors still report their outcome and cost in run events.
 An issue that passes the checks reports too, even though Centinela leaves no comment on it; the daily backfill skips those.
 Dry runs and skipped contributions report nothing.
 
