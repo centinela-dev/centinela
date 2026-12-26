@@ -364,6 +364,7 @@ export function parseTarget(argv, env) {
       configFile,
       ref: event.pull_request?.base?.sha ?? env.GITHUB_SHA ?? null,
       action: event.action ?? null,
+      eventHeadSha: event.pull_request?.head?.sha ?? null,
       conversation: {
         isReviewComment: true,
         comment: event.comment,
@@ -851,6 +852,8 @@ export async function triagePullRequest({
       log(`#${number} could not load pull request reviews: ${error.message}`);
     }
   }
+  const reviewsCheckFailed = Boolean(config.autoApprove?.enabled) && !reviewsLoaded;
+  if (reviewsCheckFailed) dismissFailed = true;
   const prBaseRef = pr.base?.ref ?? null;
   const staleAutoApprovals = activeAutoApprovals(prReviews, botLogin).filter(
     r => r.commit_id !== pr.head.sha || readAutoApproveBase(r.body) !== prBaseRef
@@ -920,7 +923,8 @@ export async function triagePullRequest({
     readMarker(existing.body) === key &&
     !force &&
     !recheck &&
-    !shouldRetryPendingAuto
+    !shouldRetryPendingAuto &&
+    !reviewsCheckFailed
   ) {
     let mustReevaluate = false;
     if (remainingActiveEarly.length && config.autoApprove?.enabled) {
@@ -2555,14 +2559,34 @@ export async function runConversation({
   model = null,
 }) {
   const { client, config, number, dryRun, botLogin, log } = options;
-  if (config.conversation?.enabled === false) return log('conversation replies are off');
   const comment = conversation?.comment;
   if (!comment || comment.user?.type === 'Bot') return log('ignoring bot comment');
+
+  if (conversation.isReviewComment && !conversation.inReplyToId) {
+    if (config.autoApprove?.enabled && !dryRun) {
+      await dismissActiveForPr({
+        client,
+        number,
+        botLogin: botLogin ?? null,
+        language: resolveUiLanguage({ title: '', body: comment.body ?? '', config }),
+        formality: config.language?.formality === 'tu' ? 'tu' : 'usted',
+        reason: 'ineligible',
+        dryRun,
+        log,
+        setFailureOnHead: async () =>
+          (await client.pull?.(number).catch(() => null))?.head?.sha ??
+          options.eventHeadSha ??
+          null,
+        failClosedOnReadError: true,
+      });
+    }
+    return log('top-level review comment is not a Centinela reply');
+  }
+  if (config.conversation?.enabled === false) return log('conversation replies are off');
 
   let parentComment = null;
   let existingReviewComments = [];
   if (conversation.isReviewComment) {
-    if (!conversation.inReplyToId) return log('top-level review comment is not a Centinela reply');
     existingReviewComments = await client.reviewComments(number).catch(() => []);
     parentComment = existingReviewComments.find(c => c.id === conversation.inReplyToId) ?? null;
     const isOwnParent =

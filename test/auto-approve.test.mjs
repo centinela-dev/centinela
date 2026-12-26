@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import {
   AI_MARKER,
@@ -38,9 +40,11 @@ import { createClient } from '../src/lib/github.mjs';
 import { scaffoldForRepo } from '../src/cli-init.mjs';
 import {
   nativeReviewApprovalFor,
+  parseTarget,
   relevantEvent,
   runAiReview,
   runCommand,
+  runConversation,
   runLabeledAiReview,
   triagePullRequest,
 } from '../src/centinela.mjs';
@@ -2106,5 +2110,294 @@ test('Finding 8: auto=1 is cleared after AI error or too-large on the same head 
     await triagePullRequest(runOpts);
     assert.equal(pullFilesCalls, 1, 'subsequent unchanged run must use unchanged fast-path');
     assert.ok(logs.some(l => l.includes('unchanged')));
+  }
+});
+
+test('Round-2 Finding 1: client.reviews() error fails closed on unchanged pull_request_review and ineligible synchronize', async () => {
+  const head = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+  // (a) Unchanged pull_request_review when client.reviews() throws 503.
+  let failReviews = false;
+  let storedReviews = [];
+  const unchangedClient = makeClient({
+    reviewsImpl: async () => {
+      if (failReviews) throw new Error('503 Service Unavailable');
+      return storedReviews;
+    },
+  });
+  const baseOpts = {
+    client: unchangedClient,
+    config: autoConfig(),
+    number: 77,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    defaultBranch: true,
+    log: () => {},
+  };
+
+  await triagePullRequest({ ...baseOpts, eventName: 'pull_request_target' });
+  assert.equal(unchangedClient.createdReviews.length, 1);
+  storedReviews = [
+    {
+      id: 871,
+      state: 'APPROVED',
+      commit_id: head,
+      user: { login: 'centinela[bot]', type: 'Bot' },
+      body: unchangedClient.createdReviews[0].review.body,
+    },
+  ];
+
+  unchangedClient.statuses.length = 0;
+  failReviews = true;
+  await triagePullRequest({
+    ...baseOpts,
+    action: 'submitted',
+    eventName: 'pull_request_review',
+  });
+  assert.ok(
+    unchangedClient.statuses.every(s => s.state !== 'success'),
+    `unchanged pull_request_review must never post success on reviews() error, got ${JSON.stringify(unchangedClient.statuses)}`
+  );
+  assert.equal(unchangedClient.statuses.at(-1)?.state, 'failure');
+
+  // (a2) Pure unchanged fast-path (no auto=1 marker on existing summary) also skips fast-path and posts failure.
+  assert.equal(readAutoPending(unchangedClient.upsertedComments.at(-1)), false);
+  unchangedClient.statuses.length = 0;
+  await triagePullRequest({
+    ...baseOpts,
+    action: 'submitted',
+    eventName: 'pull_request_review',
+  });
+  assert.ok(
+    unchangedClient.statuses.every(s => s.state !== 'success'),
+    `pure unchanged fast-path must never post success on reviews() error, got ${JSON.stringify(unchangedClient.statuses)}`
+  );
+  assert.equal(unchangedClient.statuses.at(-1)?.state, 'failure');
+
+  // (b) Changed ineligible synchronize outside autoApprove.paths when client.reviews() throws 503.
+  const syncClient = makeClient({
+    prOverrides: {
+      head: {
+        sha: 'cccccccccccccccccccccccccccccccccccccccc',
+        ref: 'docs-fix',
+        repo: { full_name: 'outside-dev/repo' },
+      },
+    },
+    files: [
+      {
+        filename: 'src/helper.js',
+        status: 'modified',
+        sha: 'fedcba9876543210',
+        additions: 3,
+        deletions: 1,
+        changes: 4,
+        patch: '@@ -1,2 +1,4 @@\n-export const x = 1;\n+export const x = 2;\n+export const y = 3;',
+      },
+    ],
+    reviewsImpl: async () => {
+      throw new Error('503 Service Unavailable');
+    },
+  });
+  await triagePullRequest({
+    client: syncClient,
+    config: autoConfig(),
+    number: 77,
+    dryRun: false,
+    force: false,
+    action: 'synchronize',
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(syncClient.createdReviews.length, 0);
+  assert.ok(
+    syncClient.statuses.every(s => s.state !== 'success'),
+    `ineligible synchronize must never post success on reviews() error, got ${JSON.stringify(syncClient.statuses)}`
+  );
+  assert.equal(syncClient.statuses.at(-1)?.state, 'failure');
+
+  // (c) When autoApprove is disabled, reviews() error does not trigger auto-approve failure lock.
+  const disabledClient = makeClient({
+    reviewsImpl: async () => {
+      throw new Error('503 Service Unavailable');
+    },
+  });
+  await triagePullRequest({
+    client: disabledClient,
+    config: resolveConfig({ language: { typos: false } }),
+    number: 77,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'centinela[bot]',
+    env: {},
+    eventName: 'pull_request_target',
+    defaultBranch: true,
+    log: () => {},
+  });
+  assert.equal(disabledClient.statuses.at(-1)?.state, 'success');
+});
+
+test('Round-2 Finding 2: top-level human pull_request_review_comment dismisses active auto-approval and fails closed', async () => {
+  const head = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const base = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const dir = mkdtempSync(path.join(tmpdir(), 'centinela-prrc-'));
+  try {
+    const writeEvent = (name, payload) => {
+      const p = path.join(dir, name);
+      writeFileSync(p, JSON.stringify(payload), 'utf8');
+      return p;
+    };
+
+    const humanEventPath = writeEvent('human-prrc.json', {
+      action: 'created',
+      pull_request: {
+        number: 77,
+        head: { sha: head },
+        base: { sha: base, ref: 'main' },
+      },
+      comment: {
+        id: 401,
+        body: 'Please clarify this installation step.',
+        in_reply_to_id: null,
+        user: { login: 'reviewer', type: 'User' },
+        author_association: 'MEMBER',
+      },
+    });
+    const isolatedEnv = {
+      GITHUB_EVENT_NAME: 'pull_request_review_comment',
+      GITHUB_EVENT_PATH: humanEventPath,
+      GITHUB_SHA: base,
+    };
+    const target = parseTarget([], isolatedEnv);
+    assert.equal(target.kind, 'pr');
+    assert.equal(target.number, 77);
+    assert.equal(target.conversation?.isReviewComment, true);
+    assert.equal(target.conversation?.inReplyToId, null);
+
+    const activeAuto = {
+      id: 881,
+      state: 'APPROVED',
+      commit_id: head,
+      user: { login: 'centinela[bot]', type: 'Bot' },
+      body: renderAutoApproveBody({ sha: head, baseRef: 'main' }),
+    };
+
+    // (a) Active auto-approval is dismissed even when conversation replies are off.
+    const client = makeClient({ reviews: [activeAuto] });
+    await runConversation({
+      options: {
+        client,
+        config: autoConfig({ conversation: { enabled: false } }),
+        number: target.number,
+        dryRun: false,
+        action: target.action,
+        eventHeadSha: target.eventHeadSha,
+        botLogin: 'centinela[bot]',
+        log: () => {},
+      },
+      conversation: target.conversation,
+      env: isolatedEnv,
+    });
+    assert.deepEqual(client.dismissedReviews.map(d => d.id), [881]);
+    assert.deepEqual(client.statuses, []);
+
+    // (b) Dismissal failure (422 while review stays APPROVED) sets failure commit status.
+    const failDismissClient = makeClient({
+      reviews: [activeAuto],
+      dismissReviewImpl: async () => {
+        throw Object.assign(new Error('422 Unprocessable'), { status: 422 });
+      },
+    });
+    await runConversation({
+      options: {
+        client: failDismissClient,
+        config: autoConfig(),
+        number: target.number,
+        dryRun: false,
+        action: target.action,
+        eventHeadSha: target.eventHeadSha,
+        botLogin: 'centinela[bot]',
+        log: () => {},
+      },
+      conversation: target.conversation,
+      env: isolatedEnv,
+    });
+    assert.equal(failDismissClient.statuses.at(-1)?.state, 'failure');
+    assert.equal(failDismissClient.statuses.at(-1)?.sha, head);
+
+    // (c) reviews() error fails closed and sets failure commit status.
+    const failReadClient = makeClient({
+      reviewsImpl: async () => {
+        throw new Error('503 Service Unavailable');
+      },
+    });
+    await runConversation({
+      options: {
+        client: failReadClient,
+        config: autoConfig(),
+        number: target.number,
+        dryRun: false,
+        action: target.action,
+        eventHeadSha: target.eventHeadSha,
+        botLogin: 'centinela[bot]',
+        log: () => {},
+      },
+      conversation: target.conversation,
+      env: isolatedEnv,
+    });
+    assert.equal(failReadClient.statuses.at(-1)?.state, 'failure');
+    assert.equal(failReadClient.statuses.at(-1)?.sha, head);
+
+    // (d) Bot top-level review comment does NOT dismiss auto-approval.
+    const botEventPath = writeEvent('bot-prrc.json', {
+      action: 'created',
+      pull_request: {
+        number: 77,
+        head: { sha: head },
+        base: { sha: base, ref: 'main' },
+      },
+      comment: {
+        id: 402,
+        body: 'Automated note.',
+        in_reply_to_id: null,
+        user: { login: 'other-bot[bot]', type: 'Bot' },
+        author_association: 'NONE',
+      },
+    });
+    const botEnv = {
+      GITHUB_EVENT_NAME: 'pull_request_review_comment',
+      GITHUB_EVENT_PATH: botEventPath,
+      GITHUB_SHA: base,
+    };
+    const botTarget = parseTarget([], botEnv);
+    const botClient = makeClient({ reviews: [activeAuto] });
+    await runConversation({
+      options: {
+        client: botClient,
+        config: autoConfig(),
+        number: botTarget.number,
+        dryRun: false,
+        action: botTarget.action,
+        eventHeadSha: botTarget.eventHeadSha,
+        botLogin: 'centinela[bot]',
+        log: () => {},
+      },
+      conversation: botTarget.conversation,
+      env: botEnv,
+    });
+    assert.deepEqual(botClient.dismissedReviews, []);
+    assert.deepEqual(botClient.statuses, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
