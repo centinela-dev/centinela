@@ -20,11 +20,11 @@ Un mantenedor revisa igualmente cada contribución.
 
 El estado de commit `centinela` falla mientras queden puntos abiertos en **Para avanzar** o **Requiere revisión de un mantenedor** (hasta que el autor los corrija o un mantenedor los apruebe con `triage: approved`).
 
-Medido en `v1.16.2` (`554e607`) con `npm run eval`:
+Medido en `main` (`554e607`, tras `v1.16.2`) con `npm run eval`:
 
 | Versión | Suite | Casos | Aprobados | Precisión | Recall |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `v1.16.2` (`554e607`) | Determinística (`npm run eval`) | 27 | 27/27 | 100.0% | 100.0% |
+| `main` (`554e607`, tras `v1.16.2`) | Determinística (`npm run eval`) | 27 | 27/27 | 100.0% | 100.0% |
 
 Los resultados cubren las expectativas etiquetadas de la suite determinística por defecto (excluyendo ejecuciones con LLM en vivo `--ai`) y no miden precisión sobre pull requests reales.
 

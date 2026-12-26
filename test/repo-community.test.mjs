@@ -98,11 +98,19 @@ function renderIssueFormBody(items, answers) {
 
 function parseEvalTable(markdown) {
   const match = markdown.match(
-    /^\|\s*`(v\d+\.\d+\.\d+)`[^|]*\|\s*([^|]+?)\s*\|\s*(\d+)\s*\|\s*(\d+\/\d+)\s*\|\s*(\d+\.\d+%)\s*\|\s*(\d+\.\d+%)\s*\|$/m
+    /^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*(\d+)\s*\|\s*(\d+\/\d+)\s*\|\s*(\d+\.\d+%)\s*\|\s*(\d+\.\d+%)\s*\|$/m
   );
   if (!match) return null;
-  const [, version, suite, cases, passed, precision, recall] = match;
-  return { version, suite, cases: Number(cases), passed, precision, recall };
+  const [, rawVersion, suite, cases, passed, precision, recall] = match;
+  const tagMatch = rawVersion.match(/^`(v\d+\.\d+\.\d+)`$/);
+  const mainMatch = rawVersion.match(
+    /^`(main)` \(`([0-9a-f]{7,40})`, (?:after|tras) `(v\d+\.\d+\.\d+)`\)$/
+  );
+  if (!tagMatch && !mainMatch) return null;
+  const ref = mainMatch ? mainMatch[1] : tagMatch[1];
+  const commit = mainMatch ? mainMatch[2] : null;
+  const version = mainMatch ? mainMatch[3] : tagMatch[1];
+  return { ref, commit, version, suite, cases: Number(cases), passed, precision, recall };
 }
 
 test('required community files and sample review screenshot exist and are non-empty', async () => {
@@ -389,9 +397,21 @@ test('README.md and README.es.md embed sample-review.png and keep eval metrics i
   const esMetrics = parseEvalTable(es);
   assert.ok(enMetrics, 'README.md must include the npm run eval metrics table');
   assert.ok(esMetrics, 'README.es.md must include the npm run eval metrics table');
+  assert.equal(enMetrics.ref, esMetrics.ref);
+  assert.equal(enMetrics.commit, esMetrics.commit);
   assert.equal(enMetrics.version, esMetrics.version);
   assert.equal(enMetrics.cases, esMetrics.cases);
   assert.equal(enMetrics.passed, esMetrics.passed);
   assert.equal(enMetrics.precision, esMetrics.precision);
   assert.equal(enMetrics.recall, esMetrics.recall);
+  if (enMetrics.commit) {
+    assert.ok(
+      en.includes(`Measured on \`main\` (\`${enMetrics.commit}\`, after \`${enMetrics.version}\`)`),
+      'README.md intro line must match the eval table commit and version'
+    );
+    assert.ok(
+      es.includes(`Medido en \`main\` (\`${esMetrics.commit}\`, tras \`${esMetrics.version}\`)`),
+      'README.es.md intro line must match the eval table commit and version'
+    );
+  }
 });

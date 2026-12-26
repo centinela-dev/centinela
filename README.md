@@ -20,11 +20,11 @@ A maintainer still reviews every contribution.
 
 The `centinela` commit status fails while findings are open under **To move forward** or **Needs a maintainer review** (until the author fixes them or a maintainer approves with `triage: approved`).
 
-Measured on `v1.16.2` (`554e607`) with `npm run eval`:
+Measured on `main` (`554e607`, after `v1.16.2`) with `npm run eval`:
 
 | Version | Suite | Cases | Passed | Precision | Recall |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `v1.16.2` (`554e607`) | Deterministic (`npm run eval`) | 27 | 27/27 | 100.0% | 100.0% |
+| `main` (`554e607`, after `v1.16.2`) | Deterministic (`npm run eval`) | 27 | 27/27 | 100.0% | 100.0% |
 
 Results cover the labeled expectations in the default deterministic fixture suite (excluding live LLM `--ai` runs) and do not measure accuracy on live pull requests.
 
