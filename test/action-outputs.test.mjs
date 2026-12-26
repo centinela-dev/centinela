@@ -554,8 +554,18 @@ test('main() writes outcome=failure when labeled actions, slash commands, or bac
       base: { sha: '1234567890abcdef', ref: 'main', repo: { id: 42, owner: { id: 99 }, full_name: 'o/r' } },
       labels: [],
     };
+    const pr11 = {
+      ...pr,
+      number: 11,
+      body: 'Fixes #9\n\nAdds a small helper for CSV export with unit tests.',
+      head: { sha: 'abcdef1234567891', ref: 'feat/csv-clean', repo: { full_name: 'o/r' } },
+    };
     const prFiles = [
       { filename: 'src/csv.mjs', status: 'added', additions: 40, deletions: 0, patch: '@@ -0,0 +1 @@\n+export const x = 1;' },
+    ];
+    const cleanPrFiles = [
+      ...prFiles,
+      { filename: 'test/csv.test.mjs', status: 'added', additions: 10, deletions: 0, patch: '@@ -0,0 +1 @@\n+import "../src/csv.mjs";' },
     ];
     let removedLabels = [];
     let reactions = [];
@@ -589,6 +599,12 @@ test('main() writes outcome=failure when labeled actions, slash commands, or bac
       if (pathname === '/repos/o/r/issues') return Response.json(openItems);
       if (pathname === '/repos/o/r/issues/9') return Response.json(issue);
       if (pathname === '/repos/o/r/issues/9/comments') return Response.json([]);
+      if (pathname === '/repos/o/r/pulls/11') return Response.json(pr11);
+      if (pathname === '/repos/o/r/pulls/11/files') return Response.json(cleanPrFiles);
+      if (pathname === '/repos/o/r/pulls/11/commits') return Response.json([]);
+      if (pathname === '/repos/o/r/issues/11/comments') return Response.json([]);
+      if (pathname === '/repos/o/r/pulls/11/comments') return Response.json([]);
+      if (pathname === '/repos/o/r/pulls/11/reviews') return Response.json([]);
       if (pathname === '/repos/o/r/pulls/12') {
         if (failPull12) return Response.json({ message: 'Internal Server Error' }, { status: 500 });
         return Response.json(pr);
@@ -696,9 +712,16 @@ test('main() writes outcome=failure when labeled actions, slash commands, or bac
     assert.equal(backfillFailOnly.caught, null);
     assert.equal(backfillFailOnly.entries.outcome, 'failure');
 
-    // (c2) schedule backfill when one item passes and another throws -> outcome=failure, non-throwing.
+    // (c2) schedule backfill when one PR records a passing triage event and another throws -> outcome=failure, non-throwing.
+    const mixedEventsFile = path.join(dir, 'mixed-events.jsonl');
     openItems = [
-      { ...issue },
+      {
+        number: 11,
+        pull_request: {},
+        user: { login: 'ana', type: 'User' },
+        author_association: 'NONE',
+        labels: [],
+      },
       {
         number: 12,
         pull_request: {},
@@ -710,9 +733,279 @@ test('main() writes outcome=failure when labeled actions, slash commands, or bac
     const backfillMixed = await runMain({
       eventName: 'schedule',
       payload: {},
+      extraEnv: { CENTINELA_RUN_EVENTS_FILE: mixedEventsFile },
     });
     assert.equal(backfillMixed.caught, null);
+    const mixedEvents = readFileSync(mixedEventsFile, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map(line => JSON.parse(line));
+    assert.ok(
+      mixedEvents.some(e => e.phase === 'triage' && e.state === 'success' && e.number === 11),
+      `expected mixed backfill to record a passing triage event for PR #11, got ${JSON.stringify(mixedEvents)}`
+    );
+    assert.equal(backfillMixed.entries['size-label'], 'S');
     assert.equal(backfillMixed.entries.outcome, 'failure');
+  } finally {
+    globalThis.fetch = realFetch;
+    if (realTypos === undefined) delete process.env.TYPOS_BIN;
+    else process.env.TYPOS_BIN = realTypos;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('main() writes outcome=failure when /centinela resolve or runConversation catch errors', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'centinela-resolve-conv-'));
+  const realFetch = globalThis.fetch;
+  const realTypos = process.env.TYPOS_BIN;
+  process.env.TYPOS_BIN = '/nonexistent/typos';
+  try {
+    const pr = {
+      number: 12,
+      state: 'open',
+      draft: false,
+      title: 'feat: add csv helper',
+      body: 'Adds a small helper for CSV export.',
+      user: { login: 'ana', type: 'User' },
+      author_association: 'NONE',
+      head: { sha: 'abcdef1234567890', ref: 'feat/csv', repo: { full_name: 'o/r' } },
+      base: { sha: '1234567890abcdef', ref: 'main', repo: { id: 42, owner: { id: 99 }, full_name: 'o/r' } },
+      labels: [],
+    };
+    const issuePr = {
+      number: 12,
+      title: pr.title,
+      body: pr.body,
+      user: { login: 'ana', type: 'User' },
+      pull_request: {},
+    };
+    const openCentinelaThread = {
+      id: 'T_cent_1',
+      isResolved: false,
+      isOutdated: true,
+      path: 'src/csv.mjs',
+      line: 1,
+      originalLine: 1,
+      root: {
+        nodes: [
+          {
+            databaseId: 500,
+            body: 'Bug\n<!-- centinela-ai-finding fp=aaa111 -->',
+            url: 'https://github.com/o/r/pull/12#discussion_r500',
+            createdAt: '2026-01-01T00:00:00Z',
+            author: { login: 'github-actions[bot]' },
+          },
+        ],
+      },
+      recent: { nodes: [] },
+    };
+
+    let reactions = [];
+    let graphqlMode = 'ok';
+    let failIssueComments = false;
+    let failReviewComments = false;
+    let aiReplyText = JSON.stringify({ outcome: 'explained', reply: 'Checked.' });
+
+    globalThis.fetch = async (url, { method = 'GET', body } = {}) => {
+      const parsed = new URL(url);
+      if (parsed.hostname === 'mock.ai.invalid') {
+        return Response.json({
+          choices: [{ message: { content: aiReplyText }, finish_reason: 'stop' }],
+        });
+      }
+      const { pathname } = parsed;
+      if (method === 'POST' && pathname === '/graphql') {
+        const { query } = JSON.parse(body);
+        if (query.includes('reviewThreads')) {
+          if (graphqlMode === 'threads-500') {
+            return Response.json({ message: 'Internal Server Error' }, { status: 500 });
+          }
+          return Response.json({
+            data: { repository: { pullRequest: { reviewThreads: { nodes: [openCentinelaThread] } } } },
+          });
+        }
+        if (query.includes('resolveReviewThread')) {
+          if (graphqlMode === 'resolve-403') {
+            return Response.json({ message: 'Resource not accessible by integration' }, { status: 403 });
+          }
+          if (graphqlMode === 'resolve-error') {
+            return Response.json({ errors: [{ message: 'mutation failed' }] });
+          }
+          return Response.json({
+            data: { resolveReviewThread: { thread: { isResolved: true } } },
+          });
+        }
+      }
+      if (method === 'POST' && pathname === '/repos/o/r/issues/comments/88/reactions') {
+        reactions.push(JSON.parse(body).content);
+        return Response.json({});
+      }
+      if (method !== 'GET') return Response.json({});
+      if (pathname === '/repos/o/r') return Response.json({ default_branch: 'main' });
+      if (pathname === '/repos/o/r/collaborators/maint/permission') {
+        return Response.json({ permission: 'admin' });
+      }
+      if (pathname === '/repos/o/r/collaborators/ana/permission') {
+        return Response.json({ permission: 'none' });
+      }
+      if (pathname === '/repos/o/r/issues/12') return Response.json(issuePr);
+      if (pathname === '/repos/o/r/pulls/12') return Response.json(pr);
+      if (pathname === '/repos/o/r/issues/12/comments') {
+        if (failIssueComments) return Response.json({ message: 'Internal Server Error' }, { status: 500 });
+        return Response.json([]);
+      }
+      if (pathname === '/repos/o/r/pulls/12/comments') {
+        if (failReviewComments) return Response.json({ message: 'Internal Server Error' }, { status: 500 });
+        return Response.json([]);
+      }
+      return Response.json({ message: 'Not Found' }, { status: 404 });
+    };
+
+    const runMain = async ({ eventName, payload, extraEnv = {} }) => {
+      const evtFile = path.join(dir, `evt-${Math.random().toString(36).slice(2)}.json`);
+      const outFile = path.join(dir, `out-${Math.random().toString(36).slice(2)}`);
+      writeFileSync(evtFile, JSON.stringify(payload));
+      writeFileSync(outFile, '');
+      let caught = null;
+      try {
+        await main(
+          [],
+          {
+            GITHUB_ACTIONS: 'true',
+            GITHUB_EVENT_NAME: eventName,
+            GITHUB_EVENT_PATH: evtFile,
+            GITHUB_REF: 'refs/heads/main',
+            GITHUB_SHA: 'b1',
+            GITHUB_REPOSITORY: 'o/r',
+            GITHUB_REPOSITORY_ID: '42',
+            GITHUB_REPOSITORY_OWNER_ID: '99',
+            GITHUB_TOKEN: 'ghs_test',
+            GITHUB_OUTPUT: outFile,
+            ...extraEnv,
+          },
+          () => {}
+        );
+      } catch (err) {
+        caught = err;
+      }
+      return { caught, ...parseOutputFile(readFileSync(outFile, 'utf8')) };
+    };
+
+    const resolvePayload = {
+      action: 'created',
+      issue: issuePr,
+      comment: {
+        id: 88,
+        body: '/centinela resolve',
+        user: { login: 'maint', type: 'User' },
+        author_association: 'OWNER',
+      },
+      repository: { default_branch: 'main' },
+    };
+
+    // (a) /centinela resolve when reviewThreads GraphQL query throws HTTP 500 -> outcome=failure.
+    reactions = [];
+    graphqlMode = 'threads-500';
+    const threadsErr = await runMain({ eventName: 'issue_comment', payload: resolvePayload });
+    assert.equal(threadsErr.caught, null);
+    assert.equal(threadsErr.entries.outcome, 'failure');
+
+    // (b) /centinela resolve when resolveReviewThread returns HTTP 403 (failedCount > 0) -> outcome=failure.
+    reactions = [];
+    graphqlMode = 'resolve-403';
+    const resolve403 = await runMain({ eventName: 'issue_comment', payload: resolvePayload });
+    assert.equal(resolve403.caught, null);
+    assert.deepEqual(reactions, ['eyes', 'confused']);
+    assert.equal(resolve403.entries.outcome, 'failure');
+
+    // (c) /centinela resolve when resolveReviewThread throws GraphQL errors -> outcome=failure.
+    reactions = [];
+    graphqlMode = 'resolve-error';
+    const resolveErr = await runMain({ eventName: 'issue_comment', payload: resolvePayload });
+    assert.equal(resolveErr.caught, null);
+    assert.deepEqual(reactions, ['eyes', 'confused']);
+    assert.equal(resolveErr.entries.outcome, 'failure');
+
+    const aiEnv = {
+      CENTINELA_AI_PROVIDER: 'openai',
+      OPENAI_API_KEY: 'sk-test',
+      OPENAI_BASE_URL: 'https://mock.ai.invalid/v1',
+    };
+    const authorMentionPayload = {
+      action: 'created',
+      issue: issuePr,
+      comment: {
+        id: 89,
+        body: '@centinela why did you flag this?',
+        user: { login: 'ana', type: 'User' },
+        author_association: 'NONE',
+      },
+      repository: { default_branch: 'main' },
+    };
+
+    // (d) runConversation fails closed when client.comments() errors -> outcome=failure.
+    failIssueComments = true;
+    failReviewComments = false;
+    const convCommentsErr = await runMain({
+      eventName: 'issue_comment',
+      payload: authorMentionPayload,
+      extraEnv: aiEnv,
+    });
+    assert.equal(convCommentsErr.caught, null);
+    assert.equal(convCommentsErr.entries.outcome, 'failure');
+
+    // (e) runConversation fails closed when client.reviewComments() errors -> outcome=failure.
+    failIssueComments = false;
+    failReviewComments = true;
+    const convReviewCommentsErr = await runMain({
+      eventName: 'issue_comment',
+      payload: authorMentionPayload,
+      extraEnv: aiEnv,
+    });
+    assert.equal(convReviewCommentsErr.caught, null);
+    assert.equal(convReviewCommentsErr.entries.outcome, 'failure');
+
+    // (f) runConversation gets unreadable non-JSON reply from model -> outcome=failure.
+    failIssueComments = false;
+    failReviewComments = false;
+    aiReplyText = 'not valid json {';
+    const convUnreadable = await runMain({
+      eventName: 'issue_comment',
+      payload: {
+        ...authorMentionPayload,
+        comment: {
+          id: 90,
+          body: '@centinela please explain',
+          user: { login: 'maint', type: 'User' },
+          author_association: 'OWNER',
+        },
+      },
+      extraEnv: aiEnv,
+    });
+    assert.equal(convUnreadable.caught, null);
+    assert.equal(convUnreadable.entries.outcome, 'failure');
+
+    // (g) runConversation on pull_request_review_comment when client.reviewComments() fails -> outcome=failure.
+    failReviewComments = true;
+    const convInitialReviewCommentsErr = await runMain({
+      eventName: 'pull_request_review_comment',
+      payload: {
+        action: 'created',
+        pull_request: pr,
+        comment: {
+          id: 91,
+          in_reply_to_id: 500,
+          body: 'Thanks, fixed.',
+          user: { login: 'ana', type: 'User' },
+          author_association: 'NONE',
+        },
+        repository: { default_branch: 'main' },
+      },
+      extraEnv: aiEnv,
+    });
+    assert.equal(convInitialReviewCommentsErr.caught, null);
+    assert.equal(convInitialReviewCommentsErr.entries.outcome, 'failure');
   } finally {
     globalThis.fetch = realFetch;
     if (realTypos === undefined) delete process.env.TYPOS_BIN;

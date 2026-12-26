@@ -1584,8 +1584,13 @@ export async function runCommand({ command, options, kind, env = process.env }) 
   }
   if (command.name === 'resolve') {
     if (kind !== 'pr') return react('confused');
+    let failedResolve = false;
     const rawThreads = client.reviewThreads
-      ? await client.reviewThreads(options.number).catch(() => [])
+      ? await client.reviewThreads(options.number).catch(error => {
+          log(`could not load review threads on #${options.number}: ${error.message}`);
+          options.onFailure?.(error);
+          return [];
+        })
       : [];
     const { ownOpen } = partitionOpenThreads(rawThreads, options.botLogin);
     const targets = command.all
@@ -1598,11 +1603,21 @@ export async function runCommand({ command, options, kind, env = process.env }) 
         continue;
       }
       if (client.resolveReviewThread) {
-        const ok = await client.resolveReviewThread(thread.id).catch(() => false);
+        const ok = await client.resolveReviewThread(thread.id).catch(error => {
+          log(`resolveReviewThread(${thread.id}) failed: ${error.message}`);
+          options.onFailure?.(error);
+          failedResolve = true;
+          return false;
+        });
         if (ok) resolvedCount++;
       }
     }
     const failedCount = targets.length - resolvedCount;
+    if (failedCount > 0 && !failedResolve) {
+      options.onFailure?.(
+        new Error(`could not resolve ${failedCount} of ${targets.length} Centinela review threads`)
+      );
+    }
     const checkPermissions = config.language?.formality === 'tu' ? 'verifica' : 'verifique';
     const msg =
       command.language === 'es'
@@ -2095,7 +2110,11 @@ export async function runConversation({
   let existingReviewComments = [];
   if (conversation.isReviewComment) {
     if (!conversation.inReplyToId) return log('top-level review comment is not a Centinela reply');
-    existingReviewComments = await client.reviewComments(number).catch(() => []);
+    existingReviewComments = await client.reviewComments(number).catch(error => {
+      log(`could not load review comments on #${number}: ${error.message}`);
+      options.onFailure?.(error);
+      return [];
+    });
     parentComment = existingReviewComments.find(c => c.id === conversation.inReplyToId) ?? null;
     const isOwnParent =
       parentComment?.user?.type === 'Bot' &&
@@ -2132,14 +2151,16 @@ export async function runConversation({
     if (client.comments) {
       try {
         totalReplies += countBotReplies(await client.comments(number), botLogin);
-      } catch {
+      } catch (error) {
+        options.onFailure?.(error);
         return log(`could not verify prior reply count on #${number}; failing closed`);
       }
     }
     if (!conversation.isReviewComment && client.reviewComments && item.pull_request) {
       try {
         totalReplies += countBotReplies(await client.reviewComments(number), botLogin);
-      } catch {
+      } catch (error) {
+        options.onFailure?.(error);
         return log(`could not verify prior review replies on #${number}; failing closed`);
       }
     }
@@ -2176,7 +2197,10 @@ export async function runConversation({
     language: conversation.language,
     config,
   });
-  if (!response.result) return log('could not generate thread reply');
+  if (!response.result) {
+    options.onFailure?.(new Error(`could not generate thread reply (${response.error ?? 'unreadable'})`));
+    return log('could not generate thread reply');
+  }
   // Never let a non-maintainer conversationally auto-resolve a maintainer-severity thread.
   const ownRoot =
     rootComment?.user?.type === 'Bot' &&
