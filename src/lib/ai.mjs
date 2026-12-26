@@ -1,11 +1,15 @@
 import path from 'node:path';
+import { verifierModelMismatch } from './config.mjs';
 import { matcher, sha256 } from './core.mjs';
 import {
   createFetchProvider,
   estimateCostUsd,
+  matchesProviderModel,
   providerCapabilities,
+  providerCredentialHint,
   resolveModelForProvider,
   resolveProvider,
+  resolveVerifierProvider,
 } from './providers.mjs';
 import { buildAgentPrompt, enforceCommentBudget, MAX_COMMENT_CHARS } from './walkthrough.mjs';
 
@@ -663,10 +667,21 @@ export function sumMonthlyCostUsd({ comments = [], botLogin = null, now = Date.n
  * Estimates worst-case USD cost for one AI review across exploration, main review, and verification.
  * Returns null if any active model has unknown pricing so callers fail open instead of assuming $0.
  */
+function isSameProvider(a, b) {
+  return (
+    Boolean(a && b) &&
+    (a === b ||
+      (a === 'anthropic' && b === 'anthropic-wif') ||
+      (a === 'anthropic-wif' && b === 'anthropic'))
+  );
+}
+
 export function estimateMaxReviewCostUsd({
   promptTokens,
   config = {},
   provider = null,
+  verifierProvider = null,
+  verifierModel = null,
   tier = 'deep',
   agentic = config.ai?.agentic !== false,
   maxInputTokens = config.ai?.maxInputTokens ?? 180_000,
@@ -737,19 +752,34 @@ export function estimateMaxReviewCostUsd({
   total += mainCost.usd;
 
   if (config.ai?.verify !== false) {
-    const verifierModel = resolveModelForProvider(
-      config.ai?.verifierModel || config.ai?.fastModel || config.ai?.model,
-      { provider, tier: 'fast' }
+    const activeVerifierProvider = verifierProvider ?? provider;
+    const verifierCaps = activeVerifierProvider ? providerCapabilities(activeVerifierProvider) : null;
+    const resolvedVerifierModel =
+      verifierModel ||
+      resolveModelForProvider(
+        config.ai?.verifierModel ||
+          (!verifierProvider || isSameProvider(activeVerifierProvider, provider)
+            ? config.ai?.fastModel || config.ai?.model
+            : null),
+        { provider: activeVerifierProvider, tier: 'fast' }
+      );
+    const verifierMaxInput = Math.min(
+      config.ai?.maxInputTokens ?? maxInputTokens,
+      verifierCaps?.maxInputTokens ?? Infinity
+    );
+    const verifierOutput = Math.min(
+      VERIFIER_MAX_OUTPUT_TOKENS,
+      verifierCaps?.maxOutputTokens ?? Infinity
     );
     const verifierInput = Math.min(
-      effectiveMaxInput,
+      verifierMaxInput,
       Math.min(mainInput, Math.ceil(VERIFIER_MAX_EVIDENCE_CHARS / CHARS_PER_TOKEN)) +
         Math.ceil(VERIFIER_CANDIDATES_CHARS / CHARS_PER_TOKEN)
     );
     const verifierCost = estimateCostUsd({
-      model: verifierModel,
-      provider,
-      usage: { input: verifierInput, output: VERIFIER_MAX_OUTPUT_TOKENS },
+      model: resolvedVerifierModel,
+      provider: activeVerifierProvider,
+      usage: { input: verifierInput, output: verifierOutput },
     });
     if (!verifierCost || verifierCost.usd === null) return null;
     total += verifierCost.usd;
@@ -1020,12 +1050,11 @@ export function aiConfigured(env = process.env, config = {}) {
 }
 
 /**
- * Creates a runtime-agnostic model client. Uses zero-SDK native `fetch` for API-key providers
- * (`anthropic`, `openai`, `gemini`, `github-models`), keeping the official Anthropic SDK only for
- * GitHub Actions Workload Identity Federation (WIF).
+ * Creates a runtime-agnostic model client for a resolved provider. Uses zero-SDK native `fetch`
+ * for API-key providers (`anthropic`, `openai`, `gemini`, `github-models`), keeping the official
+ * Anthropic SDK only for GitHub Actions Workload Identity Federation (WIF).
  */
-export async function createModel(env = process.env, fetchImpl = fetch, config = {}) {
-  const provider = resolveProvider(env, config);
+export async function createModelForProvider(provider, env = {}, fetchImpl = fetch) {
   if (!provider) {
     throw new Error('centinela: no AI provider credentials configured');
   }
@@ -1044,6 +1073,82 @@ export async function createModel(env = process.env, fetchImpl = fetch, config =
   client.provider = 'anthropic-wif';
   client.capabilities = providerCapabilities('anthropic-wif');
   return client;
+}
+
+export async function createModel(env = process.env, fetchImpl = fetch, config = {}) {
+  return createModelForProvider(resolveProvider(env, config), env, fetchImpl);
+}
+
+/**
+ * Resolves the Phase 2 verifier provider and model synchronously without instantiating a client.
+ * Falls back to the reviewer provider when `ai.verifierProvider` credentials are missing.
+ */
+export function planVerifierTarget({
+  config = {},
+  env = {},
+  reviewerProvider = null,
+  verifierModel = null,
+} = {}) {
+  const resolveModel = (targetProvider, ignoreVerifierModel = false) => {
+    if (!targetProvider) return null;
+    const requested =
+      !ignoreVerifierModel && config.ai?.verifierModel
+        ? config.ai.verifierModel
+        : !reviewerProvider || isSameProvider(targetProvider, reviewerProvider)
+          ? config.ai?.fastModel || config.ai?.model
+          : null;
+    return resolveModelForProvider(requested, { provider: targetProvider, tier: 'fast' });
+  };
+  if (verifierModel) {
+    const provider = verifierModel.provider ?? reviewerProvider;
+    return {
+      provider,
+      model: resolveModel(provider),
+      useReviewer: false,
+      fallbackWarning: null,
+      suppressMismatch: false,
+    };
+  }
+  const configured = config?.ai?.verifierProvider ?? null;
+  if (!configured) {
+    return {
+      provider: reviewerProvider,
+      model: resolveModel(reviewerProvider),
+      useReviewer: true,
+      fallbackWarning: null,
+      suppressMismatch: false,
+    };
+  }
+  if (isSameProvider(configured, reviewerProvider)) {
+    return {
+      provider: reviewerProvider,
+      model: resolveModel(reviewerProvider),
+      useReviewer: true,
+      fallbackWarning: null,
+      suppressMismatch: false,
+    };
+  }
+  const resolved = resolveVerifierProvider(env, config);
+  if (resolved) {
+    return {
+      provider: resolved,
+      model: resolveModel(resolved),
+      useReviewer: resolved === reviewerProvider,
+      fallbackWarning: null,
+      suppressMismatch: false,
+    };
+  }
+  const suppressMismatch = Boolean(
+    config.ai?.verifierModel &&
+      matchesProviderModel(String(config.ai.verifierModel).trim(), configured)
+  );
+  return {
+    provider: reviewerProvider,
+    model: resolveModel(reviewerProvider, suppressMismatch),
+    useReviewer: true,
+    fallbackWarning: `ai.verifierProvider "${configured}" credentials missing (set ${providerCredentialHint(configured)}); falling back to reviewer provider${reviewerProvider ? ` (${reviewerProvider})` : ''}`,
+    suppressMismatch,
+  };
 }
 
 /**
@@ -1239,18 +1344,33 @@ export async function verifyFindings({
   rules = [],
   exploredContext = '',
   config,
+  modelName = null,
+  warn = null,
+  suppressMismatch = false,
 }) {
   if (
     !findings.length ||
     config.ai?.verify === false ||
     typeof model?.messages?.create !== 'function'
   ) {
-    return { findings, dropped: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+    return {
+      findings,
+      dropped: 0,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      model: null,
+      provider: model?.provider ?? null,
+    };
   }
-  const verifierModel = resolveModelForProvider(
-    config.ai.verifierModel || config.ai.fastModel || config.ai.model,
-    { provider: model?.provider, tier: 'fast' }
-  );
+  const verifierModel =
+    modelName ||
+    resolveModelForProvider(config.ai.verifierModel || config.ai.fastModel || config.ai.model, {
+      provider: model?.provider,
+      tier: 'fast',
+    });
+  if (!suppressMismatch) {
+    const mismatch = verifierModelMismatch(config, model?.provider);
+    if (mismatch && typeof warn === 'function') warn(mismatch);
+  }
   const indexed = findings.map((f, index) => ({
     index,
     file: f.file,
@@ -1265,16 +1385,26 @@ export async function verifyFindings({
     config.ai.maxInputTokens,
     model?.capabilities?.maxInputTokens ?? config.ai.maxInputTokens
   );
-  const maxEvidenceChars = Math.max(
-    1_500,
-    Math.min(
-      VERIFIER_MAX_EVIDENCE_CHARS,
-      Math.floor(providerMaxTokens * CHARS_PER_TOKEN) -
-        VERIFIER_SYSTEM.length -
-        candidatesJson.length -
-        1_200
-    )
-  );
+  const availableEvidenceChars =
+    Math.floor(providerMaxTokens * CHARS_PER_TOKEN) -
+    VERIFIER_SYSTEM.length -
+    candidatesJson.length -
+    1_200;
+  if (availableEvidenceChars < 1_500) {
+    if (typeof warn === 'function') {
+      warn(
+        `verifier skipped: candidate findings (${candidatesJson.length} chars) exceed verifier context budget (${providerMaxTokens} tokens)`
+      );
+    }
+    return {
+      findings,
+      dropped: 0,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      model: null,
+      provider: model?.provider ?? null,
+    };
+  }
+  const maxEvidenceChars = Math.min(VERIFIER_MAX_EVIDENCE_CHARS, availableEvidenceChars);
   const slimEvidence =
     files.length || contents.size
       ? buildVerifierEvidence({
@@ -1309,6 +1439,8 @@ export async function verifyFindings({
     cacheRead: response.usage?.cache_read_input_tokens ?? 0,
     cacheWrite: response.usage?.cache_creation_input_tokens ?? 0,
   };
+  const usedModel = response.model || verifierModel;
+  const provider = model?.provider ?? null;
   const text = response.content?.find(b => b.type === 'text')?.text ?? '';
   try {
     const parsed = JSON.parse(text);
@@ -1321,9 +1453,9 @@ export async function verifyFindings({
         decision?.severity ? { ...findings[i], severity: decision.severity } : findings[i]
       );
     }
-    return { findings: kept, dropped: findings.length - kept.length, usage };
+    return { findings: kept, dropped: findings.length - kept.length, usage, model: usedModel, provider };
   } catch {
-    return { findings, dropped: 0, usage };
+    return { findings, dropped: 0, usage, model: usedModel, provider };
   }
 }
 

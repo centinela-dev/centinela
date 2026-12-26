@@ -44,6 +44,7 @@ export function summarizeUsage(calls = []) {
   if (!Array.isArray(calls)) return null;
   const totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   const models = new Set();
+  const providers = new Set();
   let usd = 0;
   let provider = null;
   let made = false;
@@ -63,7 +64,11 @@ export function summarizeUsage(calls = []) {
     made = true;
     for (const field of Object.keys(totals)) totals[field] += cleanUsage[field];
     if (call.model) models.add(String(call.model).slice(0, MAX_ID));
-    provider ??= shortText(call.provider);
+    const callProvider = shortText(call.provider);
+    if (callProvider) {
+      provider ??= callProvider;
+      providers.add(callProvider);
+    }
     const callUsd =
       typeof cost?.usd === 'number' && Number.isFinite(cost.usd) && cost.usd >= 0 ? cost.usd : null;
     // One call without a known price makes the total unknown rather than understated.
@@ -75,6 +80,7 @@ export function summarizeUsage(calls = []) {
     usd: usd === null ? null : Number(usd.toFixed(6)),
     models: [...models].sort(),
     provider,
+    ...(providers.size > 1 ? { providers: [...providers].sort() } : {}),
   };
 }
 

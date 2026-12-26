@@ -8,8 +8,9 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { parseConfig, resolveConfig } from './lib/config.mjs';
-import { invalidProviderSetting, resolveProvider } from './lib/providers.mjs';
+import { planVerifierTarget } from './lib/ai.mjs';
+import { parseConfig, resolveConfig, verifierModelMismatch } from './lib/config.mjs';
+import { invalidProviderSetting, providerCredentialHint, resolveProvider } from './lib/providers.mjs';
 
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
@@ -129,14 +130,32 @@ function checkWorkflowFile({ root, config }) {
   const usesReusable = /(?:^|\s)uses\s*:\s*\S*reusable-centinela\.yml\b/.test(text);
   const grantsIdToken =
     /(?:^|[\s,{])id-token\s*:\s*write(?=[\s,}]|$)/m.test(text) || /(?:^|\s)permissions\s*:\s*write-all(?=\s|$)/m.test(text);
+  const grantsModelsRead =
+    /(?:^|[\s,{])models\s*:\s*read(?=[\s,}]|$)/m.test(text) ||
+    /(?:^|\s)permissions\s*:\s*(?:read-all|write-all)(?=\s|$)/m.test(text);
   if (usesReusable && !grantsIdToken) {
     errors.push('calls reusable-centinela.yml without `id-token: write` permission (Actions will reject startup)');
   }
   if (config?.mode === 'team' && /\bpull_request_target\b/.test(text)) {
     warnings.push('uses `pull_request_target` with `mode: "team"`; prefer standard `pull_request` for internal repos');
   }
-  if (config?.ai?.provider === 'github-models' && !/(?:^|\s)models\s*:\s*read(?=\s|$)/.test(text)) {
+  if (config?.ai?.provider === 'github-models' && !grantsModelsRead) {
     warnings.push('`ai.provider` is `github-models` but workflow is missing `models: read` permission');
+  }
+  if (
+    config?.ai?.verify !== false &&
+    config?.ai?.provider !== 'github-models' &&
+    config?.ai?.verifierProvider === 'github-models'
+  ) {
+    if (usesReusable) {
+      warnings.push(
+        '`ai.verifierProvider` is `github-models`, which requires calling `centinela-dev/centinela@v1` directly with `github-models-token` and `models: read` (`reusable-centinela.yml` does not declare them)'
+      );
+    } else if (!grantsModelsRead) {
+      warnings.push(
+        '`ai.verifierProvider` is `github-models` but workflow is missing `models: read` permission'
+      );
+    }
   }
   if ((config?.rules?.astGrep?.length ?? 0) > 0) {
     const hasQuotedTrue = /(?:^|\s)ast-grep\s*:\s*['"]true['"](?=\s|$)/i.test(text);
@@ -444,6 +463,41 @@ export function diagnoseRepo({
       name: 'ai-provider',
       status: 'warn',
       detail: 'no local BYOK credentials in env (set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, or GITHUB_MODELS_TOKEN for `centinela review --ai`; CI uses GitHub secrets).',
+    });
+  }
+
+  const verifierTarget = planVerifierTarget({ config, env, reviewerProvider: resolvedProvider });
+  if (config.ai?.verifierProvider) {
+    if (config.ai?.verify === false) {
+      checks.push({
+        name: 'ai-verifier',
+        status: 'ok',
+        detail: 'ai.verify is false (ai.verifierProvider inactive).',
+      });
+    } else if (verifierTarget.fallbackWarning) {
+      checks.push({
+        name: 'ai-verifier',
+        status: 'warn',
+        detail: `ai.verifierProvider "${config.ai.verifierProvider}" credentials missing locally (set ${providerCredentialHint(config.ai.verifierProvider)} for \`centinela review --ai\` or it falls back to the reviewer provider; CI needs the matching GitHub secret).`,
+      });
+    } else {
+      checks.push({
+        name: 'ai-verifier',
+        status: 'ok',
+        detail: `verifier provider: ${verifierTarget.provider}`,
+      });
+    }
+  }
+  const configuredTargetProvider =
+    config.ai?.verifierProvider ??
+    resolvedProvider ??
+    (config.ai?.provider && config.ai.provider !== 'auto' ? config.ai.provider : null);
+  const mismatch = verifierModelMismatch(config, configuredTargetProvider);
+  if (mismatch) {
+    checks.push({
+      name: 'ai-verifier',
+      status: 'warn',
+      detail: mismatch,
     });
   }
 

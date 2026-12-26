@@ -14,9 +14,11 @@ import {
   askClaude,
   buildPrompt,
   createModel,
+  createModelForProvider,
   loadFileContents,
   loadProjectRules,
   loadRelatedFiles,
+  planVerifierTarget,
   validFindings,
   verifyFindings,
 } from './lib/ai.mjs';
@@ -378,6 +380,8 @@ export async function reviewLocalRepo({
   ai = false,
   env = process.env,
   model = null,
+  verifierModel = null,
+  fetchImpl = fetch,
   source = null,
   warn = console.warn,
 } = {}) {
@@ -463,11 +467,20 @@ export async function reviewLocalRepo({
   let aiFindings = [];
   if (ai) {
     const activeModel =
-      model ?? (aiConfigured(env, effective) ? await createModel(env, fetch, effective) : null);
+      model ?? (aiConfigured(env, effective) ? await createModel(env, fetchImpl, effective) : null);
     if (!activeModel) {
       throw new Error(
         'centinela review --ai: no AI provider credentials configured (set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, or GITHUB_MODELS_TOKEN)'
       );
+    }
+    const verifierTarget = planVerifierTarget({
+      config: effective,
+      env,
+      reviewerProvider: activeModel.provider,
+      verifierModel,
+    });
+    if (effective.ai?.verify !== false && verifierTarget.fallbackWarning) {
+      warn(verifierTarget.fallbackWarning);
     }
     const language = resolveUiLanguage({ title: '', body: '', config: effective });
     const projectRules = await loadProjectRules({
@@ -518,17 +531,29 @@ export async function reviewLocalRepo({
     }
     if (outcome.result) {
       let verified = validFindings(outcome.result, prompt.files);
-      if (verified.length) {
-        const audit = await verifyFindings({
-          model: activeModel,
-          prompt,
-          findings: verified,
-          files,
-          contents,
-          rules: projectRules,
-          config: effective,
-        });
-        verified = audit.findings;
+      if (verified.length && effective.ai?.verify !== false) {
+        try {
+          const activeVerifier =
+            verifierModel ??
+            (verifierTarget.useReviewer
+              ? activeModel
+              : await createModelForProvider(verifierTarget.provider, env, fetchImpl));
+          const audit = await verifyFindings({
+            model: activeVerifier,
+            prompt,
+            findings: verified,
+            files,
+            contents,
+            rules: projectRules,
+            config: effective,
+            modelName: verifierTarget.model,
+            warn,
+            suppressMismatch: verifierTarget.suppressMismatch,
+          });
+          verified = audit.findings;
+        } catch (error) {
+          warn(`verifier failed, keeping every finding: ${error.message}`);
+        }
       }
       aiFindings = verified.map(f => ({ ...f, source: 'ai' }));
     }

@@ -45,6 +45,7 @@ import {
   checkAutoReviewQuota,
   countPromptTokens,
   createModel,
+  createModelForProvider,
   estimateMaxReviewCostUsd,
   exploreContext,
   formatUsageTelemetry,
@@ -53,6 +54,7 @@ import {
   loadRelatedFiles,
   loadProjectRules,
   planInline,
+  planVerifierTarget,
   postedFingerprints,
   findingFingerprint,
   readAiBlobs,
@@ -554,7 +556,17 @@ async function syncLabels(client, number, current, wanted, managed) {
 const MONTHLY_COMMENTS_LIMIT = 3000;
 
 /** Why the monthly USD cap pauses automatic review, or null. Spend it cannot verify also pauses. */
-async function checkMonthlyAiBudget({ client, config, tier, provider, botLogin, now, log }) {
+async function checkMonthlyAiBudget({
+  client,
+  config,
+  tier,
+  provider,
+  verifierProvider = null,
+  verifierModel = null,
+  botLogin,
+  now,
+  log,
+}) {
   const limitUsd = config.ai?.maxCostUsdPerMonth ?? null;
   if (limitUsd === null) return null;
   const unknown = why => {
@@ -562,7 +574,16 @@ async function checkMonthlyAiBudget({ client, config, tier, provider, botLogin, 
     return { reason: 'monthly-budget-unknown', spentUsd: null, limitUsd };
   };
   // A model without a known price would never move the recorded spend.
-  if (estimateMaxReviewCostUsd({ promptTokens: 0, config, provider, tier }) === null) {
+  if (
+    estimateMaxReviewCostUsd({
+      promptTokens: 0,
+      config,
+      provider,
+      verifierProvider,
+      verifierModel,
+      tier,
+    }) === null
+  ) {
     return unknown('model price not listed');
   }
   const date = new Date(now);
@@ -945,11 +966,15 @@ export async function triagePullRequest({
       config: effective,
     });
     if (quota.allowed) {
+      const reviewerProvider = sharedAiModel?.provider ?? resolveProvider(env, effective);
+      const verifierTarget = planVerifierTarget({ config: effective, env, reviewerProvider });
       aiBudgetNotice = await checkMonthlyAiBudget({
         client,
         config: effective,
         tier,
-        provider: sharedAiModel?.provider ?? resolveProvider(env, effective),
+        provider: reviewerProvider,
+        verifierProvider: verifierTarget.provider,
+        verifierModel: verifierTarget.model,
         botLogin,
         now,
         log: message => log(`#${number} ${message}`),
@@ -1526,6 +1551,8 @@ export async function runAiReview({
   tier = 'deep',
   env = process.env,
   model = null,
+  verifierModel = null,
+  fetchImpl = fetch,
   automatic = false,
 }) {
   const { client, config, number, dryRun, botLogin, log, clock = Date.now } = options;
@@ -1595,7 +1622,8 @@ export async function runAiReview({
     )
     .map(r => ({ name: r.name, conclusion: r.conclusion, summary: r.output?.title ?? null }));
 
-  const activeModel = model ?? (!dryRun && aiConfigured(env, config) ? await createModel(env, fetch, config) : null);
+  const activeModel =
+    model ?? (!dryRun && aiConfigured(env, config) ? await createModel(env, fetchImpl, config) : null);
   const providerMaxTokens = activeModel?.capabilities?.maxInputTokens ?? null;
   const effectiveMaxTokens = Math.min(config.ai.maxInputTokens, providerMaxTokens ?? config.ai.maxInputTokens);
 
@@ -1636,13 +1664,13 @@ export async function runAiReview({
   let effectiveAgentic = config.ai?.agentic !== false;
   const modeTag = delta.incremental ? 'incremental' : 'full';
   const modelCalls = [];
-  const logUsage = (phase, model, usage) => {
+  const logUsage = (phase, usedModel, usage, provider = activeModel?.provider) => {
     if (!usage || !(usage.input || usage.output || usage.cacheRead || usage.cacheWrite)) return;
-    modelCalls.push({ model, usage, provider: activeModel?.provider });
-    const line = `usage (${phase}, ${model}, ${effectiveTier}/${modeTag}): ${formatUsageTelemetry({
-      model,
+    modelCalls.push({ model: usedModel, usage, provider });
+    const line = `usage (${phase}, ${usedModel}, ${effectiveTier}/${modeTag}): ${formatUsageTelemetry({
+      model: usedModel,
       usage,
-      provider: activeModel?.provider,
+      provider,
     })}`;
     log(line);
     if (!dryRun && env.GITHUB_STEP_SUMMARY) {
@@ -1660,6 +1688,16 @@ export async function runAiReview({
   if (!prompt.tooLarge && !activeModel) {
     log('no AI provider is configured; set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, GITHUB_MODELS_TOKEN or Anthropic WIF variables');
     return false;
+  }
+
+  const verifierTarget = planVerifierTarget({
+    config,
+    env,
+    reviewerProvider: activeModel?.provider ?? null,
+    verifierModel,
+  });
+  if (activeModel && config.ai?.verify !== false && verifierTarget.fallbackWarning) {
+    log(verifierTarget.fallbackWarning);
   }
 
   const verifyPromptLimit = async current => {
@@ -1685,6 +1723,8 @@ export async function runAiReview({
     promptTokens: prompt.tokens,
     config,
     provider: activeModel?.provider,
+    verifierProvider: verifierTarget.provider,
+    verifierModel: verifierTarget.model,
     tier: effectiveTier,
     agentic: effectiveAgentic,
     maxInputTokens: effectiveMaxTokens,
@@ -1761,31 +1801,36 @@ export async function runAiReview({
   logUsage('review', reviewModel, outcome.usage);
 
   // Phase 2: Critic / verifier removes false positives and duplicates before posting.
-  if (outcome.result?.findings?.length && activeModel) {
-    const verified = await verifyFindings({
-      model: activeModel,
-      prompt,
-      findings: validFindings(outcome.result, prompt.files),
-      files: reviewFiles,
-      contents,
-      existingReviews,
-      rules,
-      exploredContext: exploredSummary,
-      config,
-    }).catch(error => {
+  const candidates = outcome.result ? validFindings(outcome.result, prompt.files) : [];
+  if (candidates.length && activeModel && config.ai?.verify !== false) {
+    let verified;
+    try {
+      const activeVerifier =
+        verifierModel ??
+        (verifierTarget.useReviewer
+          ? activeModel
+          : await createModelForProvider(verifierTarget.provider, env, fetchImpl));
+      verified = await verifyFindings({
+        model: activeVerifier,
+        prompt,
+        findings: candidates,
+        files: reviewFiles,
+        contents,
+        existingReviews,
+        rules,
+        exploredContext: exploredSummary,
+        config,
+        modelName: verifierTarget.model,
+        warn: log,
+        suppressMismatch: verifierTarget.suppressMismatch,
+      });
+    } catch (error) {
       // The review is already paid for: keep it and its cost.
       log(`verifier failed, keeping every finding: ${error.message}`);
-      return { findings: validFindings(outcome.result, prompt.files), dropped: 0, usage: null };
-    });
+      verified = { findings: candidates, dropped: 0, usage: null, model: null, provider: null };
+    }
     if (verified.dropped > 0) log(`verifier filtered ${verified.dropped} low-signal finding(s)`);
-    logUsage(
-      'verify',
-      resolveModelForProvider(config.ai.verifierModel || config.ai.fastModel || config.ai.model, {
-        provider: activeModel?.provider,
-        tier: 'fast',
-      }),
-      verified.usage
-    );
+    if (verified.usage) logUsage('verify', verified.model, verified.usage, verified.provider);
     outcome.result = { ...outcome.result, findings: verified.findings };
   }
 
@@ -2437,7 +2482,14 @@ export async function runLabeledAction(options, labelName, fn) {
 
 export async function runLabeledAiReview(options) {
   return runLabeledAction(options, options.config.labels.aiReview.name, () =>
-    runAiReview({ options, again: true, tier: 'deep', env: options.env, model: options.model })
+    runAiReview({
+      options,
+      again: true,
+      tier: 'deep',
+      env: options.env,
+      model: options.model,
+      verifierModel: options.verifierModel,
+    })
   );
 }
 

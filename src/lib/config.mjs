@@ -1,6 +1,11 @@
 import defaults from '../defaults.json' with { type: 'json' };
 import { regexRisk } from './core.mjs';
-import { AI_PROVIDERS } from './providers.mjs';
+import {
+  AI_PROVIDERS,
+  VERIFIER_PROVIDERS,
+  matchesProviderModel,
+  resolveModelForProvider,
+} from './providers.mjs';
 
 export const DEFAULTS = defaults;
 
@@ -116,6 +121,22 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
     !AI_PROVIDERS.includes(config.ai.provider ?? 'auto')
   ) {
     throw new Error(`centinela: ai.provider must be ${AI_PROVIDERS.join(', ')}`);
+  }
+  if (
+    config.ai.verifierProvider !== null &&
+    config.ai.verifierProvider !== undefined &&
+    !VERIFIER_PROVIDERS.includes(config.ai.verifierProvider)
+  ) {
+    throw new Error(
+      `centinela: ai.verifierProvider must be ${VERIFIER_PROVIDERS.join(', ')} or null`
+    );
+  }
+  if (
+    config.ai.verifierModel !== null &&
+    config.ai.verifierModel !== undefined &&
+    (typeof config.ai.verifierModel !== 'string' || !config.ai.verifierModel.trim())
+  ) {
+    throw new Error('centinela: ai.verifierModel must be a non-empty string or null');
   }
   for (const key of ['effort', 'fastEffort']) {
     if (config.ai[key] && !['low', 'medium', 'high', 'xhigh', 'max'].includes(config.ai[key]))
@@ -307,6 +328,15 @@ function validateAstGrepRule(rule, index) {
     }
   }
   return rule;
+}
+
+export function verifierModelMismatch(config, activeProvider) {
+  if (!activeProvider || config?.ai?.verify === false) return null;
+  const requested = String(config?.ai?.verifierModel ?? '').trim();
+  if (!requested) return null;
+  if (matchesProviderModel(requested, activeProvider)) return null;
+  const resolved = resolveModelForProvider(requested, { provider: activeProvider, tier: 'fast' });
+  return `ai.verifierModel "${requested}" does not belong to provider "${activeProvider}"; using "${resolved}"`;
 }
 
 export function parseConfig(text, { warn = null } = {}) {

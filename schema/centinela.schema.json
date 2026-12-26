@@ -206,7 +206,17 @@
         "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
         "fastModel": { "type": "string" },
         "fastEffort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
-        "verifierModel": { "type": "string" },
+        "verifierModel": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Optional model override for the Phase 2 finding verifier (null uses the active verifier provider's fast model)."
+        },
+        "verifierProvider": {
+          "type": ["string", "null"],
+          "enum": ["anthropic", "openai", "gemini", "github-models", null],
+          "default": null,
+          "description": "Optional separate provider for the Phase 2 finding verifier. Opting in (including via `extends`) sends candidate findings, diff hunks, surrounding file lines (±20 lines per finding), project rules, explored context, and existing review comments (with usernames) to the second provider."
+        },
         "autoReview": { "type": "string", "enum": ["off", "tiered", "always"] },
         "deepFromSize": { "type": "string" },
         "deepPaths": { "type": "array", "items": { "type": "string" } },

@@ -109,6 +109,7 @@ export function estimateCostUsd({ model = '', usage = null, provider = null } = 
 }
 
 export const AI_PROVIDERS = ['auto', 'anthropic', 'openai', 'gemini', 'github-models'];
+export const VERIFIER_PROVIDERS = AI_PROVIDERS.filter(p => p !== 'auto');
 
 const envProvider = env => String(env.CENTINELA_AI_PROVIDER ?? '').trim().toLowerCase();
 
@@ -118,27 +119,35 @@ export function invalidProviderSetting(env = {}) {
   return value && !AI_PROVIDERS.includes(value) ? env.CENTINELA_AI_PROVIDER : null;
 }
 
-export function resolveProvider(env = {}, config = {}) {
-  const pinned = config?.ai?.provider && config.ai.provider !== 'auto' ? config.ai.provider : null;
-  // An unknown pin resolves to null below, so diffs never reach a provider nobody chose.
-  const configured = pinned ?? (envProvider(env) || 'auto');
-  const hasWif = Boolean(
+function hasAnthropicWif(env = {}) {
+  return Boolean(
     env.ANTHROPIC_FEDERATION_RULE_ID &&
       env.ANTHROPIC_ORGANIZATION_ID &&
       (env.ACTIONS_ID_TOKEN_REQUEST_URL ||
         env.ANTHROPIC_IDENTITY_TOKEN ||
         env.ANTHROPIC_IDENTITY_TOKEN_FILE)
   );
-  if (configured && configured !== 'auto') {
-    if (configured === 'anthropic') {
-      return hasWif ? 'anthropic-wif' : env.ANTHROPIC_API_KEY ? 'anthropic' : null;
-    }
-    if (configured === 'openai') return env.OPENAI_API_KEY ? 'openai' : null;
-    if (configured === 'gemini') return env.GEMINI_API_KEY ? 'gemini' : null;
-    if (configured === 'github-models') return env.GITHUB_MODELS_TOKEN ? 'github-models' : null;
-    return null;
+}
+
+/** Resolves an explicit provider name against available credentials, or null when missing/unknown. */
+export function resolveExplicitProvider(name, env = {}) {
+  if (name === 'anthropic') {
+    return hasAnthropicWif(env) ? 'anthropic-wif' : env.ANTHROPIC_API_KEY ? 'anthropic' : null;
   }
-  if (hasWif) return 'anthropic-wif';
+  if (name === 'openai') return env.OPENAI_API_KEY ? 'openai' : null;
+  if (name === 'gemini') return env.GEMINI_API_KEY ? 'gemini' : null;
+  if (name === 'github-models') return env.GITHUB_MODELS_TOKEN ? 'github-models' : null;
+  return null;
+}
+
+export function resolveProvider(env = {}, config = {}) {
+  const pinned = config?.ai?.provider && config.ai.provider !== 'auto' ? config.ai.provider : null;
+  // An unknown pin resolves to null below, so diffs never reach a provider nobody chose.
+  const configured = pinned ?? (envProvider(env) || 'auto');
+  if (configured && configured !== 'auto') {
+    return resolveExplicitProvider(configured, env);
+  }
+  if (hasAnthropicWif(env)) return 'anthropic-wif';
   if (env.ANTHROPIC_API_KEY) return 'anthropic';
   if (env.GEMINI_API_KEY) return 'gemini';
   if (env.OPENAI_API_KEY) return 'openai';
@@ -146,11 +155,29 @@ export function resolveProvider(env = {}, config = {}) {
   return null;
 }
 
+/** Resolves `config.ai.verifierProvider` against available credentials, or null when unset/missing. */
+export function resolveVerifierProvider(env = {}, config = {}) {
+  const configured = config?.ai?.verifierProvider ?? null;
+  if (!configured) return null;
+  return resolveExplicitProvider(configured, env);
+}
+
+/** Returns the expected credential env var name(s) for a provider (never secret values). */
+export function providerCredentialHint(provider) {
+  if (provider === 'anthropic' || provider === 'anthropic-wif') {
+    return 'ANTHROPIC_API_KEY or Anthropic WIF';
+  }
+  if (provider === 'openai') return 'OPENAI_API_KEY';
+  if (provider === 'gemini') return 'GEMINI_API_KEY';
+  if (provider === 'github-models') return 'GITHUB_MODELS_TOKEN';
+  return 'provider credentials';
+}
+
 export function providerCapabilities(provider) {
   return PROVIDER_CAPABILITIES[provider] ?? PROVIDER_CAPABILITIES.anthropic;
 }
 
-function matchesProviderModel(name, provider) {
+export function matchesProviderModel(name, provider) {
   if (!provider || provider === 'anthropic' || provider === 'anthropic-wif') {
     return /^claude-/i.test(name);
   }
