@@ -163,7 +163,7 @@
     "autoLabel": true,
     "detectDuplicates": true,
     "detectFixedInMain": true,
-    "autoCloseFixed": true
+    "autoCloseFixed": false
   },
   "links": {
     "security": null,

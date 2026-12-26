@@ -323,7 +323,11 @@
         "autoLabel": { "type": "boolean" },
         "detectDuplicates": { "type": "boolean" },
         "detectFixedInMain": { "type": "boolean" },
-        "autoCloseFixed": { "type": "boolean" }
+        "autoCloseFixed": {
+          "type": "boolean",
+          "default": false,
+          "description": "Opt-in: automatically close an issue as completed when AI triage cites a candidate PR merged into the default branch after the issue was opened."
+        }
       }
     },
     "links": {

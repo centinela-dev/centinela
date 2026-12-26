@@ -63,6 +63,12 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
   if (!isObject(config.language)) {
     throw new Error('centinela: language must be an object');
   }
+  if (!isObject(config.issues)) {
+    throw new Error('centinela: issues must be an object');
+  }
+  if (typeof config.issues.autoCloseFixed !== 'boolean') {
+    throw new Error('centinela: issues.autoCloseFixed must be a boolean');
+  }
   config.paths.sensitive = [...new Set([...SENSITIVE_FLOOR, ...(config.paths.sensitive ?? [])])];
   validateStack(config.stack);
   const sections = config.pullRequest.sections;
