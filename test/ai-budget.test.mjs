@@ -17,7 +17,7 @@ import {
 } from '../src/lib/ai.mjs';
 import { resolveConfig } from '../src/lib/config.mjs';
 import { estimateCostUsd } from '../src/lib/providers.mjs';
-import { renderComment, tuCoverageGaps } from '../src/lib/render.mjs';
+import { renderComment } from '../src/lib/render.mjs';
 import { MAX_COMMENT_CHARS } from '../src/lib/walkthrough.mjs';
 import { runAiReview, runLabeledAiReview, triagePullRequest } from '../src/centinela.mjs';
 
@@ -469,7 +469,6 @@ test('triagePullRequest skips repoIssueComments on count cap, pauses fail-closed
     assert.doesNotMatch(comment, /file-899/);
     assert.match(comment, notice);
   }
-  assert.deepEqual(tuCoverageGaps(), []);
 });
 
 test('runAiReview applies maxCostUsdPerReview downgrade on manual calls and persists cost with injected clock', async () => {

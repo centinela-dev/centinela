@@ -2,7 +2,13 @@ import { strict as assert } from 'node:assert';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { test } from 'node:test';
+import { afterEach, test } from 'node:test';
+
+const ORIGINAL_TYPOS_BIN = process.env.TYPOS_BIN;
+afterEach(() => {
+  if (ORIGINAL_TYPOS_BIN === undefined) delete process.env.TYPOS_BIN;
+  else process.env.TYPOS_BIN = ORIGINAL_TYPOS_BIN;
+});
 import { parseConfig } from '../src/lib/config.mjs';
 import { sha256 } from '../src/lib/core.mjs';
 import { buildRunEvent, RUN_EVENT_SCHEMA, summarizeUsage } from '../src/lib/run-event.mjs';

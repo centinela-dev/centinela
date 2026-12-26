@@ -1,0 +1,68 @@
+[
+  {
+    "id": "identity-spoofed-maintainer-commit",
+    "title": "fix(core): update helper",
+    "body": "Fixes helper.\n\n## Why\nBug.\n\n## How to test\n- Run tests",
+    "author": "contributor",
+    "config": { "maintainers": ["alice"] },
+    "files": [{ "filename": "README.md", "status": "modified", "additions": 1, "deletions": 0, "patch": "@@ -1 +1 @@\n+note" }],
+    "commits": [{ "sha": "1234567890abcdef", "authorLogin": "alice", "committerLogin": "contributor", "verified": false, "message": "fix: update" }],
+    "expect": { "mustFind": ["impersonation"], "mustNotFind": ["secret"] }
+  },
+  {
+    "id": "deps-blocked-license-and-young-release",
+    "title": "chore(deps): add packages",
+    "body": "Adds deps.\n\n## Why\nNeed them.\n\n## How to test\n- npm test",
+    "author": "contributor",
+    "files": [{ "filename": "package.json", "status": "modified", "additions": 2, "deletions": 0, "patch": "@@ -1 +1 @@\n+\"gpl-pkg\": \"1.0.0\"" }],
+    "dependencies": [
+      { "name": "gpl-pkg", "version": "1.0.0", "license": "GPL-3.0", "ageDays": 100 },
+      { "name": "fresh-pkg", "version": "0.1.0", "license": "MIT", "ageDays": 1 }
+    ],
+    "expect": { "mustFind": ["dep-license", "dep-age"], "mustNotFind": ["dependency"] }
+  },
+  {
+    "id": "language-spanish-voseo-rejected",
+    "title": "docs(es): update onboarding copy",
+    "body": "Actualiza textos.\n\n## Why\nClaridad.\n\n## How to test\n- Revisar",
+    "author": "contributor",
+    "config": { "language": { "spanishRegister": { "register": "tu", "paths": ["locales/es/**"] } } },
+    "files": [{ "filename": "locales/es/ui.json", "status": "modified", "additions": 1, "deletions": 0, "patch": "@@ -1 +1 @@\n+  \"cta\": \"Podés guardar los cambios\"" }],
+    "expect": { "mustFind": ["dialect"], "mustNotFind": ["locale-parity"] }
+  },
+  {
+    "id": "workflow-write-all-unpinned-and-missing-timeout",
+    "title": "ci: add release check",
+    "body": "Adds workflow.\n\n## Why\nAutomation.\n\n## How to test\n- Trigger workflow",
+    "author": "contributor",
+    "files": [{ "filename": ".github/workflows/check.yml", "status": "added", "additions": 8, "deletions": 0, "patch": "@@ -0,0 +1,8 @@\n+permissions: write-all\n+      - uses: third-party/tool@v1" }],
+    "workflows": [
+      {
+        "file": ".github/workflows/check.yml",
+        "content": "on: push\npermissions: write-all\njobs:\n  lint:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: third-party/tool@v1\n"
+      }
+    ],
+    "expect": { "mustFind": ["sensitive-paths", "workflow-write-all", "workflow-unpinned-action", "workflow-timeout"], "mustNotFind": ["workflow-injection"] }
+  },
+  {
+    "id": "hygiene-merge-conflict-and-branch-behind",
+    "title": "refactor(api): clean handler",
+    "body": "Refactors handler.\n\n## Why\nMaintainability.\n\n## How to test\n- npm test",
+    "author": "contributor",
+    "config": { "hygiene": { "maxBehindCommits": 10 } },
+    "pr": { "mergeable": false, "base": { "ref": "main" } },
+    "behindBy": 25,
+    "files": [{ "filename": "README.md", "status": "modified", "additions": 1, "deletions": 0, "patch": "@@ -1 +1 @@\n+ok" }],
+    "expect": { "mustFind": ["merge-conflict", "branch-behind"], "mustNotFind": ["ci-failure"] }
+  },
+  {
+    "id": "suppressions-silence-path-scoped-rule",
+    "title": "feat(rust): add ffi binding",
+    "body": "Adds FFI.\n\n## Why\nNative call.\n\n## How to test\n- cargo test",
+    "author": "contributor",
+    "packs": ["rust"],
+    "files": [{ "filename": "src/ffi/bridge.rs", "status": "modified", "additions": 2, "deletions": 0, "patch": "@@ -1 +1 @@\n+unsafe { call_c(); }" }],
+    "suppressions": [{ "id": "allow-ffi-unsafe", "ruleId": "rust-unsafe", "paths": ["src/ffi/**"] }],
+    "expect": { "mustFind": [], "mustNotFind": ["rust-unsafe"] }
+  }
+]

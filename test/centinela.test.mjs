@@ -3,7 +3,13 @@ import { readFileSync } from 'node:fs';
 import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { test } from 'node:test';
+import { afterEach, test } from 'node:test';
+
+const ORIGINAL_TYPOS_BIN = process.env.TYPOS_BIN;
+afterEach(() => {
+  if (ORIGINAL_TYPOS_BIN === undefined) delete process.env.TYPOS_BIN;
+  else process.env.TYPOS_BIN = ORIGINAL_TYPOS_BIN;
+});
 import {
   checkDependencies,
   checkDescription,
@@ -1723,37 +1729,40 @@ test('commands come from the first line and only the author or a maintainer may 
 
 test('comment and schedule events become commands and lifecycle runs', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'centinela-'));
-  const event = path.join(dir, 'event.json');
-  await writeFile(
-    event,
-    JSON.stringify({
-      action: 'created',
-      issue: { number: 7, pull_request: {}, user: { login: 'ana' } },
-      comment: {
-        id: 99,
-        body: '/centinela recheck',
-        user: { login: 'ana', type: 'User' },
-        author_association: 'NONE',
-      },
-    })
-  );
-  const target = parseTarget([], {
-    GITHUB_EVENT_PATH: event,
-    GITHUB_EVENT_NAME: 'issue_comment',
-    GITHUB_SHA: 'base',
-  });
-  assert.equal(target.kind, 'pr');
-  assert.equal(target.number, 7);
-  assert.deepEqual(
-    [target.command.name, target.command.commentId, target.command.itemAuthor],
-    ['recheck', 99, 'ana']
-  );
-  await writeFile(event, JSON.stringify({ schedule: '23 9 * * *' }));
-  assert.equal(
-    parseTarget([], { GITHUB_EVENT_PATH: event, GITHUB_EVENT_NAME: 'schedule' }).kind,
-    'lifecycle'
-  );
-  await rm(dir, { recursive: true });
+  try {
+    const event = path.join(dir, 'event.json');
+    await writeFile(
+      event,
+      JSON.stringify({
+        action: 'created',
+        issue: { number: 7, pull_request: {}, user: { login: 'ana' } },
+        comment: {
+          id: 99,
+          body: '/centinela recheck',
+          user: { login: 'ana', type: 'User' },
+          author_association: 'NONE',
+        },
+      })
+    );
+    const target = parseTarget([], {
+      GITHUB_EVENT_PATH: event,
+      GITHUB_EVENT_NAME: 'issue_comment',
+      GITHUB_SHA: 'base',
+    });
+    assert.equal(target.kind, 'pr');
+    assert.equal(target.number, 7);
+    assert.deepEqual(
+      [target.command.name, target.command.commentId, target.command.itemAuthor],
+      ['recheck', 99, 'ana']
+    );
+    await writeFile(event, JSON.stringify({ schedule: '23 9 * * *' }));
+    assert.equal(
+      parseTarget([], { GITHUB_EVENT_PATH: event, GITHUB_EVENT_NAME: 'schedule' }).kind,
+      'lifecycle'
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('a recheck reviews an unchanged pull request again and help answers only allowed people', async () => {

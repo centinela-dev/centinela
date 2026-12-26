@@ -34,6 +34,8 @@ test('the cloud reporter posts the event with a token minted for Centinela Cloud
   await cloudReporter(env, impl)({ schema: 1, number: 9 });
 
   const [mint, post] = requests;
+  assert.equal(mint.url, 'https://actions.test/token?v=1&audience=https%3A%2F%2Fcloud.test');
+  assert.equal(mint.headers.authorization, 'Bearer request-token');
   assert.equal(post.url, 'https://cloud.test/v1/events');
   assert.equal(post.method, 'POST');
   assert.equal(post.headers.authorization, 'Bearer signed-identity');
@@ -56,7 +58,7 @@ test('a refused delivery names the reason without echoing arbitrary server text'
 });
 
 /** Answers each delivery with the next of `answers`, then stored; records the waits between them. */
-function flaky(answers) {
+function flaky(answers, now = Date.now) {
   const waits = [];
   const { impl, requests } = fakeFetch(() => {
     const next = answers.shift() ?? Response.json({ status: 'stored' }, { status: 201 });
@@ -64,7 +66,7 @@ function flaky(answers) {
     return next;
   });
   const posts = () => requests.filter(request => request.method === 'POST');
-  return { report: cloudReporter(env, impl, async ms => waits.push(ms)), waits, posts, requests };
+  return { report: cloudReporter(env, impl, async ms => waits.push(ms), now), waits, posts, requests };
 }
 const unavailable = headers =>
   Response.json({ error: 'unavailable' }, { status: 503, headers });
@@ -100,11 +102,11 @@ test('a wait longer than the limit is not worth the job time', async () => {
 });
 
 test('the wait may be given as a date', async () => {
-  const at = new Date(Date.now() + 6_500).toUTCString();
-  const { report, waits } = flaky([unavailable({ 'retry-after': at })]);
+  const fixedNow = Date.parse('2026-12-26T12:00:00Z');
+  const at = new Date(fixedNow + 6_000).toUTCString();
+  const { report, waits } = flaky([unavailable({ 'retry-after': at })], () => fixedNow);
   await report({});
-  assert.equal(waits.length, 1);
-  assert.ok(waits[0] > 5_000 && waits[0] <= 6_500, String(waits[0]));
+  assert.deepEqual(waits, [6_000]);
 });
 
 test('only an answer that may pass is sent again', async () => {
