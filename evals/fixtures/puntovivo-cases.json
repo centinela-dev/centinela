@@ -343,11 +343,33 @@
     }
   },
   {
+    "id": "issue-feature-error-messages-es-plain-infinitive",
+    "kind": "issue",
+    "title": "Mejorar los mensajes de error",
+    "labels": [],
+    "body": "Mostrar el número de fila en el mensaje al importar un archivo CSV para saber qué registro revisar.",
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["issue-incomplete", "issue-empty", "issue-media"]
+    }
+  },
+  {
     "id": "issue-security-sql-injection",
     "kind": "issue",
     "title": "Possible SQL injection in search filter",
     "labels": [],
     "body": "Passing raw quotes in the query parameter appears to alter the SQL query executed by the backend.",
+    "expect": {
+      "mustFind": ["security-report"],
+      "mustNotFind": ["issue-incomplete"]
+    }
+  },
+  {
+    "id": "issue-security-bypass-rate-limit",
+    "kind": "issue",
+    "title": "Users can bypass rate limit on login",
+    "labels": [],
+    "body": "Rotating headers bypasses the rate limit on password reset.",
     "expect": {
       "mustFind": ["security-report"],
       "mustNotFind": ["issue-incomplete"]

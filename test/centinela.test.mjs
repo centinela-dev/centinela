@@ -2865,12 +2865,16 @@ test('issue triage does not misclassify feature requests as blocking bugs', () =
   );
 
   // Weak title words in plain prose do not trigger issue-incomplete without a body bug hint.
-  for (const title of [
-    'Configurable error color in the theme',
-    'Mejorar los mensajes de error',
-    'Custom exception handler in parser',
+  for (const [title, body] of [
+    ['Configurable error color in the theme', plainBody],
+    ['Mejorar los mensajes de error', plainBody],
+    [
+      'Mejorar los mensajes de error',
+      'Mostrar el número de fila en el mensaje al importar un archivo CSV para saber qué registro revisar.',
+    ],
+    ['Custom exception handler in parser', plainBody],
   ]) {
-    assert.deepEqual(checkIssue({ title, body: plainBody, labels: [], config }), [], title);
+    assert.deepEqual(checkIssue({ title, body, labels: [], config }), [], `${title}: ${body}`);
   }
 
   // Weak title words WITH a body bug hint block as incomplete bug reports.
@@ -2879,6 +2883,8 @@ test('issue triage does not misclassify feature requests as blocking bugs', () =
     'Happens on v2.1.0 during batch export of large files.',
     'When I click export, the server returns HTTP 500.',
     'Cuando abro la pantalla de ventas aparece un error inesperado.',
+    'Falla al importar CSV cuando una fila tiene comillas sin cerrar.',
+    'Cuando importo un CSV falla sin mostrar ningún detalle del registro.',
   ]) {
     assert.deepEqual(
       ids(checkIssue({ title: 'Error 500 on export', body, labels: [], config })),
@@ -2967,6 +2973,10 @@ test('security-report avoids generic injection and bypass terms while catching r
     ['Possible XSS in receipts', 'The receipt template renders raw HTML from the name.'],
     ['Auth bypass when header is empty', 'Requests without the token reach admin routes.'],
     ['Users can bypass authentication', 'Removing the cookie still loads the private endpoint.'],
+    [
+      'Users can bypass rate limit on login',
+      'Rotating headers bypasses the rate limit on password reset.',
+    ],
     ['Bypass de autenticación en webhook', 'Un header vacío permite omitir la firma.'],
     ['CVE-2026-99999 in parser', 'The bundled parser is affected by a known advisory.'],
     ['Security vulnerability in webhook', 'Details can be shared privately with maintainers.'],

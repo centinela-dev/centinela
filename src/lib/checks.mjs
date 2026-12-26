@@ -446,7 +446,7 @@ const SECURITY = words([
   'inyecci[oó]n\\s+(?:de\\s+)?(?:sql|nosql|comandos?|c[oó]digo|prompt|html|script|ldap|xpath|crlf|cabeceras?|headers?|plantillas?|shell|xml)',
   'ataque\\s+de\\s+inyecci[oó]n',
   '(?:auth|authentication|authorization|login|permission|access\\s+control|security|sandbox|csrf|xss|rls|2fa|mfa|rate[- ]limit|signature|verification)\\s+bypass',
-  'bypass(?:es|ed|ing)?\\s+(?:the\\s+)?(?:auth|authentication|authorization|login|permissions?|access\\s+control|security|sandbox|csrf|xss|rls|2fa|mfa|signature|verification)',
+  'bypass(?:es|ed|ing)?\\s+(?:the\\s+)?(?:auth|authentication|authorization|login|permissions?|access\\s+control|security|sandbox|csrf|xss|rls|2fa|mfa|rate[- ]limits?|signature|verification)',
   'bypass\\s+de\\s+(?:autenticaci[oó]n|autorizaci[oó]n|permisos|seguridad|control\\s+de\\s+acceso|verificaci[oó]n)',
   '(?:evadir|saltar(?:se)?)\\s+(?:la\\s+)?(?:autenticaci[oó]n|autorizaci[oó]n|seguridad|verificaci[oó]n)',
 ]);
@@ -491,7 +491,7 @@ const SEMVER = /\bv?\d+\.\d+\.\d+\b/;
 const STACK_TRACE =
   /(?:^[ \t]+at\s+\S[^\n]{0,160}:\d+|^[ \t]*Traceback \(most recent call last\):|^[ \t]*File "[^"\n]{1,200}", line \d+|^[ \t]*goroutine \d+ \[|^[ \t]*panic:\s|\bException in thread\b|\bstack backtrace:|panicked at\s|\b(?:EXC_BAD_ACCESS|SIGSEGV|SIGABRT)\b)/m;
 const REPRO_PHRASE =
-  /(?<!\p{L})(?:(?:when|whenever|every time|each time)\s+i|steps to reproduce|to reproduce|cada vez que|pasos para reproducir|para reproducir|(?:ocurre|pasa|sucede|falla|se cierra)\s+(?:cuando|al)|cuando\s+(?:abro|guardo|imprimo|cierro|inicio|ejecuto|hago|intento|uso|selecciono|exporto|importo|copio|edito|elimino|creo|actualizo|instalo|cargo|pulso|presiono)|al\s+(?:abrir|guardar|imprimir|cerrar|iniciar|ejecutar|intentar|exportar|importar|copiar|editar|eliminar|cargar))(?!\p{L})/iu;
+  /(?<!\p{L})(?:(?:when|whenever|every time|each time)\s+i|steps to reproduce|to reproduce|cada vez que|pasos para reproducir|para reproducir|(?:ocurre|pasa|sucede|falla|se cierra)\s+(?:cuando|al)|cuando\s+(?:abro|guardo|imprimo|cierro|inicio|ejecuto|hago|intento|uso|selecciono|exporto|importo|copio|edito|elimino|creo|actualizo|instalo|cargo|pulso|presiono))(?!\p{L})/iu;
 
 // What GitHub writes for a form field left empty; a dropdown writes "None".
 const NO_ANSWER = /^(?:_no response_|none)$/i;
@@ -590,7 +590,6 @@ export function checkIssue(ctx) {
     results.push(finding('issue-empty', 'blocking'));
     return results;
   }
-  if (isCodeBugReport(title, body)) return results;
 
   const fields = [REPRO, EXPECTED, ACTUAL, HAPPENED, versionNames, PLATFORM];
   const headingFields = [...fields, FEATURE_SECTIONS];
@@ -614,6 +613,7 @@ export function checkIssue(ctx) {
     versionNames,
   });
   if (!bugSeverity) return results;
+  if (isCodeBugReport(title, body)) return results;
 
   const hasList = /^\s*\d+\.\s+\S/m.test(body);
   const happened = Boolean(reportField(parsed, HAPPENED));
