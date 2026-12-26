@@ -1,0 +1,167 @@
+name: Update Action Node.js Pin
+
+on:
+  schedule:
+    - cron: '17 10 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: update-action-node
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      needs_pr: ${{ steps.check.outputs.needs_update == 'true' && steps.state.outputs.already_open_current != 'true' }}
+      latest: ${{ steps.check.outputs.latest }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+
+      - name: Check Node.js release index
+        id: check
+        run: node scripts/update-action-node.mjs --github-output "$GITHUB_OUTPUT"
+
+      - name: Check rolling branch and open PR state
+        id: state
+        if: ${{ steps.check.outputs.needs_update == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_VERSION: ${{ steps.check.outputs.latest }}
+        run: |
+          gh auth setup-git
+          node scripts/sync-action-node-pr.mjs --status --version "$TARGET_VERSION" --github-output "$GITHUB_OUTPUT"
+
+      - name: Apply candidate pin locally
+        if: ${{ steps.check.outputs.needs_update == 'true' && steps.state.outputs.already_open_current != 'true' }}
+        env:
+          TARGET_VERSION: ${{ steps.check.outputs.latest }}
+        run: node scripts/update-action-node.mjs --write --expect-version "$TARGET_VERSION"
+
+      - name: Setup candidate Node.js
+        if: ${{ steps.check.outputs.needs_update == 'true' && steps.state.outputs.already_open_current != 'true' }}
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ steps.check.outputs.latest }}
+
+      - name: Verify suite on candidate Node.js
+        if: ${{ steps.check.outputs.needs_update == 'true' && steps.state.outputs.already_open_current != 'true' }}
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
+          npm run eval
+          node -e "import('./src/lib/config.mjs').then(m => m.resolveConfig({}))"
+
+  open-pr:
+    needs: verify
+    if: ${{ needs.verify.outputs.needs_pr == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Read current pinned Node.js version
+        id: current_pin
+        run: |
+          version="$(awk '
+            /^[[:space:]]*-[[:space:]]+name:[[:space:]]*["\047]?Setup Node\.js["\047]?[[:space:]]*(#.*)?$/ {
+              in_step = 1
+              match($0, /^[[:space:]]*/)
+              step_indent = RLENGTH
+              next
+            }
+            in_step {
+              if ($0 ~ /^[[:space:]]*$/ || $0 ~ /^[[:space:]]*#/) next
+              match($0, /^[[:space:]]*/)
+              if (RLENGTH < step_indent || (RLENGTH == step_indent && substr($0, RLENGTH + 1) ~ /^-[[:space:]]/)) exit
+              if ($0 ~ /^[[:space:]]*node-version:[[:space:]]*/) {
+                sub(/^[[:space:]]*node-version:[[:space:]]*/, "")
+                sub(/[[:space:]]*#.*$/, "")
+                print
+                exit
+              }
+            }
+          ' action.yml | tr -d "\"' \t\r")"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Could not read exact Node.js pin from action.yml (got: ${version:-empty})"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pinned Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ steps.current_pin.outputs.version }}
+
+      - name: Re-apply pin and prepare PR metadata
+        id: prepare
+        env:
+          TARGET_VERSION: ${{ needs.verify.outputs.latest }}
+        run: |
+          if [[ ! "$TARGET_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid target Node.js version: $TARGET_VERSION"
+            exit 1
+          fi
+          node scripts/update-action-node.mjs --write --expect-version "$TARGET_VERSION" --pr-body-file "$RUNNER_TEMP/pr-body.md" --github-output "$GITHUB_OUTPUT"
+
+      - name: Resolve PR authentication mode
+        id: auth_mode
+        if: ${{ steps.prepare.outputs.needs_update == 'true' }}
+        env:
+          APP_CLIENT_ID: ${{ vars.CENTINELA_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_CLIENT_ID" ] && [ -n "$APP_PRIVATE_KEY" ]; then
+            echo "use_app=true" >> "$GITHUB_OUTPUT"
+          elif [ -z "$APP_CLIENT_ID" ] && [ -z "$APP_PRIVATE_KEY" ]; then
+            echo "use_app=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Both CENTINELA_APP_CLIENT_ID and CENTINELA_APP_PRIVATE_KEY must be set together (or both unset to fall back to GITHUB_TOKEN)."
+            exit 1
+          fi
+
+      - name: Mint Centinela app token
+        id: app
+        if: ${{ steps.prepare.outputs.needs_update == 'true' && steps.auth_mode.outputs.use_app == 'true' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Sync branch and PR
+        if: ${{ steps.prepare.outputs.needs_update == 'true' }}
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.GITHUB_TOKEN }}
+          TARGET_VERSION: ${{ steps.prepare.outputs.latest }}
+          PR_TITLE: ${{ steps.prepare.outputs.pr_title }}
+          COMMIT_MESSAGE: ${{ steps.prepare.outputs.commit_message }}
+          IS_SECURITY: ${{ steps.prepare.outputs.is_security }}
+        run: |
+          gh auth setup-git
+          args=(--version "$TARGET_VERSION" --title "$PR_TITLE" --commit-message "$COMMIT_MESSAGE" --body-file "$RUNNER_TEMP/pr-body.md")
+          if [ "$IS_SECURITY" = "true" ]; then args+=(--is-security); fi
+          node scripts/sync-action-node-pr.mjs "${args[@]}"
