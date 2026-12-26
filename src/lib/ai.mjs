@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { matcher, sha256 } from './core.mjs';
+import { matcher, readMarker, sha256 } from './core.mjs';
 import {
   createFetchProvider,
   estimateCostUsd,
@@ -15,6 +15,10 @@ export const AI_RUNS_MARKER = '<!-- centinela-ai-runs ';
 export const AI_FINDINGS_MARKER = '<!-- centinela-ai-findings ';
 export const AI_COSTS_MARKER = '<!-- centinela-ai-costs ';
 export const AI_MANUAL_MARKER = '<!-- centinela-ai-manual -->';
+export const AI_PENDING_MARKER = '<!-- centinela-ai-pending';
+export const AI_PENDING_TTL_MS = 12 * 60 * 1000;
+const AI_PENDING_TAIL =
+  /(?:^|\r?\n)<!-- centinela-ai-pending head=([a-f0-9]+) at=(\d+)(?: src=(triage|cmd))?(?: run=([A-Za-z0-9_-]+))? -->\s*$/;
 const FAST_MAX_OUTPUT_TOKENS = 16_000;
 const DEEP_MAX_OUTPUT_TOKENS = 64_000;
 const EXPLORE_STEP_MAX_OUTPUT_TOKENS = 2_048;
@@ -555,11 +559,11 @@ export function readAiFindings(body = '') {
   }
 }
 
-/** Reads automated AI review epoch-ms timestamps anchored directly beneath Centinela's top AI marker. */
+/** Reads automated AI review epoch-ms timestamps anchored directly beneath Centinela's top marker. */
 export function readAiRunTimestamps(body = '') {
-  const header = String(body ?? '').slice(0, 1000);
+  const header = String(body ?? '').slice(0, MAX_HEADER_CHARS);
   const match = header.match(
-    /^<!-- centinela-ai [^\n]*-->\r?\n<!-- centinela-ai-runs ([0-9,]*) -->/
+    /^(?:<!-- centinela-ai [^\n]*-->|<!-- centinela key=[a-f0-9]+(?: [a-z]+=[a-f0-9,]*)* -->)\r?\n<!-- centinela-ai-runs ([0-9,]*) -->/
   );
   if (!match || !match[1]) return [];
   return match[1]
@@ -615,12 +619,12 @@ function utcMonthKey(now = Date.now()) {
   return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
-/** Reads the spend recorded in Centinela's AI comment header, or null. `partial` marks unpriced calls. */
+/** Reads the spend recorded in Centinela's comment header, or null. `partial` marks unpriced calls. */
 export function readAiCost(body = '') {
   const match = String(body ?? '')
     .slice(0, MAX_HEADER_CHARS)
     .match(
-      /^<!-- centinela-ai [^\n]*-->\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?<!-- centinela-ai-costs (\d{4}-(?:0[1-9]|1[0-2])):(\d+(?:\.\d+)?)(\+)? -->/
+      /^(?:<!-- centinela-ai [^\n]*-->|<!-- centinela key=[a-f0-9]+(?: [a-z]+=[a-f0-9,]*)* -->)\r?\n(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?<!-- centinela-ai-costs (\d{4}-(?:0[1-9]|1[0-2])):(\d+(?:\.\d+)?)(\+)? -->/
     );
   return match ? { month: match[1], usd: Number(match[2]), partial: Boolean(match[3]) } : null;
 }
@@ -637,7 +641,7 @@ export function addAiCost(previous, { now = Date.now(), usd } = {}) {
   };
 }
 
-/** Sums this UTC month's spend across Centinela's AI comments, or null when part of it is unknown. */
+/** Sums this UTC month's spend across Centinela's comments, or null when part of it is unknown. */
 export function sumMonthlyCostUsd({ comments = [], botLogin = null, now = Date.now() } = {}) {
   const month = utcMonthKey(now);
   let total = 0;
@@ -647,7 +651,7 @@ export function sumMonthlyCostUsd({ comments = [], botLogin = null, now = Date.n
       comment?.user?.type !== 'Bot' ||
       (botLogin && comment.user.login !== botLogin) ||
       typeof comment.body !== 'string' ||
-      !comment.body.startsWith(AI_MARKER)
+      (!comment.body.startsWith(AI_MARKER) && !readMarker(comment.body))
     ) {
       continue;
     }
@@ -1660,6 +1664,84 @@ export const aiMarker = head => `${AI_MARKER} head=${head} -->`;
 
 export function readAiHead(body = '') {
   return body.match(/^<!-- centinela-ai head=([a-f0-9]+) -->/)?.[1] ?? null;
+}
+
+/** Invisible trailing lease marker indicating an AI review is in flight for `head`. */
+export function aiPendingMarker(head, at, { src = 'cmd', run = '' } = {}) {
+  const safeAt = Math.floor(at);
+  const safeSrc = src === 'triage' ? 'triage' : 'cmd';
+  const safeRun = String(run ?? '').replace(/[^A-Za-z0-9_-]/g, '') || String(safeAt);
+  return `${AI_PENDING_MARKER} head=${head} at=${safeAt} src=${safeSrc} run=${safeRun} -->`;
+}
+
+/** Reads the trailing in-progress AI review lease marker, or null. */
+export function readAiPending(body = '') {
+  const match = String(body ?? '').match(AI_PENDING_TAIL);
+  if (!match) return null;
+  return {
+    head: match[1],
+    at: Number(match[2]),
+    src: match[3] ?? 'cmd',
+    run: match[4] ?? '',
+  };
+}
+
+/** Removes the trailing in-progress AI review lease marker if present. */
+export function stripAiPending(body = '') {
+  return String(body ?? '').replace(AI_PENDING_TAIL, '');
+}
+
+/** Appends a fresh trailing lease marker without disturbing line-1 header markers. */
+export function withAiPending(body = '', head, at, meta = {}) {
+  const base = stripAiPending(body);
+  const marker = aiPendingMarker(head, at, meta);
+  return base ? `${base}\n${marker}` : marker;
+}
+
+/** Returns true when a lease marker is fresh for `head` and not superseded by a triage-queue replacement. */
+export function isPendingActive(
+  pending,
+  { head, now = Date.now(), ttlMs = AI_PENDING_TTL_MS, ignoreTriage = false } = {}
+) {
+  if (!pending || !head || pending.head !== head) return false;
+  if (ignoreTriage && pending.src === 'triage') return false;
+  return now - pending.at < ttlMs && pending.at - now < 60_000;
+}
+
+/** Scans only bot-owned Centinela comments for an active in-progress AI review lease. */
+export function isAiReviewPending(comments = [], opts = {}) {
+  const { botLogin = null } = opts;
+  for (const comment of comments) {
+    if (comment?.user?.type !== 'Bot') continue;
+    if (botLogin && comment.user.login !== botLogin) continue;
+    if (typeof comment.body !== 'string') continue;
+    if (!comment.body.startsWith(AI_MARKER) && !readMarker(comment.body)) continue;
+    if (isPendingActive(readAiPending(comment.body), opts)) return true;
+  }
+  return false;
+}
+
+/** Updates or inserts run-timestamp and spend ledger lines beneath line 1 without altering other content. */
+export function patchAiLedger(body = '', { runTimestamps = null, cost = null } = {}) {
+  const text = String(body ?? '');
+  const match = text.match(
+    /^(<!-- centinela-ai [^\n]*-->|<!-- centinela key=[a-f0-9]+(?: [a-z]+=[a-f0-9,]*)* -->)(\r?\n)(?:<!-- centinela-ai-runs [0-9,]* -->\r?\n)?(?:<!-- centinela-ai-costs [0-9:.+-]+ -->\r?\n)?/
+  );
+  if (!match) return text;
+  const runs = runTimestamps === null ? readAiRunTimestamps(text) : runTimestamps;
+  const nextCost = cost === null ? readAiCost(text) : cost;
+  const nl = match[2];
+  const headerLines = [match[1]];
+  const recentRuns = (Array.isArray(runs) ? runs : [])
+    .filter(ts => Number.isFinite(ts) && ts > 0)
+    .slice(-MAX_RUN_TIMESTAMPS);
+  if (recentRuns.length) headerLines.push(`${AI_RUNS_MARKER}${recentRuns.join(',')} -->`);
+  if (nextCost) {
+    headerLines.push(
+      `${AI_COSTS_MARKER}${nextCost.month}:${nextCost.usd.toFixed(6)}${nextCost.partial ? '+' : ''} -->`
+    );
+  }
+  return `${headerLines.join(nl)}${nl}${text.slice(match[0].length)}`;
 }
 
 export function renderAiComment({
