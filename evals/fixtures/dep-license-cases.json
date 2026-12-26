@@ -1,0 +1,140 @@
+[
+  {
+    "id": "dep-license-spdx-and-blocked",
+    "kind": "pr",
+    "number": 1,
+    "title": "chore(deps): add parser helper",
+    "body": "## What\nAdds a helper package.\n## Why\nNeeded for parsing.\n## How to test\n1. Run `npm test`.",
+    "files": [
+      {
+        "filename": "package.json",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,1 @@\n+\"helper\": \"1.0.0\"\n"
+      }
+    ],
+    "dependencies": [
+      { "name": "helper", "version": "1.0.0", "license": "MIT AND LGPL-2.1-only", "ageDays": 180 }
+    ],
+    "expect": {
+      "mustFind": ["dep-license"],
+      "mustNotFind": ["dependency"]
+    }
+  },
+  {
+    "id": "dep-license-spdx-parenthesized-blocked",
+    "kind": "pr",
+    "number": 2,
+    "title": "chore(deps): add codec package",
+    "body": "## What\nAdds a codec package.\n## Why\nNeeded for decoding.\n## How to test\n1. Run `npm test`.",
+    "files": [
+      {
+        "filename": "package.json",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,1 @@\n+\"codec\": \"2.0.0\"\n"
+      }
+    ],
+    "dependencies": [
+      { "name": "codec", "version": "2.0.0", "license": "(GPL-3.0-only)", "ageDays": 180 }
+    ],
+    "expect": {
+      "mustFind": ["dep-license"],
+      "mustNotFind": ["dependency"]
+    }
+  },
+  {
+    "id": "dep-license-spdx-or-permissive-allowed",
+    "kind": "pr",
+    "number": 3,
+    "title": "chore(deps): add dual-licensed utility",
+    "body": "## What\nAdds a dual-licensed utility.\n## Why\nSimplifies formatting.\n## How to test\n1. Run `npm test`.",
+    "files": [
+      {
+        "filename": "package.json",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,1 @@\n+\"dual-util\": \"1.2.0\"\n"
+      }
+    ],
+    "dependencies": [
+      { "name": "dual-util", "version": "1.2.0", "license": "GPL-2.0-only OR MIT", "ageDays": 180 }
+    ],
+    "expect": {
+      "mustFind": ["dependency"],
+      "mustNotFind": ["dep-license"]
+    }
+  },
+  {
+    "id": "dep-license-spdx-or-all-blocked",
+    "kind": "pr",
+    "number": 4,
+    "title": "chore(deps): add copyleft dual-licensed package",
+    "body": "## What\nAdds a package.\n## Why\nNeeded for media.\n## How to test\n1. Run `npm test`.",
+    "files": [
+      {
+        "filename": "package.json",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,1 @@\n+\"media-lib\": \"3.0.0\"\n"
+      }
+    ],
+    "dependencies": [
+      { "name": "media-lib", "version": "3.0.0", "license": "GPL-2.0-only OR LGPL-3.0-only", "ageDays": 180 }
+    ],
+    "expect": {
+      "mustFind": ["dep-license"],
+      "mustNotFind": ["dependency"]
+    }
+  },
+  {
+    "id": "dep-license-spdx-malformed-fail-closed",
+    "kind": "pr",
+    "number": 5,
+    "title": "chore(deps): add legacy slash-licensed package",
+    "body": "## What\nAdds a package.\n## Why\nNeeded for export.\n## How to test\n1. Run `npm test`.",
+    "files": [
+      {
+        "filename": "package.json",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,1 @@\n+\"legacy-export\": \"1.0.0\"\n"
+      }
+    ],
+    "dependencies": [
+      { "name": "legacy-export", "version": "1.0.0", "license": "MIT / GPL-3.0", "ageDays": 180 }
+    ],
+    "expect": {
+      "mustFind": ["dep-license"],
+      "mustNotFind": ["dependency"]
+    }
+  },
+  {
+    "id": "dep-license-spdx-with-permissive-allowed",
+    "kind": "pr",
+    "number": 6,
+    "title": "chore(deps): add compiler helper",
+    "body": "## What\nAdds a compiler helper.\n## Why\nNeeded for builds.\n## How to test\n1. Run `npm test`.",
+    "files": [
+      {
+        "filename": "package.json",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,1 @@\n+\"llvm-helper\": \"1.0.0\"\n"
+      }
+    ],
+    "dependencies": [
+      { "name": "llvm-helper", "version": "1.0.0", "license": "Apache-2.0 WITH LLVM-exception", "ageDays": 180 }
+    ],
+    "expect": {
+      "mustFind": ["dependency"],
+      "mustNotFind": ["dep-license"]
+    }
+  }
+]

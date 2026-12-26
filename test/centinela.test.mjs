@@ -12,6 +12,7 @@ import {
   checkIssue,
   checkLanguage,
   checkSensitive,
+  isBlockedLicense,
   sizeOf,
 } from '../src/lib/checks.mjs';
 import {
@@ -34,6 +35,7 @@ import {
   findTypos,
   localeGaps,
   pinnedVersion,
+  registryInfo,
 } from '../src/lib/enrich.mjs';
 import { createClient } from '../src/lib/github.mjs';
 import { renderComment } from '../src/lib/render.mjs';
@@ -428,6 +430,172 @@ test('dependencies are checked for license and release age', () => {
     'dep-age:blocking',
     'dependency:maintainer',
   ]);
+});
+
+test('dependencies enforce blocked licenses across compound and malformed SPDX expressions', () => {
+  const blockedCases = [
+    'GPL-3.0-only',
+    '(GPL-3.0-only)',
+    '((AGPL-3.0-or-later))',
+    '  GPL-3.0-only  ',
+    'GPL-2.0+',
+    'GPL-2.0-only WITH Classpath-exception-2.0',
+    'MIT AND LGPL-2.1-only',
+    '(Apache-2.0 AND GPL-3.0-only)',
+    'Apache-2.0 WITH LLVM-exception AND GPL-3.0-only',
+    'GPL-2.0-only OR LGPL-3.0-only',
+    'MIT AND (GPL-3.0-only OR AGPL-3.0-only)',
+    'GPL-3.0-only AND MIT OR AGPL-3.0-only',
+    '(MIT AND GPL-3.0-only) OR (BSD-3-Clause AND LGPL-2.1-only)',
+    '(GPL-3.0-only',
+    'MIT AND LGPL-2.1-only)',
+    'MIT / GPL-3.0',
+    'MIT, GPL-3.0',
+    'MIT GPL-3.0-only',
+    'MIT+GPL-3.0',
+    'MIT or GPL-3.0-only',
+    'GPL-3.0-only or MIT',
+    'GPL-2.0 +',
+    'NONE OR GPL-3.0-only',
+    'NOASSERTION OR GPL-3.0-only',
+    'UNLICENSED OR GPL-3.0-only',
+    'SEE LICENSE IN GPL-3.0.txt',
+    `${'('.repeat(200)}GPL-3.0-only${')'.repeat(200)}`,
+  ];
+  for (const license of blockedCases) {
+    const [result] = checkDependencies({
+      config,
+      dependencies: [{ name: 'pkg', version: '1.0.0', license, ageDays: 100 }],
+    });
+    assert.equal(result.id, 'dep-license', `expected blocked for: ${license}`);
+    assert.equal(result.severity, 'blocking', `expected blocking severity for: ${license}`);
+  }
+
+  const allowedCases = [
+    'MIT',
+    'MIT OR Apache-2.0',
+    '(MIT OR GPL-3.0-only)',
+    'GPL-2.0-only OR MIT',
+    'Apache-2.0 WITH LLVM-exception',
+    'GPL-2.0-only WITH Classpath-exception-2.0 OR MIT',
+    'MIT AND (GPL-3.0-only OR Apache-2.0)',
+    '(MIT AND GPL-3.0-only) OR Apache-2.0',
+    'MIT OR Apache-2.0 AND GPL-3.0-only',
+    'SEE LICENSE IN LICENSE.md',
+    'UNLICENSED',
+    'NONE',
+    'NOASSERTION',
+    '',
+    null,
+    undefined,
+    'MIT or Apache-2.0',
+    `${'('.repeat(200)}MIT${')'.repeat(200)}`,
+  ];
+  for (const license of allowedCases) {
+    const [result] = checkDependencies({
+      config,
+      dependencies: [{ name: 'pkg', version: '1.0.0', license, ageDays: 100 }],
+    });
+    assert.equal(result.id, 'dependency', `expected allowed for: ${String(license)}`);
+    assert.equal(result.severity, 'maintainer', `expected maintainer severity for: ${String(license)}`);
+  }
+
+  const lowerConfig = { ...config, deps: { ...config.deps, blockedLicenses: ['gpl', '', '  '] } };
+  assert.deepEqual(
+    ids(
+      checkDependencies({
+        config: lowerConfig,
+        dependencies: [
+          { name: 'a', version: '1.0.0', license: 'MIT AND gpl-3.0-only', ageDays: 100 },
+          { name: 'b', version: '1.0.0', license: 'MIT', ageDays: 100 },
+          { name: 'c', version: '1.0.0', license: 'LGPL-2.1-only', ageDays: 100 },
+          { name: 'd', version: '1.0.0', license: '(LGPL-2.1-only', ageDays: 100 },
+        ],
+      })
+    ),
+    ['dep-license:blocking', 'dependency:maintainer', 'dependency:maintainer', 'dependency:maintainer']
+  );
+
+  const withConfig = {
+    ...config,
+    deps: { ...config.deps, blockedLicenses: ['Apache-2.0 WITH LLVM-exception'] },
+  };
+  assert.deepEqual(
+    ids(
+      checkDependencies({
+        config: withConfig,
+        dependencies: [
+          { name: 'a', version: '1.0.0', license: 'Apache-2.0 WITH LLVM-exception', ageDays: 100 },
+          { name: 'b', version: '1.0.0', license: 'MIT / Apache-2.0 WITH LLVM-exception', ageDays: 100 },
+          { name: 'c', version: '1.0.0', license: 'Apache-2.0', ageDays: 100 },
+        ],
+      })
+    ),
+    ['dep-license:blocking', 'dep-license:blocking', 'dependency:maintainer']
+  );
+
+  // dep-license takes precedence over dep-age when both trigger.
+  const [youngBlocked] = checkDependencies({
+    config,
+    dependencies: [{ name: 'young-gpl', version: '1.0.0', license: 'MIT AND GPL-3.0-only', ageDays: 1 }],
+  });
+  assert.equal(youngBlocked.id, 'dep-license');
+
+  // Direct isBlockedLicense edge cases: empty/null lists, oversized input, LicenseRef, spaced prefix boundary.
+  assert.equal(isBlockedLicense('GPL-3.0-only', null), false);
+  assert.equal(isBlockedLicense('GPL-3.0-only', []), false);
+  assert.equal(isBlockedLicense('DocumentRef-doc:LicenseRef-custom', ['GPL']), false);
+  assert.equal(isBlockedLicense('MIT / LGPL WITH foo', ['GPL WITH foo']), false);
+  assert.equal(isBlockedLicense('MIT / GPL WITH foo', ['GPL WITH foo']), true);
+  assert.equal(isBlockedLicense(`${'('.repeat(300)}GPL-3.0-only${')'.repeat(300)}`, ['GPL']), true);
+  assert.equal(isBlockedLicense(`${'('.repeat(300)}MIT${')'.repeat(300)}`, ['GPL']), false);
+});
+
+test('registryInfo extracts string, object, and legacy npm licenses arrays', async () => {
+  const now = Date.parse('2026-12-26T00:00:00Z');
+  const published = '2026-01-01T00:00:00Z';
+  const makeFetch = manifest => async () => ({
+    ok: true,
+    json: async () => ({
+      versions: { '1.0.0': manifest },
+      time: { '1.0.0': published },
+    }),
+  });
+
+  const strRes = await registryInfo('pkg', '1.0.0', {
+    fetchImpl: makeFetch({ license: 'MIT AND LGPL-2.1-only' }),
+    now,
+  });
+  assert.equal(strRes.license, 'MIT AND LGPL-2.1-only');
+
+  const objRes = await registryInfo('pkg', '1.0.0', {
+    fetchImpl: makeFetch({ license: { type: 'GPL-3.0' } }),
+    now,
+  });
+  assert.equal(objRes.license, 'GPL-3.0');
+
+  const singleLegacy = await registryInfo('pkg', '1.0.0', {
+    fetchImpl: makeFetch({ licenses: [{ type: 'GPL-3.0' }] }),
+    now,
+  });
+  assert.equal(singleLegacy.license, 'GPL-3.0');
+
+  const dualLegacy = await registryInfo('pkg', '1.0.0', {
+    fetchImpl: makeFetch({ licenses: [{ type: 'MIT' }, { type: 'GPL-2.0' }] }),
+    now,
+  });
+  assert.equal(dualLegacy.license, '(MIT OR GPL-2.0)');
+
+  const copyleftLegacy = await registryInfo('pkg', '1.0.0', {
+    fetchImpl: makeFetch({ licenses: [{ type: 'GPL-2.0' }, { type: 'LGPL-2.1' }] }),
+    now,
+  });
+  assert.equal(copyleftLegacy.license, '(GPL-2.0 OR LGPL-2.1)');
+  const [copyleftFinding] = checkDependencies({
+    config,
+    dependencies: [{ name: 'legacy-gpl', version: '1.0.0', ...copyleftLegacy }],
+  });
+  assert.equal(copyleftFinding.id, 'dep-license');
 });
 
 test('size ignores generated files and picks a bucket', () => {

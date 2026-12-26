@@ -303,12 +303,192 @@ export function checkIdentity(ctx) {
   return results;
 }
 
+const MAX_SPDX_LENGTH = 512;
+const MAX_SPDX_DEPTH = 32;
+const SPDX_OPERATORS = new Set(['AND', 'OR', 'WITH']);
+// Valid only standalone (Annex D.5 / npm); disallow in compound expressions so they cannot
+// masquerade as a permissive OR branch.
+const SPDX_STANDALONE_ONLY = new Set(['NONE', 'NOASSERTION', 'UNLICENSED']);
+const SPDX_LICENSE_REF = /^(?:DocumentRef-[A-Za-z0-9.-]+:)?LicenseRef-[A-Za-z0-9.-]+$/;
+const SPDX_ID_WITH_PLUS = /^[A-Za-z0-9.-]+\+?$/;
+
+function normalizeBlockedLicenses(blockedLicenses) {
+  return (blockedLicenses ?? [])
+    .map(prefix =>
+      typeof prefix === 'string' ? prefix.trim().replace(/\s+/g, ' ').toUpperCase() : ''
+    )
+    .filter(Boolean);
+}
+
+function matchesBlockedPrefix(value, blockedPrefixes) {
+  const upper = value.toUpperCase();
+  return blockedPrefixes.some(prefix => upper.startsWith(prefix));
+}
+
+function isAsciiSpace(ch) {
+  return ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n';
+}
+
+function tokenizeSpdx(text) {
+  if (text.length > MAX_SPDX_LENGTH) return null;
+  const tokens = [];
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (isAsciiSpace(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === '(' || ch === ')') {
+      tokens.push({ type: ch });
+      i++;
+      continue;
+    }
+    let end = i;
+    while (end < text.length && !isAsciiSpace(text[end]) && text[end] !== '(' && text[end] !== ')') {
+      end++;
+    }
+    const word = text.slice(i, end);
+    i = end;
+    if (SPDX_OPERATORS.has(word)) {
+      tokens.push({ type: word });
+      continue;
+    }
+    if (SPDX_LICENSE_REF.test(word)) {
+      tokens.push({ type: 'id', value: word, hasPlus: false, ref: true });
+      continue;
+    }
+    if (SPDX_ID_WITH_PLUS.test(word)) {
+      const hasPlus = word.endsWith('+');
+      const base = hasPlus ? word.slice(0, -1) : word;
+      if (!base || SPDX_OPERATORS.has(base)) return null;
+      tokens.push({ type: 'id', value: word, hasPlus, ref: false });
+      continue;
+    }
+    return null;
+  }
+  return tokens;
+}
+
+function parseSpdxExpression(text) {
+  const tokens = tokenizeSpdx(text);
+  if (!tokens?.length) return null;
+  if (
+    tokens.length > 1 &&
+    tokens.some(
+      tok =>
+        tok.type === 'id' && SPDX_STANDALONE_ONLY.has(tok.value.replace(/\+$/, '').toUpperCase())
+    )
+  ) {
+    return null;
+  }
+
+  let pos = 0;
+
+  function parseOr(depth) {
+    let left = parseAnd(depth);
+    if (!left) return null;
+    while (pos < tokens.length && tokens[pos].type === 'OR') {
+      pos++;
+      const right = parseAnd(depth);
+      if (!right) return null;
+      left = { type: 'or', left, right };
+    }
+    return left;
+  }
+
+  function parseAnd(depth) {
+    let left = parseAtom(depth);
+    if (!left) return null;
+    while (pos < tokens.length && tokens[pos].type === 'AND') {
+      pos++;
+      const right = parseAtom(depth);
+      if (!right) return null;
+      left = { type: 'and', left, right };
+    }
+    return left;
+  }
+
+  function parseAtom(depth) {
+    if (depth > MAX_SPDX_DEPTH || pos >= tokens.length) return null;
+    const tok = tokens[pos];
+    if (tok.type === '(') {
+      pos++;
+      const inner = parseOr(depth + 1);
+      if (!inner || pos >= tokens.length || tokens[pos].type !== ')') return null;
+      pos++;
+      return inner;
+    }
+    if (tok.type === 'id') {
+      pos++;
+      if (pos < tokens.length && tokens[pos].type === 'WITH') {
+        pos++;
+        const exc = tokens[pos];
+        if (!exc || exc.type !== 'id' || exc.hasPlus || exc.ref) return null;
+        pos++;
+        return { type: 'with', license: tok.value, exception: exc.value };
+      }
+      return { type: 'license', id: tok.value };
+    }
+    return null;
+  }
+
+  const ast = parseOr(0);
+  if (!ast || pos !== tokens.length) return null;
+  return ast;
+}
+
+function evaluateSpdx(node, blockedPrefixes) {
+  if (node.type === 'or') {
+    return evaluateSpdx(node.left, blockedPrefixes) && evaluateSpdx(node.right, blockedPrefixes);
+  }
+  if (node.type === 'and') {
+    return evaluateSpdx(node.left, blockedPrefixes) || evaluateSpdx(node.right, blockedPrefixes);
+  }
+  if (node.type === 'with') {
+    return (
+      matchesBlockedPrefix(node.license, blockedPrefixes) ||
+      matchesBlockedPrefix(`${node.license} WITH ${node.exception}`, blockedPrefixes)
+    );
+  }
+  return matchesBlockedPrefix(node.id, blockedPrefixes);
+}
+
+function containsSpacePrefix(normalizedRaw, prefix) {
+  let from = 0;
+  while (from <= normalizedRaw.length - prefix.length) {
+    const idx = normalizedRaw.indexOf(prefix, from);
+    if (idx === -1) return false;
+    if (idx === 0 || !/[A-Z0-9.-]/.test(normalizedRaw[idx - 1])) return true;
+    from = idx + 1;
+  }
+  return false;
+}
+
+function fallbackBlocked(raw, blockedPrefixes) {
+  const tokens = raw.match(/[A-Za-z0-9.-]+\+?/g) ?? [];
+  if (tokens.some(token => matchesBlockedPrefix(token, blockedPrefixes))) return true;
+  const spaced = blockedPrefixes.filter(prefix => prefix.includes(' '));
+  if (!spaced.length) return false;
+  const normalizedRaw = raw.replace(/\s+/g, ' ').trim().toUpperCase();
+  return spaced.some(prefix => containsSpacePrefix(normalizedRaw, prefix));
+}
+
+export function isBlockedLicense(license, blockedLicenses) {
+  if (!license || typeof license !== 'string') return false;
+  const trimmed = license.trim();
+  if (!trimmed) return false;
+  const blockedPrefixes = normalizeBlockedLicenses(blockedLicenses);
+  if (!blockedPrefixes.length) return false;
+  const ast = parseSpdxExpression(trimmed);
+  return ast ? evaluateSpdx(ast, blockedPrefixes) : fallbackBlocked(trimmed, blockedPrefixes);
+}
+
 export function checkDependencies(ctx) {
   const results = [];
   const blocked = ctx.config.deps.blockedLicenses;
   for (const dep of ctx.dependencies ?? []) {
-    const license = dep.license ?? '';
-    if (blocked.some(prefix => license.toUpperCase().startsWith(prefix))) {
+    if (isBlockedLicense(dep.license, blocked)) {
       results.push(finding('dep-license', 'blocking', dep));
     } else if (dep.ageDays !== null && dep.ageDays < ctx.config.deps.minAgeDays) {
       results.push(
