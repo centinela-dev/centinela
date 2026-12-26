@@ -1528,7 +1528,7 @@ export async function runAiReview({
   model = null,
   automatic = false,
 }) {
-  const { client, config, number, dryRun, botLogin, log, clock = Date.now } = options;
+  const { client, config, number, dryRun, repo, botLogin, log, clock = Date.now } = options;
   const startedAt = clock();
   const pr = await client.pull(number);
   if (pr.state !== 'open' && !options.force) return log(`#${number} is ${pr.state}; no AI review`);
@@ -1685,6 +1685,7 @@ export async function runAiReview({
     promptTokens: prompt.tokens,
     config,
     provider: activeModel?.provider,
+    capabilities: activeModel?.capabilities ?? null,
     tier: effectiveTier,
     agentic: effectiveAgentic,
     maxInputTokens: effectiveMaxTokens,
@@ -1717,6 +1718,7 @@ export async function runAiReview({
       tracked,
       config,
       tier: effectiveTier,
+      repo,
     });
     const exploreModel = resolveModelForProvider(config.ai.fastModel || config.ai.model, {
       provider: activeModel?.provider,
@@ -1751,7 +1753,7 @@ export async function runAiReview({
 
   const outcome = prompt.tooLarge
     ? { tooLarge: true }
-    : await askClaude({ model: activeModel, prompt, config, tier: effectiveTier });
+    : await askClaude({ model: activeModel, prompt, config, tier: effectiveTier, repo, pr });
   const reviewModel =
     outcome.model ??
     resolveModelForProvider(
@@ -1772,6 +1774,8 @@ export async function runAiReview({
       rules,
       exploredContext: exploredSummary,
       config,
+      repo,
+      pr,
     }).catch(error => {
       // The review is already paid for: keep it and its cost.
       log(`verifier failed, keeping every finding: ${error.message}`);

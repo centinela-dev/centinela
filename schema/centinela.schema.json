@@ -202,6 +202,12 @@
           "enum": ["auto", "anthropic", "openai", "gemini", "github-models"],
           "default": "auto"
         },
+        "openaiApi": {
+          "type": "string",
+          "enum": ["auto", "responses", "chat-completions"],
+          "default": "auto",
+          "description": "OpenAI endpoint mode: auto uses the Responses API on api.openai.com and Chat Completions on custom openai-base-url gateways; responses or chat-completions forces either endpoint."
+        },
         "model": { "type": "string" },
         "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
         "fastModel": { "type": "string" },

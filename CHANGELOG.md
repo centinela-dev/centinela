@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **OpenAI Responses API adapter (`src/lib/providers.mjs`, `src/lib/ai.mjs`, `src/lib/config.mjs`, `src/centinela.mjs`, `evals/run-eval.mjs`):** added a zero-SDK OpenAI Responses API (`/responses`) adapter with `store: false`, hashed `prompt_cache_key` routing, SSE streaming, reasoning effort mapping with output-token headroom, and cross-step encrypted reasoning replay (`reasoning.encrypted_content`) during agentic exploration. Selected automatically via `ai.openaiApi: "auto"` for official `https://api.openai.com` URLs while keeping `/chat/completions` for custom `openai-base-url` gateways and GitHub Models; set `"ai": { "openaiApi": "chat-completions" }` to roll back immediately.
+
 ## [1.16.2] - 2026-12-25
 
 ### Security

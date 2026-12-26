@@ -174,7 +174,14 @@ export async function evaluateAiCase(entry, { model, config = parseConfig('') })
     language: 'en',
     config,
   });
-  const outcome = await askClaude({ model, prompt, config, tier: 'fast' });
+  const outcome = await askClaude({
+    model,
+    prompt,
+    config,
+    tier: 'fast',
+    repo: entry.repo ?? 'eval/fixture',
+    pr: entry.pr,
+  });
   const findings = outcome.result
     ? validFindings(outcome.result, (entry.files ?? []).map(f => f.filename))
     : [];
@@ -189,7 +196,7 @@ export async function evaluateAiCase(entry, { model, config = parseConfig('') })
     tp,
     fn,
     fp,
-    usage: outcome.usage ?? { input: 0, output: 0 },
+    usage: outcome.usage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     findingsCount: findings.length,
     error: outcome.error ?? null,
   };
@@ -197,16 +204,19 @@ export async function evaluateAiCase(entry, { model, config = parseConfig('') })
 
 export async function runAiSuite({
   model,
+  config = parseConfig(''),
   fixturePath = path.join(here, 'fixtures/ai-cases.json'),
 } = {}) {
   const cases = JSON.parse(readFileSync(fixturePath, 'utf8'));
   const results = [];
-  for (const entry of cases) results.push(await evaluateAiCase(entry, { model }));
+  for (const entry of cases) results.push(await evaluateAiCase(entry, { model, config }));
   const tp = results.reduce((n, r) => n + r.tp, 0);
   const fn = results.reduce((n, r) => n + r.fn, 0);
   const fp = results.reduce((n, r) => n + r.fp, 0);
   const inputTokens = results.reduce((n, r) => n + (r.usage?.input ?? 0), 0);
   const outputTokens = results.reduce((n, r) => n + (r.usage?.output ?? 0), 0);
+  const cacheReadTokens = results.reduce((n, r) => n + (r.usage?.cacheRead ?? 0), 0);
+  const cacheWriteTokens = results.reduce((n, r) => n + (r.usage?.cacheWrite ?? 0), 0);
   const precision = tp + fp > 0 ? tp / (tp + fp) : 1;
   const recall = tp + fn > 0 ? tp / (tp + fn) : 1;
   const f1 = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
@@ -220,21 +230,35 @@ export async function runAiSuite({
     f1,
     inputTokens,
     outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
     passed: results.every(r => r.passed),
   };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv.includes('--ai')) {
-    const model = await createModel(process.env);
-    const ai = await runAiSuite({ model });
+    const argValue = prefix => {
+      const match = process.argv.find(a => a.startsWith(prefix));
+      return match ? match.slice(prefix.length) : null;
+    };
+    const openaiApi = argValue('--openai-api=') ?? process.env.CENTINELA_OPENAI_API ?? null;
+    const modelFlag = argValue('--model=');
+    const config = resolveConfig({
+      ai: {
+        ...(openaiApi ? { openaiApi } : {}),
+        ...(modelFlag ? { fastModel: modelFlag } : {}),
+      },
+    });
+    const model = await createModel(process.env, fetch, config);
+    const ai = await runAiSuite({ model, config });
     for (const r of ai.results) {
       console.log(
-        `${r.passed ? 'PASS' : 'FAIL'} ${r.id} (findings=${r.findingsCount}, tokens=${r.usage.input}in/${r.usage.output}out${r.error ? `, error=${r.error}` : ''})`
+        `${r.passed ? 'PASS' : 'FAIL'} ${r.id} (findings=${r.findingsCount}, tokens=${r.usage.input}in/${r.usage.output}out, cache=${r.usage.cacheRead ?? 0}read/${r.usage.cacheWrite ?? 0}write${r.error ? `, error=${r.error}` : ''})`
       );
     }
     console.log(
-      `\nAI Summary: ${ai.results.filter(r => r.passed).length}/${ai.results.length} passed · precision=${(ai.precision * 100).toFixed(1)}% · recall=${(ai.recall * 100).toFixed(1)}% · F1=${(ai.f1 * 100).toFixed(1)}% · tokens=${ai.inputTokens}in/${ai.outputTokens}out`
+      `\nAI Summary: ${ai.results.filter(r => r.passed).length}/${ai.results.length} passed · precision=${(ai.precision * 100).toFixed(1)}% · recall=${(ai.recall * 100).toFixed(1)}% · F1=${(ai.f1 * 100).toFixed(1)}% · tokens=${ai.inputTokens}in/${ai.outputTokens}out · cache=${ai.cacheReadTokens}read/${ai.cacheWriteTokens}write`
     );
     if (!ai.passed) process.exit(1);
   } else {

@@ -1,10 +1,13 @@
 import path from 'node:path';
 import { matcher, sha256 } from './core.mjs';
 import {
+  buildPromptCacheKey,
   createFetchProvider,
   estimateCostUsd,
+  hasOpenAiCacheWriteSurcharge,
   providerCapabilities,
   resolveModelForProvider,
+  resolveOpenAiResponsesMaxOutputTokens,
   resolveProvider,
 } from './providers.mjs';
 import { buildAgentPrompt, enforceCommentBudget, MAX_COMMENT_CHARS } from './walkthrough.mjs';
@@ -667,14 +670,21 @@ export function estimateMaxReviewCostUsd({
   promptTokens,
   config = {},
   provider = null,
+  capabilities = null,
   tier = 'deep',
   agentic = config.ai?.agentic !== false,
   maxInputTokens = config.ai?.maxInputTokens ?? 180_000,
 } = {}) {
-  const caps = provider ? providerCapabilities(provider) : null;
+  const caps = capabilities ?? (provider ? providerCapabilities(provider) : null);
+  const isOpenAiResponses =
+    provider === 'openai' &&
+    (capabilities
+      ? capabilities.supportsPromptCacheKey === true
+      : (config.ai?.openaiApi ?? 'auto') !== 'chat-completions');
   const effectiveMaxInput = Math.min(maxInputTokens, caps?.maxInputTokens ?? maxInputTokens);
   const inputTokens = Math.max(0, Math.min(effectiveMaxInput, Number(promptTokens) || 0));
-  const cachingEnabled = config.ai?.promptCaching !== false && caps?.supportsCaching !== false;
+  const cachingEnabled =
+    config.ai?.promptCaching !== false && (isOpenAiResponses || caps?.supportsCaching !== false);
   let total = 0;
 
   const maxSteps =
@@ -685,25 +695,56 @@ export function estimateMaxReviewCostUsd({
       provider,
       tier: 'fast',
     });
+    const exploreOutput = isOpenAiResponses
+      ? resolveOpenAiResponsesMaxOutputTokens({
+          maxTokens: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
+          model: exploreModel,
+          caps,
+        })
+      : EXPLORE_STEP_MAX_OUTPUT_TOKENS;
     const baseInput = Math.min(inputTokens, Math.ceil(EXPLORE_MAX_PROMPT_CHARS / CHARS_PER_TOKEN));
     const stepGrowth =
       Math.ceil((EXPLORE_MAX_TOOL_CALLS_PER_STEP * MAX_TOOL_OUTPUT_CHARS) / CHARS_PER_TOKEN) +
-      EXPLORE_STEP_MAX_OUTPUT_TOKENS;
+      exploreOutput;
     const canCacheExplorer = maxSteps > 1 && cachingEnabled;
+    const exploreWriteSurcharge = isOpenAiResponses && hasOpenAiCacheWriteSurcharge(exploreModel);
     let deltaAccumulated = 0;
     for (let i = 0; i < maxSteps; i++) {
-      const stepUsage = canCacheExplorer
-        ? i === 0
-          ? { cacheWrite: baseInput, output: EXPLORE_STEP_MAX_OUTPUT_TOKENS }
+      const stepDelta = Math.max(
+        0,
+        Math.min(effectiveMaxInput, baseInput + deltaAccumulated) - baseInput
+      );
+      let stepUsage;
+      if (exploreWriteSurcharge) {
+        stepUsage =
+          i === 0
+            ? { cacheWrite: baseInput, output: exploreOutput }
+            : canCacheExplorer
+              ? { cacheRead: baseInput, cacheWrite: stepDelta, output: exploreOutput }
+              : {
+                  cacheWrite: Math.min(effectiveMaxInput, baseInput + deltaAccumulated),
+                  output: exploreOutput,
+                };
+      } else if (isOpenAiResponses) {
+        stepUsage =
+          i === 0
+            ? { input: baseInput, output: exploreOutput }
+            : canCacheExplorer
+              ? { cacheRead: baseInput, input: stepDelta, output: exploreOutput }
+              : {
+                  input: Math.min(effectiveMaxInput, baseInput + deltaAccumulated),
+                  output: exploreOutput,
+                };
+      } else {
+        stepUsage = canCacheExplorer
+          ? i === 0
+            ? { cacheWrite: baseInput, output: exploreOutput }
+            : { cacheRead: baseInput, input: stepDelta, output: exploreOutput }
           : {
-              cacheRead: baseInput,
-              input: Math.max(0, Math.min(effectiveMaxInput, baseInput + deltaAccumulated) - baseInput),
-              output: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
-            }
-        : {
-            input: Math.min(effectiveMaxInput, baseInput + deltaAccumulated),
-            output: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
-          };
+              input: Math.min(effectiveMaxInput, baseInput + deltaAccumulated),
+              output: exploreOutput,
+            };
+      }
       const cost = estimateCostUsd({ model: exploreModel, provider, usage: stepUsage });
       if (!cost || cost.usd === null) return null;
       total += cost.usd;
@@ -719,19 +760,32 @@ export function estimateMaxReviewCostUsd({
     effectiveMaxInput,
     inputTokens + (runExplorer ? Math.ceil(EXPLORE_MAX_SUMMARY_CHARS / CHARS_PER_TOKEN) : 0)
   );
-  const mainOutput = Math.min(
-    tier === 'fast' ? FAST_MAX_OUTPUT_TOKENS : DEEP_MAX_OUTPUT_TOKENS,
-    caps?.maxOutputTokens ?? Infinity
-  );
-  const cacheWrite = cachingEnabled ? Math.min(mainInput, Math.ceil(MAX_RULES_CHARS / CHARS_PER_TOKEN)) : 0;
+  const requestedMainOutput = tier === 'fast' ? FAST_MAX_OUTPUT_TOKENS : DEEP_MAX_OUTPUT_TOKENS;
+  const mainOutput = isOpenAiResponses
+    ? resolveOpenAiResponsesMaxOutputTokens({
+        maxTokens: requestedMainOutput,
+        model: mainModel,
+        caps,
+      })
+    : Math.min(requestedMainOutput, caps?.maxOutputTokens ?? Infinity);
+  const mainUsage = isOpenAiResponses
+    ? hasOpenAiCacheWriteSurcharge(mainModel)
+      ? { input: 0, cacheWrite: mainInput, output: mainOutput }
+      : { input: mainInput, cacheWrite: 0, output: mainOutput }
+    : (() => {
+        const cacheWrite = cachingEnabled
+          ? Math.min(mainInput, Math.ceil(MAX_RULES_CHARS / CHARS_PER_TOKEN))
+          : 0;
+        return {
+          input: Math.max(0, mainInput - cacheWrite),
+          cacheWrite,
+          output: mainOutput,
+        };
+      })();
   const mainCost = estimateCostUsd({
     model: mainModel,
     provider,
-    usage: {
-      input: Math.max(0, mainInput - cacheWrite),
-      cacheWrite,
-      output: mainOutput,
-    },
+    usage: mainUsage,
   });
   if (!mainCost || mainCost.usd === null) return null;
   total += mainCost.usd;
@@ -746,10 +800,21 @@ export function estimateMaxReviewCostUsd({
       Math.min(mainInput, Math.ceil(VERIFIER_MAX_EVIDENCE_CHARS / CHARS_PER_TOKEN)) +
         Math.ceil(VERIFIER_CANDIDATES_CHARS / CHARS_PER_TOKEN)
     );
+    const verifierOutput = isOpenAiResponses
+      ? resolveOpenAiResponsesMaxOutputTokens({
+          maxTokens: VERIFIER_MAX_OUTPUT_TOKENS,
+          model: verifierModel,
+          caps,
+        })
+      : VERIFIER_MAX_OUTPUT_TOKENS;
+    const verifierUsage =
+      isOpenAiResponses && hasOpenAiCacheWriteSurcharge(verifierModel)
+        ? { input: 0, cacheWrite: verifierInput, output: verifierOutput }
+        : { input: verifierInput, output: verifierOutput };
     const verifierCost = estimateCostUsd({
       model: verifierModel,
       provider,
-      usage: { input: verifierInput, output: VERIFIER_MAX_OUTPUT_TOKENS },
+      usage: verifierUsage,
     });
     if (!verifierCost || verifierCost.usd === null) return null;
     total += verifierCost.usd;
@@ -1030,7 +1095,7 @@ export async function createModel(env = process.env, fetchImpl = fetch, config =
     throw new Error('centinela: no AI provider credentials configured');
   }
   if (provider !== 'anthropic-wif') {
-    return createFetchProvider({ provider, env, fetchImpl });
+    return createFetchProvider({ provider, env, fetchImpl, config });
   }
   if (!env.ANTHROPIC_IDENTITY_TOKEN_FILE) {
     // Always mint a fresh OIDC JWT when running in Actions: tokens are single-use on WIF exchange.
@@ -1046,11 +1111,31 @@ export async function createModel(env = process.env, fetchImpl = fetch, config =
   return client;
 }
 
+function resolvePromptCacheKey({ model, config, repo = null, pr = null, cacheKey = null }) {
+  if (model?.capabilities?.supportsPromptCacheKey !== true || config?.ai?.promptCaching === false) {
+    return null;
+  }
+  return (
+    cacheKey ||
+    buildPromptCacheKey({ repo: repo || pr?.base?.repo?.full_name, prNumber: pr?.number })
+  );
+}
+
 /**
  * Phase 1 of an agentic review: lets a fast model call read-only GitHub API tools to inspect
  * callers, sibling modules, IPC policies or sync contracts not in the diff.
  */
-export async function exploreContext({ model, prompt, client, pr, tracked = [], config, tier = 'deep' }) {
+export async function exploreContext({
+  model,
+  prompt,
+  client,
+  pr,
+  tracked = [],
+  config,
+  tier = 'deep',
+  repo = null,
+  cacheKey = null,
+}) {
   if (
     config.ai?.agentic === false ||
     model?.capabilities?.supportsTools === false ||
@@ -1068,6 +1153,7 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
     provider: model?.provider,
     tier: 'fast',
   });
+  const effectiveCacheKey = resolvePromptCacheKey({ model, config, repo, pr, cacheKey });
   const explorePayload = `Inspect this PR and fetch any missing cross-file context (callers, sibling implementations, desktop/Electron policies, sync contracts, overview readers, or open overlapping PRs).\n\n${prompt.user.slice(0, EXPLORE_MAX_PROMPT_CHARS)}`;
   // Cache the shared context prefix across multi-turn tool steps on the SAME model.
   const canCache =
@@ -1094,6 +1180,7 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
       max_tokens: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
       system: EXPLORER_SYSTEM,
       tools: AGENTIC_TOOLS,
+      ...(effectiveCacheKey ? { cacheKey: effectiveCacheKey } : {}),
       messages,
     });
     usages.push({
@@ -1119,6 +1206,13 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
         tracked,
       }).catch(err => `Tool error: ${err.message}`);
       results.push({ type: 'tool_result', tool_use_id: use.id, content: out });
+    }
+    for (const use of toolUses.slice(EXPLORE_MAX_TOOL_CALLS_PER_STEP)) {
+      results.push({
+        type: 'tool_result',
+        tool_use_id: use.id,
+        content: 'Skipped: per-step tool limit reached',
+      });
     }
     messages.push({ role: 'user', content: results });
   }
@@ -1239,6 +1333,9 @@ export async function verifyFindings({
   rules = [],
   exploredContext = '',
   config,
+  repo = null,
+  pr = null,
+  cacheKey = null,
 }) {
   if (
     !findings.length ||
@@ -1288,10 +1385,12 @@ export async function verifyFindings({
         })
       : '';
   const evidenceBlock = slimEvidence || prompt.user.slice(0, maxEvidenceChars);
+  const effectiveCacheKey = resolvePromptCacheKey({ model, config, repo, pr, cacheKey });
   const response = await model.messages.create({
     model: verifierModel,
     max_tokens: VERIFIER_MAX_OUTPUT_TOKENS,
     system: VERIFIER_SYSTEM,
+    ...(effectiveCacheKey ? { cacheKey: effectiveCacheKey } : {}),
     output_config: {
       effort: 'low',
       format: { type: 'json_schema', schema: VERIFIER_SCHEMA },
@@ -1343,12 +1442,21 @@ export async function countPromptTokens({ model, prompt, config, tier = 'deep' }
 }
 
 /** One review call, streamed so deep thinking never hits a request timeout. */
-export async function askClaude({ model, prompt, config, tier = 'deep' }) {
+export async function askClaude({
+  model,
+  prompt,
+  config,
+  tier = 'deep',
+  repo = null,
+  pr = null,
+  cacheKey = null,
+}) {
   const chosenModel = resolveModelForProvider(
     tier === 'fast' ? (config.ai.fastModel || config.ai.model) : config.ai.model,
     { provider: model?.provider, tier }
   );
   const chosenEffort = tier === 'fast' ? (config.ai.fastEffort || 'medium') : config.ai.effort;
+  const effectiveCacheKey = resolvePromptCacheKey({ model, config, repo, pr, cacheKey });
   // Never pay a +25% cache-write surcharge on a one-shot PR diff; cache only large static repo rules.
   const minStaticChars = tier === 'fast' ? MIN_CACHE_CHARS_FAST : MIN_CACHE_CHARS_DEEP;
   const cacheStatic =
@@ -1370,6 +1478,7 @@ export async function askClaude({ model, prompt, config, tier = 'deep' }) {
       max_tokens: tier === 'fast' ? FAST_MAX_OUTPUT_TOKENS : DEEP_MAX_OUTPUT_TOKENS,
       betas: ['server-side-fallback-2026-07-01'],
       fallbacks: 'default',
+      ...(effectiveCacheKey ? { cacheKey: effectiveCacheKey } : {}),
       output_config: {
         effort: chosenEffort,
         format: { type: 'json_schema', schema: FINDINGS_SCHEMA },
