@@ -56,6 +56,8 @@ const REVIEW_CLI_OPTIONS = {
 const VALID_FORMATS = new Set(['text', 'json', 'prompt', 'sarif']);
 const VALID_FAIL_ON = new Set(['blocking', 'maintainer', 'none']);
 const MAX_LOCAL_FILE_BYTES = 1024 * 1024;
+// Non-enumerable status metadata keeps JSON output (`files: string[]`) backwards-compatible.
+const REVIEW_FILE_META = Symbol('reviewFileMeta');
 
 function isDirectExecution(metaUrl) {
   if (!process.argv[1]) return false;
@@ -553,7 +555,7 @@ export async function reviewLocalRepo({
     config: effective,
     language: resolveUiLanguage({ title: '', body: '', config: effective }),
   });
-  return {
+  const reviewResult = {
     mode: localSource.mode,
     files: files.map(f => f.filename),
     effort,
@@ -561,6 +563,11 @@ export async function reviewLocalRepo({
     findings: allFindings,
     aiFindings,
   };
+  Object.defineProperty(reviewResult, REVIEW_FILE_META, {
+    value: files.map(f => ({ filename: f.filename, status: f.status })),
+    enumerable: false,
+  });
+  return reviewResult;
 }
 
 export function shouldFailReview(findings = [], failOn = 'blocking') {
@@ -576,12 +583,17 @@ export function shouldFailReview(findings = [], failOn = 'blocking') {
   return findings.some(f => f?.severity === 'blocking');
 }
 
-export function formatReviewOutput(result, format = 'text', { toolVersion = pkg.version } = {}) {
+export function formatReviewOutput(
+  result,
+  format = 'text',
+  { toolVersion = pkg.version, files } = {}
+) {
   if (format === 'json') {
     return JSON.stringify(result, null, 2);
   }
   if (format === 'sarif') {
-    return JSON.stringify(formatSarif(result, { toolVersion }), null, 2);
+    const sarifFiles = Array.isArray(files) ? files : result?.[REVIEW_FILE_META];
+    return JSON.stringify(formatSarif(result, { toolVersion, files: sarifFiles }), null, 2);
   }
   if (format === 'prompt') {
     if (!result.findings.length) return 'No findings.';

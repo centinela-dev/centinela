@@ -31,17 +31,21 @@ const isPositiveInt = value => Number.isSafeInteger(value) && value > 0;
  */
 export function normalizeSarifUri(file) {
   if (typeof file !== 'string') return null;
+  if (/[\u0000-\u001f\u007f]/.test(file)) return null;
   const trimmed = file.trim();
   if (!trimmed || trimmed === 'general') return null;
-  if (/[\u0000-\u001f\u007f]/.test(file)) return null;
-  if (file.includes('\\') || file.startsWith('/') || trimmed.startsWith('/')) return null;
+  if (trimmed.includes('\\') || trimmed.startsWith('/')) return null;
   if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(trimmed)) return null;
 
   const segments = [];
-  for (const segment of file.split('/')) {
+  for (const segment of trimmed.split('/')) {
     if (segment === '..') return null;
     if (!segment || segment === '.') continue;
-    segments.push(encodeURIComponent(segment));
+    try {
+      segments.push(encodeURIComponent(segment));
+    } catch {
+      return null;
+    }
   }
   return segments.length ? segments.join('/') : null;
 }
@@ -114,6 +118,10 @@ function buildProperties(finding, locationFallback = false) {
   return Object.keys(props).length ? props : null;
 }
 
+function isRemovedFile(entry) {
+  return Boolean(entry && typeof entry === 'object' && entry.status === 'removed');
+}
+
 function extractFilePath(entry) {
   if (typeof entry === 'string') return entry;
   if (entry && typeof entry === 'object' && typeof entry.filename === 'string') {
@@ -127,6 +135,7 @@ function collectNormalizedUris(entries) {
   const uris = [];
   const seen = new Set();
   for (const entry of entries) {
+    if (isRemovedFile(entry)) continue;
     const uri = normalizeSarifUri(extractFilePath(entry));
     if (!uri || seen.has(uri)) continue;
     seen.add(uri);
@@ -135,29 +144,51 @@ function collectNormalizedUris(entries) {
   return uris;
 }
 
-function resolveAnchorUri(finding, ruleId, resultUris, safeFallbackUri) {
+function partitionFileUris(entries) {
+  if (!Array.isArray(entries)) return { activeUris: [], removedUris: new Set() };
+  const activeUris = [];
+  const activeSet = new Set();
+  const rawRemoved = [];
+  for (const entry of entries) {
+    const uri = normalizeSarifUri(extractFilePath(entry));
+    if (!uri) continue;
+    if (isRemovedFile(entry)) {
+      rawRemoved.push(uri);
+    } else if (!activeSet.has(uri)) {
+      activeSet.add(uri);
+      activeUris.push(uri);
+    }
+  }
+  const removedUris = new Set();
+  for (const uri of rawRemoved) {
+    if (!activeSet.has(uri)) removedUris.add(uri);
+  }
+  return { activeUris, removedUris };
+}
+
+function resolveAnchorUri(finding, ruleId, activeUris, removedUris, safeFallbackUri) {
   const findingUris = collectNormalizedUris([
     ...(Array.isArray(finding.files) ? finding.files : []),
     ...(Array.isArray(finding.params?.files) ? finding.params.files : []),
     ...(Array.isArray(finding.params?.unread) ? finding.params.unread : []),
-  ]);
+  ]).filter(uri => !removedUris.has(uri));
   if (findingUris.length) return findingUris[0];
 
-  if (DEPENDENCY_RULE_IDS.has(ruleId) && resultUris.length) {
-    const rootManifest = resultUris.find(uri => uri === 'package.json');
+  if (DEPENDENCY_RULE_IDS.has(ruleId) && activeUris.length) {
+    const rootManifest = activeUris.find(uri => uri === 'package.json');
     if (rootManifest) return rootManifest;
-    const nestedManifest = resultUris.find(uri => uri.endsWith('/package.json'));
+    const nestedManifest = activeUris.find(uri => uri.endsWith('/package.json'));
     if (nestedManifest) return nestedManifest;
   }
 
-  if (resultUris.length) return resultUris[0];
+  if (activeUris.length) return activeUris[0];
   return safeFallbackUri;
 }
 
 /**
  * Formats Centinela review results (or a findings array) as a SARIF 2.1.0 log object.
  * Every emitted result includes a Code-Scanning-compatible artifactLocation.uri by anchoring
- * repo-level or unlocated findings to a relevant changed/manifest file or safe fallback URI.
+ * repo-level or unlocated findings to a relevant non-removed changed/manifest file or safe fallback URI.
  */
 export function formatSarif(
   result,
@@ -166,6 +197,7 @@ export function formatSarif(
     toolVersion = null,
     informationUri = DEFAULT_INFORMATION_URI,
     fallbackUri = DEFAULT_FALLBACK_URI,
+    files = null,
   } = {}
 ) {
   const findings = Array.isArray(result)
@@ -173,7 +205,12 @@ export function formatSarif(
     : Array.isArray(result?.findings)
       ? result.findings
       : [];
-  const resultUris = collectNormalizedUris(Array.isArray(result?.files) ? result.files : []);
+  const fileEntries = Array.isArray(files)
+    ? files
+    : Array.isArray(result?.files)
+      ? result.files
+      : [];
+  const { activeUris, removedUris } = partitionFileUris(fileEntries);
   const safeFallbackUri = normalizeSarifUri(fallbackUri) ?? DEFAULT_FALLBACK_URI;
 
   const rules = [];
@@ -199,7 +236,8 @@ export function formatSarif(
     }
 
     const directUri = normalizeSarifUri(finding.file);
-    const uri = directUri ?? resolveAnchorUri(finding, ruleId, resultUris, safeFallbackUri);
+    const uri =
+      directUri ?? resolveAnchorUri(finding, ruleId, activeUris, removedUris, safeFallbackUri);
     const region = directUri ? buildRegion(finding) : null;
     const properties = buildProperties(finding, !directUri);
 

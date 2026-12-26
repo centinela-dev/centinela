@@ -88,6 +88,8 @@ test('normalizeSarifUri normalizes valid repo-relative paths and rejects unsafe 
     'app/%5Bid%5D/my%20file%231%3Fv%3D2%25ok.tsx'
   );
   assert.equal(normalizeSarifUri('general/notes.md'), 'general/notes.md');
+  assert.equal(normalizeSarifUri('  src/foo.ts  '), 'src/foo.ts');
+  assert.equal(normalizeSarifUri('src/🚀.ts'), 'src/%F0%9F%9A%80.ts');
 
   const rejected = [
     null,
@@ -96,14 +98,20 @@ test('normalizeSarifUri normalizes valid repo-relative paths and rejects unsafe 
     '',
     '   ',
     '.',
+    '  .  ',
     './',
     './.',
     'general',
+    '  general  ',
     '../secret.txt',
+    ' ../escape.json',
+    '  ../escape.json  ',
     'a/../b.ts',
     'a/b/..',
+    'a/b/.. ',
     '..',
     '/etc/passwd',
+    ' /etc/passwd',
     '/src/foo.ts',
     '//server/share/a.ts',
     'src\\lib\\foo.ts',
@@ -120,6 +128,9 @@ test('normalizeSarifUri normalizes valid repo-relative paths and rejects unsafe 
     'a\tb.ts',
     'a\x1bb.ts',
     'a\x7fb.ts',
+    'src/\uD800.ts',
+    'src/\uDC00.ts',
+    'src/\uDC00\uD800.ts',
   ];
   for (const bad of rejected) {
     assert.equal(normalizeSarifUri(bad), null, `expected rejected URI for ${JSON.stringify(bad)}`);
@@ -434,6 +445,109 @@ test('formatSarif anchors repo-level findings to the most relevant changed or ma
     unsafeFallback.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri,
     DEFAULT_FALLBACK_URI
   );
+
+  // Lone surrogates in finding paths, result.files, and fallbackUri never throw URIError.
+  const surrogateSarif = formatSarif(
+    {
+      files: ['src/\uD800.ts', 'src/valid.ts'],
+      findings: [
+        {
+          id: 'bad-surrogate',
+          severity: 'maintainer',
+          file: 'src/\uD800.ts',
+          files: ['src/\uDC00.ts'],
+          detail: 'Malformed path falls back.',
+        },
+      ],
+    },
+    { fallbackUri: 'src/\uD800.ts' }
+  );
+  assert.equal(
+    surrogateSarif.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri,
+    'src/valid.ts'
+  );
+  assert.equal(surrogateSarif.runs[0].results[0].properties.locationFallback, true);
+
+  const surrogateFallbackOnly = formatSarif(
+    { findings: [{ id: 'size', severity: 'suggestion', file: null, detail: 'Large.' }] },
+    { fallbackUri: 'src/\uD800.ts' }
+  );
+  assert.equal(
+    surrogateFallbackOnly.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri,
+    DEFAULT_FALLBACK_URI
+  );
+});
+
+test('formatSarif skips removed files when anchoring repo-level and dependency findings', () => {
+  // Repro: removed root package.json alongside modified nested package.json.
+  const removedRootManifest = formatSarif({
+    files: [
+      { filename: 'package.json', status: 'removed' },
+      { filename: 'packages/app/package.json', status: 'modified' },
+    ],
+    findings: [
+      { id: 'dependency', severity: 'maintainer', file: null, detail: 'Added dep' },
+      { id: 'size', severity: 'suggestion', file: null, detail: 'Large PR' },
+    ],
+  });
+  const byRule = Object.fromEntries(removedRootManifest.runs[0].results.map(r => [r.ruleId, r]));
+  assert.equal(
+    byRule.dependency.locations[0].physicalLocation.artifactLocation.uri,
+    'packages/app/package.json'
+  );
+  assert.equal(
+    byRule.size.locations[0].physicalLocation.artifactLocation.uri,
+    'packages/app/package.json'
+  );
+
+  // Removed root package.json with no other manifest -> never anchors dependency alert to removed manifest.
+  const removedManifestOnly = formatSarif({
+    files: [
+      { filename: 'package.json', status: 'removed' },
+      { filename: 'src/index.ts', status: 'modified' },
+    ],
+    findings: [{ id: 'dep-license', severity: 'blocking', file: null, detail: 'Blocked license' }],
+  });
+  assert.equal(
+    removedManifestOnly.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri,
+    'src/index.ts'
+  );
+
+  // Sensitive-paths skips removed candidate in favor of non-removed candidate.
+  const mixedSensitive = formatSarif({
+    files: [
+      { filename: 'migrations/001_old.sql', status: 'removed' },
+      { filename: 'migrations/002_new.sql', status: 'modified' },
+    ],
+    findings: [
+      {
+        id: 'sensitive-paths',
+        severity: 'maintainer',
+        file: null,
+        files: ['migrations/001_old.sql', 'migrations/002_new.sql'],
+        detail: 'Sensitive paths touched.',
+      },
+    ],
+  });
+  assert.equal(
+    mixedSensitive.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri,
+    'migrations/002_new.sql'
+  );
+
+  // Pure-deletion diff falls back to DEFAULT_FALLBACK_URI instead of a deleted file.
+  const allRemoved = formatSarif({
+    files: [
+      { filename: 'package.json', status: 'removed' },
+      { filename: 'old.ts', status: 'removed' },
+    ],
+    findings: [
+      { id: 'dependency', severity: 'maintainer', file: null, detail: 'Added dep' },
+      { id: 'size', severity: 'suggestion', file: null, detail: 'Large PR' },
+    ],
+  });
+  for (const r of allRemoved.runs[0].results) {
+    assert.equal(r.locations[0].physicalLocation.artifactLocation.uri, DEFAULT_FALLBACK_URI);
+  }
 });
 
 test('formatSarif namespaces AI findings without colliding with deterministic rule IDs', () => {
@@ -775,6 +889,83 @@ test('centinela review CLI supports --format sarif, --fail-on, and pure stdout',
       assert.equal(uri.startsWith('/'), false);
       assert.equal(uri.includes('..'), false);
     }
+
+    // 10. CLI SARIF skips removed files for anchoring while keeping JSON result.files as string[].
+    const removedDiffSource = {
+      root: repoDir,
+      mode: 'working-tree',
+      async pullFiles() {
+        return [
+          {
+            filename: 'a-deleted.md',
+            status: 'removed',
+            additions: 0,
+            deletions: 60,
+            patch: '@@ -1,60 +0,0 @@\n-removed',
+          },
+          {
+            filename: 'package.json',
+            status: 'removed',
+            additions: 0,
+            deletions: 3,
+            patch: '@@ -1,3 +0,0 @@\n-{}',
+          },
+          {
+            filename: 'packages/app/package.json',
+            status: 'modified',
+            additions: 60,
+            deletions: 0,
+            patch: `@@ -1,1 +1,61 @@\n${bigLines}`,
+          },
+        ];
+      },
+      async tree() {
+        return ['packages/app/package.json'];
+      },
+      async fileAt(file, ref) {
+        if (file === 'packages/app/package.json' && ref === 'base') return '{"dependencies":{}}';
+        if (file === 'packages/app/package.json' && ref === 'head') {
+          return '{"dependencies":{"local-pkg":"workspace:*"}}';
+        }
+        return null;
+      },
+      async repository() {
+        return { default_branch: 'main' };
+      },
+    };
+    const removedSarifOut = [];
+    assert.equal(
+      await runReviewCli(
+        ['--dir', repoDir, '--format', 'sarif', '--fail-on', 'none', '--config', repoLevelConfigPath],
+        line => removedSarifOut.push(line),
+        { env: {}, source: removedDiffSource }
+      ),
+      0
+    );
+    const removedSarif = JSON.parse(removedSarifOut.join('\n'));
+    const removedByRule = Object.fromEntries(removedSarif.runs[0].results.map(r => [r.ruleId, r]));
+    assert.ok(removedByRule.size, 'expected size finding on removed-file diff');
+    assert.ok(removedByRule.dependency, 'expected dependency finding on removed-file diff');
+    assert.equal(
+      removedByRule.size.locations[0].physicalLocation.artifactLocation.uri,
+      'packages/app/package.json'
+    );
+    assert.equal(
+      removedByRule.dependency.locations[0].physicalLocation.artifactLocation.uri,
+      'packages/app/package.json'
+    );
+
+    const removedJsonOut = [];
+    assert.equal(
+      await runReviewCli(
+        ['--dir', repoDir, '--format', 'json', '--fail-on', 'none', '--config', repoLevelConfigPath],
+        line => removedJsonOut.push(line),
+        { env: {}, source: removedDiffSource }
+      ),
+      0
+    );
+    const removedJson = JSON.parse(removedJsonOut.join('\n'));
+    assert.deepEqual(removedJson.files, ['a-deleted.md', 'package.json', 'packages/app/package.json']);
   } finally {
     await rm(repoDir, { recursive: true, force: true });
   }
