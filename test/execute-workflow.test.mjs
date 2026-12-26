@@ -331,7 +331,19 @@ test('reusable-centinela-execute.yml passes Centinela workflow security lint wit
     workflows: [{ file: WORKFLOW_REL, content }],
     owner: 'centinela-dev',
   });
-  assert.deepEqual(findings, []);
+  // fix-nits checks out a guard-verified SHA on issue_comment, which requires maintainer review.
+  const checkoutLine =
+    content.split('\n').findIndex(line => line.includes('ref: ${{ steps.guard.outputs.head_sha }}')) + 1;
+  assert.ok(checkoutLine > 0, 'expected fix-nits computed checkout ref in workflow');
+  assert.deepEqual(findings, [
+    {
+      id: 'workflow-pr-target-checkout',
+      severity: 'maintainer',
+      params: { via: 'computed' },
+      file: WORKFLOW_REL,
+      line: checkoutLine,
+    },
+  ]);
 
   // Negative control: injecting an untrusted event field into a run: line must trigger workflow-injection.
   const injected = content.replace(
