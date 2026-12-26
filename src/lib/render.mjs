@@ -155,6 +155,8 @@ const MESSAGES = {
       `The dependency ${code(`${p.name}@${p.version}`)} was published ${p.ageDays} days ago; the project waits at least ${p.minAgeDays} days before adopting a release.`,
     dependency: p =>
       `New or changed dependency ${code(`${p.name}@${p.version}`)}${p.license ? ` (${code(p.license)})` : ''}.`,
+    'dependency-unchecked': p =>
+      `${p.count === 1 ? '1 additional dependency change was' : `${p.count} additional dependency changes were`} not checked automatically because the per-PR lookup limit or time budget was reached. A maintainer should review ${p.count === 1 ? 'it' : 'them'} by hand.`,
     'security-report': (p, ctx) =>
       `If this describes a security vulnerability, please report it privately as explained in the [security policy](${ctx.security('en')}) and remove the details from this issue.`,
     'issue-empty': () =>
@@ -291,6 +293,8 @@ const MESSAGES = {
       `La dependencia ${code(`${p.name}@${p.version}`)} se publicó hace ${p.ageDays} días; el proyecto espera al menos ${p.minAgeDays} días antes de adoptar una versión.`,
     dependency: p =>
       `Dependencia nueva o modificada ${code(`${p.name}@${p.version}`)}${p.license ? ` (${code(p.license)})` : ''}.`,
+    'dependency-unchecked': p =>
+      `${p.count === 1 ? '1 cambio adicional de dependencia no se revisó' : `${p.count} cambios adicionales de dependencias no se revisaron`} automáticamente porque se alcanzó el límite de consultas o el tiempo máximo por pull request. Un mantenedor debe ${p.count === 1 ? 'revisarlo' : 'revisarlos'} a mano.`,
     'security-report': (p, ctx) =>
       `Si esto describe una vulnerabilidad de seguridad, por favor repórtela de forma privada como se explica en la [política de seguridad](${ctx.security('es')}) y retire los detalles de este issue.`,
     'issue-empty': () =>
@@ -431,6 +435,7 @@ const ES_NEUTRAL = [
   'dep-license',
   'dep-age',
   'dependency',
+  'dependency-unchecked',
   'issue-media',
   'branch-behind',
 ];

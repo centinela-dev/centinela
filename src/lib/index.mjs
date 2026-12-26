@@ -10,6 +10,7 @@ export * from './commands.mjs';
 export * from './config.mjs';
 export * from './conversation.mjs';
 export * from './core.mjs';
+export * from './deps.mjs';
 export * from './github.mjs';
 export * from './hygiene.mjs';
 export * from './issues.mjs';

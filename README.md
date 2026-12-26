@@ -169,10 +169,10 @@ The exception is `paths.sensitive`, which always keeps the built-in floor (workf
 | `language.output`, `formality`, `reviewLanguage`         | Pin UI language (`auto`/`en`/`es`), Spanish register (`usted`/`tu`) and AI review language  |
 | `language.spanishRegister`                               | `{ "register": "usted" or "tu", "paths": [...] }` flags voseo, and tú in usted copy         |
 | `language.localeParity`                                  | `{ "dir": "src/locales", "languages": ["en", "es"] }` flags keys missing in a language      |
-| `stack`                                                  | `"auto"` detects the stack packs below from the base branch; a list forces them             |
+| `stack`                                                  | `"auto"` detects the stack packs below from the base branch; a list replaces auto-detection (list every needed pack; base-tree path signals are disabled) |
 | `rules.workflows`                                        | Check changed workflows for injection, privileged checkouts, pins and timeouts              |
 | `rules.custom`, `rules.astGrep`                          | Regex rules and optional structural `ast-grep` rules from the base branch (pass `ast-grep: 'true'` in your workflow to install SHA256-verified `ast-grep`; files `ast-grep` cannot check are flagged for a maintainer) |
-| `deps`                                                   | Minimum release age in days and blocked license prefixes                                    |
+| `deps`                                                   | Minimum release age in days and blocked license prefixes for npm (`package.json`), Go (`go.mod` via `proxy.golang.org`, commit-timestamp age only; non-local paths are queried and private modules fail open), Rust (`Cargo.lock` / `Cargo.toml` via `crates.io`, release age and license), and Swift (`Package.resolved` / `Package.swift` for public GitHub repos via the GitHub API, using release `published_at` with annotated-tag and commit-date fallbacks — note client-authored git dates are forgeable). Go, Rust, and Swift checks activate only when their pack is enabled; lookups are capped per PR (default 10, fair across ecosystems, direct before transitive) with a `dependency-unchecked` maintainer notice for anything past the cap or time budget, and unreachable/non-public packages fail open as a maintainer notice |
 | `issues.productName`, `bugLabel`                         | Names used in bug report checks                                                             |
 | `ai.provider`, `model`, `effort`, `rules`, `inline`      | Provider (`auto`/`anthropic`/`openai`/`gemini`/`github-models`), model, rules and inline    |
 | `ai.profile`, `ai.agentPrompt`                           | Noise profile (`"chill"` collapses suggestions; `"assertive"` posts all inline) and collapsible Prompt for AI Agents (`"auto"`/`"always"`/`"off"`) |
@@ -201,8 +201,11 @@ Each pack adds rules for added lines and paths that need screenshots, tests or a
 | Electron    | an `electron` dependency                            | Disabled sandbox or isolation, Node modules in preload, remote module, `sendSync`, `openExternal`, sync I/O in main                   |
 | React       | a `react` dependency                                | `dangerouslySetInnerHTML`, async functions passed to `useEffect`                                                                      |
 | Node server | `fastify`, `express`, `@trpc/server`, `koa`, `hono` | Sync I/O in server code, SQL built with template interpolation                                                                        |
-| Swift       | `Package.swift`, an Xcode project or `project.yml`  | Uncommented `@unchecked Sendable`, `nonisolated(unsafe)`, `DispatchQueue.main.sync`, thread sleeps, hand edits to an XcodeGen project |
-| Rust        | `Cargo.toml`                                        | `unsafe` code, changes to `build.rs`                                                                                                  |
+| Swift       | `Package.swift`, an Xcode project or `project.yml`  | Uncommented `@unchecked Sendable`, `nonisolated(unsafe)`, `DispatchQueue.main.sync`, thread sleeps, hand edits to an XcodeGen project, SwiftPM dependency checks |
+| Go          | `go.mod`                                            | `http.DefaultClient` / helpers without timeout, SQL built with `fmt.Sprintf`, ignored write/close/commit errors, goroutines without context, `go.mod` dependency checks |
+| Rust        | `Cargo.toml`                                        | `unsafe` code, changes to `build.rs`, Cargo dependency checks                                                                         |
+
+Pack auto-detection reads root manifests on the base branch: a PR introducing the first `go.mod` or `Cargo.toml`, or a repository with only nested manifests, requires setting `stack` explicitly in `.github/centinela.json` (remember that setting `stack` to a list replaces auto-detection and disables base-tree path signals, so list every needed pack).
 
 Changed workflows are always checked: untrusted text in `run:` scripts, `pull_request_target` jobs that reference the PR head, `permissions: write-all`, third-party actions without a SHA pin, and jobs without `timeout-minutes`.
 

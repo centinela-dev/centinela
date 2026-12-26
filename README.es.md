@@ -150,8 +150,12 @@ La tabla completa de claves está en el [README en inglés](./README.md#configur
 
 Las secciones obligatorias salen de su plantilla de pull request: una sección con un comentario que guía al autor es obligatoria, y las listas de verificación o secciones como Screenshots o Notes son opcionales. Se aceptan sinónimos (Verification o Checks llenan Testing) y títulos en español.
 
-Centinela detecta el stack desde la rama base (Electron, React, servidor Node, Swift, Rust), activa las reglas de cada paquete y lo nombra en el pie del comentario. Además revisa siempre los workflows modificados.
+Centinela detecta el stack desde la rama base (Electron, React, servidor Node, Go, Swift, Rust), activa las reglas de cada paquete y lo nombra en el pie del comentario. Además revisa siempre los workflows modificados.
 Con `rules.custom` puede convertir las reglas de su `AGENTS.md` en chequeos; vea [Stack packs](./README.md#stack-packs) y [Project rules](./README.md#project-rules).
+
+Los chequeos de dependencias (`deps`) cubren npm (`package.json`) siempre y, cuando el paquete de stack correspondiente está activo, Go (`go.mod` vía `proxy.golang.org`, solo antigüedad por fecha de commit; las rutas no locales se consultan y los módulos privados fallan abierto), Rust (`Cargo.lock` y `Cargo.toml` vía `crates.io`, antigüedad de versión y licencia) y Swift (`Package.resolved` y `Package.swift` para repositorios públicos de GitHub vía la API de GitHub, usando `published_at` del release con respaldo en tag anotado o fecha de commit, recordando que las fechas de git del cliente se pueden falsificar).
+Como la autodetección lee manifiestos en la raíz de la rama base, una PR que introduce el primer `go.mod` o `Cargo.toml`, o un repositorio con manifiestos solo en subcarpetas, requiere configurar `stack` explícitamente (una lista reemplaza la autodetección y desactiva las señales de rutas del árbol base, así que incluya todos los paquetes que necesite).
+Las consultas se acotan por pull request (10 por defecto, repartidas entre ecosistemas, directas antes que transitivas): todo lo que exceda el límite o el tiempo máximo genera un aviso `dependency-unchecked` para el mantenedor, y los paquetes privados o inalcanzables fallan abierto como aviso de mantenedor.
 
 ## Probar un cambio
 

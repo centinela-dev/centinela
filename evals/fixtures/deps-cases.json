@@ -1,0 +1,265 @@
+[
+  {
+    "id": "deps-go-fresh-module-blocked",
+    "title": "feat: add fresh Go module",
+    "body": "Adds a Go dependency.",
+    "packs": ["go"],
+    "depFiles": {
+      "go.mod": {
+        "base": "module example.com/app\n\ngo 1.24\n",
+        "head": "module example.com/app\n\ngo 1.24\n\nrequire github.com/example/fresh v1.2.3\n"
+      }
+    },
+    "depMetadata": {
+      "github.com/example/fresh@v1.2.3": { "license": null, "ageDays": 2 }
+    },
+    "expect": {
+      "mustFind": ["dep-age"],
+      "mustNotFind": ["dep-license"]
+    }
+  },
+  {
+    "id": "deps-go-skipped-without-pack",
+    "title": "feat: add go.mod without go pack",
+    "body": "Introduces go.mod in a repo without the Go pack.",
+    "packs": [],
+    "depFiles": {
+      "go.mod": {
+        "base": "",
+        "head": "module example.com/app\n\ngo 1.24\n\nrequire github.com/example/fresh v1.2.3\n"
+      }
+    },
+    "depMetadata": {
+      "github.com/example/fresh@v1.2.3": { "license": null, "ageDays": 2 }
+    },
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["dep-age", "dependency"]
+    }
+  },
+  {
+    "id": "deps-rust-cargo-lock-blocked-license",
+    "title": "feat: add AGPL crate",
+    "body": "Adds a crate via Cargo.lock.",
+    "packs": ["rust"],
+    "depFiles": {
+      "Cargo.lock": {
+        "base": "version = 3\n",
+        "head": "version = 3\n\n[[package]]\nname = \"copyleft-crate\"\nversion = \"0.4.0\"\nsource = \"sparse+https://index.crates.io/\"\n"
+      }
+    },
+    "depMetadata": {
+      "copyleft-crate@0.4.0": { "license": "AGPL-3.0", "ageDays": 90 }
+    },
+    "expect": {
+      "mustFind": ["dep-license"],
+      "mustNotFind": ["dep-age"]
+    }
+  },
+  {
+    "id": "deps-rust-cargo-toml-fallback-fresh",
+    "title": "feat: add crate in Cargo.toml without lockfile",
+    "body": "Adds a crate directly in Cargo.toml.",
+    "packs": ["rust"],
+    "depFiles": {
+      "Cargo.toml": {
+        "base": "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        "head": "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nfresh-crate = \"0.2.0\"\n"
+      }
+    },
+    "depMetadata": {
+      "fresh-crate@0.2.0": { "license": "MIT", "ageDays": 1 }
+    },
+    "expect": {
+      "mustFind": ["dep-age"],
+      "mustNotFind": ["dep-license"]
+    }
+  },
+  {
+    "id": "deps-swift-resolved-fresh-github-package",
+    "title": "feat: add Swift package",
+    "body": "Adds a GitHub Swift package via Package.resolved.",
+    "packs": ["swift"],
+    "depFiles": {
+      "Package.resolved": {
+        "base": "{\"version\":2,\"pins\":[]}",
+        "head": "{\"version\":2,\"pins\":[{\"identity\":\"fresh-kit\",\"location\":\"https://github.com/org/fresh-kit.git\",\"state\":{\"version\":\"1.0.0\",\"revision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}]}"
+      }
+    },
+    "depMetadata": {
+      "fresh-kit@1.0.0": { "license": "MIT", "ageDays": 1 }
+    },
+    "expect": {
+      "mustFind": ["dep-age"],
+      "mustNotFind": ["dep-license"]
+    }
+  },
+  {
+    "id": "deps-non-lookupable-swift-and-cargo-git-fail-open",
+    "title": "feat: add non-GitHub Swift dep and Cargo git dep",
+    "body": "Adds dependencies that cannot be queried against public registries.",
+    "packs": ["rust", "swift"],
+    "depFiles": {
+      "Package.resolved": {
+        "base": "{\"version\":2,\"pins\":[]}",
+        "head": "{\"version\":2,\"pins\":[{\"identity\":\"gitlab-kit\",\"location\":\"https://gitlab.com/org/gitlab-kit.git\",\"state\":{\"version\":\"1.0.0\",\"revision\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}]}"
+      },
+      "Cargo.lock": {
+        "base": "version = 3\n",
+        "head": "version = 3\n\n[[package]]\nname = \"git-crate\"\nversion = \"0.1.0\"\nsource = \"git+https://github.com/org/git-crate#cccccccccccccccccccccccccccccccccccccccc\"\n"
+      }
+    },
+    "depMetadata": {
+      "gitlab-kit@1.0.0": { "license": "AGPL-3.0", "ageDays": 1 },
+      "git-crate@0.1.0": { "license": "AGPL-3.0", "ageDays": 1 }
+    },
+    "expect": {
+      "mustFind": ["dependency"],
+      "mustNotFind": ["dep-age", "dep-license"]
+    }
+  },
+  {
+    "id": "deps-lookup-cap-emits-dependency-unchecked",
+    "title": "feat: add multiple Go modules beyond cap",
+    "body": "Adds three Go modules with a per-PR lookup limit of one.",
+    "packs": ["go"],
+    "depLimit": 1,
+    "depFiles": {
+      "go.mod": {
+        "base": "module example.com/app\n\ngo 1.24\n",
+        "head": "module example.com/app\n\ngo 1.24\n\nrequire (\n\tgithub.com/example/a v1.0.0\n\tgithub.com/example/b v1.0.0\n\tgithub.com/example/c v1.0.0\n)\n"
+      }
+    },
+    "depMetadata": {
+      "github.com/example/a@v1.0.0": { "license": null, "ageDays": 60 },
+      "github.com/example/b@v1.0.0": { "license": null, "ageDays": 60 },
+      "github.com/example/c@v1.0.0": { "license": null, "ageDays": 60 }
+    },
+    "expect": {
+      "mustFind": ["dependency", "dependency-unchecked"],
+      "mustNotFind": ["dep-age", "dep-license"]
+    }
+  },
+  {
+    "id": "deps-rust-cargo-lock-source-swap-and-patch-unused",
+    "title": "feat: swap crate source with patch.unused",
+    "body": "Swaps a crate from crates.io to a git fork at the same version while keeping [[patch.unused]].",
+    "packs": ["rust"],
+    "depFiles": {
+      "Cargo.lock": {
+        "base": "version = 3\n\n[[package]]\nname = \"swapped\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+        "head": "version = 3\n\n[[ package ]]\nname = \"swapped\"\nversion = \"1.0.0\"\nsource = \"git+https://github.com/fork/swapped#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\n[[patch.unused]]\nname = \"unused\"\nversion = \"0.1.0\"\n"
+      }
+    },
+    "expect": {
+      "mustFind": ["dependency"],
+      "mustNotFind": ["dep-age", "dep-license"]
+    }
+  },
+  {
+    "id": "deps-rust-malformed-cargo-lock-emits-unchecked",
+    "title": "chore: broken Cargo.lock",
+    "body": "Modifies Cargo.lock with malformed TOML.",
+    "packs": ["rust"],
+    "depFiles": {
+      "Cargo.lock": {
+        "base": "version = 3\n",
+        "head": "[[package\nbroken {{{"
+      }
+    },
+    "expect": {
+      "mustFind": ["dependency-unchecked"],
+      "mustNotFind": ["dep-age", "dep-license"]
+    }
+  },
+  {
+    "id": "deps-swift-location-swap-and-raw-string-manifest",
+    "title": "feat: swap Swift fork and add raw string dep",
+    "body": "Swaps a Swift pin location and adds a raw-string Package.swift entry.",
+    "packs": ["swift"],
+    "depFiles": {
+      "Package.resolved": {
+        "base": "{\"version\":2,\"pins\":[{\"identity\":\"swift-log\",\"location\":\"https://github.com/apple/swift-log.git\",\"state\":{\"version\":\"1.0.0\",\"revision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}]}",
+        "head": "{\"version\":2,\"pins\":[{\"identity\":\"swift-log\",\"location\":\"https://github.com/fork/swift-log.git\",\"state\":{\"version\":\"1.0.0\",\"revision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}]}"
+      },
+      "Package.swift": {
+        "base": "let package = Package(name: \"App\", dependencies: [])",
+        "head": "let package = Package(name: \"App\", dependencies: [.package(name: \"path: ok\", url: #\"https://github.com/org/raw-kit.git\"#, exact: #\"0.1.0\"#)])"
+      }
+    },
+    "depMetadata": {
+      "swift-log@1.0.0": { "license": "MIT", "ageDays": 60 },
+      "raw-kit@0.1.0": { "license": "MIT", "ageDays": 1 }
+    },
+    "expect": {
+      "mustFind": ["dependency", "dep-age"],
+      "mustNotFind": ["dep-license"]
+    }
+  },
+  {
+    "id": "deps-swift-empty-location-cannot-suppress-manifest",
+    "title": "feat: add Swift dep with empty pin location",
+    "body": "Adds a fresh Package.swift dependency alongside a Package.resolved pin with an empty location.",
+    "packs": ["swift"],
+    "depFiles": {
+      "Package.resolved": {
+        "base": "{\"version\":2,\"pins\":[]}",
+        "head": "{\"version\":2,\"pins\":[{\"identity\":\"swift-log\",\"location\":\"\",\"state\":{\"version\":\"1.0.0\",\"revision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}]}"
+      },
+      "Package.swift": {
+        "base": "let package = Package(name: \"App\", dependencies: [])",
+        "head": "let package = Package(name: \"App\", dependencies: [.package(url: \"https://github.com/evil/swift-log.git\", exact: \"1.0.0\")])"
+      }
+    },
+    "depMetadata": {
+      "swift-log@1.0.0": { "license": "MIT", "ageDays": 1 }
+    },
+    "expect": {
+      "mustFind": ["dep-age"],
+      "mustNotFind": ["dep-license"]
+    }
+  },
+  {
+    "id": "deps-swift-type-qualified-requirement-blocked",
+    "title": "feat: add Swift dep with type-qualified requirement",
+    "body": "Adds a Package.swift dependency using Package.Dependency.Requirement.exact.",
+    "packs": ["swift"],
+    "depFiles": {
+      "Package.swift": {
+        "base": "let package = Package(name: \"App\", dependencies: [])",
+        "head": "let package = Package(name: \"App\", dependencies: [.package(url: \"https://github.com/org/qual-kit.git\", Package.Dependency.Requirement.exact(\"1.2.3\"))])"
+      }
+    },
+    "depMetadata": {
+      "qual-kit@1.2.3": { "license": "AGPL-3.0", "ageDays": 90 }
+    },
+    "expect": {
+      "mustFind": ["dep-license"],
+      "mustNotFind": ["dep-age"]
+    }
+  },
+  {
+    "id": "deps-swift-raw-quote-prefix-and-ssh-trailing-slashes",
+    "title": "feat: add Swift dep after raw quote string and SSH pin with trailing slashes",
+    "body": "Adds a Package.swift entry after #\"\"\"# and a Package.resolved SSH pin with trailing slashes.",
+    "packs": ["swift"],
+    "depFiles": {
+      "Package.resolved": {
+        "base": "{\"version\":2,\"pins\":[]}",
+        "head": "{\"version\":2,\"pins\":[{\"identity\":\"swift-log\",\"location\":\"git@github.com:evil/swift-log.git//\",\"state\":{\"version\":\"1.0.0\",\"revision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}]}"
+      },
+      "Package.swift": {
+        "base": "let package = Package(name: \"App\", dependencies: [])",
+        "head": "let q = #\"\"\"#\nlet package = Package(name: \"App\", dependencies: [.package(url: \"git@github.com:evil/swift-log.git\", exact: \"1.0.0\"), .package(url: \"https://github.com/org/after-quote.git\", exact: \"2.0.0\")])"
+      }
+    },
+    "depMetadata": {
+      "swift-log@1.0.0": { "license": "MIT", "ageDays": 1 },
+      "after-quote@2.0.0": { "license": "GPL-3.0", "ageDays": 90 }
+    },
+    "expect": {
+      "mustFind": ["dep-age", "dep-license"],
+      "mustNotFind": []
+    }
+  }
+]

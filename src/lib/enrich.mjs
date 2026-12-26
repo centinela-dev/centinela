@@ -4,17 +4,18 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { addedLines, matcher } from './core.mjs';
+export { changedDependencies, dependencyChanges, pinnedVersion, registryInfo } from './deps.mjs';
 
 const run = promisify(execFile);
-const DEP_FIELDS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
-const DAY = 86_400_000;
 const LOCKFILES = [
   '**/package-lock.json',
   '**/pnpm-lock.yaml',
   '**/yarn.lock',
   '**/bun.lock',
+  '**/bun.lockb',
   '**/go.sum',
   '**/Cargo.lock',
+  '**/Package.resolved',
 ];
 
 function parseJson(text) {
@@ -62,78 +63,6 @@ export async function localeGaps({ files, fileAt, headSha, parity, limit = 10 })
     }
   }
   return gaps;
-}
-
-// Overrides and resolutions redirect what gets installed just like a direct dependency.
-const OVERRIDE_FIELDS = [
-  ['overrides', manifest => manifest?.overrides],
-  ['pnpm.overrides', manifest => manifest?.pnpm?.overrides],
-  ['resolutions', manifest => manifest?.resolutions],
-];
-
-export function changedDependencies(base, head) {
-  const changes = [];
-  const fields = [
-    ...DEP_FIELDS.map(field => [field, manifest => manifest?.[field]]),
-    ...OVERRIDE_FIELDS,
-  ];
-  for (const [field, read] of fields) {
-    const before = read(base) ?? {};
-    for (const [name, value] of Object.entries(read(head) ?? {})) {
-      const spec = typeof value === 'string' ? value : JSON.stringify(value);
-      const previous =
-        typeof before[name] === 'string' ? before[name] : JSON.stringify(before[name]);
-      if (previous !== spec) changes.push({ name, spec, field });
-    }
-  }
-  return changes;
-}
-
-export function pinnedVersion(spec) {
-  if (/^(workspace:|npm:|file:|link:|git|https?:|github:|catalog:)/.test(spec)) return null;
-  return spec.match(/\d+\.\d+\.\d+(?:-[\w.]+)?/)?.[0] ?? null;
-}
-
-export async function registryInfo(name, version, { fetchImpl = fetch, now = Date.now() } = {}) {
-  const url = `https://registry.npmjs.org/${name.replace('/', '%2f')}`;
-  try {
-    const response = await fetchImpl(url, { signal: AbortSignal.timeout(10_000) });
-    if (!response.ok) return { license: null, ageDays: null };
-    const doc = await response.json();
-    const manifest = doc.versions?.[version];
-    const license =
-      typeof manifest?.license === 'string' ? manifest.license : (manifest?.license?.type ?? null);
-    const published = doc.time?.[version];
-    return { license, ageDays: published ? Math.floor((now - Date.parse(published)) / DAY) : null };
-  } catch {
-    return { license: null, ageDays: null };
-  }
-}
-
-export async function dependencyChanges({
-  files,
-  fileAt,
-  baseSha,
-  headSha,
-  lookup = registryInfo,
-  limit = 10,
-}) {
-  const results = [];
-  for (const file of files) {
-    if (!(file.filename === 'package.json' || file.filename.endsWith('/package.json'))) continue;
-    if (file.status === 'removed') continue;
-    const [base, head] = await Promise.all([
-      fileAt(file.filename, baseSha),
-      fileAt(file.filename, headSha),
-    ]);
-    for (const change of changedDependencies(parseJson(base), parseJson(head))) {
-      if (results.length >= limit) return results;
-      const version = pinnedVersion(change.spec);
-      const info = version ? await lookup(change.name, version) : { license: null, ageDays: null };
-      results.push({ name: change.name, version: version ?? change.spec, ...info });
-    }
-  }
-  return results;
 }
 
 const SPANISH_COMMON_TYPO_FP = new Set([
