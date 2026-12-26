@@ -15,8 +15,9 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? ''))
     throw new Error(`centinela: invalid repository ${repo}`);
 
-  async function request(method, path, { body, accept, allow = [] } = {}) {
+  async function request(method, path, { body, accept, allow = [], timeoutMs = 20_000 } = {}) {
     const url = path.startsWith('http') ? path : `${API}${path.replace('{repo}', `repos/${repo}`)}`;
+    const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 20_000;
     const response = await fetchImpl(url, {
       method,
       headers: {
@@ -27,7 +28,7 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
         ...(body ? { 'content-type': 'application/json' } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(timeout),
     });
     if (allow.includes(response.status)) return { status: response.status, data: null };
     if (!response.ok) {

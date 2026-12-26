@@ -139,5 +139,61 @@
       "mustFind": ["dependency", "dependency-unchecked"],
       "mustNotFind": ["dep-age", "dep-license"]
     }
+  },
+  {
+    "id": "deps-rust-cargo-lock-source-swap-and-patch-unused",
+    "title": "feat: swap crate source with patch.unused",
+    "body": "Swaps a crate from crates.io to a git fork at the same version while keeping [[patch.unused]].",
+    "packs": ["rust"],
+    "depFiles": {
+      "Cargo.lock": {
+        "base": "version = 3\n\n[[package]]\nname = \"swapped\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+        "head": "version = 3\n\n[[ package ]]\nname = \"swapped\"\nversion = \"1.0.0\"\nsource = \"git+https://github.com/fork/swapped#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\n[[patch.unused]]\nname = \"unused\"\nversion = \"0.1.0\"\n"
+      }
+    },
+    "expect": {
+      "mustFind": ["dependency"],
+      "mustNotFind": ["dep-age", "dep-license"]
+    }
+  },
+  {
+    "id": "deps-rust-malformed-cargo-lock-emits-unchecked",
+    "title": "chore: broken Cargo.lock",
+    "body": "Modifies Cargo.lock with malformed TOML.",
+    "packs": ["rust"],
+    "depFiles": {
+      "Cargo.lock": {
+        "base": "version = 3\n",
+        "head": "[[package\nbroken {{{"
+      }
+    },
+    "expect": {
+      "mustFind": ["dependency-unchecked"],
+      "mustNotFind": ["dep-age", "dep-license"]
+    }
+  },
+  {
+    "id": "deps-swift-location-swap-and-raw-string-manifest",
+    "title": "feat: swap Swift fork and add raw string dep",
+    "body": "Swaps a Swift pin location and adds a raw-string Package.swift entry.",
+    "packs": ["swift"],
+    "depFiles": {
+      "Package.resolved": {
+        "base": "{\"version\":2,\"pins\":[{\"identity\":\"swift-log\",\"location\":\"https://github.com/apple/swift-log.git\",\"state\":{\"version\":\"1.0.0\",\"revision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}]}",
+        "head": "{\"version\":2,\"pins\":[{\"identity\":\"swift-log\",\"location\":\"https://github.com/fork/swift-log.git\",\"state\":{\"version\":\"1.0.0\",\"revision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}]}"
+      },
+      "Package.swift": {
+        "base": "let package = Package(name: \"App\", dependencies: [])",
+        "head": "let package = Package(name: \"App\", dependencies: [.package(name: \"path: ok\", url: #\"https://github.com/org/raw-kit.git\"#, exact: #\"0.1.0\"#)])"
+      }
+    },
+    "depMetadata": {
+      "swift-log@1.0.0": { "license": "MIT", "ageDays": 60 },
+      "raw-kit@0.1.0": { "license": "MIT", "ageDays": 1 }
+    },
+    "expect": {
+      "mustFind": ["dependency", "dep-age"],
+      "mustNotFind": ["dep-license"]
+    }
   }
 ]

@@ -244,7 +244,7 @@ export function changedDependencies(base, head) {
 }
 
 export function pinnedVersion(spec) {
-  if (typeof spec !== 'string') return null;
+  if (typeof spec !== 'string' || !spec || spec.length > 128) return null;
   if (/^(workspace:|npm:|file:|link:|git|https?:|github:|catalog:)/.test(spec)) return null;
   return spec.match(/\d+\.\d+\.\d+(?:-[\w.]+)?/)?.[0] ?? null;
 }
@@ -617,6 +617,10 @@ function isCratesIoSource(source) {
   return typeof source === 'string' && CRATES_IO_SOURCES.has(source);
 }
 
+function normalizeCargoLockSource(source) {
+  return isCratesIoSource(source) ? 'crates-io' : source;
+}
+
 /**
  * Parses Cargo.lock (v1–v4) into `{ packages, directNames }`, or `null` when malformed.
  */
@@ -668,7 +672,7 @@ export function parseCargoLock(text) {
       continue;
     }
 
-    if (line === '[[package]]' || line === '[root]') {
+    if (/^\[\[\s*package\s*\]\]$/.test(line) || /^\[\s*root\s*\]$/.test(line)) {
       if (!flushPackage()) return null;
       section = 'package';
       current = { name: null, version: null, source: null, dependencies: [] };
@@ -676,7 +680,7 @@ export function parseCargoLock(text) {
       continue;
     }
 
-    if (/^\[[^\]]+\]$/.test(line)) {
+    if (/^\[[^[\]]+\]$/.test(line) || /^\[\[[^[\]]+\]\]$/.test(line)) {
       if (!flushPackage()) return null;
       section = 'other';
       sawValidStructure = true;
@@ -762,6 +766,7 @@ function isCargoDepTableSegments(segs) {
   const depKinds = new Set(['dependencies', 'dev-dependencies', 'build-dependencies']);
   if (segs.length === 1 && depKinds.has(segs[0])) return true;
   if (segs.length === 2 && segs[0] === 'workspace' && segs[1] === 'dependencies') return true;
+  if (segs.length === 2 && segs[0] === 'patch') return true;
   if (segs.length === 3 && segs[0] === 'target' && depKinds.has(segs[2])) return true;
   return false;
 }
@@ -874,10 +879,11 @@ function parseCargoTomlEntries(text) {
 
     if (mode.kind === 'subtable') {
       const entry = upsert(mode.scope, mode.key);
+      const field = unquoteTomlString(rawKey) ?? rawKey;
       const str = unquoteTomlString(rawVal);
-      if (str !== null) applyField(entry, rawKey, str);
-      else if (rawVal === 'true') applyField(entry, rawKey, true);
-      else if (rawVal === 'false') applyField(entry, rawKey, false);
+      if (str !== null) applyField(entry, field, str);
+      else if (rawVal === 'true') applyField(entry, field, true);
+      else if (rawVal === 'false') applyField(entry, field, false);
       continue;
     }
 
@@ -929,18 +935,21 @@ export function changedCargoLockDependencies(baseText, headText, { directNames =
   const after = parseCargoLock(headText);
   if (!after) return [];
   const prevKeys = new Set(
-    (before?.packages ?? []).filter(p => p.source).map(p => `${p.name}\0${p.version}`)
+    (before?.packages ?? [])
+      .filter(p => p.source)
+      .map(p => `${p.name}\0${p.version}\0${normalizeCargoLockSource(p.source)}`)
   );
   const combinedDirect = new Set([...after.directNames, ...directNames]);
   const out = [];
   for (const pkg of after.packages) {
     if (!pkg.source) continue;
-    const key = `${pkg.name}\0${pkg.version}`;
+    const key = `${pkg.name}\0${pkg.version}\0${normalizeCargoLockSource(pkg.source)}`;
     if (prevKeys.has(key)) continue;
     out.push({
       ecosystem: 'cargo',
       name: pkg.name,
       version: pkg.version,
+      source: pkg.source,
       direct: combinedDirect.has(pkg.name),
       lookupable: isCratesIoSource(pkg.source),
     });
@@ -1054,7 +1063,7 @@ export const cargoSource = {
   ecosystem: 'cargo',
   pack: 'rust',
   matches: filename => isCargoLock(filename) || isCargoToml(filename),
-  extract({ files, readFile, baseSha, headSha }) {
+  extract({ files, readFile, baseSha, headSha, onUnchecked = () => {} }) {
     const out = [];
     const validHeadLocks = [];
 
@@ -1073,6 +1082,8 @@ export const cargoSource = {
       if (parsedHead) {
         validHeadLocks.push({ dir: lockDir, packages: parsedHead.packages });
         out.push(...changedCargoLockDependencies(baseText, headText, { directNames }));
+      } else if (headText !== baseText) {
+        onUnchecked(1);
       }
     }
 
@@ -1202,11 +1213,46 @@ export function parsePackageResolved(text) {
   return pins;
 }
 
+function matchSwiftStringAt(text, start) {
+  let hashCount = 0;
+  while (start + hashCount < text.length && text[start + hashCount] === '#') {
+    hashCount += 1;
+  }
+  const openQuote = start + hashCount;
+  if (text[openQuote] !== '"') return null;
+
+  let i = openQuote + 1;
+  if (hashCount === 0) {
+    let value = '';
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === '\\' && i + 1 < text.length) {
+        value += text[i + 1];
+        i += 2;
+      } else if (ch === '"') {
+        return { value, end: i + 1 };
+      } else {
+        value += ch;
+        i += 1;
+      }
+    }
+    return null;
+  }
+
+  const closingHashes = '#'.repeat(hashCount);
+  while (i < text.length) {
+    if (text[i] === '"' && text.startsWith(closingHashes, i + 1)) {
+      return { value: text.slice(openQuote + 1, i), end: i + 1 + hashCount };
+    }
+    i += 1;
+  }
+  return null;
+}
+
 function stripSwiftComments(text) {
   let out = '';
   let i = 0;
   let blockDepth = 0;
-  let inString = false;
 
   while (i < text.length) {
     const ch = text[i];
@@ -1226,23 +1272,16 @@ function stripSwiftComments(text) {
       continue;
     }
 
-    if (inString) {
-      out += ch;
-      if (ch === '\\' && i + 1 < text.length) {
-        out += next;
-        i += 2;
+    if (ch === '"' || ch === '#') {
+      const str = matchSwiftStringAt(text, i);
+      if (str) {
+        out += text.slice(i, str.end);
+        i = str.end;
         continue;
       }
-      if (ch === '"') inString = false;
-      i += 1;
-      continue;
     }
 
-    if (ch === '"') {
-      inString = true;
-      out += ch;
-      i += 1;
-    } else if (ch === '/' && next === '/') {
+    if (ch === '/' && next === '/') {
       while (i < text.length && text[i] !== '\n') i += 1;
     } else if (ch === '/' && next === '*') {
       blockDepth = 1;
@@ -1255,32 +1294,107 @@ function stripSwiftComments(text) {
   return out;
 }
 
-function parseSwiftRequirement(args) {
-  const exact =
-    args.match(/\bexact\s*:\s*"([^"]+)"/) ?? args.match(/\.exact\s*\(\s*"([^"]+)"\s*\)/);
-  if (exact) return { kind: 'exact', version: exact[1] };
+function splitSwiftTopLevelArgs(args) {
+  const parts = [];
+  let start = 0;
+  let depth = 0;
+  let i = 0;
+  while (i < args.length) {
+    const ch = args[i];
+    if (ch === '"' || ch === '#') {
+      const str = matchSwiftStringAt(args, i);
+      if (str) {
+        i = str.end;
+        continue;
+      }
+    }
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1;
+    else if (ch === ')' || ch === ']' || ch === '}') depth -= 1;
+    else if (ch === ',' && depth === 0) {
+      const slice = args.slice(start, i).trim();
+      if (slice) parts.push(slice);
+      start = i + 1;
+    }
+    i += 1;
+  }
+  const tail = args.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
 
-  const minor = args.match(/\.upToNextMinor\s*\(\s*from\s*:\s*"([^"]+)"\s*\)/);
-  if (minor) return { kind: 'upToNextMinor', version: minor[1] };
+function parseSwiftArgLabel(arg) {
+  const m = arg.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*/);
+  if (!m) return null;
+  return { label: m[1], rest: arg.slice(m[0].length) };
+}
 
-  const major =
-    args.match(/\.upToNextMajor\s*\(\s*from\s*:\s*"([^"]+)"\s*\)/) ??
-    args.match(/\bfrom\s*:\s*"([^"]+)"/);
-  if (major) return { kind: 'upToNextMajor', version: major[1] };
+function extractSwiftMethodString(arg, methodName, innerLabel = null) {
+  const prefix = arg.match(new RegExp(`^\\.${methodName}\\s*\\(\\s*`));
+  if (!prefix) return null;
+  let rest = arg.slice(prefix[0].length);
+  if (innerLabel) {
+    const labelMatch = rest.match(new RegExp(`^${innerLabel}\\s*:\\s*`));
+    if (!labelMatch) return null;
+    rest = rest.slice(labelMatch[0].length);
+  }
+  const str = matchSwiftStringAt(rest, 0);
+  if (!str) return null;
+  return rest.slice(str.end).trim() === ')' ? str.value : null;
+}
 
-  const rev =
-    args.match(/\brevision\s*:\s*"([^"]+)"/) ?? args.match(/\.revision\s*\(\s*"([^"]+)"\s*\)/);
-  if (rev) return { kind: 'revision', revision: rev[1] };
+function parseSwiftRangeArg(arg) {
+  const first = matchSwiftStringAt(arg, 0);
+  if (!first) return null;
+  const afterFirst = arg.slice(first.end).trimStart();
+  let kind = null;
+  let opLen = 0;
+  if (afterFirst.startsWith('..<')) {
+    kind = 'rangeOpen';
+    opLen = 3;
+  } else if (afterFirst.startsWith('...')) {
+    kind = 'rangeClosed';
+    opLen = 3;
+  } else {
+    return null;
+  }
+  const secondRest = afterFirst.slice(opLen).trimStart();
+  const second = matchSwiftStringAt(secondRest, 0);
+  if (!second) return null;
+  return { kind, min: first.value, max: second.value };
+}
 
-  const branch =
-    args.match(/\bbranch\s*:\s*"([^"]+)"/) ?? args.match(/\.branch\s*\(\s*"([^"]+)"\s*\)/);
-  if (branch) return { kind: 'branch', branch: branch[1] };
+function parseSwiftRequirement(topArgs) {
+  for (const arg of topArgs) {
+    const labeled = parseSwiftArgLabel(arg);
+    if (labeled) {
+      const str = matchSwiftStringAt(labeled.rest, 0);
+      if (str && labeled.rest.slice(str.end).trim() === '') {
+        if (labeled.label === 'exact') return { kind: 'exact', version: str.value };
+        if (labeled.label === 'from') return { kind: 'upToNextMajor', version: str.value };
+        if (labeled.label === 'revision') return { kind: 'revision', revision: str.value };
+        if (labeled.label === 'branch') return { kind: 'branch', branch: str.value };
+      }
+      continue;
+    }
 
-  const openRange = args.match(/"([^"]+)"\s*\.\.<\s*"([^"]+)"/);
-  if (openRange) return { kind: 'rangeOpen', min: openRange[1], max: openRange[2] };
+    const exact = extractSwiftMethodString(arg, 'exact');
+    if (exact !== null) return { kind: 'exact', version: exact };
 
-  const closedRange = args.match(/"([^"]+)"\s*\.\.\.\s*"([^"]+)"/);
-  if (closedRange) return { kind: 'rangeClosed', min: closedRange[1], max: closedRange[2] };
+    const minor = extractSwiftMethodString(arg, 'upToNextMinor', 'from');
+    if (minor !== null) return { kind: 'upToNextMinor', version: minor };
+
+    const major = extractSwiftMethodString(arg, 'upToNextMajor', 'from');
+    if (major !== null) return { kind: 'upToNextMajor', version: major };
+
+    const rev = extractSwiftMethodString(arg, 'revision');
+    if (rev !== null) return { kind: 'revision', revision: rev };
+
+    const branch = extractSwiftMethodString(arg, 'branch');
+    if (branch !== null) return { kind: 'branch', branch };
+
+    const range = parseSwiftRangeArg(arg);
+    if (range) return range;
+  }
 
   return { kind: 'unknown' };
 }
@@ -1295,17 +1409,18 @@ export function parsePackageSwift(text) {
   while ((match = pattern.exec(cleaned)) !== null) {
     let i = match.index + match[0].length;
     let depth = 1;
-    let inString = false;
     const start = i;
 
     while (i < cleaned.length && depth > 0) {
       const ch = cleaned[i];
-      if (inString) {
-        if (ch === '\\') i += 1;
-        else if (ch === '"') inString = false;
-      } else if (ch === '"') {
-        inString = true;
-      } else if (ch === '(') {
+      if (ch === '"' || ch === '#') {
+        const str = matchSwiftStringAt(cleaned, i);
+        if (str) {
+          i = str.end;
+          continue;
+        }
+      }
+      if (ch === '(') {
         depth += 1;
       } else if (ch === ')') {
         depth -= 1;
@@ -1314,12 +1429,26 @@ export function parsePackageSwift(text) {
     }
     if (depth !== 0) break;
     const args = cleaned.slice(start, i - 1);
-    if (/\bpath\s*:/.test(args)) continue;
-    const urlMatch = args.match(/\burl\s*:\s*"([^"]+)"/);
-    if (!urlMatch) continue;
-    const location = urlMatch[1].trim();
+    const topArgs = splitSwiftTopLevelArgs(args);
+
+    let isLocalPath = false;
+    let location = null;
+    for (const arg of topArgs) {
+      const labeled = parseSwiftArgLabel(arg);
+      if (!labeled) continue;
+      if (labeled.label === 'path') {
+        isLocalPath = true;
+        break;
+      }
+      if (labeled.label === 'url') {
+        const str = matchSwiftStringAt(labeled.rest, 0);
+        if (str) location = str.value.trim();
+      }
+    }
+    if (isLocalPath || !location) continue;
+
     const name = repoBasename(location) || location;
-    const requirement = parseSwiftRequirement(args);
+    const requirement = parseSwiftRequirement(topArgs);
     const version =
       requirement.kind === 'exact' ||
       requirement.kind === 'upToNextMajor' ||
@@ -1352,7 +1481,15 @@ export function parsePackageSwift(text) {
   return out;
 }
 
-export function changedSwiftResolvedDependencies(baseText, headText) {
+function swiftPinMatchesRepo(pin, entry) {
+  const targetUrl = normalizeRepoUrl(entry.location);
+  const pinUrl = normalizeRepoUrl(pin.location);
+  if (targetUrl && pinUrl) return pinUrl === targetUrl;
+  const targetName = entry.name.toLowerCase();
+  return Boolean(pin.identity && pin.identity.toLowerCase() === targetName);
+}
+
+export function changedSwiftResolvedDependencies(baseText, headText, { directEntries = [] } = {}) {
   const before = parsePackageResolved(baseText);
   const after = parsePackageResolved(headText);
   if (!after) return [];
@@ -1360,7 +1497,15 @@ export function changedSwiftResolvedDependencies(baseText, headText) {
   const out = [];
   for (const pin of after) {
     const prev = prevByKey.get(pin.key);
-    if (prev && prev.version === pin.version && prev.revision === pin.revision) continue;
+    if (
+      prev &&
+      prev.version === pin.version &&
+      prev.revision === pin.revision &&
+      prev.branch === pin.branch &&
+      normalizeRepoUrl(prev.location) === normalizeRepoUrl(pin.location)
+    ) {
+      continue;
+    }
     out.push({
       ecosystem: 'swift',
       name: pin.name,
@@ -1369,7 +1514,7 @@ export function changedSwiftResolvedDependencies(baseText, headText) {
       branch: pin.branch,
       location: pin.location,
       displayVersion: pin.displayVersion,
-      direct: false,
+      direct: directEntries.some(entry => swiftPinMatchesRepo(pin, entry)),
       lookupable: parseGitHubRepo(pin.location) !== null,
     });
   }
@@ -1420,16 +1565,11 @@ function isCoveringSwiftResolved(resolvedPath, manifestPath) {
 }
 
 function swiftPinSatisfiesManifestEntry(pins, entry) {
-  const targetUrl = normalizeRepoUrl(entry.location);
-  const targetName = entry.name.toLowerCase();
   const req = entry.requirement;
   if (!req || req.kind === 'unknown') return false;
 
   for (const pin of pins) {
-    const sameRepo =
-      (targetUrl && normalizeRepoUrl(pin.location) === targetUrl) ||
-      (pin.identity && pin.identity.toLowerCase() === targetName);
-    if (!sameRepo) continue;
+    if (!swiftPinMatchesRepo(pin, entry)) continue;
 
     if (req.kind === 'revision') {
       if (pin.revision && pin.revision.toLowerCase() === req.revision.toLowerCase()) return true;
@@ -1484,22 +1624,26 @@ export async function swiftGitHubInfo(
   const { owner, repo } = parsed;
   const repoBase = `/repos/${owner}/${repo}`;
 
-  let mode =
+  const authMode =
     typeof githubClient?.request === 'function'
       ? 'client'
       : typeof githubToken === 'string' && githubToken
         ? 'token'
         : 'anon';
 
-  const ghGet = async (endpointPath, { useMode = mode } = {}) => {
+  const ghGet = async (endpointPath, { useMode = 'anon' } = {}) => {
     const timeout = requestTimeoutMs(lookupCtx);
     const url = `${GITHUB_API}${endpointPath}`;
     if (useMode === 'client') {
       try {
-        const res = await githubClient.request('GET', url, { allow: [403, 404, 422] });
+        const req = Promise.resolve(
+          githubClient.request('GET', url, { allow: [403, 404, 422], timeoutMs: timeout })
+        );
+        const res = lookupCtx ? await raceWithDeadline(req, lookupCtx) : await req;
         return { ok: res.status >= 200 && res.status < 300, status: res.status, data: res.data };
       } catch (error) {
         if (error instanceof DeadlineError) throw error;
+        if (lookupCtx && remainingBudgetMs(lookupCtx) <= 0) throw new DeadlineError();
         return { ok: false, status: 0, data: null };
       }
     }
@@ -1516,22 +1660,35 @@ export async function swiftGitHubInfo(
       return { ok: true, status: response.status, data: await response.json() };
     } catch (error) {
       if (error instanceof DeadlineError) throw error;
+      if (lookupCtx && remainingBudgetMs(lookupCtx) <= 0) throw new DeadlineError();
       return { ok: false, status: 0, data: null };
     }
   };
 
-  // Always check repo visibility first; retry once unauthenticated when a scoped token hits 403/404.
-  let repoRes = await ghGet(repoBase);
-  if (!repoRes.ok && mode !== 'anon' && (repoRes.status === 403 || repoRes.status === 404)) {
-    const anonRes = await ghGet(repoBase, { useMode: 'anon' });
-    if (anonRes.ok) {
-      mode = 'anon';
-      repoRes = anonRes;
+  // Probe visibility unauthenticated first so contributor-controlled repos never receive
+  // credentials unless unauthenticated GitHub API hits a rate limit (403/429).
+  let mode = 'anon';
+  let repoRes = await ghGet(repoBase, { useMode: 'anon' });
+  if (!repoRes.ok && authMode !== 'anon' && (repoRes.status === 403 || repoRes.status === 429)) {
+    const authRes = await ghGet(repoBase, { useMode: authMode });
+    if (authRes.ok) {
+      mode = authMode;
+      repoRes = authRes;
     }
   }
   if (!repoRes.ok || repoRes.data?.private !== false) {
     return { license: null, ageDays: null };
   }
+
+  const ghRead = async endpointPath => {
+    const res = await ghGet(endpointPath, { useMode: mode });
+    if (!res.ok && mode === 'anon' && authMode !== 'anon' && (res.status === 403 || res.status === 429)) {
+      const authRes = await ghGet(endpointPath, { useMode: authMode });
+      if (authRes.ok) mode = authMode;
+      return authRes;
+    }
+    return res;
+  };
 
   const spdx = repoRes.data?.license?.spdx_id;
   const license =
@@ -1544,46 +1701,52 @@ export async function swiftGitHubInfo(
 
   const rawVersion = typeof change.version === 'string' && change.version ? change.version : null;
   if (rawVersion) {
-    if (!/^[A-Za-z0-9._+-]+$/.test(rawVersion) || rawVersion === '.' || rawVersion === '..') {
-      return { license, ageDays: null };
-    }
-    const candidates = /^[vV]/.test(rawVersion) ? [rawVersion] : [rawVersion, `v${rawVersion}`];
+    const validVersion =
+      /^[A-Za-z0-9._+-]+$/.test(rawVersion) && rawVersion !== '.' && rawVersion !== '..';
     let matchedTag = null;
     let tagCommitSha = null;
     let taggerDate = null;
 
-    for (const candidate of candidates) {
-      const refRes = await ghGet(`${repoBase}/git/ref/tags/${encodeURIComponent(candidate)}`);
-      if (!refRes.ok || Array.isArray(refRes.data)) continue;
-      if (refRes.data?.ref && refRes.data.ref !== `refs/tags/${candidate}`) continue;
-      const obj = refRes.data?.object;
-      if (!obj?.sha || !/^[0-9a-f]{40}$/i.test(obj.sha)) continue;
-      matchedTag = candidate;
-      if (obj.type === 'tag') {
-        const tagRes = await ghGet(`${repoBase}/git/tags/${obj.sha}`);
-        if (tagRes.ok && tagRes.data) {
-          if (typeof tagRes.data.object?.sha === 'string') tagCommitSha = tagRes.data.object.sha;
-          if (typeof tagRes.data.tagger?.date === 'string') taggerDate = tagRes.data.tagger.date;
+    if (validVersion) {
+      const candidates = /^[vV]/.test(rawVersion) ? [rawVersion] : [rawVersion, `v${rawVersion}`];
+      for (const candidate of candidates) {
+        const refRes = await ghRead(`${repoBase}/git/ref/tags/${encodeURIComponent(candidate)}`);
+        if (!refRes.ok || Array.isArray(refRes.data)) continue;
+        if (refRes.data?.ref && refRes.data.ref !== `refs/tags/${candidate}`) continue;
+        const obj = refRes.data?.object;
+        if (!obj?.sha || !/^[0-9a-f]{40}$/i.test(obj.sha)) continue;
+        matchedTag = candidate;
+        if (obj.type === 'tag') {
+          const tagRes = await ghRead(`${repoBase}/git/tags/${obj.sha}`);
+          if (tagRes.ok && tagRes.data) {
+            if (typeof tagRes.data.object?.sha === 'string') tagCommitSha = tagRes.data.object.sha;
+            if (typeof tagRes.data.tagger?.date === 'string') taggerDate = tagRes.data.tagger.date;
+          }
+        } else if (obj.type === 'commit') {
+          tagCommitSha = obj.sha;
         }
-      } else if (obj.type === 'commit') {
-        tagCommitSha = obj.sha;
+        break;
       }
-      break;
     }
 
-    // Verify revision matches the resolved tag commit so a spoofed revision cannot inherit an old tag's age.
+    // Verify revision matches the resolved tag commit; on mismatch or missing tag, check the
+    // revision commit directly so a fresh commit cannot bypass dep-age behind an old tag.
     if (rawRevision) {
       if (!matchedTag || !tagCommitSha || tagCommitSha.toLowerCase() !== rawRevision.toLowerCase()) {
+        const commitRes = await ghRead(`${repoBase}/commits/${encodeURIComponent(rawRevision)}`);
+        const date = commitRes.ok
+          ? (commitRes.data?.commit?.committer?.date ?? commitRes.data?.commit?.author?.date ?? null)
+          : null;
         return {
           license,
-          ageDays: null,
+          ageDays: ageDaysFrom(date, now),
           displayVersion: `${rawVersion} (${rawRevision.slice(0, 7)})`,
         };
       }
     }
 
     if (matchedTag) {
-      const releaseRes = await ghGet(`${repoBase}/releases/tags/${encodeURIComponent(matchedTag)}`);
+      const releaseRes = await ghRead(`${repoBase}/releases/tags/${encodeURIComponent(matchedTag)}`);
       if (releaseRes.ok && releaseRes.data?.published_at) {
         const releaseAge = ageDaysFrom(releaseRes.data.published_at, now);
         if (releaseAge !== null) return { license, ageDays: releaseAge };
@@ -1592,7 +1755,7 @@ export async function swiftGitHubInfo(
         const tagAge = ageDaysFrom(taggerDate, now);
         if (tagAge !== null) return { license, ageDays: tagAge };
       }
-      const commitRes = await ghGet(
+      const commitRes = await ghRead(
         `${repoBase}/commits/${encodeURIComponent(tagCommitSha ?? matchedTag)}`
       );
       if (commitRes.ok && commitRes.data) {
@@ -1605,7 +1768,7 @@ export async function swiftGitHubInfo(
   }
 
   if (rawRevision) {
-    const commitRes = await ghGet(`${repoBase}/commits/${encodeURIComponent(rawRevision)}`);
+    const commitRes = await ghRead(`${repoBase}/commits/${encodeURIComponent(rawRevision)}`);
     if (commitRes.ok && commitRes.data) {
       const date =
         commitRes.data?.commit?.committer?.date ?? commitRes.data?.commit?.author?.date ?? null;
@@ -1619,11 +1782,22 @@ export async function swiftGitHubInfo(
 const isPackageResolved = f => f === 'Package.resolved' || f.endsWith('/Package.resolved');
 const isPackageSwift = f => f === 'Package.swift' || f.endsWith('/Package.swift');
 
+function siblingPackageSwiftPath(resolvedPath) {
+  const xcodeMatch = resolvedPath.match(
+    /^(?:(.*)\/)?[^/]+\.(?:xcodeproj|xcworkspace)\/(?:project\.xcworkspace\/)?xcshareddata\/swiftpm\/Package\.resolved$/
+  );
+  if (xcodeMatch) {
+    return xcodeMatch[1] ? `${xcodeMatch[1]}/Package.swift` : 'Package.swift';
+  }
+  const dir = dirOf(resolvedPath);
+  return dir ? `${dir}/Package.swift` : 'Package.swift';
+}
+
 export const swiftSource = {
   ecosystem: 'swift',
   pack: 'swift',
   matches: filename => isPackageResolved(filename) || isPackageSwift(filename),
-  extract({ files, readFile, baseSha, headSha }) {
+  extract({ files, readFile, baseSha, headSha, onUnchecked = () => {} }) {
     const out = [];
     const validHeadResolved = [];
 
@@ -1632,9 +1806,13 @@ export const swiftSource = {
       const baseText = readFile(file.previous_filename ?? file.filename, baseSha);
       const headText = readFile(file.filename, headSha);
       const parsedHead = parsePackageResolved(headText);
+      const siblingSwift = readFile(siblingPackageSwiftPath(file.filename), headSha);
+      const directEntries = siblingSwift ? parsePackageSwift(siblingSwift) : [];
       if (parsedHead) {
         validHeadResolved.push({ filename: file.filename, pins: parsedHead });
-        out.push(...changedSwiftResolvedDependencies(baseText, headText));
+        out.push(...changedSwiftResolvedDependencies(baseText, headText, { directEntries }));
+      } else if (headText !== baseText) {
+        onUnchecked(1);
       }
     }
 
@@ -1673,7 +1851,9 @@ function dedupeAndOrder(changes) {
   const byKey = new Map();
   for (const change of changes) {
     const versionKey = change.displayVersion ?? change.version ?? '';
-    const key = `${change.ecosystem}\0${change.name}\0${versionKey}`;
+    const locationKey = change.location ? normalizeRepoUrl(change.location) : '';
+    const sourceKey = change.source ? normalizeCargoLockSource(change.source) : '';
+    const key = `${change.ecosystem}\0${change.name}\0${versionKey}\0${locationKey}\0${sourceKey}`;
     const existing = byKey.get(key);
     if (!existing) {
       byKey.set(key, change);
@@ -1702,9 +1882,13 @@ export function extractDependencyChanges({
   const active = enabledSources(packs, sources);
   const buckets = [];
   let total = 0;
+  let extraUnchecked = 0;
+  const onUnchecked = (count = 1) => {
+    extraUnchecked += count;
+  };
 
   for (const source of active) {
-    const raw = source.extract({ files, readFile, baseSha, headSha, repo });
+    const raw = source.extract({ files, readFile, baseSha, headSha, repo, onUnchecked });
     const ordered = dedupeAndOrder(raw);
     if (ordered.length) {
       buckets.push({ source, items: ordered, index: 0 });
@@ -1727,7 +1911,7 @@ export function extractDependencyChanges({
     }
   }
 
-  return { selected, uncheckedCount: total - selected.length };
+  return { selected, uncheckedCount: total - selected.length + extraUnchecked };
 }
 
 export async function dependencyChanges({
@@ -1766,6 +1950,8 @@ export async function dependencyChanges({
     if (isCargoLock(file.filename)) {
       const dir = dirOf(file.filename);
       queueFetch(dir ? `${dir}/Cargo.toml` : 'Cargo.toml', headSha);
+    } else if (isPackageResolved(file.filename)) {
+      queueFetch(siblingPackageSwiftPath(file.filename), headSha);
     }
   }
 

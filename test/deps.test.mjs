@@ -27,9 +27,11 @@ import {
   parseGoMod,
   parsePackageResolved,
   parsePackageSwift,
+  pinnedVersion,
   registryInfo,
   swiftGitHubInfo,
 } from '../src/lib/deps.mjs';
+import { createClient } from '../src/lib/github.mjs';
 import { renderComment, tuCoverageGaps } from '../src/lib/render.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -735,39 +737,47 @@ test('swift: revision mismatch guard prevents spoofing an old version tag with a
   assert.equal(findings[0].severity, 'maintainer');
 });
 
-test('swift: private-repo guard aborts with zero follow-up calls; scoped App token falls back to unauthenticated for public repos', async () => {
-  const privateCalls = [];
-  const privateResult = await swiftGitHubInfo(
+test('swift: private-repo guard probes unauthenticated first, only falls back on 403/429 rate limit, and honors lookupCtx deadline on githubClient', async () => {
+  // 1. Private repo returning 404 unauthenticated never sends githubToken or calls githubClient.
+  const anonOnlyCalls = [];
+  let clientCalled = 0;
+  const private404 = await swiftGitHubInfo(
     { location: 'https://github.com/org/secret.git', version: '1.0.0', revision: 'a'.repeat(40) },
     {
       now: NOW,
       githubToken: 'ghs_secret_token',
-      fetchImpl: async url => {
-        privateCalls.push(url);
-        return jsonResponse({ private: true, license: { spdx_id: 'AGPL-3.0' } });
+      githubClient: {
+        request: async () => {
+          clientCalled += 1;
+          return { status: 200, data: { private: true } };
+        },
+      },
+      fetchImpl: async (url, opts) => {
+        anonOnlyCalls.push({ url, auth: opts?.headers?.authorization ?? null });
+        return jsonResponse({}, 404);
       },
     }
   );
-  assert.deepEqual(privateResult, { license: null, ageDays: null });
-  assert.deepEqual(privateCalls, ['https://api.github.com/repos/org/secret']);
+  assert.deepEqual(private404, { license: null, ageDays: null });
+  assert.equal(clientCalled, 0);
+  assert.deepEqual(anonOnlyCalls, [{ url: 'https://api.github.com/repos/org/secret', auth: null }]);
 
-  // Scoped GitHub App token returning 403/404 via githubClient retries once unauthenticated.
+  // 2. Public repo confirmed unauthenticated never sends credentials.
   const commitSha = 'c'.repeat(40);
-  const anonCalls = [];
-  const clientCalls = [];
-  const githubClient = {
-    request: async (method, url) => {
-      clientCalls.push(`${method} ${url}`);
-      return { status: 403, data: null };
-    },
-  };
-  const publicFallback = await swiftGitHubInfo(
+  const publicAnonCalls = [];
+  let publicClientCalls = 0;
+  const publicAnon = await swiftGitHubInfo(
     { location: 'https://github.com/public-org/kit.git', version: '1.0.0', revision: commitSha },
     {
       now: NOW,
-      githubClient,
+      githubClient: {
+        request: async () => {
+          publicClientCalls += 1;
+          return { status: 403, data: null };
+        },
+      },
       fetchImpl: async (url, opts) => {
-        anonCalls.push({ url, auth: opts?.headers?.authorization ?? null });
+        publicAnonCalls.push({ url, auth: opts?.headers?.authorization ?? null });
         if (url.endsWith('/repos/public-org/kit')) {
           return jsonResponse({ private: false, license: { spdx_id: 'Apache-2.0' } });
         }
@@ -781,11 +791,59 @@ test('swift: private-repo guard aborts with zero follow-up calls; scoped App tok
       },
     }
   );
-  assert.deepEqual(publicFallback, { license: 'Apache-2.0', ageDays: 25 });
-  assert.equal(clientCalls.length, 1);
-  assert.ok(anonCalls.every(c => c.auth === null));
+  assert.deepEqual(publicAnon, { license: 'Apache-2.0', ageDays: 25 });
+  assert.equal(publicClientCalls, 0);
+  assert.ok(publicAnonCalls.every(c => c.auth === null));
 
-  // githubClient throwing on 429/5xx degrades cleanly.
+  // 3. Unauthenticated 403 rate-limit falls back to githubClient, passes timeoutMs, and STILL aborts on private: true.
+  const rateLimitClientCalls = [];
+  const privateAfterRateLimit = await swiftGitHubInfo(
+    { location: 'https://github.com/org/secret-2.git', version: '1.0.0', revision: commitSha },
+    {
+      now: NOW,
+      githubClient: {
+        request: async (method, url, opts) => {
+          rateLimitClientCalls.push({ method, url, timeoutMs: opts?.timeoutMs });
+          return { status: 200, data: { private: true, license: { spdx_id: 'AGPL-3.0' } } };
+        },
+      },
+      fetchImpl: async () => jsonResponse({ message: 'API rate limit exceeded' }, 403),
+    }
+  );
+  assert.deepEqual(privateAfterRateLimit, { license: null, ageDays: null });
+  assert.equal(rateLimitClientCalls.length, 1);
+  assert.equal(rateLimitClientCalls[0].url, 'https://api.github.com/repos/org/secret-2');
+  assert.ok(Number.isFinite(rateLimitClientCalls[0].timeoutMs) && rateLimitClientCalls[0].timeoutMs > 0);
+
+  // 4. Unauthenticated 429 rate-limit falls back to githubClient for public repo and checks release.
+  const fallbackClientCalls = [];
+  const publicFallback = await swiftGitHubInfo(
+    { location: 'https://github.com/public-org/kit.git', version: '1.0.0', revision: commitSha },
+    {
+      now: NOW,
+      githubClient: {
+        request: async (_method, url, opts) => {
+          fallbackClientCalls.push({ url, timeoutMs: opts?.timeoutMs });
+          if (url.endsWith('/repos/public-org/kit')) {
+            return { status: 200, data: { private: false, license: { spdx_id: 'MIT' } } };
+          }
+          if (url.endsWith('/git/ref/tags/1.0.0')) {
+            return { status: 200, data: { ref: 'refs/tags/1.0.0', object: { type: 'commit', sha: commitSha } } };
+          }
+          if (url.endsWith('/releases/tags/1.0.0')) {
+            return { status: 200, data: { published_at: isoDaysAgo(18) } };
+          }
+          return { status: 404, data: null };
+        },
+      },
+      fetchImpl: async () => jsonResponse({ message: 'rate limit' }, 429),
+    }
+  );
+  assert.deepEqual(publicFallback, { license: 'MIT', ageDays: 18 });
+  assert.equal(fallbackClientCalls.length, 3);
+  assert.ok(fallbackClientCalls.every(c => Number.isFinite(c.timeoutMs) && c.timeoutMs > 0));
+
+  // 5. githubClient throwing on 5xx after rate-limit degrades cleanly.
   const throwingResult = await swiftGitHubInfo(
     { location: 'https://github.com/public-org/kit.git', version: '1.0.0' },
     {
@@ -795,12 +853,57 @@ test('swift: private-repo guard aborts with zero follow-up calls; scoped App tok
           throw new Error('500 internal error');
         },
       },
-      fetchImpl: async () => {
-        throw new Error('should not be called');
-      },
+      fetchImpl: async () => jsonResponse({ message: 'rate limit' }, 403),
     }
   );
   assert.deepEqual(throwingResult, { license: null, ageDays: null });
+
+  // 6. Stalled githubClient.request respects lookupCtx deadline and reports unchecked.
+  const deadlineDeps = await dependencyChanges({
+    files: [{ filename: 'Package.resolved', status: 'modified' }],
+    fileAt: makeFileAt({
+      'Package.resolved@base': JSON.stringify({ version: 2, pins: [] }),
+      'Package.resolved@head': JSON.stringify({
+        version: 2,
+        pins: [
+          {
+            identity: 'slow-kit',
+            location: 'https://github.com/public-org/slow-kit.git',
+            state: { version: '1.0.0', revision: commitSha },
+          },
+        ],
+      }),
+    }),
+    baseSha: 'base',
+    headSha: 'head',
+    packs: ['swift'],
+    deadlineMs: 35,
+    fetchImpl: async () => jsonResponse({ message: 'rate limit' }, 403),
+    githubClient: {
+      request: async (_method, _url, opts) => {
+        assert.ok(opts?.timeoutMs > 0 && opts?.timeoutMs <= 35, `expected bounded timeoutMs, got ${opts?.timeoutMs}`);
+        await new Promise(resolve => setTimeout(resolve, 250));
+        return { status: 200, data: { private: false } };
+      },
+    },
+    now: NOW,
+  });
+  assert.deepEqual(deadlineDeps, [{ unchecked: true, count: 1 }]);
+
+  // 7. createClient().request() honors custom timeoutMs via AbortSignal.
+  let seenSignal = null;
+  const gh = createClient({
+    token: 'ghs_test',
+    repo: 'owner/app',
+    fetchImpl: async (_url, init) => {
+      seenSignal = init.signal;
+      return new Promise((_, reject) => {
+        init.signal.addEventListener('abort', () => reject(init.signal.reason));
+      });
+    },
+  });
+  await assert.rejects(() => gh.request('GET', '/{repo}', { timeoutMs: 25 }));
+  assert.equal(seenSignal?.aborted, true);
 });
 
 test('swift: rejects non-GitHub and spoofed URLs, parses multiline/commented Package.swift, and reconciles per entry', async () => {
@@ -1322,4 +1425,350 @@ test('portability: src/lib/deps.mjs and src/lib/index.mjs remain Worker-safe', (
   assert.equal(/\b(?:import|export)\b[^;\n]*['"]\.\/enrich\.mjs['"]/.test(indexSource), false);
   assert.equal(/\b(?:import|export)\b[^;\n]*['"]node:/.test(indexSource), false);
   assert.ok(Array.isArray(DEPENDENCY_SOURCES) && DEPENDENCY_SOURCES.length === 4);
+});
+
+// ---------------------------------------------------------------------------
+// Regression tests for Cargo, Swift, and dedupe edge cases
+// ---------------------------------------------------------------------------
+
+test('rust: parseCargoLock accepts [[patch.unused]] and [[ package ]], and malformed changed Cargo.lock emits unchecked notice', async () => {
+  const lockWithPatchUnused = [
+    'version = 3',
+    '',
+    '[[ package ]]',
+    'name = "serde"',
+    'version = "1.0.200"',
+    'source = "sparse+https://index.crates.io/"',
+    '',
+    '[[patch.unused]]',
+    'name = "unused-patch"',
+    'version = "0.1.0"',
+  ].join('\n');
+
+  const parsed = parseCargoLock(lockWithPatchUnused);
+  assert.ok(parsed, 'expected valid parse for [[ package ]] + [[patch.unused]]');
+  assert.deepEqual(
+    parsed.packages.map(p => `${p.name}@${p.version}`),
+    ['serde@1.0.200']
+  );
+
+  // A malformed changed Cargo.lock without Cargo.toml must NOT silently produce zero findings.
+  const malformedOnly = await dependencyChanges({
+    files: [{ filename: 'Cargo.lock', status: 'modified' }],
+    fileAt: makeFileAt({
+      'Cargo.lock@base': 'version = 3\n',
+      'Cargo.lock@head': '[[package\nbroken {{{',
+    }),
+    baseSha: 'base',
+    headSha: 'head',
+    packs: ['rust'],
+    lookup: async () => ({ license: 'MIT', ageDays: 60 }),
+  });
+  assert.deepEqual(malformedOnly, [{ unchecked: true, count: 1 }]);
+  assert.equal(checkDependencies({ config, dependencies: malformedOnly })[0].id, 'dependency-unchecked');
+});
+
+test('rust: changedCargoLockDependencies catches source swaps and git SHA updates while ignoring crates.io index migration', () => {
+  const baseLock = [
+    'version = 3',
+    '',
+    '[[package]]',
+    'name = "swapped"',
+    'version = "1.0.0"',
+    'source = "registry+https://github.com/rust-lang/crates.io-index"',
+    '',
+    '[[package]]',
+    'name = "git-crate"',
+    'version = "0.5.0"',
+    'source = "git+https://github.com/org/git-crate#1111111111111111111111111111111111111111"',
+    '',
+    '[[package]]',
+    'name = "migrated"',
+    'version = "2.0.0"',
+    'source = "registry+https://github.com/rust-lang/crates.io-index"',
+  ].join('\n');
+
+  const headLock = [
+    'version = 3',
+    '',
+    '[[package]]',
+    'name = "swapped"',
+    'version = "1.0.0"',
+    'source = "git+https://github.com/fork/swapped#2222222222222222222222222222222222222222"',
+    '',
+    '[[package]]',
+    'name = "git-crate"',
+    'version = "0.5.0"',
+    'source = "git+https://github.com/org/git-crate#3333333333333333333333333333333333333333"',
+    '',
+    '[[package]]',
+    'name = "migrated"',
+    'version = "2.0.0"',
+    'source = "sparse+https://index.crates.io/"',
+  ].join('\n');
+
+  const changes = changedCargoLockDependencies(baseLock, headLock);
+  assert.deepEqual(
+    changes.map(c => `${c.name}@${c.version}:${c.lookupable}`),
+    ['swapped@1.0.0:false', 'git-crate@0.5.0:false']
+  );
+});
+
+test('rust: parseCargoToml parses [patch.*] overrides and quoted keys inside [dependencies.<pkg>] subtables', () => {
+  const baseToml = '[package]\nname = "app"\nversion = "0.1.0"\n';
+  const headToml = [
+    '[package]',
+    'name = "app"',
+    'version = "0.1.0"',
+    '',
+    '[dependencies.quoted-crate]',
+    '"version" = "0.0.1"',
+    '',
+    '[patch.crates-io]',
+    'patched-git = { git = "https://github.com/fork/patched-git.git", rev = "abcdef1" }',
+    'patched-ver = "0.9.0"',
+    '',
+    "[patch.'https://github.com/org/repo']",
+    'override-dep = { git = "https://github.com/fork/override-dep.git" }',
+  ].join('\n');
+
+  const changes = changedCargoTomlDependencies(baseToml, headToml);
+  const byName = Object.fromEntries(changes.map(c => [c.name, c]));
+
+  assert.equal(byName['quoted-crate']?.version, '0.0.1');
+  assert.equal(byName['quoted-crate']?.lookupVersion, '0.0.1');
+  assert.equal(byName['quoted-crate']?.lookupable, true);
+
+  assert.equal(byName['patched-git']?.git, 'https://github.com/fork/patched-git.git');
+  assert.equal(byName['patched-git']?.lookupable, false);
+
+  assert.equal(byName['patched-ver']?.version, '0.9.0');
+  assert.equal(byName['patched-ver']?.lookupable, true);
+
+  assert.equal(byName['override-dep']?.git, 'https://github.com/fork/override-dep.git');
+});
+
+test('swift: changedSwiftResolvedDependencies flags location swaps and branch-only changes', () => {
+  const sha = 'a'.repeat(40);
+  const base = JSON.stringify({
+    version: 2,
+    pins: [
+      {
+        identity: 'swift-log',
+        location: 'https://github.com/apple/swift-log.git',
+        state: { version: '1.5.0', revision: sha },
+      },
+      {
+        identity: 'branch-pkg',
+        location: 'https://github.com/org/branch-pkg.git',
+        state: { branch: 'main' },
+      },
+      {
+        identity: 'unchanged-pkg',
+        location: 'https://github.com/Org/Unchanged-Pkg',
+        state: { version: '1.0.0', revision: sha },
+      },
+    ],
+  });
+  const head = JSON.stringify({
+    version: 2,
+    pins: [
+      {
+        identity: 'swift-log',
+        location: 'https://github.com/fork/swift-log.git',
+        state: { version: '1.5.0', revision: sha },
+      },
+      {
+        identity: 'branch-pkg',
+        location: 'https://github.com/org/branch-pkg.git',
+        state: { branch: 'feature-x' },
+      },
+      {
+        identity: 'unchanged-pkg',
+        location: 'https://github.com/org/unchanged-pkg.git',
+        state: { version: '1.0.0', revision: sha },
+      },
+    ],
+  });
+
+  const changes = changedSwiftResolvedDependencies(base, head);
+  assert.deepEqual(
+    changes.map(c => `${c.name}:${c.location}:${c.branch ?? ''}`),
+    [
+      'swift-log:https://github.com/fork/swift-log.git:',
+      'branch-pkg:https://github.com/org/branch-pkg.git:feature-x',
+    ]
+  );
+});
+
+test('swift: swiftPinSatisfiesManifestEntry does not suppress different repos sharing basename and dedupeAndOrder keeps distinct locations', () => {
+  const sha = 'b'.repeat(40);
+  const { selected } = extractDependencyChanges({
+    files: [
+      { filename: 'Package.swift', status: 'modified' },
+      { filename: 'Package.resolved', status: 'modified' },
+    ],
+    readFile: (f, ref) => {
+      if (f === 'Package.swift' && ref === 'base') return 'let package = Package(name: "App", dependencies: [])';
+      if (f === 'Package.swift' && ref === 'head') {
+        return [
+          'let package = Package(name: "App", dependencies: [',
+          '  .package(url: "https://github.com/fork/swift-log.git", exact: "1.0.0"),',
+          '])',
+        ].join('\n');
+      }
+      if (f === 'Package.resolved' && ref === 'base') return JSON.stringify({ version: 2, pins: [] });
+      if (f === 'Package.resolved' && ref === 'head') {
+        return JSON.stringify({
+          version: 2,
+          pins: [
+            {
+              identity: 'swift-log',
+              location: 'https://github.com/apple/swift-log.git',
+              state: { version: '1.0.0', revision: sha },
+            },
+          ],
+        });
+      }
+      return null;
+    },
+    baseSha: 'base',
+    headSha: 'head',
+    packs: ['swift'],
+    limit: 10,
+  });
+
+  assert.equal(selected.length, 2);
+  assert.deepEqual(
+    selected.map(c => c.location).sort(),
+    ['https://github.com/apple/swift-log.git', 'https://github.com/fork/swift-log.git']
+  );
+});
+
+test('swift: sibling Package.swift promotes matching Package.resolved pins to direct-first under limit', async () => {
+  const sha = 'c'.repeat(40);
+  const contents = {
+    'Package.swift@head': [
+      'let package = Package(',
+      '  name: "App",',
+      '  dependencies: [',
+      '    .package(url: "https://github.com/org/zzz-direct.git", from: "1.0.0"),',
+      '  ]',
+      ')',
+    ].join('\n'),
+    'Package.resolved@base': JSON.stringify({ version: 2, pins: [] }),
+    'Package.resolved@head': JSON.stringify({
+      version: 2,
+      pins: [
+        {
+          identity: 'aaa-transitive',
+          location: 'https://github.com/org/aaa-transitive.git',
+          state: { version: '1.0.0', revision: sha },
+        },
+        {
+          identity: 'zzz-direct',
+          location: 'https://github.com/org/zzz-direct.git',
+          state: { version: '1.2.0', revision: sha },
+        },
+      ],
+    }),
+  };
+
+  const deps = await dependencyChanges({
+    files: [{ filename: 'Package.resolved', status: 'modified' }],
+    fileAt: makeFileAt(contents),
+    baseSha: 'base',
+    headSha: 'head',
+    packs: ['swift'],
+    limit: 1,
+    lookup: async () => ({ license: 'MIT', ageDays: 60 }),
+  });
+
+  assert.deepEqual(deps, [
+    { name: 'zzz-direct', version: '1.2.0', license: 'MIT', ageDays: 60 },
+    { unchecked: true, count: 1 },
+  ]);
+});
+
+test('swift: swiftGitHubInfo falls back to revision commit date when tag is mismatched or missing so fresh commits still block with dep-age', async () => {
+  const oldTagSha = '1'.repeat(40);
+  const freshSha = '9'.repeat(40);
+
+  // 1. Old tag (100d) mismatched against fresh commit revision (1d) -> ageDays: 1 -> blocking dep-age.
+  const mismatched = await swiftGitHubInfo(
+    { location: 'https://github.com/org/pkg.git', version: '1.0.0', revision: freshSha },
+    {
+      now: NOW,
+      fetchImpl: async url => {
+        if (url.endsWith('/repos/org/pkg')) return jsonResponse({ private: false, license: { spdx_id: 'MIT' } });
+        if (url.endsWith('/git/ref/tags/1.0.0')) {
+          return jsonResponse({ ref: 'refs/tags/1.0.0', object: { type: 'commit', sha: oldTagSha } });
+        }
+        if (url.endsWith(`/commits/${freshSha}`)) {
+          return jsonResponse({ commit: { committer: { date: isoDaysAgo(1) } } });
+        }
+        return jsonResponse({}, 404);
+      },
+    }
+  );
+  assert.deepEqual(mismatched, {
+    license: 'MIT',
+    ageDays: 1,
+    displayVersion: '1.0.0 (9999999)',
+  });
+  assert.equal(
+    checkDependencies({
+      config,
+      dependencies: [{ name: 'pkg', version: mismatched.displayVersion, license: mismatched.license, ageDays: mismatched.ageDays }],
+    })[0].id,
+    'dep-age'
+  );
+
+  // 2. Missing tag (404) with fresh commit revision (2d) -> ageDays: 2 -> blocking dep-age.
+  const missingTag = await swiftGitHubInfo(
+    { location: 'https://github.com/org/pkg.git', version: '9.9.9', revision: freshSha },
+    {
+      now: NOW,
+      fetchImpl: async url => {
+        if (url.endsWith('/repos/org/pkg')) return jsonResponse({ private: false, license: { spdx_id: 'MIT' } });
+        if (url.endsWith(`/commits/${freshSha}`)) {
+          return jsonResponse({ commit: { committer: { date: isoDaysAgo(2) } } });
+        }
+        return jsonResponse({}, 404);
+      },
+    }
+  );
+  assert.deepEqual(missingTag, {
+    license: 'MIT',
+    ageDays: 2,
+    displayVersion: '9.9.9 (9999999)',
+  });
+});
+
+test('swift: parsePackageSwift supports raw string URLs/requirements and ignores path: inside quoted labels', () => {
+  const manifest = [
+    'let package = Package(',
+    '  name: "App",',
+    '  dependencies: [',
+    '    .package(path: "../LocalKit"),',
+    '    .package(name: "LocalTwo", path: "../LocalTwo"),',
+    '    .package(name: "path: not-local", url: "https://github.com/org/quoted-label.git", from: "1.0.0"),',
+    '    .package(url: #"https://github.com/org/raw-one.git"#, from: #"1.2.3"#),',
+    '    .package(url: ##"https://github.com/org/raw-two.git"##, exact: ##"2.3.4"##),',
+    '  ]',
+    ')',
+  ].join('\n');
+
+  const parsed = parsePackageSwift(manifest);
+  assert.deepEqual(
+    parsed.map(p => `${p.name}@${p.version}`),
+    ['quoted-label@1.0.0', 'raw-one@1.2.3', 'raw-two@2.3.4']
+  );
+});
+
+test('npm: pinnedVersion bounds overly long version spec strings cleanly', () => {
+  assert.equal(pinnedVersion('^1.2.3'), '1.2.3');
+  assert.equal(pinnedVersion('1.2.3-beta.1'), '1.2.3-beta.1');
+  assert.equal(pinnedVersion('1'.repeat(10_000)), null);
+  assert.equal(pinnedVersion(`${'0.'.repeat(5000)}1`), null);
 });
