@@ -1136,3 +1136,77 @@ test('a failed ai-triage call still reports its outcome and what it cost', async
     assert.equal(aiTriage.usage.models.length, 1);
   }
 });
+
+test('summarizeUsage and buildRunEvent forward pricing and requestedModel without leaking them into events', async () => {
+  const pricing = { 'my-custom-model': { in: 2, out: 8 } };
+  const calls = [
+    {
+      model: 'corp-gw/fast-v2',
+      requestedModel: 'my-custom-model',
+      provider: 'openai',
+      usage: { input: 1_000, output: 500 },
+    },
+  ];
+  const summary = summarizeUsage(calls, { pricing });
+  assert.equal(summary.usd, 0.006);
+  assert.equal('pricing' in summary, false);
+  assert.equal('requestedModel' in summary, false);
+
+  const event = buildRunEvent({
+    ...base,
+    phase: 'ai-review',
+    usage: calls,
+    pricing,
+  });
+  assert.deepEqual(violations(schema, event), []);
+  assert.equal(event.usage.usd, 0.006);
+  assert.equal('pricing' in event, false);
+  assert.ok(!JSON.stringify(event).includes('my-custom-model'));
+
+  // End-to-end issue AI triage forwards requestedModel and config.ai.pricing into run events.
+  const issue = {
+    number: 33,
+    state: 'open',
+    title: 'Crash in parser',
+    body: 'See src/lib/core.mjs:10',
+    user: { login: 'dev', type: 'User' },
+    author_association: 'NONE',
+    labels: [{ name: config.issues.bugLabel }],
+  };
+  const events = [];
+  const client = fakeClient({ issue });
+  client.searchIssues = async () => [];
+  client.recentMergedPrs = async () => [];
+  const model = {
+    provider: 'openai',
+    messages: {
+      create: async () => ({
+        model: 'corp-gw/fast-v2',
+        stop_reason: 'max_tokens',
+        content: [],
+        usage: { input_tokens: 1_000, output_tokens: 500 },
+      }),
+    },
+  };
+  await triageIssue({
+    client,
+    config: {
+      ...config,
+      ai: { ...config.ai, provider: 'openai', pricing },
+      issues: { ...config.issues, aiTriage: true, aiModel: 'my-custom-model' },
+    },
+    number: 33,
+    dryRun: false,
+    force: false,
+    repo: 'o/r',
+    version: 'v1',
+    env: {},
+    model,
+    log: () => {},
+    onRunComplete: e => events.push(e),
+  });
+  const aiTriage = events.find(e => e.phase === 'ai-triage');
+  assert.ok(aiTriage);
+  assert.deepEqual(violations(schema, aiTriage), []);
+  assert.equal(aiTriage.usage.usd, 0.006);
+});

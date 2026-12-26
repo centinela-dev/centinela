@@ -125,6 +125,7 @@
     "maxCostUsdPerReview": null,
     "maxCostUsdPerMonth": null,
     "showCost": false,
+    "pricing": {},
     "maxInputTokens": 180000,
     "maxFileTokens": 60000,
     "maxRelatedTokens": 20000,

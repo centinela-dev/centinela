@@ -281,7 +281,12 @@ export async function verifyOpenThreads(args) {
         ...(cacheRead ? { cacheRead } : {}),
         ...(cacheWrite ? { cacheWrite } : {}),
       };
-      calls.push({ model: result.model, usage: result.usage, provider: model?.provider });
+      calls.push({
+        model: result.model,
+        requestedModel: result.requestedModel,
+        usage: result.usage,
+        provider: model?.provider,
+      });
     }
     error ??= result.error;
   }
@@ -355,9 +360,11 @@ async function verifyThreadBatch({
     },
     messages: [{ role: 'user', content: user }],
   });
-  const usedModel =
-    response.model ??
-    resolveModelForProvider(chosenModel, { provider: model?.provider, tier: 'fast' });
+  const requestedModel = resolveModelForProvider(chosenModel, {
+    provider: model?.provider,
+    tier: 'fast',
+  });
+  const usedModel = response.model ?? requestedModel;
   const usage = response.usage
     ? {
         input: response.usage.input_tokens ?? 0,
@@ -375,7 +382,14 @@ async function verifyThreadBatch({
   try {
     parsed = JSON.parse(text);
   } catch {
-    return { resolved: [], stillOpen: threads, usage, model: usedModel, error: 'unreadable' };
+    return {
+      resolved: [],
+      stillOpen: threads,
+      usage,
+      model: usedModel,
+      requestedModel,
+      error: 'unreadable',
+    };
   }
   const byId = new Map((parsed.decisions ?? []).map(d => [d.threadId, d]));
   const resolved = [];
@@ -394,7 +408,7 @@ async function verifyThreadBatch({
       stillOpen.push(t);
     }
   }
-  return { resolved, stillOpen, usage, model: usedModel };
+  return { resolved, stillOpen, usage, model: usedModel, requestedModel };
 }
 
 export function renderThreadResolvedReply({ sha, reason, language = 'en', pendingMaintainer = false }) {

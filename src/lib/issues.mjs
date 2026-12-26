@@ -1,5 +1,6 @@
 import { sha256 } from './core.mjs';
 import { resolveReviewLanguage } from './ai.mjs';
+import { resolveModelForProvider } from './providers.mjs';
 
 export const ISSUE_AI_MARKER = '<!-- centinela-issue-ai';
 
@@ -225,6 +226,10 @@ export async function triageIssueWithAi({
     .join('\n\n');
 
   const chosenModel = config.issues?.aiModel || config.ai?.fastModel || config.ai?.model;
+  const requestedModel = resolveModelForProvider(chosenModel, {
+    provider: model?.provider,
+    tier: 'fast',
+  });
   const response = await model.messages.create({
     model: chosenModel,
     max_tokens: 8192,
@@ -246,7 +251,9 @@ export async function triageIssueWithAi({
       : {}),
   };
   const usedModel = response.model ?? chosenModel;
-  if (response.stop_reason === 'max_tokens') return { error: 'truncated', usage, model: usedModel };
+  if (response.stop_reason === 'max_tokens') {
+    return { error: 'truncated', usage, model: usedModel, requestedModel };
+  }
   const text = (response.content?.find(b => b.type === 'text')?.text ?? '')
     .trim()
     .replace(/^```(?:json)?\s*/i, '')
@@ -265,6 +272,7 @@ export async function triageIssueWithAi({
       },
       usage,
       model: usedModel,
+      requestedModel,
     };
   } catch {
     return {
@@ -273,6 +281,7 @@ export async function triageIssueWithAi({
       preview: text.slice(0, 120),
       usage,
       model: usedModel,
+      requestedModel,
     };
   }
 }

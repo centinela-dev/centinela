@@ -704,7 +704,12 @@ export function estimateMaxReviewCostUsd({
             input: Math.min(effectiveMaxInput, baseInput + deltaAccumulated),
             output: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
           };
-      const cost = estimateCostUsd({ model: exploreModel, provider, usage: stepUsage });
+      const cost = estimateCostUsd({
+        model: exploreModel,
+        provider,
+        usage: stepUsage,
+        pricing: config.ai?.pricing,
+      });
       if (!cost || cost.usd === null) return null;
       total += cost.usd;
       deltaAccumulated += stepGrowth;
@@ -732,6 +737,7 @@ export function estimateMaxReviewCostUsd({
       cacheWrite,
       output: mainOutput,
     },
+    pricing: config.ai?.pricing,
   });
   if (!mainCost || mainCost.usd === null) return null;
   total += mainCost.usd;
@@ -750,6 +756,7 @@ export function estimateMaxReviewCostUsd({
       model: verifierModel,
       provider,
       usage: { input: verifierInput, output: VERIFIER_MAX_OUTPUT_TOKENS },
+      pricing: config.ai?.pricing,
     });
     if (!verifierCost || verifierCost.usd === null) return null;
     total += verifierCost.usd;
@@ -827,8 +834,14 @@ export function checkAutoReviewQuota({
 }
 
 /** Formats token counts, cache hits and estimated USD cost for logs and step summaries. */
-export function formatUsageTelemetry({ model = '', usage = null, provider = null } = {}) {
-  const cost = estimateCostUsd({ model, usage, provider });
+export function formatUsageTelemetry({
+  model = '',
+  requestedModel = null,
+  usage = null,
+  provider = null,
+  pricing = null,
+} = {}) {
+  const cost = estimateCostUsd({ model, requestedModel, usage, provider, pricing });
   if (!cost) return '';
   const cachePart =
     cost.cacheRead || cost.cacheWrite
@@ -1385,13 +1398,17 @@ export async function askClaude({ model, prompt, config, tier = 'deep' }) {
     cacheWrite: response.usage?.cache_creation_input_tokens ?? 0,
   };
   const usedModel = response.model ?? chosenModel;
-  if (response.stop_reason === 'refusal') return { error: 'refusal', usage, model: usedModel };
-  if (response.stop_reason === 'max_tokens') return { error: 'truncated', usage, model: usedModel };
+  if (response.stop_reason === 'refusal') {
+    return { error: 'refusal', usage, model: usedModel, requestedModel: chosenModel };
+  }
+  if (response.stop_reason === 'max_tokens') {
+    return { error: 'truncated', usage, model: usedModel, requestedModel: chosenModel };
+  }
   const text = response.content.find(block => block.type === 'text')?.text ?? '';
   try {
-    return { result: JSON.parse(text), usage, model: usedModel, tier };
+    return { result: JSON.parse(text), usage, model: usedModel, requestedModel: chosenModel, tier };
   } catch {
-    return { error: 'unreadable', usage, model: usedModel };
+    return { error: 'unreadable', usage, model: usedModel, requestedModel: chosenModel };
   }
 }
 

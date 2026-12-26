@@ -1060,6 +1060,7 @@ export async function triagePullRequest({
       resolved: compared.resolved,
       size,
       usage: triageCalls,
+      pricing: effective.ai?.pricing,
       startedAt,
       endedAt: Math.max(startedAt, clock()),
     }
@@ -1284,7 +1285,15 @@ export async function triageIssue({
           language,
           outcome: result,
           status,
-          usage: [{ model: outcome.model, usage: outcome.usage, provider: aiModel?.provider }],
+          usage: [
+            {
+              model: outcome.model,
+              requestedModel: outcome.requestedModel,
+              usage: outcome.usage,
+              provider: aiModel?.provider,
+            },
+          ],
+          pricing: config.ai?.pricing,
           startedAt: aiStartedAt,
           endedAt: Math.max(aiStartedAt, clock()),
         }
@@ -1636,13 +1645,15 @@ export async function runAiReview({
   let effectiveAgentic = config.ai?.agentic !== false;
   const modeTag = delta.incremental ? 'incremental' : 'full';
   const modelCalls = [];
-  const logUsage = (phase, model, usage) => {
+  const logUsage = (phase, model, usage, requestedModel = null) => {
     if (!usage || !(usage.input || usage.output || usage.cacheRead || usage.cacheWrite)) return;
-    modelCalls.push({ model, usage, provider: activeModel?.provider });
+    modelCalls.push({ model, requestedModel, usage, provider: activeModel?.provider });
     const line = `usage (${phase}, ${model}, ${effectiveTier}/${modeTag}): ${formatUsageTelemetry({
       model,
+      requestedModel,
       usage,
       provider: activeModel?.provider,
+      pricing: config.ai?.pricing,
     })}`;
     log(line);
     if (!dryRun && env.GITHUB_STEP_SUMMARY) {
@@ -1702,7 +1713,7 @@ export async function runAiReview({
     );
   } else if (config.ai?.maxCostUsdPerReview != null && capResult.initialEstimateUsd === null) {
     log(
-      `#${number} AI review per-review budget skipped: unknown model pricing for worst-case estimate`
+      `#${number} AI review per-review budget skipped: unknown model pricing for worst-case estimate (set ai.pricing to configure rates)`
     );
   }
 
@@ -1758,7 +1769,7 @@ export async function runAiReview({
       effectiveTier === 'fast' ? (config.ai.fastModel || config.ai.model) : config.ai.model,
       { provider: activeModel?.provider, tier: effectiveTier }
     );
-  logUsage('review', reviewModel, outcome.usage);
+  logUsage('review', reviewModel, outcome.usage, outcome.requestedModel);
 
   // Phase 2: Critic / verifier removes false positives and duplicates before posting.
   if (outcome.result?.findings?.length && activeModel) {
@@ -1854,7 +1865,7 @@ export async function runAiReview({
   const runTimestamps = automatic && (outcome.result || outcome.error)
     ? [...readAiRunTimestamps(existing?.body), finishedAt]
     : readAiRunTimestamps(existing?.body);
-  const runCostUsd = summarizeUsage(modelCalls)?.usd ?? null;
+  const runCostUsd = summarizeUsage(modelCalls, { pricing: config.ai?.pricing })?.usd ?? null;
   if (modelCalls.length > 0 && runCostUsd === null) {
     log(`#${number} AI review cost unknown (model price not listed); this month's recorded spend is now partial`);
   }
@@ -1942,6 +1953,7 @@ export async function runAiReview({
       })),
       resolved: [...previousAi].filter(fp => !shownAi.has(fp)).length,
       usage: modelCalls,
+      pricing: config.ai?.pricing,
       startedAt,
       endedAt: Math.max(startedAt, clock()),
     }

@@ -4,6 +4,15 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Per-model pricing overrides (`ai.pricing`) (`src/lib/providers.mjs`, `src/lib/config.mjs`, `src/defaults.json`, `schema/centinela.schema.json`, `src/lib/ai.mjs`, `src/lib/issues.mjs`, `src/lib/conversation.mjs`, `src/lib/run-event.mjs`, `src/centinela.mjs`):** repositories using newly released, unlisted, or custom-hosted models can now configure flat USD-per-1M-token rates (`{ in, out, cacheRead?, cacheWrite? }`) under `ai.pricing`. Pricing overrides flow through preflight budget caps, usage telemetry, monthly cost tracking, and run events without leaking into emitted run-event payloads. Exported `MODEL_PRICING` (deep-frozen, with per-row `checkedOn`) and `PRICING_VERIFIED_DATE`.
+
+### Changed
+- **Exact-version, fail-closed model pricing (`src/lib/providers.mjs`):** replaced broad family catch-all regexes with an exact-ID pricing table and strict canonicalizer across Anthropic, OpenAI, and Gemini (including updated OpenAI `gpt-5.1`–`gpt-5.5` / `gpt-4.1` / `gpt-4o` and Gemini `2.5` / `3` / `3.1` / `3.5` / `3.6` / `3.8` rates, long-context tiers, and explicit `1x` cache-write rates for OpenAI and Gemini). **Compatibility note:** unlisted or newly released models (such as `gpt-5.6-*` or `gpt-6*`) now return `usd: null` instead of matching an older family's rate — `ai.maxCostUsdPerMonth` pauses automatic reviews fail-closed and `ai.maxCostUsdPerReview` skips downgrading until rates are added via `ai.pricing`. Retired `gpt-5` and server-side rerouted `gemini-2.5-pro` / `gemini-2.5-flash` remain priced until provider defaults migrate (note: the Gemini adapter reports the requested model ID, so `gemini-2.5-*` traffic rerouted server-side is still estimated at its listed rate until defaults change).
+
+### Security
+- **Reject prototype-pollution keys in config merges (`src/lib/config.mjs`):** `merge()` and `resolveConfig()` now recursively reject `__proto__`, `constructor`, and `prototype` keys in both local configs and remote `extends` bases before copying properties.
+
 ## [1.16.2] - 2026-12-25
 
 ### Security

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   AI_COSTS_MARKER,
@@ -6,6 +7,7 @@ import {
   addAiCost,
   applyReviewCostCap,
   estimateMaxReviewCostUsd,
+  formatUsageTelemetry,
   readAiBlobs,
   readAiCost,
   readAiFindings,
@@ -15,11 +17,13 @@ import {
   serializeFindings,
   sumMonthlyCostUsd,
 } from '../src/lib/ai.mjs';
-import { resolveConfig } from '../src/lib/config.mjs';
-import { estimateCostUsd } from '../src/lib/providers.mjs';
+import { DEFAULTS, resolveConfig } from '../src/lib/config.mjs';
+import * as providers from '../src/lib/providers.mjs';
 import { renderComment, tuCoverageGaps } from '../src/lib/render.mjs';
 import { MAX_COMMENT_CHARS } from '../src/lib/walkthrough.mjs';
-import { runAiReview, runLabeledAiReview, triagePullRequest } from '../src/centinela.mjs';
+import { loadConfig, runAiReview, runLabeledAiReview, triagePullRequest } from '../src/centinela.mjs';
+
+const { estimateCostUsd, PROVIDER_CAPABILITIES } = providers;
 
 function makePrClient({
   prOverrides = {},
@@ -720,4 +724,385 @@ test('runAiReview keeps a paid review when the verifier fails, and prices each e
   );
   assert.equal(step, 3);
   assert.equal(readAiCost(explored).usd, 0.0195);
+});
+
+test('unlisted and invented model versions fail closed with usd: null across every family', () => {
+  const unlisted = [
+    'claude-opus-6-0',
+    'claude-opus-5-7',
+    'claude-sonnet-6-0',
+    'claude-sonnet-5-7',
+    'claude-haiku-6-0',
+    'claude-fable-5-3',
+    'gpt-5.99',
+    'gpt-5.6',
+    'gpt-4.9-mini',
+    'gemini-9-flash',
+    'gemini-9-pro',
+    'gemini-9-flash-lite',
+    'toString',
+    'constructor',
+  ];
+  for (const model of unlisted) {
+    const res = estimateCostUsd({ model, usage: { input: 1_000_000, output: 1_000_000 } });
+    assert.equal(res.usd, null, `${model} should return usd: null`);
+  }
+});
+
+test('every default model in PROVIDER_CAPABILITIES and DEFAULTS has a listed price', () => {
+  for (const [provider, caps] of Object.entries(PROVIDER_CAPABILITIES)) {
+    for (const field of ['defaultModel', 'defaultFastModel']) {
+      const model = caps[field];
+      const res = estimateCostUsd({
+        model,
+        provider: provider === 'github-models' ? null : provider,
+        usage: { input: 1000, output: 1000 },
+      });
+      assert.ok(
+        typeof res?.usd === 'number' && Number.isFinite(res.usd) && res.usd >= 0,
+        `${provider}.${field} (${model}) must have a listed price`
+      );
+    }
+  }
+  const defaultModels = [
+    ['ai.model', DEFAULTS.ai.model],
+    ['ai.fastModel', DEFAULTS.ai.fastModel],
+    ['ai.verifierModel', DEFAULTS.ai.verifierModel],
+    ['conversation.model', DEFAULTS.conversation.model],
+    ['issues.aiModel', DEFAULTS.issues.aiModel],
+  ];
+  for (const [key, model] of defaultModels) {
+    const res = estimateCostUsd({ model, usage: { input: 1000, output: 1000 } });
+    assert.ok(
+      typeof res?.usd === 'number' && Number.isFinite(res.usd) && res.usd >= 0,
+      `DEFAULTS.${key} (${model}) must have a listed price`
+    );
+  }
+});
+
+test('provider pricing covers updated OpenAI, Gemini, Anthropic, Bedrock canonicalization, long tiers, and metadata', () => {
+  const cost = (model, usage, provider = null) =>
+    estimateCostUsd({ model, provider, usage }).usd;
+
+  // Anthropic exact + Bedrock canonicalization + Haiku 5.5 long-context cacheRead tier.
+  assert.equal(cost('claude-opus-5-5', { input: 1_000_000, output: 100_000 }, 'anthropic'), 6);
+  assert.equal(cost('claude-haiku-5-5', { input: 100_000 }, 'anthropic'), 0.01);
+  assert.equal(cost('claude-haiku-5-5', { input: 150_000 }, 'anthropic'), 0.075);
+  assert.equal(cost('claude-haiku-5-5', { input: 150_000, cacheRead: 1_000_000 }, 'anthropic'), 0.125);
+  assert.equal(cost('us.anthropic.claude-opus-4-1-20250805-v1:0', { input: 1_000_000, output: 1_000_000 }), 90);
+  assert.equal(cost('apac.anthropic.claude-opus-5-5-v1:0', { input: 1_000_000, output: 1_000_000 }), 24);
+
+  // OpenAI published rates, dated snapshots, 272k long-context tiers, and 1x cacheWrite even when provider is null.
+  const openaiRows = [
+    ['gpt-5', 1.25, 10, 0.125],
+    ['gpt-5-2025-08-07', 1.25, 10, 0.125],
+    ['gpt-5-mini', 0.25, 2, 0.025],
+    ['gpt-5-nano', 0.05, 0.4, 0.005],
+    ['gpt-5.1', 1.25, 10, 0.125],
+    ['gpt-5.2', 1.75, 14, 0.175],
+    ['gpt-5.2-pro', 21, 168, 21],
+    ['gpt-5.4', 2.5, 15, 0.25],
+    ['gpt-5.4-mini', 0.75, 4.5, 0.075],
+    ['gpt-5.4-nano', 0.2, 1.25, 0.02],
+    ['gpt-5.4-pro', 30, 180, 30],
+    ['gpt-5.5', 5, 30, 0.5],
+    ['gpt-5.5-pro', 30, 180, 30],
+    ['gpt-4.1', 2, 8, 0.5],
+    ['gpt-4.1-mini', 0.4, 1.6, 0.1],
+    ['gpt-4.1-nano', 0.1, 0.4, 0.025],
+    ['gpt-4o', 2.5, 10, 1.25],
+    ['gpt-4o-mini', 0.15, 0.6, 0.075],
+  ];
+  for (const [model, inp, out, cacheRead] of openaiRows) {
+    assert.equal(cost(model, { input: 100_000 }), (100_000 * inp) / 1e6, `${model} input`);
+    assert.equal(cost(model, { output: 100_000 }), (100_000 * out) / 1e6, `${model} output`);
+    assert.equal(cost(model, { cacheRead: 100_000 }), (100_000 * cacheRead) / 1e6, `${model} cacheRead`);
+    assert.equal(cost(model, { cacheWrite: 100_000 }), (100_000 * inp) / 1e6, `${model} cacheWrite 1x`);
+  }
+  // OpenAI >272k long-context tiers.
+  assert.equal(cost('gpt-5.4', { input: 272_000 }), (272_000 * 2.5) / 1e6);
+  assert.equal(cost('gpt-5.4', { input: 300_000, output: 100_000 }), (300_000 * 5 + 100_000 * 22.5) / 1e6);
+  assert.equal(cost('gpt-5.4-pro', { input: 300_000, output: 100_000 }), (300_000 * 60 + 100_000 * 270) / 1e6);
+  assert.equal(cost('gpt-5.5', { input: 272_000 }), (272_000 * 5) / 1e6);
+  assert.equal(cost('gpt-5.5', { input: 300_000, output: 100_000 }), (300_000 * 10 + 100_000 * 45) / 1e6);
+  assert.equal(cost('gpt-5.5-pro', { input: 300_000, output: 100_000 }), (300_000 * 60 + 100_000 * 270) / 1e6);
+
+  // Gemini published rates, preview/prefix canonicalization, >200k tiers, and 1x cacheWrite.
+  const geminiRows = [
+    ['gemini-2.5-pro', 1.25, 10, 0.125],
+    ['models/gemini-2.5-pro', 1.25, 10, 0.125],
+    ['gemini-2.5-flash', 0.3, 2.5, 0.03],
+    ['gemini-2.5-flash-lite', 0.1, 0.4, 0.01],
+    ['gemini-3-flash-preview', 0.5, 3, 0.05],
+    ['gemini-3.1-pro-preview', 2, 12, 0.2],
+    ['gemini-3.1-flash-lite-preview', 0.25, 1.5, 0.025],
+    ['gemini-3.5-flash-lite', 0.3, 2.5, 0.03],
+    ['gemini-3.6-flash', 1.5, 7.5, 0.15],
+    ['gemini-3.8-flash', 1.5, 7.5, 0.15],
+  ];
+  for (const [model, inp, out, cacheRead] of geminiRows) {
+    assert.equal(cost(model, { input: 100_000 }), (100_000 * inp) / 1e6, `${model} input`);
+    assert.equal(cost(model, { output: 100_000 }), (100_000 * out) / 1e6, `${model} output`);
+    assert.equal(cost(model, { cacheRead: 100_000 }), (100_000 * cacheRead) / 1e6, `${model} cacheRead`);
+    assert.equal(cost(model, { cacheWrite: 100_000 }), (100_000 * inp) / 1e6, `${model} cacheWrite 1x`);
+  }
+  assert.equal(cost('gemini-2.5-pro', { input: 200_000 }), (200_000 * 1.25) / 1e6);
+  assert.equal(cost('gemini-2.5-pro', { input: 250_000, output: 100_000 }), (250_000 * 2.5 + 100_000 * 15) / 1e6);
+  assert.equal(cost('gemini-3.1-pro-preview', { input: 200_000 }), (200_000 * 2) / 1e6);
+  assert.equal(cost('gemini-3.1-pro-preview', { input: 250_000, output: 100_000 }), (250_000 * 4 + 100_000 * 18) / 1e6);
+
+  // Verification date metadata and deep-frozen MODEL_PRICING.
+  assert.match(String(providers.PRICING_VERIFIED_DATE), /^\d{4}-\d{2}-\d{2}$/);
+  assert.ok(providers.MODEL_PRICING && Object.isFrozen(providers.MODEL_PRICING));
+  for (const [id, row] of Object.entries(providers.MODEL_PRICING)) {
+    assert.match(row.checkedOn, /^\d{4}-\d{2}-\d{2}$/, `${id}.checkedOn`);
+    assert.ok(Object.isFrozen(row), `${id} frozen`);
+    if (row.long) assert.ok(Object.isFrozen(row.long), `${id}.long frozen`);
+  }
+});
+
+test('unlisted OpenAI model pauses monthly cap, skips per-review downgrade, and honors ai.pricing + partial-month stickiness', async () => {
+  const now = Date.parse('2026-12-20T12:00:00Z');
+  const mockOpenAi = {
+    provider: 'openai',
+    capabilities: PROVIDER_CAPABILITIES.openai,
+    messages: { create: async () => ({ model: 'gpt-5.99-2026-12-01', content: [], stop_reason: 'end_turn', usage: { input_tokens: 100, output_tokens: 50 } }) },
+    beta: {
+      messages: {
+        stream: () => ({
+          finalMessage: async () => ({
+            model: 'gpt-5.99-2026-12-01',
+            stop_reason: 'end_turn',
+            content: [{ type: 'text', text: '{"summary":"ok","findings":[]}' }],
+            usage: { input_tokens: 1000, output_tokens: 200 },
+          }),
+        }),
+      },
+    },
+  };
+
+  // Unlisted model pauses monthly cap fail-closed.
+  const unlistedCfg = resolveConfig({
+    mode: 'external',
+    ai: {
+      provider: 'openai',
+      model: 'gpt-5.99',
+      fastModel: 'gpt-5.99',
+      verifierModel: 'gpt-5.99',
+      maxCostUsdPerMonth: 20,
+    },
+  });
+  const pausedClient = makePrClient();
+  await triagePullRequest({
+    client: pausedClient,
+    config: unlistedCfg,
+    number: 42,
+    repo: 'acme/repo',
+    version: 'abcdef12',
+    botLogin: 'github-actions[bot]',
+    env: {},
+    log: () => {},
+    clock: () => now,
+    model: mockOpenAi,
+  });
+  assert.match(pausedClient.postedComments[0], /monthly spend could not be verified/);
+
+  // Per-review cap skips downgrade for unlisted gpt-5.99, and restores it with ai.pricing.
+  const skipCapCfg = resolveConfig({
+    ai: {
+      provider: 'openai',
+      model: 'gpt-5.99',
+      fastModel: 'gpt-4.1-mini',
+      verifierModel: 'gpt-4.1-mini',
+      maxCostUsdPerReview: 0.05,
+    },
+  });
+  const skipped = applyReviewCostCap({ promptTokens: 40_000, config: skipCapCfg, provider: 'openai', tier: 'deep', agentic: true });
+  assert.equal(skipped.initialEstimateUsd, null);
+  assert.equal(skipped.downgraded, false);
+
+  const pricedCapCfg = resolveConfig({
+    ai: {
+      provider: 'openai',
+      model: 'gpt-5.99',
+      fastModel: 'gpt-4.1-mini',
+      verifierModel: 'gpt-4.1-mini',
+      maxCostUsdPerReview: 0.05,
+      pricing: { 'gpt-5.99': { in: 5, out: 30 } },
+    },
+  });
+  const downgraded = applyReviewCostCap({ promptTokens: 40_000, config: pricedCapCfg, provider: 'openai', tier: 'deep', agentic: true });
+  assert.ok(downgraded.initialEstimateUsd > 0.05);
+  assert.equal(downgraded.downgraded, true);
+  assert.equal(downgraded.tier, 'fast');
+
+  // Adding ai.pricing allows monthly cap to run when the month has no partial (+) marker.
+  const pricedCfg = resolveConfig({
+    mode: 'external',
+    ai: {
+      provider: 'openai',
+      model: 'gpt-5.99',
+      fastModel: 'gpt-5.99',
+      verifierModel: 'gpt-5.99',
+      maxCostUsdPerMonth: 20,
+      pricing: { 'gpt-5.99': { in: 5, out: 30 } },
+    },
+  });
+  const okClient = makePrClient();
+  await triagePullRequest({
+    client: okClient,
+    config: pricedCfg,
+    number: 42,
+    repo: 'acme/repo',
+    version: 'abcdef12',
+    botLogin: 'github-actions[bot]',
+    env: {},
+    log: () => {},
+    clock: () => now,
+    model: mockOpenAi,
+  });
+  assert.ok(okClient.postedComments.some(body => body.startsWith(AI_MARKER)));
+  const aiBody = okClient.postedComments.find(body => body.startsWith(AI_MARKER));
+  // 1 explore step ($0.002) + 1 review call ($0.011) = $0.013.
+  assert.deepEqual(readAiCost(aiBody), { month: '2026-12', usd: 0.013, partial: false });
+
+  // Partial-month (+) stickiness: an earlier unpriced review in the same UTC month still pauses.
+  const stickyClient = makePrClient({
+    repoIssueCommentsImpl: async () => [
+      {
+        id: 99,
+        user: { type: 'Bot', login: 'github-actions[bot]' },
+        body: `${AI_MARKER} head=old -->\n<!-- centinela-ai-costs 2026-12:0.500000+ -->\nok`,
+      },
+    ],
+  });
+  await triagePullRequest({
+    client: stickyClient,
+    config: pricedCfg,
+    number: 42,
+    repo: 'acme/repo',
+    version: 'abcdef12',
+    botLogin: 'github-actions[bot]',
+    env: {},
+    log: () => {},
+    clock: () => now,
+    model: mockOpenAi,
+  });
+  assert.match(stickyClient.postedComments[0], /monthly spend could not be verified/);
+  assert.ok(!stickyClient.postedComments.some(body => body.startsWith(AI_MARKER)));
+});
+
+test('ai.pricing validates config, rejects prototype pollution in local and extends configs, matches schema, and resolves overrides/aliases', async () => {
+  // Valid overrides including zero-cost local models.
+  const valid = resolveConfig({
+    ai: {
+      pricing: {
+        'local-llm': { in: 0, out: 0 },
+        'gpt-5.99': { in: 5, out: 30, cacheRead: 0.5, cacheWrite: 5 },
+      },
+    },
+  });
+  assert.deepEqual(valid.ai.pricing['local-llm'], { in: 0, out: 0 });
+  assert.equal(
+    estimateCostUsd({
+      model: 'local-llm',
+      usage: { input: 500_000, output: 500_000 },
+      pricing: valid.ai.pricing,
+    }).usd,
+    0
+  );
+
+  // Invalid pricing shapes are rejected.
+  const invalidPricing = [
+    null,
+    [],
+    '5',
+    { '': { in: 1, out: 1 } },
+    { ' gpt-5.99 ': { in: 1, out: 1 } },
+    { ['a'.repeat(121)]: { in: 1, out: 1 } },
+    { 'gpt-5.99': null },
+    { 'gpt-5.99': { in: 1 } },
+    { 'gpt-5.99': { out: 1 } },
+    { 'gpt-5.99': { in: -1, out: 1 } },
+    { 'gpt-5.99': { in: Number.NaN, out: 1 } },
+    { 'gpt-5.99': { in: 1, out: 1, cacheRead: -0.1 } },
+    { 'gpt-5.99': { in: 1, out: 1, long: { over: 1000, in: 2, out: 2 } } },
+    Object.fromEntries(Array.from({ length: 101 }, (_, i) => [`m-${i}`, { in: 1, out: 1 }])),
+  ];
+  for (const pricing of invalidPricing) {
+    assert.throws(() => resolveConfig({ ai: { pricing } }), /ai\.pricing/);
+  }
+
+  // Prototype pollution in local config is rejected without polluting Object.prototype.
+  const poisonedLocal = JSON.parse('{"ai":{"pricing":{"__proto__":{"in":1,"out":1}}}}');
+  assert.throws(() => resolveConfig(poisonedLocal), /forbidden config key|ai\.pricing/);
+  assert.equal(({}).in, undefined);
+  assert.equal(({}).out, undefined);
+
+  // Poisoned remote extends file is discarded safely and falls back to local config.
+  const remoteClient = {
+    repository: async () => ({ default_branch: 'main' }),
+    fileAt: async () => JSON.stringify({ extends: 'org/shared/base.json@main', mode: 'team' }),
+    externalFileAt: async () => '{"ai":{"pricing":{"__proto__":{"in":1,"out":1}}}}',
+  };
+  const loaded = await loadConfig({ client: remoteClient });
+  assert.equal(loaded.mode, 'team');
+  assert.deepEqual(loaded.ai.pricing, {});
+  assert.equal(({}).in, undefined);
+
+  // JSON Schema includes ai.pricing with matching key pattern.
+  const schema = JSON.parse(
+    readFileSync(new URL('../schema/centinela.schema.json', import.meta.url), 'utf8')
+  );
+  const pricingSchema = schema.properties?.ai?.properties?.pricing;
+  assert.ok(pricingSchema, 'schema.properties.ai.properties.pricing must exist');
+  assert.equal(pricingSchema.propertyNames?.pattern, '^\\S(?:.*\\S)?$');
+
+  // Override built-in rate (including dated API response), dated unlisted response, and gateway alias via requestedModel.
+  const pricing = {
+    'gpt-5.4': { in: 10, out: 40 },
+    'gpt-5.99': { in: 5, out: 30 },
+    'my-custom-model': { in: 2, out: 8 },
+    'claude-opus-5-5': { in: 9, out: 45 },
+  };
+  assert.equal(
+    estimateCostUsd({ model: 'gpt-5.4-2026-03-05', usage: { input: 1_000_000 }, pricing }).usd,
+    10
+  );
+  assert.equal(
+    estimateCostUsd({ model: 'gpt-5.99-2026-12-01', usage: { input: 1_000_000, output: 1_000_000 }, pricing }).usd,
+    35
+  );
+  assert.equal(
+    estimateCostUsd({
+      model: 'corp-gw/fast-v2',
+      requestedModel: 'my-custom-model',
+      provider: 'openai',
+      usage: { input: 1_000_000, output: 1_000_000 },
+      pricing,
+    }).usd,
+    10
+  );
+  // Anthropic server-side fallback to unlisted model must stay usd: null even when requestedModel is in ai.pricing.
+  assert.equal(
+    estimateCostUsd({
+      model: 'claude-opus-6-0',
+      requestedModel: 'claude-opus-5-5',
+      provider: 'anthropic',
+      usage: { input: 1_000_000, output: 1_000_000 },
+      pricing,
+    }).usd,
+    null
+  );
+  // formatUsageTelemetry forwards pricing and requestedModel.
+  assert.match(
+    formatUsageTelemetry({
+      model: 'corp-gw/fast-v2',
+      requestedModel: 'my-custom-model',
+      provider: 'openai',
+      usage: { input: 1000, output: 1000 },
+      pricing,
+    }),
+    /~\$0\.0100/
+  );
 });
