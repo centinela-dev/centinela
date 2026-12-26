@@ -1,3 +1,5 @@
+import { isSafeLearningId, parseFindingMarker } from './ai.mjs';
+import { isVerifiedMaintainer } from './commands.mjs';
 import { escapeGlob, highestSeverity, matcher, regexRisk, sha256 } from './core.mjs';
 import { parseRemoteRef } from './config.mjs';
 
@@ -11,6 +13,9 @@ export const EMPTY_LEARNINGS = {
 
 const VALID_SCOPES = new Set(['global', 'stack', 'repo']);
 const VALID_STATUS = new Set(['active', 'candidate', 'retired']);
+const VALID_FEEDBACK_OUTCOMES = new Set(['shown', 'accepted', 'dismissed']);
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_COUNTED_FEEDBACK = 500;
 
 /** Parses and normalizes a learnings JSON document, returning an empty store when absent. */
 export function parseLearningsDoc(text) {
@@ -41,7 +46,25 @@ export function parseLearningsDoc(text) {
       typeof raw.lastHarvestAt === 'string' && !Number.isNaN(Date.parse(raw.lastHarvestAt))
         ? raw.lastHarvestAt
         : null;
-    return { version: raw.version ?? 1, lastHarvestAt, learnings, suppressions, glossary };
+    const countedFeedback = {};
+    if (
+      raw.countedFeedback &&
+      typeof raw.countedFeedback === 'object' &&
+      !Array.isArray(raw.countedFeedback)
+    ) {
+      for (const [key, val] of Object.entries(raw.countedFeedback)) {
+        if (!key || UNSAFE_KEYS.has(key) || !VALID_FEEDBACK_OUTCOMES.has(val)) continue;
+        countedFeedback[key] = val;
+      }
+    }
+    return {
+      version: raw.version ?? 1,
+      lastHarvestAt,
+      learnings,
+      suppressions,
+      glossary,
+      ...(Object.keys(countedFeedback).length ? { countedFeedback } : {}),
+    };
   } catch {
     return structuredClone(EMPTY_LEARNINGS);
   }
@@ -164,6 +187,10 @@ export function mergeLearningLayers(layers, activeStacks = []) {
 
   for (const { doc } of layers) {
     for (const entry of doc.learnings) {
+      if (entry.status === 'retired') {
+        byId.delete(entry.id);
+        continue;
+      }
       if (entry.status !== 'active') continue;
       if (
         entry.scope === 'stack' &&
@@ -763,6 +790,23 @@ export async function harvestRegressions({
   return harvested;
 }
 
+function isOwnBotComment(comment, botLogin) {
+  return comment?.user?.type === 'Bot' && (!botLogin || comment.user.login === botLogin);
+}
+
+function parseMaintainerDismissal(body = '') {
+  const tag = String(body ?? '').match(/<!--\s*centinela-feedback\b([^\r\n<>]*?)-->\s*$/);
+  if (!tag) return null;
+  const attrs = tag[1];
+  if (!/\boutcome=dismissed(?=\s|$)/.test(attrs) || !/\bby=maintainer(?=\s|$)/.test(attrs)) {
+    return null;
+  }
+  const fp = attrs.match(/\bfp=([a-f0-9]+)(?=\s|$)/)?.[1];
+  if (!fp) return null;
+  const rawRule = attrs.match(/\brule=([A-Za-z0-9._-]{1,80})(?=\s|$)/)?.[1] ?? null;
+  return { fp, learningId: rawRule && isSafeLearningId(rawRule) ? rawRule : null };
+}
+
 /**
  * Extracts candidate rules from maintainer review comments, Centinela comment feedback,
  * and recent post-merge regressions (reverts & hotfixes).
@@ -779,20 +823,54 @@ export async function harvestSignals({
   now = Date.now(),
   limit = 15,
 }) {
-  const maintainers = new Set((config.maintainers ?? []).map(m => m.toLowerCase()));
-  const sinceIso = since || new Date(now - DEFAULT_HARVEST_DAYS * DAY_MS).toISOString();
+  const originalSinceMs = since ? Date.parse(since) : NaN;
+  const floorMs = now - DEFAULT_HARVEST_DAYS * DAY_MS;
+  const querySinceIso = !Number.isNaN(originalSinceMs)
+    ? new Date(Math.min(originalSinceMs, floorMs)).toISOString()
+    : new Date(floorMs).toISOString();
   const lookbackDays = config.learnings?.regressionLookbackDays ?? DEFAULT_REGRESSION_LOOKBACK_DAYS;
   const maintainerComments = [];
   const feedback = [];
   const seenPrNumbers = new Set();
   const dismissedFps = new Set();
+  const dismissalRepliesByKey = new Map();
+  const matchedRootKeys = new Set();
   const addressedRootIds = new Set();
 
-  const collectComments = comments => {
+  const maintainerCache = new Map();
+  const checkMaintainer = async (user, association) => {
+    if (!user?.login || user?.type === 'Bot') return false;
+    const key = `${String(user.login).toLowerCase()}\0${association ?? ''}`;
+    if (maintainerCache.has(key)) return maintainerCache.get(key);
+    const verified = await isVerifiedMaintainer({
+      client,
+      login: user.login,
+      association,
+      config,
+    });
+    maintainerCache.set(key, verified);
+    return verified;
+  };
+
+  const collectComments = (comments, fallbackPrNumber = null) => {
     for (const c of comments) {
+      if (!isOwnBotComment(c, botLogin)) continue;
       const body = c.body ?? '';
-      const dismissedFp = body.match(/<!-- centinela-feedback outcome=dismissed fp=([a-f0-9]+) -->/)?.[1];
-      if (dismissedFp) dismissedFps.add(dismissedFp);
+      const prNum = prNumberFromUrl(c.pull_request_url) || fallbackPrNumber || 0;
+      const prKey = prNum ? String(prNum) : '';
+      const dismissal = parseMaintainerDismissal(body);
+      if (dismissal) {
+        const key = `${prKey}:${dismissal.fp}`;
+        dismissedFps.add(key);
+        if (dismissal.learningId) {
+          dismissalRepliesByKey.set(key, {
+            pr: prNum || null,
+            fp: dismissal.fp,
+            learningId: dismissal.learningId,
+            path: c.path,
+          });
+        }
+      }
       if (c.in_reply_to_id && /^(Addressed in|Resuelto en) `[a-f0-9]+`/i.test(body)) {
         addressedRootIds.add(c.in_reply_to_id);
       }
@@ -800,39 +878,67 @@ export async function harvestSignals({
   };
 
   const inspectComment = async (c, prNumber) => {
-    const login = c.user?.login?.toLowerCase();
     const body = c.body ?? '';
-    if (c.user?.type === 'Bot' && (!botLogin || c.user.login === botLogin)) {
-      const fp = body.match(/<!-- centinela-ai-finding fp=([a-f0-9]+)\b/)?.[1];
-      if (!fp) return;
+    if (isOwnBotComment(c, botLogin)) {
+      const marker = parseFindingMarker(body);
+      if (!marker) return;
+      const { fp, learningId } = marker;
+      const prKey = prNumber ? String(prNumber) : '';
+      const key = `${prKey}:${fp}`;
+      matchedRootKeys.add(key);
       const reactions = client.reactions
         ? await client.reactions(c.id, true).catch(() => [])
         : [];
-      const plus = reactions.filter(r => r.content === '+1').length;
-      const minus = reactions.filter(r => r.content === '-1').length;
-      const dismissed = minus > 0 || dismissedFps.has(fp);
+      let plus = 0;
+      let minus = 0;
+      for (const r of reactions) {
+        if (r?.content !== '+1' && r?.content !== '-1') continue;
+        if (!(await checkMaintainer(r?.user, undefined))) continue;
+        if (r.content === '+1') plus++;
+        else minus++;
+      }
+      const dismissed = minus > 0 || dismissedFps.has(key);
       // Implicit true positive when Centinela verified the fix or the diff hunk became outdated without dismissal.
       const implicitAccepted =
         !dismissed &&
         (addressedRootIds.has(c.id) || (c.position === null && c.original_position != null));
+      const accepted = !dismissed && (plus > 0 || implicitAccepted);
       feedback.push({
         pr: prNumber,
         fp,
+        ...(learningId ? { learningId } : {}),
         path: c.path,
-        accepted: plus > 0 || implicitAccepted,
+        accepted,
         dismissed,
-        implicit: plus === 0 && implicitAccepted,
+        implicit: accepted && plus === 0 && implicitAccepted,
       });
-    } else if (
-      (maintainers.has(login) || ['OWNER', 'MEMBER'].includes(c.author_association)) &&
-      body.length >= 35 &&
-      RULE_SIGNAL.test(body)
-    ) {
-      maintainerComments.push({
-        pr: prNumber,
-        path: c.path,
-        body: body.trim().slice(0, 600),
-        repo,
+    } else if (body.length >= 35 && RULE_SIGNAL.test(body)) {
+      const commentTs = Date.parse(c.updated_at ?? c.created_at ?? '');
+      if (!Number.isNaN(originalSinceMs) && !Number.isNaN(commentTs) && commentTs < originalSinceMs) {
+        return;
+      }
+      if (await checkMaintainer(c.user, c.author_association)) {
+        maintainerComments.push({
+          pr: prNumber,
+          path: c.path,
+          body: body.trim().slice(0, 600),
+          repo,
+        });
+      }
+    }
+  };
+
+  const flushUnmatchedDismissals = () => {
+    for (const [key, reply] of dismissalRepliesByKey) {
+      if (matchedRootKeys.has(key)) continue;
+      feedback.push({
+        pr: reply.pr,
+        fp: reply.fp,
+        learningId: reply.learningId,
+        path: reply.path,
+        accepted: false,
+        dismissed: true,
+        implicit: false,
       });
     }
   };
@@ -858,13 +964,14 @@ export async function harvestSignals({
   const regressions = await harvestRegressions({ client, config, repo, now });
 
   if (client.repoReviewComments) {
-    const all = await client.repoReviewComments(sinceIso, 500).catch(() => []);
+    const all = await client.repoReviewComments(querySinceIso, 500).catch(() => []);
     collectComments(all);
     for (const c of all) {
       const prNumber = prNumberFromUrl(c.pull_request_url);
       if (prNumber) seenPrNumbers.add(prNumber);
       await inspectComment(c, prNumber);
     }
+    flushUnmatchedDismissals();
     return {
       maintainerComments,
       feedback,
@@ -872,7 +979,7 @@ export async function harvestSignals({
       regressions,
       scannedPrs: seenPrNumbers.size,
       scannedComments: all.length,
-      since: sinceIso,
+      since: querySinceIso,
       harvestedAt: new Date(now).toISOString(),
     };
   }
@@ -886,16 +993,17 @@ export async function harvestSignals({
     const comments = client.reviewComments
       ? await client.reviewComments(pr.number).catch(() => [])
       : [];
-    collectComments(comments);
+    collectComments(comments, pr.number);
     for (const c of comments) await inspectComment(c, pr.number);
   }
+  flushUnmatchedDismissals();
   return {
     maintainerComments,
     feedback,
     postMergeFixes: postMergeFixes.slice(0, 10),
     regressions,
     scannedPrs: Math.min(seenPrs.size, limit),
-    since: sinceIso,
+    since: querySinceIso,
     harvestedAt: new Date(now).toISOString(),
   };
 }
@@ -1381,6 +1489,90 @@ export async function distillRegressionsWithAi({
 const LEARNING_ID = text =>
   `learned-${sha256(String(text).trim().toLowerCase()).slice(0, 10)}`;
 
+function applyFeedbackToEntry({ doc, entry, repoKey, findingKey, outcome, touchedKeys }) {
+  if (!findingKey || UNSAFE_KEYS.has(findingKey) || !VALID_FEEDBACK_OUTCOMES.has(outcome)) {
+    return false;
+  }
+  if (!doc.countedFeedback || typeof doc.countedFeedback !== 'object') {
+    doc.countedFeedback = {};
+  }
+  const ledger = doc.countedFeedback;
+  const prev = Object.hasOwn(ledger, findingKey) ? ledger[findingKey] : null;
+  // Preserve explicit verdicts against transient reactions/permission errors during overlap harvests.
+  if ((prev === 'accepted' || prev === 'dismissed') && outcome === 'shown') {
+    delete ledger[findingKey];
+    ledger[findingKey] = prev;
+    touchedKeys.add(findingKey);
+    return false;
+  }
+  delete ledger[findingKey];
+  ledger[findingKey] = outcome;
+  touchedKeys.add(findingKey);
+  if (prev === outcome) return false;
+
+  if (!entry.stats || typeof entry.stats !== 'object') entry.stats = { byRepo: {} };
+  if (!entry.stats.byRepo || typeof entry.stats.byRepo !== 'object') entry.stats.byRepo = {};
+  const bucket =
+    entry.stats.byRepo[repoKey] ??
+    (entry.stats.byRepo[repoKey] = { shown: 0, accepted: 0, dismissed: 0 });
+
+  if (prev === null) {
+    bucket.shown += 1;
+    if (outcome === 'accepted') bucket.accepted += 1;
+    else if (outcome === 'dismissed') bucket.dismissed += 1;
+  } else {
+    if (prev === 'accepted') bucket.accepted = Math.max(0, bucket.accepted - 1);
+    else if (prev === 'dismissed') bucket.dismissed = Math.max(0, bucket.dismissed - 1);
+    if (outcome === 'accepted') bucket.accepted += 1;
+    else if (outcome === 'dismissed') bucket.dismissed += 1;
+  }
+  return true;
+}
+
+function pruneCountedFeedback(doc, touchedKeys, { perPrefix = false } = {}) {
+  const ledger = doc?.countedFeedback;
+  if (!ledger || typeof ledger !== 'object') return;
+  const keys = Object.keys(ledger);
+  if (!keys.length) {
+    delete doc.countedFeedback;
+    return;
+  }
+  if (!perPrefix) {
+    let excess = keys.length - MAX_COUNTED_FEEDBACK;
+    if (excess <= 0) return;
+    for (const key of keys) {
+      if (excess <= 0) break;
+      if (touchedKeys.has(key)) continue;
+      delete ledger[key];
+      excess--;
+    }
+    if (!Object.keys(ledger).length) delete doc.countedFeedback;
+    return;
+  }
+  const byPrefix = new Map();
+  for (const key of keys) {
+    const idx = key.indexOf(':');
+    const prefix = idx > 0 ? key.slice(0, idx) : '';
+    let list = byPrefix.get(prefix);
+    if (!list) {
+      list = [];
+      byPrefix.set(prefix, list);
+    }
+    list.push(key);
+  }
+  for (const list of byPrefix.values()) {
+    let excess = list.length - MAX_COUNTED_FEEDBACK;
+    if (excess <= 0) continue;
+    for (const key of list) {
+      if (excess <= 0) break;
+      if (touchedKeys.has(key)) continue;
+      delete ledger[key];
+      excess--;
+    }
+  }
+  if (!Object.keys(ledger).length) delete doc.countedFeedback;
+}
+
 /**
  * Turns harvested signals + existing stores into concrete local and shared learning updates,
  * auto-retirements for noisy rules, deterministic promotions, and maintainer-reviewed proposals
@@ -1402,14 +1594,96 @@ export function planLearningUpdates({
   const threshold = config.learnings?.retireThreshold ?? 0.4;
   const minSamples = config.learnings?.retireMinSamples ?? 5;
   const shareScope = config.learnings?.shareScope ?? 'public-only';
+  const canShare =
+    shareScope === 'all' || (shareScope === 'public-only' && (!isPrivate || !sharedIsPublic));
+  const sharedRepoKey = isPrivate && sharedIsPublic ? `private-${sha256(repo).slice(0, 8)}` : repoShort;
 
   const nextLocal = structuredClone(parseLearningsDoc(currentLocal));
   if (signals?.harvestedAt) nextLocal.lastHarvestAt = signals.harvestedAt;
-  const localIds = new Set(nextLocal.learnings.map(l => l.id));
+  const localById = new Map(nextLocal.learnings.map(l => [l.id, l]));
+  const localIds = new Set(localById.keys());
   const sharedUpdates = new Map();
+  const sharedDrafts = new Map();
+  const sharedTouchedKeys = new Map();
+  const localTouchedKeys = new Set();
+  const updatedLocalIds = new Set();
+  const updatedSharedEntries = new Map();
   const retirements = [];
   const promotions = [];
   const droppedPatterns = [];
+
+  const stackKeys = [...currentShared.keys()].filter(k => k !== 'global.json');
+  const sharedKeys = [
+    ...(currentShared.has('global.json') ? ['global.json'] : []),
+    ...stackKeys,
+  ];
+  const sharedIndex = new Map();
+  for (const targetKey of sharedKeys) {
+    const doc = parseLearningsDoc(currentShared.get(targetKey));
+    for (const entry of doc.learnings) {
+      if (entry.status === 'retired') {
+        sharedIndex.delete(entry.id);
+        continue;
+      }
+      if (entry.status !== 'active') continue;
+      sharedIndex.set(entry.id, targetKey);
+    }
+  }
+
+  for (const fb of Array.isArray(signals?.feedback) ? signals.feedback : []) {
+    if (!fb?.learningId || typeof fb?.fp !== 'string' || !fb.fp) continue;
+    const outcome = fb.dismissed ? 'dismissed' : fb.accepted && !fb.implicit ? 'accepted' : 'shown';
+    const prPart = Number.isInteger(fb.pr) && fb.pr > 0 ? `${fb.pr}:` : '';
+
+    if (localById.has(fb.learningId)) {
+      const entry = localById.get(fb.learningId);
+      if (entry.status !== 'active') continue;
+      const changed = applyFeedbackToEntry({
+        doc: nextLocal,
+        entry,
+        repoKey: repoShort,
+        findingKey: `${fb.learningId}:${prPart}${fb.fp}`,
+        outcome,
+        touchedKeys: localTouchedKeys,
+      });
+      if (changed) updatedLocalIds.add(entry.id);
+    } else if (canShare && sharedIndex.has(fb.learningId)) {
+      const targetKey = sharedIndex.get(fb.learningId);
+      let draft = sharedDrafts.get(targetKey);
+      if (!draft) {
+        draft = structuredClone(parseLearningsDoc(currentShared.get(targetKey)));
+        sharedDrafts.set(targetKey, draft);
+      }
+      const entry = draft.learnings.find(l => l.id === fb.learningId && l.status === 'active');
+      if (!entry) continue;
+      let touched = sharedTouchedKeys.get(targetKey);
+      if (!touched) {
+        touched = new Set();
+        sharedTouchedKeys.set(targetKey, touched);
+      }
+      const changed = applyFeedbackToEntry({
+        doc: draft,
+        entry,
+        repoKey: sharedRepoKey,
+        findingKey: `${sharedRepoKey}:${fb.learningId}:${prPart}${fb.fp}`,
+        outcome,
+        touchedKeys: touched,
+      });
+      if (changed) {
+        sharedUpdates.set(targetKey, draft);
+        updatedSharedEntries.set(`${targetKey}\0${entry.id}`, {
+          targetKey,
+          id: entry.id,
+          scope: entry.scope,
+        });
+      }
+    }
+  }
+
+  if (updatedLocalIds.size) pruneCountedFeedback(nextLocal, localTouchedKeys);
+  for (const [targetKey, doc] of sharedUpdates) {
+    pruneCountedFeedback(doc, sharedTouchedKeys.get(targetKey) ?? new Set(), { perPrefix: true });
+  }
 
   for (const entry of nextLocal.learnings) {
     const stats = aggregateStats(entry);
@@ -1423,12 +1697,57 @@ export function planLearningUpdates({
       if (!pattern) continue;
       promotions.push({
         id: entry.id,
+        scope: 'repo',
         severity: entry.severity,
         paths: entry.paths,
         pattern: entry.pattern,
         message: entry.rule,
       });
     }
+  }
+
+  for (const [targetKey, doc] of sharedUpdates) {
+    for (const entry of doc.learnings) {
+      if (entry.status !== 'active') continue;
+      const stats = aggregateStats(entry);
+      if (stats.shown >= minSamples && stats.dismissRate >= threshold) {
+        entry.status = 'retired';
+        retirements.push({
+          id: entry.id,
+          scope: entry.scope,
+          targetKey,
+          dismissRate: stats.dismissRate,
+        });
+      }
+    }
+  }
+
+  const updatedStats = [];
+  for (const id of updatedLocalIds) {
+    const entry = localById.get(id);
+    if (!entry) continue;
+    const stats = aggregateStats(entry);
+    updatedStats.push({
+      id: entry.id,
+      scope: 'repo',
+      shown: stats.shown,
+      accepted: stats.accepted,
+      dismissed: stats.dismissed,
+    });
+  }
+  for (const { targetKey, id } of updatedSharedEntries.values()) {
+    const doc = sharedUpdates.get(targetKey);
+    const entry = doc?.learnings.find(l => l.id === id);
+    if (!entry) continue;
+    const stats = aggregateStats(entry);
+    updatedStats.push({
+      id: entry.id,
+      scope: entry.scope,
+      targetKey,
+      shown: stats.shown,
+      accepted: stats.accepted,
+      dismissed: stats.dismissed,
+    });
   }
 
   const existingAll = [
@@ -1495,9 +1814,16 @@ export function planLearningUpdates({
       const targetKey = routed.scope === 'global' ? 'global.json' : `stacks/${routed.stacks[0]}.json`;
       const doc =
         sharedUpdates.get(targetKey) ??
+        sharedDrafts.get(targetKey) ??
         structuredClone(parseLearningsDoc(currentShared.get(targetKey)));
       if (doc.learnings.some(l => l.id === id)) continue;
-      const clean = sanitizeSharedCandidate(entry, { isPrivate, privatePatterns, repoName: repoShort });
+      const clean = sanitizeSharedCandidate(
+        {
+          ...entry,
+          stats: { byRepo: { [sharedRepoKey]: { shown: 0, accepted: 1, dismissed: 0 } } },
+        },
+        { isPrivate, privatePatterns, repoName: repoShort }
+      );
       doc.learnings.push(clean);
       sharedUpdates.set(targetKey, doc);
       addedShared.push({ targetKey, entry: clean });
@@ -1511,6 +1837,7 @@ export function planLearningUpdates({
     addedLocal,
     addedShared,
     retirements,
+    updatedStats,
     promotions,
     droppedPatterns,
     regressions: signals?.regressions ?? [],
@@ -1574,6 +1901,24 @@ export function renderLearningPrBody(plan, { repo, language = 'en', formality = 
     lines.push(es ? '### Reglas retiradas por ruido' : '### Retired noisy rules', '');
     for (const r of plan.retirements) {
       lines.push(`- \`${r.id}\` (${Math.round(r.dismissRate * 100)}% ${es ? 'descartadas' : 'dismissed'})`);
+    }
+    lines.push('');
+  }
+  if (plan.updatedStats?.length) {
+    lines.push(
+      es
+        ? '### Estadísticas actualizadas por retroalimentación'
+        : '### Updated rule feedback stats',
+      ''
+    );
+    for (const s of plan.updatedStats) {
+      const safeId = inlineCode(s.id ?? '', 100);
+      const target = s.targetKey ? `${inlineCode(s.targetKey, 120)} · ` : '';
+      lines.push(
+        es
+          ? `- ${target}${safeId}: ${s.shown} mostradas, ${s.accepted} aceptadas, ${s.dismissed} descartadas`
+          : `- ${target}${safeId}: ${s.shown} shown, ${s.accepted} accepted, ${s.dismissed} dismissed`
+      );
     }
     lines.push('');
   }
@@ -1695,21 +2040,27 @@ export function renderLearnCommandReply(
   const localCount = plan.addedLocal?.length ?? 0;
   const sharedCount = plan.addedShared?.length ?? 0;
   const retiredCount = plan.retirements?.length ?? 0;
+  const statsCount = plan.updatedStats?.length ?? 0;
   const regCount = plan.regressions?.length ?? 0;
   const astCount = plan.astGrepProposals?.length ?? 0;
   const pathCount = plan.pathInstructionProposals?.length ?? 0;
 
   const hasAnything =
-    localCount || sharedCount || retiredCount || regCount || astCount || pathCount;
+    localCount || sharedCount || retiredCount || statsCount || regCount || astCount || pathCount;
   if (!hasAnything) {
     return es
       ? 'No se encontraron nuevos aprendizajes ni regresiones post-merge en la ventana reciente.'
       : 'No new learnings or post-merge regressions were found in the recent window.';
   }
 
+  const statsPart = statsCount
+    ? es
+      ? `, ${statsCount} ${statsCount === 1 ? 'estadística actualizada' : 'estadísticas actualizadas'}`
+      : `, ${statsCount} ${statsCount === 1 ? 'stat' : 'stats'} updated`
+    : '';
   const summary = es
-    ? `**Aprendizaje de Centinela**: +${localCount} locales, +${sharedCount} compartidas, -${retiredCount} retiradas, ${regCount} ${regCount === 1 ? 'regresión' : 'regresiones'} post-merge (${astCount} \`rules.astGrep\`, ${pathCount} \`ai.pathInstructions\`).`
-    : `**Centinela learn**: +${localCount} local, +${sharedCount} shared, -${retiredCount} retired, ${regCount} post-merge ${regCount === 1 ? 'regression' : 'regressions'} (${astCount} \`rules.astGrep\`, ${pathCount} \`ai.pathInstructions\`).`;
+    ? `**Aprendizaje de Centinela**: +${localCount} locales, +${sharedCount} compartidas, -${retiredCount} retiradas${statsPart}, ${regCount} ${regCount === 1 ? 'regresión' : 'regresiones'} post-merge (${astCount} \`rules.astGrep\`, ${pathCount} \`ai.pathInstructions\`).`
+    : `**Centinela learn**: +${localCount} local, +${sharedCount} shared, -${retiredCount} retired${statsPart}, ${regCount} post-merge ${regCount === 1 ? 'regression' : 'regressions'} (${astCount} \`rules.astGrep\`, ${pathCount} \`ai.pathInstructions\`).`;
 
   const lines = [summary];
   if (localPrUrl) {

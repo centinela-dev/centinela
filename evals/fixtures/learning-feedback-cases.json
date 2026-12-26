@@ -1,0 +1,156 @@
+[
+  {
+    "id": "learning-feedback-retire-on-5-maintainer-dismissals",
+    "kind": "learning-feedback",
+    "repo": "acme/service",
+    "config": {
+      "learnings": { "retireThreshold": 0.4, "retireMinSamples": 5 }
+    },
+    "currentLocal": {
+      "version": 1,
+      "learnings": [
+        {
+          "id": "noisy-rule",
+          "scope": "repo",
+          "category": "convention",
+          "severity": "maintainer",
+          "rule": "Avoid noisy helper.",
+          "stats": { "byRepo": {} },
+          "status": "active"
+        },
+        {
+          "id": "low-sample-rule",
+          "scope": "repo",
+          "category": "convention",
+          "severity": "maintainer",
+          "rule": "Only 4 samples so far.",
+          "stats": { "byRepo": {} },
+          "status": "active"
+        }
+      ]
+    },
+    "harvests": [
+      {
+        "feedback": [
+          { "pr": 1, "fp": "aaa111", "learningId": "noisy-rule", "accepted": false, "dismissed": true, "implicit": false },
+          { "pr": 2, "fp": "aaa111", "learningId": "noisy-rule", "accepted": false, "dismissed": true, "implicit": false },
+          { "pr": 3, "fp": "aaa111", "learningId": "noisy-rule", "accepted": false, "dismissed": true, "implicit": false },
+          { "pr": 4, "fp": "aaa111", "learningId": "noisy-rule", "accepted": false, "dismissed": true, "implicit": false },
+          { "pr": 5, "fp": "aaa111", "learningId": "noisy-rule", "accepted": false, "dismissed": true, "implicit": false },
+          { "pr": 1, "fp": "bbb222", "learningId": "low-sample-rule", "accepted": false, "dismissed": true, "implicit": false },
+          { "pr": 2, "fp": "bbb222", "learningId": "low-sample-rule", "accepted": false, "dismissed": true, "implicit": false },
+          { "pr": 3, "fp": "bbb222", "learningId": "low-sample-rule", "accepted": false, "dismissed": true, "implicit": false },
+          { "pr": 4, "fp": "bbb222", "learningId": "low-sample-rule", "accepted": false, "dismissed": true, "implicit": false }
+        ]
+      }
+    ],
+    "expect": {
+      "mustFind": [
+        "retired:noisy-rule",
+        "stats:noisy-rule:5/0/5",
+        "stats:low-sample-rule:4/0/4"
+      ],
+      "mustNotFind": [
+        "retired:low-sample-rule"
+      ]
+    }
+  },
+  {
+    "id": "learning-feedback-implicit-vs-explicit-promotion-and-repeat-idempotency",
+    "kind": "learning-feedback",
+    "repo": "acme/service",
+    "config": {},
+    "currentLocal": {
+      "version": 1,
+      "learnings": [
+        {
+          "id": "implicit-only",
+          "scope": "repo",
+          "category": "convention",
+          "severity": "suggestion",
+          "rule": "Avoid foo().",
+          "pattern": "\\bfoo\\(",
+          "stats": { "byRepo": { "service": { "shown": 0, "accepted": 1, "dismissed": 0 } } },
+          "status": "active"
+        },
+        {
+          "id": "explicit-accepted",
+          "scope": "repo",
+          "category": "convention",
+          "severity": "suggestion",
+          "rule": "Avoid bar().",
+          "pattern": "\\bbar\\(",
+          "stats": { "byRepo": { "service": { "shown": 0, "accepted": 1, "dismissed": 0 } } },
+          "status": "active"
+        }
+      ]
+    },
+    "harvests": [
+      {
+        "feedback": [
+          { "pr": 10, "fp": "ccc333", "learningId": "implicit-only", "accepted": true, "dismissed": false, "implicit": true },
+          { "pr": 11, "fp": "ddd444", "learningId": "explicit-accepted", "accepted": true, "dismissed": false, "implicit": false }
+        ]
+      },
+      {
+        "feedback": [
+          { "pr": 10, "fp": "ccc333", "learningId": "implicit-only", "accepted": true, "dismissed": false, "implicit": true },
+          { "pr": 11, "fp": "ddd444", "learningId": "explicit-accepted", "accepted": true, "dismissed": false, "implicit": false }
+        ]
+      }
+    ],
+    "expect": {
+      "mustFind": [
+        "promoted:explicit-accepted",
+        "stats:implicit-only:1/1/0",
+        "stats:explicit-accepted:1/2/0"
+      ],
+      "mustNotFind": [
+        "promoted:implicit-only",
+        "stats:explicit-accepted:2/3/0",
+        "stats:implicit-only:2/1/0"
+      ]
+    }
+  },
+  {
+    "id": "learning-feedback-private-repo-public-shared-isolation",
+    "kind": "learning-feedback",
+    "repo": "acme/secret-service",
+    "isPrivate": true,
+    "sharedIsPublic": true,
+    "config": {
+      "learnings": { "shareScope": "public-only" }
+    },
+    "currentLocal": { "version": 1, "learnings": [] },
+    "currentShared": {
+      "global.json": {
+        "version": 1,
+        "learnings": [
+          {
+            "id": "shared-rule",
+            "scope": "global",
+            "category": "convention",
+            "severity": "maintainer",
+            "rule": "Global rule.",
+            "stats": { "byRepo": {} },
+            "status": "active"
+          }
+        ]
+      }
+    },
+    "harvests": [
+      {
+        "feedback": [
+          { "pr": 1, "fp": "eee555", "learningId": "shared-rule", "accepted": false, "dismissed": true, "implicit": false }
+        ]
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": [
+        "shared-updated:global.json",
+        "stats:shared-rule:1/0/1"
+      ]
+    }
+  }
+]

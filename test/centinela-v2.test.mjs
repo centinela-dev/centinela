@@ -902,7 +902,7 @@ test('harvestSignals uses repo-wide since watermark without dropping busy-week P
     since: '2026-11-18T00:00:00.000Z',
     now: Date.parse('2026-11-25T00:00:00.000Z'),
   });
-  assert.equal(receivedSince, '2026-11-18T00:00:00.000Z');
+  assert.equal(receivedSince, '2026-11-11T00:00:00.000Z');
   assert.equal(harvested.scannedPrs, 22, 'scans all 22 PRs instead of capping at 15');
   assert.equal(harvested.maintainerComments.length, 22);
   assert.equal(harvested.harvestedAt, '2026-11-25T00:00:00.000Z');
