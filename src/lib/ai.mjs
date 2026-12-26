@@ -1,4 +1,3 @@
-import path from 'node:path';
 import { matcher, sha256 } from './core.mjs';
 import {
   createFetchProvider,
@@ -404,10 +403,26 @@ export function importSpecifiers(text) {
   return [...found].filter(s => s.startsWith('.') || s.startsWith('@/') || s.startsWith('~/'));
 }
 
+function posixJoinRelative(from, specifier) {
+  const dir = from.includes('/') ? from.slice(0, from.lastIndexOf('/')) : '';
+  const parts = (dir ? `${dir}/${specifier}` : specifier).split('/');
+  const out = [];
+  for (const part of parts) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (out.length && out.at(-1) !== '..') out.pop();
+      else out.push('..');
+    } else {
+      out.push(part);
+    }
+  }
+  return out.join('/') || '.';
+}
+
 /** The tracked file an import points at, trying the usual extensions and index files. */
 export function resolveImport(from, specifier, tracked) {
   let base;
-  if (specifier.startsWith('.')) base = path.posix.join(path.posix.dirname(from), specifier);
+  if (specifier.startsWith('.')) base = posixJoinRelative(from, specifier);
   else {
     // `@/x` conventionally maps to the importing package's src directory.
     const index = from.lastIndexOf('src/');
@@ -1000,13 +1015,15 @@ export function buildPrompt({
 
 /** A GitHub Actions OIDC token for `audience`; the SDK exchanges the Claude API one by default. */
 export async function actionsIdentityToken(
-  env = process.env,
+  env = {},
   fetchImpl = fetch,
   audience = 'https://api.anthropic.com'
 ) {
   if (!env.ACTIONS_ID_TOKEN_REQUEST_URL || !env.ACTIONS_ID_TOKEN_REQUEST_TOKEN) return null;
-  const url = `${env.ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${encodeURIComponent(audience)}`;
+  const sep = env.ACTIONS_ID_TOKEN_REQUEST_URL.includes('?') ? '&' : '?';
+  const url = `${env.ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=${encodeURIComponent(audience)}`;
   const response = await fetchImpl(url, {
+    redirect: 'manual',
     headers: { authorization: `Bearer ${env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` },
     signal: AbortSignal.timeout(20_000),
   });
@@ -1015,7 +1032,7 @@ export async function actionsIdentityToken(
 }
 
 /** Whether any supported AI provider is configured (WIF, Anthropic, Gemini, OpenAI, GitHub Models). */
-export function aiConfigured(env = process.env, config = {}) {
+export function aiConfigured(env = {}, config = {}) {
   return Boolean(resolveProvider(env, config));
 }
 
@@ -1024,7 +1041,7 @@ export function aiConfigured(env = process.env, config = {}) {
  * (`anthropic`, `openai`, `gemini`, `github-models`), keeping the official Anthropic SDK only for
  * GitHub Actions Workload Identity Federation (WIF).
  */
-export async function createModel(env = process.env, fetchImpl = fetch, config = {}) {
+export async function createModel(env = {}, fetchImpl = fetch, config = {}) {
   const provider = resolveProvider(env, config);
   if (!provider) {
     throw new Error('centinela: no AI provider credentials configured');
@@ -1108,8 +1125,10 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
     if (!toolUses.length || response.stop_reason !== 'tool_use') break;
 
     messages.push({ role: 'assistant', content: response.content });
+    const toRun = toolUses.slice(0, EXPLORE_MAX_TOOL_CALLS_PER_STEP);
+    const skipped = toolUses.slice(EXPLORE_MAX_TOOL_CALLS_PER_STEP);
     const results = [];
-    for (const use of toolUses.slice(0, EXPLORE_MAX_TOOL_CALLS_PER_STEP)) {
+    for (const use of toRun) {
       steps++;
       const out = await executeReadOnlyTool({
         name: use.name,
@@ -1119,6 +1138,14 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
         tracked,
       }).catch(err => `Tool error: ${err.message}`);
       results.push({ type: 'tool_result', tool_use_id: use.id, content: out });
+    }
+    // Every assistant tool_use block must receive a matching tool_result or providers return HTTP 400.
+    for (const use of skipped) {
+      results.push({
+        type: 'tool_result',
+        tool_use_id: use.id,
+        content: `Skipped: per-step tool limit (${EXPLORE_MAX_TOOL_CALLS_PER_STEP}) reached.`,
+      });
     }
     messages.push({ role: 'user', content: results });
   }

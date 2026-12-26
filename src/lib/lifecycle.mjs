@@ -4,17 +4,20 @@ const DAY = 86_400_000;
 
 /** The latest moment the author did something on the item, or anyone reopened it. */
 export function lastActivity({ created, author, timeline }) {
-  let latest = Date.parse(created);
+  const base = Date.parse(created);
+  let latest = Number.isFinite(base) ? base : 0;
+  const lowerAuthor = String(author ?? '').toLowerCase();
   for (const event of timeline) {
-    const actor = event.actor?.login ?? event.user?.login;
+    const actor = String(event.actor?.login ?? event.user?.login ?? '').toLowerCase();
+    const isAuthor = Boolean(lowerAuthor && actor && actor === lowerAuthor);
     const at =
       event.event === 'committed'
         ? event.committer?.date
-        : actor === author || event.event === 'reopened'
+        : isAuthor || event.event === 'reopened'
           ? (event.created_at ?? event.submitted_at)
           : null;
     const time = at ? Date.parse(at) : NaN;
-    if (time > latest) latest = time;
+    if (Number.isFinite(time) && time > latest) latest = time;
   }
   return latest;
 }
@@ -34,13 +37,16 @@ export function lifecycleAction({ now, activity, reminderAt, settings }) {
 
 /** The newest reminder Centinela posted, from the timeline, or null. */
 export function reminderAt(timeline, botLogin) {
-  const own = timeline.filter(
-    event =>
-      event.event === 'commented' &&
-      (event.actor?.login ?? event.user?.login) === botLogin &&
-      event.body?.startsWith(REMINDER)
-  );
-  return own.length ? Math.max(...own.map(event => Date.parse(event.created_at))) : null;
+  const times = timeline
+    .filter(
+      event =>
+        event.event === 'commented' &&
+        (event.actor?.login ?? event.user?.login) === botLogin &&
+        event.body?.startsWith(REMINDER)
+    )
+    .map(event => Date.parse(event.created_at))
+    .filter(Number.isFinite);
+  return times.length ? Math.max(...times) : null;
 }
 
 const TEXT = {

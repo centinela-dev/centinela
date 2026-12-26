@@ -304,16 +304,21 @@ export async function parseAnthropicSse(response) {
     }
   };
 
-  while (true) {
-    const { value, done } = await reader.read();
-    if (value) buffer += decoder.decode(value, { stream: !done });
-    const parts = buffer.split(/\r?\n\r?\n/);
-    buffer = done ? '' : (parts.pop() ?? '');
-    for (const part of parts) handleEvent(part);
-    if (done) {
-      if (buffer.trim()) handleEvent(buffer);
-      break;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) buffer += decoder.decode(value, { stream: !done });
+      else if (done) buffer += decoder.decode();
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = done ? '' : (parts.pop() ?? '');
+      for (const part of parts) handleEvent(part);
+      if (done) {
+        if (buffer.trim()) handleEvent(buffer);
+        break;
+      }
     }
+  } finally {
+    await reader.cancel?.().catch(() => {});
   }
 
   const content = [...blocks.entries()]
@@ -357,9 +362,16 @@ export function createAnthropicFetchModel({ apiKey, baseUrl = ANTHROPIC_API, fet
     return stream ? parseAnthropicSse(response) : response.json();
   }
 
+  const resolveAnthropicModel = model =>
+    resolveModelForProvider(model, { provider: 'anthropic' });
+
   const create = async params => {
     const { betas = [], fallbacks: _fallbacks, ...payload } = params;
-    return post('/messages', payload, { betas, stream: false });
+    return post(
+      '/messages',
+      { ...payload, model: resolveAnthropicModel(payload.model) },
+      { betas, stream: false }
+    );
   };
 
   return {
@@ -369,7 +381,11 @@ export function createAnthropicFetchModel({ apiKey, baseUrl = ANTHROPIC_API, fet
       create,
       countTokens: async params => {
         const { model, system, messages } = params;
-        return post('/messages/count_tokens', { model, system, messages });
+        return post('/messages/count_tokens', {
+          model: resolveAnthropicModel(model),
+          system,
+          messages,
+        });
       },
     },
     beta: {
@@ -377,7 +393,11 @@ export function createAnthropicFetchModel({ apiKey, baseUrl = ANTHROPIC_API, fet
         stream: params => ({
           finalMessage: () => {
             const { betas = [], fallbacks: _fallbacks, ...payload } = params;
-            return post('/messages', { ...payload, stream: true }, { betas, stream: true });
+            return post(
+              '/messages',
+              { ...payload, model: resolveAnthropicModel(payload.model), stream: true },
+              { betas, stream: true }
+            );
           },
         }),
       },
@@ -539,6 +559,7 @@ const GEMINI_REFUSAL_REASONS = new Set([
 /** Zero-SDK Gemini REST adapter using `x-goog-api-key` header only (never URL query strings). */
 export function createGeminiFetchModel({ apiKey, baseUrl = GEMINI_API, fetchImpl = fetch }) {
   const caps = providerCapabilities('gemini');
+  let toolIdx = 0;
 
   function toGeminiContents(messages = []) {
     const toolNames = new Map();
@@ -620,7 +641,6 @@ export function createGeminiFetchModel({ apiKey, baseUrl = GEMINI_API, fetchImpl
     const candidate = data.candidates?.[0];
     const parts = candidate?.content?.parts ?? [];
     const content = [];
-    let toolIdx = 0;
     for (const part of parts) {
       if (part.thought === true) continue;
       if (typeof part.text === 'string' && part.text) {

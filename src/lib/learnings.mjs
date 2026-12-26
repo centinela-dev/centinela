@@ -36,7 +36,10 @@ export function parseLearningsDoc(text) {
     const suppressions = (Array.isArray(raw.suppressions) ? raw.suppressions : []).filter(
       s => s && typeof s.id === 'string' && (typeof s.ruleId === 'string' || typeof s.learningId === 'string')
     );
-    const glossary = raw.glossary && typeof raw.glossary === 'object' ? raw.glossary : {};
+    const glossary =
+      raw.glossary && typeof raw.glossary === 'object' && !Array.isArray(raw.glossary)
+        ? raw.glossary
+        : {};
     const lastHarvestAt =
       typeof raw.lastHarvestAt === 'string' && !Number.isNaN(Date.parse(raw.lastHarvestAt))
         ? raw.lastHarvestAt
@@ -320,7 +323,15 @@ export function classifyScope(
     return { scope: 'stack', stacks: matchedStacks };
   }
   if (candidate.scope && VALID_SCOPES.has(candidate.scope)) {
-    return { scope: candidate.scope, stacks: candidate.scope === 'stack' ? stacks : [] };
+    if (candidate.scope === 'stack') {
+      const candidateStacks = Array.isArray(candidate.stacks)
+        ? candidate.stacks.filter(s => typeof s === 'string' && Object.hasOwn(STACK_HINTS, s))
+        : [];
+      const resolvedStacks = candidateStacks.length ? candidateStacks : stacks;
+      if (!resolvedStacks.length) return { scope: 'repo', stacks: [] };
+      return { scope: 'stack', stacks: resolvedStacks };
+    }
+    return { scope: candidate.scope, stacks: [] };
   }
   return { scope: 'repo', stacks: [] };
 }
@@ -1090,7 +1101,7 @@ export async function distillSignalsWithAi({
         id: /^[a-z0-9][a-z0-9-]{2,60}$/.test(c.id) ? c.id : LEARNING_ID(c.rule),
         scope: c.scope,
         stacks: c.stacks ?? [],
-        paths: c.paths ?? [],
+        paths: (Array.isArray(c.paths) ? c.paths : []).filter(p => typeof p === 'string' && isSafeGlob(p)),
         category: c.category,
         severity: c.severity,
         rule: c.rule.trim(),
@@ -1486,7 +1497,7 @@ export function planLearningUpdates({
       status: 'active',
     };
 
-    if (routed.scope === 'repo') {
+    if (routed.scope === 'repo' || (routed.scope === 'stack' && !routed.stacks.length)) {
       if (localIds.has(id)) continue;
       localIds.add(id);
       nextLocal.learnings.push(entry);

@@ -77,9 +77,14 @@ function finding(id, severity, params = {}, location = {}) {
 export function sizeOf(files, config) {
   const ignored = matcher(config.size.ignore);
   const counted = files.filter(file => !ignored(file.filename));
-  const lines = counted.reduce((sum, file) => sum + file.additions + file.deletions, 0);
+  const lines = counted.reduce(
+    (sum, file) => sum + (Number(file.additions) || 0) + (Number(file.deletions) || 0),
+    0
+  );
   const buckets = Object.entries(config.labels.size);
-  const [label] = buckets.find(([, bucket]) => bucket.max === null || lines <= bucket.max);
+  const match =
+    buckets.find(([, bucket]) => bucket.max === null || lines <= bucket.max) ?? buckets.at(-1);
+  const [label] = match;
   return { lines, label, files: counted.length };
 }
 
@@ -186,10 +191,13 @@ export function checkLanguage(ctx) {
     const isTest = matcher(ctx.config.paths.tests);
     for (const entry of glossaryEntries) {
       const matchPath = entry.paths?.length ? matcher(entry.paths) : () => true;
-      const avoidPattern = words([entry.avoid.trim()]);
+      const escaped = entry.avoid.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      // Avoid /g on a regex passed to .test() so lastIndex never skips subsequent lines.
+      const avoidPattern = new RegExp(`(?<!\\p{L})${escaped}(?!\\p{L})`, 'iu');
       for (const file of ctx.files) {
         if (isTest(file.filename) || !matchPath(file.filename)) continue;
         for (const { line, text } of addedLines(file.patch)) {
+          if (text.length > MAX_PATTERN_LINE_LENGTH) continue;
           const value = text.match(/:\s*"((?:[^"\\]|\\.)*)"/)?.[1] ?? text;
           if (avoidPattern.test(value)) {
             results.push(
@@ -282,7 +290,7 @@ export function checkIdentity(ctx) {
   const mode = ctx.config.pullRequest?.verifyMaintainerSignatures ?? 'maintainer';
   if (mode === 'off') return [];
   const maintainers = new Set(ctx.config.maintainers.map(login => login.toLowerCase()));
-  if (maintainers.has(ctx.author.toLowerCase())) return [];
+  if (ctx.author && maintainers.has(ctx.author.toLowerCase())) return [];
   const results = [];
   for (const commit of ctx.commits ?? []) {
     const author = commit.authorLogin?.toLowerCase();
