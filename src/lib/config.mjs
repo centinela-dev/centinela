@@ -1,6 +1,6 @@
 import defaults from '../defaults.json' with { type: 'json' };
 import { regexRisk } from './core.mjs';
-import { AI_PROVIDERS } from './providers.mjs';
+import { AI_PROVIDERS, MAX_PRICING_RATE_USD } from './providers.mjs';
 
 export const DEFAULTS = defaults;
 
@@ -43,7 +43,11 @@ function assertNoForbiddenKeys(value, seen = new Set()) {
 function mergeValidated(base, override) {
   if (!isObject(base) || !isObject(override)) return override === undefined ? base : override;
   const out = { ...base };
-  for (const [key, value] of Object.entries(override)) out[key] = mergeValidated(base[key], value);
+  for (const [key, value] of Object.entries(override)) {
+    if (value === undefined) continue;
+    const baseVal = Object.hasOwn(base, key) ? base[key] : undefined;
+    out[key] = mergeValidated(baseVal, value);
+  }
   return out;
 }
 
@@ -287,16 +291,22 @@ function validatePricing(pricing) {
         throw new Error(`centinela: ai.pricing["${key}"].${field} is not a known key`);
       }
     }
+    const isValidRate = val =>
+      typeof val === 'number' && Number.isFinite(val) && val >= 0 && val <= MAX_PRICING_RATE_USD;
     for (const field of ['in', 'out']) {
       const val = entry[field];
-      if (!(typeof val === 'number' && Number.isFinite(val) && val >= 0)) {
-        throw new Error(`centinela: ai.pricing["${key}"].${field} must be a non-negative number`);
+      if (!isValidRate(val)) {
+        throw new Error(
+          `centinela: ai.pricing["${key}"].${field} must be a number between 0 and ${MAX_PRICING_RATE_USD}`
+        );
       }
     }
     for (const field of ['cacheRead', 'cacheWrite']) {
       const val = entry[field];
-      if (val !== undefined && !(typeof val === 'number' && Number.isFinite(val) && val >= 0)) {
-        throw new Error(`centinela: ai.pricing["${key}"].${field} must be a non-negative number`);
+      if (val !== undefined && !isValidRate(val)) {
+        throw new Error(
+          `centinela: ai.pricing["${key}"].${field} must be a number between 0 and ${MAX_PRICING_RATE_USD}`
+        );
       }
     }
   }

@@ -7,6 +7,7 @@ import {
   addAiCost,
   applyReviewCostCap,
   estimateMaxReviewCostUsd,
+  exploreContext,
   formatUsageTelemetry,
   readAiBlobs,
   readAiCost,
@@ -16,8 +17,9 @@ import {
   serializeBlobMap,
   serializeFindings,
   sumMonthlyCostUsd,
+  verifyFindings,
 } from '../src/lib/ai.mjs';
-import { DEFAULTS, resolveConfig } from '../src/lib/config.mjs';
+import { DEFAULTS, merge, resolveConfig } from '../src/lib/config.mjs';
 import * as providers from '../src/lib/providers.mjs';
 import { renderComment, tuCoverageGaps } from '../src/lib/render.mjs';
 import { MAX_COMMENT_CHARS } from '../src/lib/walkthrough.mjs';
@@ -1039,24 +1041,35 @@ test('ai.pricing validates config, rejects prototype pollution in local and exte
   assert.equal(({}).in, undefined);
   assert.equal(({}).out, undefined);
 
-  // Poisoned remote extends file is discarded safely and falls back to local config.
+  // Poisoned remote extends file propagates forbidden-key rejection instead of silently dropping fleet defaults.
   const remoteClient = {
     repository: async () => ({ default_branch: 'main' }),
     fileAt: async () => JSON.stringify({ extends: 'org/shared/base.json@main', mode: 'team' }),
     externalFileAt: async () => '{"ai":{"pricing":{"__proto__":{"in":1,"out":1}}}}',
   };
-  const loaded = await loadConfig({ client: remoteClient });
-  assert.equal(loaded.mode, 'team');
-  assert.deepEqual(loaded.ai.pricing, {});
+  await assert.rejects(() => loadConfig({ client: remoteClient }), /forbidden config key/);
   assert.equal(({}).in, undefined);
 
-  // JSON Schema includes ai.pricing with matching key pattern.
+  // Malformed JSON in a remote extends file still falls back cleanly to local config.
+  const malformedRemoteClient = {
+    repository: async () => ({ default_branch: 'main' }),
+    fileAt: async () => JSON.stringify({ extends: 'org/shared/base.json@main', mode: 'team' }),
+    externalFileAt: async () => '{not-valid-json',
+  };
+  const fallbackLoaded = await loadConfig({ client: malformedRemoteClient });
+  assert.equal(fallbackLoaded.mode, 'team');
+  assert.deepEqual(fallbackLoaded.ai.pricing, {});
+
+  // JSON Schema includes ai.pricing with matching key pattern and sane rate maximum.
   const schema = JSON.parse(
     readFileSync(new URL('../schema/centinela.schema.json', import.meta.url), 'utf8')
   );
   const pricingSchema = schema.properties?.ai?.properties?.pricing;
   assert.ok(pricingSchema, 'schema.properties.ai.properties.pricing must exist');
   assert.equal(pricingSchema.propertyNames?.pattern, '^\\S(?:.*\\S)?$');
+  for (const field of ['in', 'out', 'cacheRead', 'cacheWrite']) {
+    assert.equal(pricingSchema.additionalProperties?.properties?.[field]?.maximum, 1_000_000);
+  }
 
   // Override built-in rate (including dated API response), dated unlisted response, and gateway alias via requestedModel.
   const pricing = {
@@ -1105,4 +1118,437 @@ test('ai.pricing validates config, rejects prototype pollution in local and exte
     }),
     /~\$0\.0100/
   );
+});
+
+test('pricing fail-closes on overflow/non-finite/negative inputs, unvalidated long tiers, and omitted Anthropic provider', async () => {
+  // Finding 1: rate cap rejects overflowing / absurd rates in config and direct estimateCostUsd calls.
+  assert.throws(
+    () => resolveConfig({ ai: { pricing: { 'gpt-5.99': { in: 1.5e308, out: 0 } } } }),
+    /ai\.pricing/
+  );
+  assert.throws(
+    () => resolveConfig({ ai: { pricing: { 'gpt-5.99': { in: 1_000_001, out: 0 } } } }),
+    /ai\.pricing/
+  );
+  const maxValid = resolveConfig({ ai: { pricing: { 'gpt-5.99': { in: 1_000_000, out: 1_000_000 } } } });
+  assert.equal(maxValid.ai.pricing['gpt-5.99'].in, 1_000_000);
+
+  const overflowPricing = { 'custom-overflow': { in: 1.5e308, out: 0 } };
+  assert.equal(
+    estimateCostUsd({
+      model: 'custom-overflow',
+      usage: { input: 1000, output: 0 },
+      pricing: overflowPricing,
+    }).usd,
+    null
+  );
+  assert.equal(
+    estimateMaxReviewCostUsd({
+      promptTokens: 1000,
+      config: { ai: { model: 'custom-overflow', fastModel: 'custom-overflow', pricing: overflowPricing } },
+      provider: 'openai',
+    }),
+    null
+  );
+  const capOnOverflow = applyReviewCostCap({
+    promptTokens: 1000,
+    config: {
+      ai: {
+        model: 'custom-overflow',
+        fastModel: 'custom-overflow',
+        maxCostUsdPerReview: 0.05,
+        pricing: overflowPricing,
+      },
+    },
+    provider: 'openai',
+  });
+  assert.equal(capOnOverflow.initialEstimateUsd, null);
+  assert.equal(capOnOverflow.stillOverCap, false);
+  assert.doesNotMatch(
+    formatUsageTelemetry({
+      model: 'custom-overflow',
+      usage: { input: 1000, output: 0 },
+      pricing: overflowPricing,
+    }),
+    /NaN|Infinity/
+  );
+
+  // Negative, NaN, and Infinity token counts fail closed to usd: null (including zero-priced and github-models).
+  for (const badUsage of [
+    { input: -1e6, output: 0 },
+    { input: 0, output: -1 },
+    { input: 100, cacheRead: -5 },
+    { input: 100, cacheWrite: -5 },
+    { input: Number.POSITIVE_INFINITY, output: 0 },
+    { input: Number.NaN, output: 100 },
+  ]) {
+    assert.equal(
+      estimateCostUsd({
+        model: 'gpt-5',
+        usage: badUsage,
+        pricing: { 'zero-model': { in: 0, out: 0 } },
+      }).usd,
+      null
+    );
+    assert.equal(
+      estimateCostUsd({
+        model: 'zero-model',
+        usage: badUsage,
+        pricing: { 'zero-model': { in: 0, out: 0 } },
+      }).usd,
+      null
+    );
+    assert.equal(
+      estimateCostUsd({
+        model: 'openai/gpt-4.1-mini',
+        provider: 'github-models',
+        usage: badUsage,
+      }).usd,
+      null
+    );
+  }
+  // Intermediate multiplication and prompt-total overflows fail closed to usd: null.
+  assert.equal(
+    estimateCostUsd({ model: 'gpt-5', usage: { input: 1.5e308, output: 0 } }).usd,
+    null
+  );
+  assert.equal(
+    estimateCostUsd({ model: 'gpt-5', usage: { input: 1e308, cacheRead: 1e308 } }).usd,
+    null
+  );
+
+  // checkMonthlyAiBudget fails closed when an unvalidated/overflowing pricing rate is supplied directly.
+  const overflowBudgetCfg = {
+    ...resolveConfig({
+      mode: 'external',
+      ai: {
+        provider: 'openai',
+        model: 'custom-overflow',
+        fastModel: 'custom-overflow',
+        verifierModel: 'custom-overflow',
+        maxCostUsdPerMonth: 20,
+      },
+    }),
+    ai: {
+      ...resolveConfig({
+        mode: 'external',
+        ai: {
+          provider: 'openai',
+          model: 'custom-overflow',
+          fastModel: 'custom-overflow',
+          verifierModel: 'custom-overflow',
+          maxCostUsdPerMonth: 20,
+        },
+      }).ai,
+      pricing: overflowPricing,
+    },
+  };
+  const overflowClient = makePrClient();
+  await triagePullRequest({
+    client: overflowClient,
+    config: overflowBudgetCfg,
+    number: 42,
+    repo: 'acme/repo',
+    version: 'abcdef12',
+    botLogin: 'github-actions[bot]',
+    env: {},
+    log: () => {},
+    clock: () => Date.UTC(2026, 11, 20, 12, 0, 0),
+    model: { provider: 'openai', capabilities: { supportsTools: true, supportsCaching: false } },
+  });
+  assert.match(overflowClient.postedComments[0], /monthly spend could not be verified/);
+  assert.ok(!overflowClient.postedComments.some(body => body.startsWith(AI_MARKER)));
+
+  // Unvalidated entry.long on direct user pricing callers must never be spread.
+  assert.equal(
+    estimateCostUsd({
+      model: 'custom-long',
+      usage: { input: 500_000, output: 1000 },
+      pricing: { 'custom-long': { in: 1, out: 1, long: { over: 0, in: -5, out: Number.NaN } } },
+    }).usd,
+    null
+  );
+
+  // Finding 2: Anthropic server-side fallback stays fail-closed when provider is omitted/null.
+  const pricing = {
+    'claude-opus-5-5': { in: 9, out: 45 },
+    'my-alias': { in: 2, out: 8 },
+  };
+  assert.equal(
+    estimateCostUsd({
+      model: 'claude-opus-6-0',
+      requestedModel: 'claude-opus-5-5',
+      usage: { input: 1_000_000, output: 1_000_000 },
+      pricing,
+    }).usd,
+    null
+  );
+  assert.equal(
+    estimateCostUsd({
+      model: 'us.anthropic.claude-opus-6-0-v1:0',
+      requestedModel: 'my-alias',
+      provider: null,
+      usage: { input: 1_000_000, output: 1_000_000 },
+      pricing,
+    }).usd,
+    null
+  );
+  assert.equal(
+    estimateCostUsd({
+      model: 'mystery-fallback',
+      requestedModel: 'anthropic/claude-opus-5-5',
+      provider: null,
+      usage: { input: 1_000_000, output: 1_000_000 },
+      pricing,
+    }).usd,
+    null
+  );
+  // Non-Claude gateway alias with omitted provider still resolves via requestedModel.
+  assert.equal(
+    estimateCostUsd({
+      model: 'corp-gw/fast-v2',
+      requestedModel: 'my-alias',
+      usage: { input: 1_000_000, output: 1_000_000 },
+      pricing,
+    }).usd,
+    10
+  );
+
+  // Finding 5: merge() must not read inherited Object.prototype properties on base[key].
+  const mergedRoot = merge({}, { toString: undefined });
+  assert.equal(Object.hasOwn(mergedRoot, 'toString'), false);
+  assert.equal(mergedRoot.toString, Object.prototype.toString);
+  const mergedNested = merge({ a: { x: 1 } }, { a: { toString: undefined, valueOf: undefined } });
+  assert.equal(Object.hasOwn(mergedNested.a, 'toString'), false);
+  assert.equal(Object.hasOwn(mergedNested.a, 'valueOf'), false);
+  assert.equal(mergedNested.a.x, 1);
+});
+
+test('exploreContext and verifyFindings preserve response.model and requestedModel end-to-end', async () => {
+  const cfg = resolveConfig({
+    mode: 'external',
+    ai: {
+      provider: 'anthropic',
+      model: 'claude-opus-5-5',
+      fastModel: 'claude-haiku-4-5',
+      verifierModel: 'claude-haiku-4-5',
+      agentic: true,
+      verify: true,
+    },
+  });
+
+  // Unit check: exploreContext preserves response.model + requestedModel per step.
+  const explored = await exploreContext({
+    model: {
+      provider: 'anthropic',
+      capabilities: { supportsTools: true, supportsCaching: false },
+      messages: {
+        create: async () => ({
+          model: 'claude-opus-6-0',
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: 'context' }],
+          usage: { input_tokens: 1000, output_tokens: 100 },
+        }),
+      },
+    },
+    prompt: { user: 'diff' },
+    client: {},
+    pr: { number: 1, base: { sha: 'a' }, head: { sha: 'b' } },
+    config: cfg,
+    tier: 'deep',
+  });
+  assert.equal(explored.usages[0].model, 'claude-opus-6-0');
+  assert.equal(explored.usages[0].requestedModel, 'claude-haiku-4-5');
+
+  // Unit check: verifyFindings preserves response.model + requestedModel.
+  const verified = await verifyFindings({
+    model: {
+      provider: 'anthropic',
+      messages: {
+        create: async () => ({
+          model: 'claude-opus-6-0',
+          content: [{ type: 'text', text: '{"decisions":[{"index":0,"keep":true}]}' }],
+          usage: { input_tokens: 500, output_tokens: 50 },
+        }),
+      },
+    },
+    prompt: { user: 'diff' },
+    findings: [
+      {
+        file: 'src/app.js',
+        startLine: 1,
+        line: 1,
+        category: 'correctness',
+        severity: 'maintainer',
+        title: 'Bug',
+        detail: 'Detail',
+      },
+    ],
+    files: [{ filename: 'src/app.js', patch: '@@ -1,1 +1,1 @@\n+const a = 1;' }],
+    config: cfg,
+  });
+  assert.equal(verified.model, 'claude-opus-6-0');
+  assert.equal(verified.requestedModel, 'claude-haiku-4-5');
+
+  // End-to-end: Anthropic fallback to unlisted model during explore/verify marks spend partial & usd null.
+  const now = Date.UTC(2026, 11, 20, 12, 0, 0);
+  const events = [];
+  const client = makePrClient();
+  const fallbackModel = {
+    provider: 'anthropic',
+    capabilities: { supportsTools: true, supportsCaching: false },
+    messages: {
+      create: async req => {
+        if (req.tools) {
+          return {
+            model: 'claude-opus-6-0',
+            stop_reason: 'end_turn',
+            content: [{ type: 'text', text: 'explored' }],
+            usage: { input_tokens: 1000, output_tokens: 100 },
+          };
+        }
+        return {
+          model: 'claude-sonnet-6-0',
+          content: [{ type: 'text', text: '{"decisions":[{"index":0,"keep":true}]}' }],
+          usage: { input_tokens: 500, output_tokens: 50 },
+        };
+      },
+    },
+    beta: {
+      messages: {
+        stream: () => ({
+          finalMessage: async () => ({
+            model: 'claude-opus-5-5',
+            stop_reason: 'end_turn',
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  summary: 'Found one issue',
+                  findings: [
+                    {
+                      file: 'src/app.js',
+                      startLine: 1,
+                      line: 1,
+                      category: 'correctness',
+                      severity: 'maintainer',
+                      title: 'Bug',
+                      detail: 'Detail',
+                    },
+                  ],
+                }),
+              },
+            ],
+            usage: { input_tokens: 1000, output_tokens: 200 },
+          }),
+        }),
+      },
+    },
+  };
+  await triagePullRequest({
+    client,
+    config: cfg,
+    number: 42,
+    repo: 'acme/repo',
+    version: 'abcdef12',
+    botLogin: 'github-actions[bot]',
+    env: {},
+    log: () => {},
+    clock: () => now,
+    model: fallbackModel,
+    onRunComplete: event => events.push(event),
+  });
+  const aiBody = client.postedComments.find(body => body.startsWith(AI_MARKER));
+  assert.ok(aiBody);
+  assert.equal(readAiCost(aiBody)?.partial, true);
+  const aiEvent = events.find(e => e.phase === 'ai-review');
+  assert.equal(aiEvent?.usage?.usd, null);
+  assert.ok(aiEvent?.usage?.models.includes('claude-opus-6-0'));
+  assert.ok(aiEvent?.usage?.models.includes('claude-sonnet-6-0'));
+
+  // End-to-end positive case: OpenAI gateway alias on explore & verify prices via requestedModel.
+  const gwCfg = resolveConfig({
+    mode: 'external',
+    ai: {
+      provider: 'openai',
+      autoReview: 'always',
+      model: 'my-custom-main',
+      fastModel: 'my-custom-fast',
+      verifierModel: 'my-custom-fast',
+      agentic: true,
+      verify: true,
+      pricing: {
+        'my-custom-main': { in: 10, out: 20 },
+        'my-custom-fast': { in: 2, out: 4 },
+      },
+    },
+  });
+  const gwEvents = [];
+  const gwClient = makePrClient();
+  const gwModel = {
+    provider: 'openai',
+    capabilities: { supportsTools: true, supportsCaching: false },
+    messages: {
+      create: async req => ({
+        model: 'corp-gw/fast-v2',
+        stop_reason: 'end_turn',
+        content: [
+          {
+            type: 'text',
+            text: req.tools ? 'explored' : '{"decisions":[{"index":0,"keep":true}]}',
+          },
+        ],
+        usage: { input_tokens: 1_000_000, output_tokens: 0 },
+      }),
+    },
+    beta: {
+      messages: {
+        stream: () => ({
+          finalMessage: async () => ({
+            model: 'corp-gw/main-v2',
+            stop_reason: 'end_turn',
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  summary: 'Found one issue',
+                  findings: [
+                    {
+                      file: 'src/app.js',
+                      startLine: 1,
+                      line: 1,
+                      category: 'correctness',
+                      severity: 'maintainer',
+                      title: 'Bug',
+                      detail: 'Detail',
+                    },
+                  ],
+                }),
+              },
+            ],
+            usage: { input_tokens: 1_000_000, output_tokens: 0 },
+          }),
+        }),
+      },
+    },
+  };
+  await triagePullRequest({
+    client: gwClient,
+    config: gwCfg,
+    number: 42,
+    repo: 'acme/repo',
+    version: 'abcdef12',
+    botLogin: 'github-actions[bot]',
+    env: {},
+    log: () => {},
+    clock: () => now,
+    model: gwModel,
+    onRunComplete: event => gwEvents.push(event),
+  });
+  const gwAiBody = gwClient.postedComments.find(body => body.startsWith(AI_MARKER));
+  assert.ok(gwAiBody);
+  // explore ($2) + review ($10) + verify ($2) = $14
+  assert.deepEqual(readAiCost(gwAiBody), { month: '2026-12', usd: 14, partial: false });
+  const gwAiEvent = gwEvents.find(e => e.phase === 'ai-review');
+  assert.equal(gwAiEvent?.usage?.usd, 14);
 });

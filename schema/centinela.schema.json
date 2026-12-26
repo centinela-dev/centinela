@@ -246,10 +246,10 @@
             "required": ["in", "out"],
             "additionalProperties": false,
             "properties": {
-              "in": { "type": "number", "minimum": 0 },
-              "out": { "type": "number", "minimum": 0 },
-              "cacheRead": { "type": "number", "minimum": 0 },
-              "cacheWrite": { "type": "number", "minimum": 0 }
+              "in": { "type": "number", "minimum": 0, "maximum": 1000000 },
+              "out": { "type": "number", "minimum": 0, "maximum": 1000000 },
+              "cacheRead": { "type": "number", "minimum": 0, "maximum": 1000000 },
+              "cacheWrite": { "type": "number", "minimum": 0, "maximum": 1000000 }
             }
           },
           "description": "Optional per-model USD per 1M token overrides ({ in, out, cacheRead?, cacheWrite? }) for unlisted, newly released, or custom-hosted models."

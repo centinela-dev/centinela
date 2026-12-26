@@ -223,22 +223,20 @@ export function canonicalizeModelId(raw = '') {
   return id;
 }
 
+export const MAX_PRICING_RATE_USD = 1_000_000;
+
+const isFiniteRate = value =>
+  typeof value === 'number' &&
+  Number.isFinite(value) &&
+  value >= 0 &&
+  value <= MAX_PRICING_RATE_USD;
+
 function isValidPricingRate(entry) {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
-  if (!(typeof entry.in === 'number' && Number.isFinite(entry.in) && entry.in >= 0)) return false;
-  if (!(typeof entry.out === 'number' && Number.isFinite(entry.out) && entry.out >= 0)) return false;
-  if (
-    entry.cacheRead !== undefined &&
-    !(typeof entry.cacheRead === 'number' && Number.isFinite(entry.cacheRead) && entry.cacheRead >= 0)
-  ) {
-    return false;
-  }
-  if (
-    entry.cacheWrite !== undefined &&
-    !(typeof entry.cacheWrite === 'number' && Number.isFinite(entry.cacheWrite) && entry.cacheWrite >= 0)
-  ) {
-    return false;
-  }
+  if (entry.long !== undefined) return false;
+  if (!isFiniteRate(entry.in) || !isFiniteRate(entry.out)) return false;
+  if (entry.cacheRead !== undefined && !isFiniteRate(entry.cacheRead)) return false;
+  if (entry.cacheWrite !== undefined && !isFiniteRate(entry.cacheWrite)) return false;
   return true;
 }
 
@@ -274,6 +272,28 @@ function lookupBuiltinPricing(model) {
   return Object.hasOwn(MODEL_PRICING, canonical) ? MODEL_PRICING[canonical] : null;
 }
 
+function parseTokenCount(raw) {
+  if (raw === undefined || raw === null) return 0;
+  if (typeof raw !== 'number' && typeof raw !== 'string') return null;
+  if (typeof raw === 'string' && !raw.trim()) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function allowRequestedModelFallback({ model, requestedModel, provider }) {
+  if (!requestedModel) return false;
+  if (provider === 'anthropic' || provider === 'anthropic-wif') return false;
+  if (!provider) {
+    if (
+      /^claude-/i.test(canonicalizeModelId(model)) ||
+      /^claude-/i.test(canonicalizeModelId(requestedModel))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function estimateCostUsd({
   model = '',
   requestedModel = null,
@@ -282,10 +302,22 @@ export function estimateCostUsd({
   pricing = null,
 } = {}) {
   if (!usage) return null;
-  const input = Number(usage.input ?? usage.input_tokens ?? 0) || 0;
-  const output = Number(usage.output ?? usage.output_tokens ?? 0) || 0;
-  const cacheRead = Number(usage.cacheRead ?? usage.cache_read_input_tokens ?? 0) || 0;
-  const cacheWrite = Number(usage.cacheWrite ?? usage.cache_creation_input_tokens ?? 0) || 0;
+  const rawInput = parseTokenCount(usage.input ?? usage.input_tokens);
+  const rawOutput = parseTokenCount(usage.output ?? usage.output_tokens);
+  const rawCacheRead = parseTokenCount(usage.cacheRead ?? usage.cache_read_input_tokens);
+  const rawCacheWrite = parseTokenCount(usage.cacheWrite ?? usage.cache_creation_input_tokens);
+  const input = rawInput ?? 0;
+  const output = rawOutput ?? 0;
+  const cacheRead = rawCacheRead ?? 0;
+  const cacheWrite = rawCacheWrite ?? 0;
+  if (
+    rawInput === null ||
+    rawOutput === null ||
+    rawCacheRead === null ||
+    rawCacheWrite === null
+  ) {
+    return { usd: null, input, output, cacheRead, cacheWrite };
+  }
 
   let listed = lookupUserPricing(model, pricing);
   if (!listed) {
@@ -294,22 +326,46 @@ export function estimateCostUsd({
     }
     listed = lookupBuiltinPricing(model);
     // Anthropic server-side fallbacks change the actual billed model, so never price them by requestedModel.
-    if (!listed && requestedModel && provider !== 'anthropic' && provider !== 'anthropic-wif') {
+    if (!listed && allowRequestedModelFallback({ model, requestedModel, provider })) {
       listed = lookupUserPricing(requestedModel, pricing);
     }
   }
   if (!listed) return { usd: null, input, output, cacheRead, cacheWrite };
-  const isLong = listed.long && input + cacheRead + cacheWrite > listed.long.over;
+  const totalPromptTokens = input + cacheRead + cacheWrite;
+  if (!Number.isFinite(totalPromptTokens)) {
+    return { usd: null, input, output, cacheRead, cacheWrite };
+  }
+  const isLong =
+    Object.hasOwn(listed, 'long') && listed.long && totalPromptTokens > listed.long.over;
   const rates = isLong ? { ...listed, ...listed.long } : listed;
   const caps = provider ? providerCapabilities(provider) : null;
   const cacheReadRate = rates.cacheRead ?? rates.in * (caps?.cacheReadMultiplier ?? 0.1);
   const cacheWriteRate = rates.cacheWrite ?? rates.in * (caps?.cacheWriteMultiplier ?? 1.25);
-  const usd =
-    (input * rates.in +
-      cacheWrite * cacheWriteRate +
-      cacheRead * cacheReadRate +
-      output * rates.out) /
-    1_000_000;
+  if (
+    !Number.isFinite(rates.in) ||
+    rates.in < 0 ||
+    !Number.isFinite(rates.out) ||
+    rates.out < 0 ||
+    !Number.isFinite(cacheReadRate) ||
+    cacheReadRate < 0 ||
+    !Number.isFinite(cacheWriteRate) ||
+    cacheWriteRate < 0
+  ) {
+    return { usd: null, input, output, cacheRead, cacheWrite };
+  }
+  const parts = [
+    input * rates.in,
+    cacheWrite * cacheWriteRate,
+    cacheRead * cacheReadRate,
+    output * rates.out,
+  ];
+  if (parts.some(p => !Number.isFinite(p) || p < 0)) {
+    return { usd: null, input, output, cacheRead, cacheWrite };
+  }
+  const usd = (parts[0] + parts[1] + parts[2] + parts[3]) / 1_000_000;
+  if (!Number.isFinite(usd) || usd < 0) {
+    return { usd: null, input, output, cacheRead, cacheWrite };
+  }
   return { usd, input, output, cacheRead, cacheWrite };
 }
 
