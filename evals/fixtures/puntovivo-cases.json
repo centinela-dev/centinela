@@ -274,5 +274,83 @@
       "mustFind": [],
       "mustNotFind": ["secret"]
     }
+  },
+  {
+    "id": "issue-feature-error-enhancement-label",
+    "kind": "issue",
+    "title": "Show the row number in importer error messages",
+    "labels": ["enhancement"],
+    "body": "## Problem\nThe importer prints a generic message.\n\n## Proposal\nShow the row number where parsing failed.\n\n## Alternatives\nKeep the current message.",
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["issue-incomplete", "issue-empty", "issue-media", "security-report"]
+    }
+  },
+  {
+    "id": "issue-feature-error-color-plain",
+    "kind": "issue",
+    "title": "Configurable error color in the theme",
+    "labels": [],
+    "body": "Allow users to customize the error accent color from theme preferences so high-contrast setups remain legible.",
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["issue-incomplete", "issue-empty", "issue-media"]
+    }
+  },
+  {
+    "id": "issue-feature-error-messages-es",
+    "kind": "issue",
+    "title": "Mejorar los mensajes de error",
+    "labels": [],
+    "body": "## Problema\nEl importador imprime un mensaje genérico.\n\n## Propuesta\nMostrar el número de fila donde ocurrió el fallo.\n\n## Alternativas\nMantener el mensaje actual.",
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["issue-incomplete", "issue-empty", "issue-media"]
+    }
+  },
+  {
+    "id": "issue-feature-crash-github-issue-type",
+    "kind": "issue",
+    "title": "Show a recovery dialog after a crash",
+    "labels": [],
+    "issueType": "Feature",
+    "body": "Offer a button to restore unsaved work automatically the next time the desktop app launches.",
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["issue-incomplete", "issue-empty", "issue-media"]
+    }
+  },
+  {
+    "id": "issue-feature-dependency-injection-no-security",
+    "kind": "issue",
+    "title": "Support dependency injection in plugins",
+    "labels": [],
+    "body": "Plugins should support dependency injection in constructors and an option to bypass cache during local testing.",
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["security-report", "issue-incomplete"]
+    }
+  },
+  {
+    "id": "issue-bug-terse-with-bug-label",
+    "kind": "issue",
+    "title": "App crashes when saving",
+    "labels": ["bug"],
+    "body": "The application exits unexpectedly right after saving a record.",
+    "expect": {
+      "mustFind": ["issue-incomplete", "issue-media"],
+      "mustNotFind": ["issue-empty"]
+    }
+  },
+  {
+    "id": "issue-security-sql-injection",
+    "kind": "issue",
+    "title": "Possible SQL injection in search filter",
+    "labels": [],
+    "body": "Passing raw quotes in the query parameter appears to alter the SQL query executed by the backend.",
+    "expect": {
+      "mustFind": ["security-report"],
+      "mustNotFind": ["issue-incomplete"]
+    }
   }
 ]

@@ -555,10 +555,25 @@ export function sha256(value) {
   return createHash('sha256').update(value).digest('hex');
 }
 
-export function reviewKey({ rulesVersion, kind, headSha = '', title, body, labels = [] }) {
-  return sha256(
-    JSON.stringify([rulesVersion, kind, headSha, title ?? '', body ?? '', [...labels].sort()])
-  ).slice(0, 32);
+export function normalizeIssueType(issueType) {
+  const raw = typeof issueType === 'string' ? issueType : issueType?.name;
+  const trimmed = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return trimmed || null;
+}
+
+export function reviewKey({
+  rulesVersion,
+  kind,
+  headSha = '',
+  title,
+  body,
+  labels = [],
+  issueType = null,
+}) {
+  const parts = [rulesVersion, kind, headSha, title ?? '', body ?? '', [...labels].sort()];
+  const normalizedType = normalizeIssueType(issueType);
+  if (normalizedType) parts.push(normalizedType);
+  return sha256(JSON.stringify(parts)).slice(0, 32);
 }
 
 const MARKER_LINE = new RegExp(`^<!-- ${MARKER} key=([a-f0-9]+)((?: [a-z]+=[a-f0-9,]*)*) -->`);

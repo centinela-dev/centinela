@@ -2707,3 +2707,354 @@ test('the secret rule stays linear on a very long line', () => {
     assert.ok(performance.now() - start < 2_000, `${unit} took too long`);
   }
 });
+
+test('issue triage does not misclassify feature requests as blocking bugs', () => {
+  const proposalBody = [
+    '## Problem',
+    'The importer prints a generic message.',
+    '',
+    '## Proposal',
+    'Show the row number where parsing failed.',
+    '',
+    '## Alternatives',
+    'Keep the current message.',
+  ].join('\n');
+  const plainBody =
+    'It would be helpful to make this configurable from the settings menu for power users.';
+
+  // Non-bug labels exclude even strong bug words, case-insensitively.
+  for (const label of ['enhancement', 'Enhancement', 'documentation', 'question', 'feature']) {
+    assert.deepEqual(
+      checkIssue({
+        title: 'Show the row number in importer error messages',
+        body: plainBody,
+        labels: [label],
+        config,
+      }),
+      [],
+      `label=${label}`
+    );
+    assert.deepEqual(
+      checkIssue({
+        title: 'App crashes when saving should offer recovery',
+        body: plainBody,
+        labels: [label],
+        config,
+      }),
+      [],
+      `strong title with label=${label}`
+    );
+  }
+
+  // Configured bugLabel always wins over non-bug labels, issueType, prefixes, and feature headings.
+  assert.deepEqual(
+    ids(
+      checkIssue({
+        title: 'feat: show row number in error messages',
+        body: proposalBody,
+        labels: ['bug', 'enhancement'],
+        issueType: 'Feature',
+        config,
+      })
+    ),
+    ['issue-incomplete:blocking', 'issue-media:suggestion']
+  );
+
+  // Custom bugLabel wins and matches custom issueType.
+  const customBug = resolveConfig({ issues: { bugLabel: 'defect' } });
+  assert.deepEqual(
+    ids(
+      checkIssue({
+        title: 'Configurable error color in the theme',
+        body: proposalBody,
+        labels: ['defect', 'enhancement'],
+        issueType: 'Feature',
+        config: customBug,
+      })
+    ),
+    ['issue-incomplete:blocking', 'issue-media:suggestion']
+  );
+  assert.deepEqual(
+    ids(
+      checkIssue({
+        title: 'Unexpected output on export',
+        body: plainBody,
+        labels: [],
+        issueType: 'Defect',
+        config: customBug,
+      })
+    ),
+    ['issue-incomplete:blocking', 'issue-media:suggestion']
+  );
+
+  // Non-bug title prefixes exclude error/crash titles.
+  for (const title of [
+    'feat: show row number in error messages',
+    'feat(importer): show error row',
+    'docs: document crash recovery',
+    'chore(deps): handle crash in build script',
+    'Feature request: configurable error color',
+    '[Feature Request] Show row number in error messages',
+    'Solicitud de función: mejorar los mensajes de error',
+  ]) {
+    assert.deepEqual(checkIssue({ title, body: plainBody, labels: [], config }), [], title);
+  }
+
+  // Similar words that are not prefixes still trigger strong bug checks.
+  for (const title of ['Feature crashes on startup', 'Documentation page crashes on load']) {
+    assert.deepEqual(
+      ids(checkIssue({ title, body: plainBody, labels: [], config })),
+      ['issue-incomplete:suggestion'],
+      title
+    );
+  }
+
+  // GitHub Issue Type excludes non-Bug types and blocks Bug type (string or REST object).
+  for (const issueType of ['Feature', { name: 'Task' }]) {
+    assert.deepEqual(
+      checkIssue({
+        title: 'App crashes when saving',
+        body: plainBody,
+        labels: [],
+        issueType,
+        config,
+      }),
+      []
+    );
+  }
+  for (const issueType of ['Bug', { name: 'Bug' }]) {
+    assert.deepEqual(
+      ids(
+        checkIssue({
+          title: 'Unexpected behavior on login',
+          body: plainBody,
+          labels: [],
+          issueType,
+          config,
+        })
+      ),
+      ['issue-incomplete:blocking', 'issue-media:suggestion']
+    );
+  }
+
+  // Feature-request sections suppress bug triage when no bug-form section is present.
+  assert.deepEqual(
+    checkIssue({
+      title: 'Offer crash recovery prompt',
+      body: proposalBody,
+      labels: [],
+      config,
+    }),
+    []
+  );
+  const ghFeatureTemplate = [
+    '### Is your feature request related to a problem? Please describe.',
+    'When parsing fails, the error message is too generic.',
+    '',
+    "### Describe the solution you'd like",
+    'Include the line number in the error text.',
+  ].join('\n');
+  assert.deepEqual(
+    checkIssue({
+      title: 'Better importer error messages',
+      body: ghFeatureTemplate,
+      labels: [],
+      config,
+    }),
+    []
+  );
+
+  // Weak title words in plain prose do not trigger issue-incomplete without a body bug hint.
+  for (const title of [
+    'Configurable error color in the theme',
+    'Mejorar los mensajes de error',
+    'Custom exception handler in parser',
+  ]) {
+    assert.deepEqual(checkIssue({ title, body: plainBody, labels: [], config }), [], title);
+  }
+
+  // Weak title words WITH a body bug hint block as incomplete bug reports.
+  for (const body of [
+    'Export fails with:\n    at exportCsv (src/export.mjs:42:5)\nPlease investigate.',
+    'Happens on v2.1.0 during batch export of large files.',
+    'When I click export, the server returns HTTP 500.',
+    'Cuando abro la pantalla de ventas aparece un error inesperado.',
+  ]) {
+    assert.deepEqual(
+      ids(checkIssue({ title: 'Error 500 on export', body, labels: [], config })),
+      ['issue-incomplete:blocking', 'issue-media:suggestion'],
+      body
+    );
+  }
+
+  // Strong bug title: blocks with bug label or body hint, suggests without either (no media nag).
+  const terse = 'The app shuts down abruptly without saving the current file.';
+  assert.deepEqual(
+    ids(checkIssue({ title: 'App crashes when saving', body: terse, labels: ['bug'], config })),
+    ['issue-incomplete:blocking', 'issue-media:suggestion']
+  );
+  assert.deepEqual(
+    ids(checkIssue({ title: 'App crashes when saving', body: terse, labels: [], config })),
+    ['issue-incomplete:suggestion']
+  );
+  assert.deepEqual(
+    ids(
+      checkIssue({
+        title: 'App crashes when saving',
+        body: 'It crashes every time I save a draft in the editor.',
+        labels: [],
+        config,
+      })
+    ),
+    ['issue-incomplete:blocking', 'issue-media:suggestion']
+  );
+
+  // Empty body still blocks even on enhancement issues; omitted labels do not throw.
+  assert.deepEqual(
+    ids(checkIssue({ title: 'Idea', body: 'short', labels: ['enhancement'], config })),
+    ['issue-empty:blocking']
+  );
+  assert.deepEqual(
+    checkIssue({ title: 'Configurable error color in the theme', body: plainBody, config }),
+    []
+  );
+
+  // Repeated calls stay deterministic (no sticky /g lastIndex state).
+  const repeat = {
+    title: 'App crashes when saving',
+    body: terse,
+    labels: [],
+    config,
+  };
+  assert.deepEqual(checkIssue(repeat), checkIssue(repeat));
+});
+
+test('security-report avoids generic injection and bypass terms while catching real reports', () => {
+  for (const [title, body] of [
+    [
+      'Support dependency injection in plugins',
+      'Plugins should support dependency injection in constructors.',
+    ],
+    [
+      'Soporte para inyección de dependencias',
+      'Permitir inyección de dependencias en los controladores de módulos.',
+    ],
+    [
+      'Allow admins to bypass cache on refresh',
+      'Add a flag to bypass cache when reloading the catalog.',
+    ],
+    [
+      'Option to bypass proxy for localhost',
+      'CLI requests to localhost should bypass proxy settings by default.',
+    ],
+    [
+      'Flag to bypass pre-commit hooks',
+      'Document how contributors can bypass pre-commit hooks in emergencies.',
+    ],
+  ]) {
+    assert.deepEqual(
+      checkIssue({ title, body, labels: [], config }).filter(f => f.id === 'security-report'),
+      [],
+      title
+    );
+  }
+
+  for (const [title, body] of [
+    ['Possible SQL injection in search', 'Unescaped query parameter alters the SQL statement.'],
+    ['Command injection in CLI', 'Untrusted branch names are passed to a shell command.'],
+    ['Inyección SQL en reportes', 'El filtro de fechas acepta comillas sin escapar en SQL.'],
+    ['Inyeccion de comandos', 'Un argumento sin validar ejecuta comandos del sistema.'],
+    ['Possible XSS in receipts', 'The receipt template renders raw HTML from the name.'],
+    ['Auth bypass when header is empty', 'Requests without the token reach admin routes.'],
+    ['Users can bypass authentication', 'Removing the cookie still loads the private endpoint.'],
+    ['Bypass de autenticación en webhook', 'Un header vacío permite omitir la firma.'],
+    ['CVE-2026-99999 in parser', 'The bundled parser is affected by a known advisory.'],
+    ['Security vulnerability in webhook', 'Details can be shared privately with maintainers.'],
+  ]) {
+    assert.deepEqual(
+      ids(checkIssue({ title, body, labels: [], config }).filter(f => f.id === 'security-report')),
+      ['security-report:suggestion'],
+      title
+    );
+  }
+});
+
+test('reviewKey includes issueType and triageIssue recomputes when classification changes', async () => {
+  const base = { rulesVersion: 'r1', kind: 'issue', title: 't', body: 'b', labels: [] };
+  assert.equal(reviewKey(base), reviewKey({ ...base, issueType: null }));
+  assert.notEqual(reviewKey(base), reviewKey({ ...base, issueType: 'Feature' }));
+  assert.notEqual(
+    reviewKey({ ...base, issueType: 'Bug' }),
+    reviewKey({ ...base, issueType: 'Feature' })
+  );
+
+  const options = {
+    config: { ...config, issues: { ...config.issues, aiTriage: false } },
+    number: 74,
+    dryRun: false,
+    force: false,
+    repo: 'o/r',
+    version: 'v1',
+    env: {},
+    log: () => {},
+  };
+  const issueBase = {
+    number: 74,
+    state: 'open',
+    title: 'Show the row number in importer error messages',
+    body: 'It crashes every time I import a bad CSV without a row number.',
+    user: { login: 'ana' },
+    author_association: 'NONE',
+    labels: [],
+  };
+
+  // Feature GitHub Issue Type stays clean with no comment and no needs-info label.
+  const featureClient = fakeClient({
+    issue: { ...issueBase, type: { name: 'Feature' } },
+  });
+  await triageIssue({ ...options, client: featureClient });
+  assert.deepEqual(featureClient.writes, []);
+
+  // Initially triaged as a blocking bug report (weak title + body hint).
+  const firstClient = fakeClient({ issue: issueBase });
+  await triageIssue({ ...options, client: firstClient });
+  const initialComment = firstClient.writes.find(w => w[0] === 'comment')[2];
+  assert.ok(firstClient.writes.some(w => w[0] === 'add' && w[1] === config.labels.needsInfo.name));
+
+  // Maintainer adds enhancement: reviewKey changes, comment updates, needs-info is removed.
+  const relabeledClient = fakeClient({
+    issue: {
+      ...issueBase,
+      labels: [{ name: config.labels.needsInfo.name }, { name: 'enhancement' }],
+    },
+    comments: [{ id: 10, user: { type: 'Bot' }, body: initialComment }],
+  });
+  await triageIssue({ ...options, client: relabeledClient });
+  assert.ok(
+    relabeledClient.writes.some(w => w[0] === 'comment' && w[1] === 10),
+    'relabeling with enhancement updates the existing bot comment'
+  );
+  assert.ok(
+    relabeledClient.writes.some(w => w[0] === 'remove' && w[1] === config.labels.needsInfo.name),
+    'relabeling with enhancement removes needs-info'
+  );
+
+  // Maintainer changes GitHub Issue Type to Feature: reviewKey changes and needs-info is removed.
+  const retypedClient = fakeClient({
+    issue: {
+      ...issueBase,
+      labels: [{ name: config.labels.needsInfo.name }],
+      type: { name: 'Feature' },
+    },
+    comments: [{ id: 10, user: { type: 'Bot' }, body: initialComment }],
+  });
+  await triageIssue({ ...options, client: retypedClient });
+  assert.ok(
+    retypedClient.writes.some(w => w[0] === 'comment' && w[1] === 10),
+    'changing issue.type to Feature updates the existing bot comment'
+  );
+  assert.ok(
+    retypedClient.writes.some(w => w[0] === 'remove' && w[1] === config.labels.needsInfo.name),
+    'changing issue.type to Feature removes needs-info'
+  );
+});

@@ -4,6 +4,7 @@ import {
   matcher,
   MAX_PATTERN_LINE_LENGTH,
   normalizeHeading,
+  normalizeIssueType,
   section,
   sections,
   words,
@@ -404,8 +405,19 @@ export function checkPullRequest(ctx) {
   ];
 }
 
-const BUG_TITLE = words([
-  ...'bug bugs error errores crash crashes crashed crashea falla falló fallo problema broken fails failing freeze freezes frozen congela hangs exception excepción regression regresión roto rota wrong incorrecto'.split(
+const NON_BUG_LABELS = new Set([
+  'enhancement',
+  'documentation',
+  'question',
+  'feature',
+  'feature request',
+  'docs',
+]);
+const NON_BUG_TITLE =
+  /^(?:(?:feat|docs|chore)(?:\([\w./-]+\))?!?:|\[\s*(?:feature(?:\s+request)?|enhancement|docs|documentation|question|rfc|proposal|propuesta)\s*\]|(?:feature\s+request|solicitud\s+de\s+(?:funci[oó]n|caracter[ií]stica))(?:\b|[:\-–—])|(?:feature|enhancement|rfc|proposal|propuesta)\s*[:\-–—])/i;
+const CONVENTIONAL_FIX = /^fix(\([\w./-]+\))?:/i;
+const BUG_TITLE_STRONG = words([
+  ...'bug bugs crash crashes crashed crashea falla falló fails failing broken roto rota freeze freezes frozen congela hangs regression regresión'.split(
     ' '
   ),
   ...['no funciona', 'deja de funcionar', 'se cierra', 'se cuelga', 'se traba', 'se bloquea'],
@@ -413,9 +425,31 @@ const BUG_TITLE = words([
   ...['pantalla en blanco', 'not working', "doesn't work", 'does not work', 'stopped working'],
   ...["won't open", "won't start", 'blank screen', 'stack trace'],
 ]);
-const SECURITY = words(
-  'vulnerability vulnerabilidad exploit cve xss injection inyección rce bypass'.split(' ')
+// Ambiguous nouns common in feature requests; only classify as a bug when the body confirms it.
+const BUG_TITLE_WEAK = words(
+  'error errores exception excepción fallo problema wrong incorrecto'.split(' ')
 );
+// Require attack-specific phrases for generic words like injection or bypass.
+const SECURITY = words([
+  ...'vulnerability vulnerabilidad vulnerabilidades exploit cve xss rce csrf ssrf xxe ssti'.split(
+    ' '
+  ),
+  'privilege escalation',
+  'escalada de privilegios',
+  'path traversal',
+  'directory traversal',
+  'remote code execution',
+  'arbitrary code execution',
+  'ejecuci[oó]n remota de c[oó]digo',
+  '(?:sql|nosql|command|code|prompt|html|script|ldap|xpath|crlf|header|template|shell|os|css|xml|log)\\s+injection',
+  'injection\\s+attack',
+  'inyecci[oó]n\\s+(?:de\\s+)?(?:sql|nosql|comandos?|c[oó]digo|prompt|html|script|ldap|xpath|crlf|cabeceras?|headers?|plantillas?|shell|xml)',
+  'ataque\\s+de\\s+inyecci[oó]n',
+  '(?:auth|authentication|authorization|login|permission|access\\s+control|security|sandbox|csrf|xss|rls|2fa|mfa|rate[- ]limit|signature|verification)\\s+bypass',
+  'bypass(?:es|ed|ing)?\\s+(?:the\\s+)?(?:auth|authentication|authorization|login|permissions?|access\\s+control|security|sandbox|csrf|xss|rls|2fa|mfa|signature|verification)',
+  'bypass\\s+de\\s+(?:autenticaci[oó]n|autorizaci[oó]n|permisos|seguridad|control\\s+de\\s+acceso|verificaci[oó]n)',
+  '(?:evadir|saltar(?:se)?)\\s+(?:la\\s+)?(?:autenticaci[oó]n|autorizaci[oó]n|seguridad|verificaci[oó]n)',
+]);
 const REPRO = ['steps to reproduce', 'pasos para reproducir', 'reproduction', 'reproducción'];
 const EXPECTED = [
   ...['expected behavior', 'comportamiento esperado', 'expected', 'esperado'],
@@ -427,12 +461,55 @@ const HAPPENED = [
   ...['qué ocurrió', '¿qué ocurrió', 'qué sucedió', '¿qué sucedió'],
 ];
 const ACTUAL = ['actual behavior', 'comportamiento actual', 'actual'];
+const BUG_FORM_SECTIONS = [REPRO, EXPECTED, ACTUAL, HAPPENED];
+const FEATURE_SECTIONS = [
+  'proposal',
+  'propuesta',
+  'proposed solution',
+  'solución propuesta',
+  'solucion propuesta',
+  'alternatives',
+  'alternativas',
+  'alternatives considered',
+  'alternativas consideradas',
+  'describe the solution',
+  'describe alternatives',
+  'is your feature request',
+  'feature description',
+  'descripción de la función',
+  'descripcion de la funcion',
+  'descripción de la característica',
+  'descripcion de la caracteristica',
+  'use case',
+  'caso de uso',
+  'user story',
+  'historia de usuario',
+];
 const VERSION = ['version', 'versión', 'app version', 'versión de la app'];
 const PLATFORM = ['operating system', 'sistema operativo', 'platform', 'plataforma', 'os'];
+const SEMVER = /\bv?\d+\.\d+\.\d+\b/;
+const STACK_TRACE =
+  /(?:^[ \t]+at\s+\S[^\n]{0,160}:\d+|^[ \t]*Traceback \(most recent call last\):|^[ \t]*File "[^"\n]{1,200}", line \d+|^[ \t]*goroutine \d+ \[|^[ \t]*panic:\s|\bException in thread\b|\bstack backtrace:|panicked at\s|\b(?:EXC_BAD_ACCESS|SIGSEGV|SIGABRT)\b)/m;
+const REPRO_PHRASE =
+  /(?<!\p{L})(?:(?:when|whenever|every time|each time)\s+i|steps to reproduce|to reproduce|cada vez que|pasos para reproducir|para reproducir|(?:ocurre|pasa|sucede|falla|se cierra)\s+(?:cuando|al)|cuando\s+(?:abro|guardo|imprimo|cierro|inicio|ejecuto|hago|intento|uso|selecciono|exporto|importo|copio|edito|elimino|creo|actualizo|instalo|cargo|pulso|presiono)|al\s+(?:abrir|guardar|imprimir|cerrar|iniciar|ejecutar|intentar|exportar|importar|copiar|editar|eliminar|cargar))(?!\p{L})/iu;
 
 // What GitHub writes for a form field left empty; a dropdown writes "None".
 const NO_ANSWER = /^(?:_no response_|none)$/i;
 const BOLD_HEADING = /^\*\*([^*\n]{1,200})\*\*:?[ \t]*\r?$/gm;
+
+/** Labels that affect whether checkIssue classifies an issue as a bug report. */
+export function isIssueClassificationLabel(name, config) {
+  if (typeof name !== 'string') return false;
+  const lower = name.trim().toLowerCase();
+  const bugLabel = config?.issues?.bugLabel?.trim().toLowerCase();
+  return (Boolean(bugLabel) && lower === bugLabel) || NON_BUG_LABELS.has(lower);
+}
+
+function hasBugLabel(labels, config) {
+  const bugLabel = config?.issues?.bugLabel?.trim().toLowerCase();
+  if (!bugLabel) return false;
+  return labels.some(name => typeof name === 'string' && name.trim().toLowerCase() === bugLabel);
+}
 
 /**
  * A bug report field: its answer, '' when left empty, or null when the report does not have it.
@@ -454,6 +531,36 @@ function reportField(parsed, names) {
   return found;
 }
 
+function hasBugBodyHint(body, parsed, versionNames) {
+  const bugFields = [...BUG_FORM_SECTIONS, versionNames, PLATFORM];
+  if (bugFields.some(names => reportField(parsed, names) !== null)) return true;
+  return STACK_TRACE.test(body) || SEMVER.test(body) || REPRO_PHRASE.test(body);
+}
+
+function classifyBugIssue({ title, body, labels, issueType, config, parsed, versionNames }) {
+  if (hasBugLabel(labels, config)) return 'blocking';
+  const hasNonBugLabel = labels.some(
+    name => typeof name === 'string' && NON_BUG_LABELS.has(name.trim().toLowerCase())
+  );
+  if (hasNonBugLabel || NON_BUG_TITLE.test(title.trim())) return null;
+
+  const type = normalizeIssueType(issueType);
+  if (type) {
+    const bugLabel = config?.issues?.bugLabel?.trim().toLowerCase() || 'bug';
+    return type === 'bug' || type === 'bug report' || type === bugLabel ? 'blocking' : null;
+  }
+
+  const hasBugFormSection = BUG_FORM_SECTIONS.some(names => reportField(parsed, names) !== null);
+  if (reportField(parsed, FEATURE_SECTIONS) !== null && !hasBugFormSection) return null;
+
+  const strong = title.match(BUG_TITLE_STRONG) !== null || CONVENTIONAL_FIX.test(title.trim());
+  const weak = !strong && title.match(BUG_TITLE_WEAK) !== null;
+  if (!strong && !weak) return null;
+
+  if (hasBugBodyHint(body, parsed, versionNames)) return 'blocking';
+  return strong ? 'suggestion' : null;
+}
+
 const CODE_REF_LINE = /[\w./-]+\.(?:[cm]?[jt]sx?|swift|go|rs|py|sql|sh):\d+/;
 
 /** Engineering bug reports cite source locations directly and do not need end-user OS/version forms. */
@@ -463,7 +570,7 @@ export function isCodeBugReport(title = '', body = '') {
   const hasStructuredAnalysis = /^##\s+(where|impact|root cause|suggested direction|context)\b/im.test(
     body
   );
-  const conventionalFix = /^fix(\([\w./-]+\))?:/i.test(title.trim());
+  const conventionalFix = CONVENTIONAL_FIX.test(title.trim());
   return hasCodeRef && (hasStructuredAnalysis || conventionalFix);
 }
 
@@ -473,28 +580,41 @@ export function checkIssue(ctx) {
   const versionNames = product
     ? [...VERSION, `${product} version`, `versión de ${product}`]
     : VERSION;
+  const title = ctx.title ?? '';
   const body = ctx.body ?? '';
-  const text = `${ctx.title}\n${body}`;
+  const labels = ctx.labels ?? [];
+  const text = `${title}\n${body}`;
   if (text.match(SECURITY)) results.push(finding('security-report', 'suggestion'));
 
-  const isBug =
-    ctx.labels.includes(ctx.config.issues.bugLabel) ||
-    ctx.title.match(BUG_TITLE) !== null ||
-    /^fix(\([\w./-]+\))?:/i.test(ctx.title.trim());
   if (body.trim().length < 30) {
     results.push(finding('issue-empty', 'blocking'));
     return results;
   }
-  if (!isBug || isCodeBugReport(ctx.title, body)) return results;
+  if (isCodeBugReport(title, body)) return results;
 
   const fields = [REPRO, EXPECTED, ACTUAL, HAPPENED, versionNames, PLATFORM];
+  const headingFields = [...fields, FEATURE_SECTIONS];
   // Markdown templates often title a field in bold. Other bold lines stay part of their section.
   const parsed = sections(
-    body.replace(BOLD_HEADING, (line, title) => {
-      const known = new Map([[title.toLowerCase().trim(), '']]);
-      return fields.some(names => reportField(known, names) !== null) ? `### ${title}` : line;
+    body.replace(BOLD_HEADING, (line, heading) => {
+      const known = new Map([[heading.toLowerCase().trim(), '']]);
+      return headingFields.some(names => reportField(known, names) !== null)
+        ? `### ${heading}`
+        : line;
     })
   );
+
+  const bugSeverity = classifyBugIssue({
+    title,
+    body,
+    labels,
+    issueType: ctx.issueType,
+    config: ctx.config,
+    parsed,
+    versionNames,
+  });
+  if (!bugSeverity) return results;
+
   const hasList = /^\s*\d+\.\s+\S/m.test(body);
   const happened = Boolean(reportField(parsed, HAPPENED));
   const missing = [
@@ -502,12 +622,13 @@ export function checkIssue(ctx) {
     // A field the report does have must be answered there.
     ['expected', EXPECTED, happened && reportField(parsed, EXPECTED) === null],
     ['actual', ACTUAL, happened && reportField(parsed, ACTUAL) === null],
-    ['version', versionNames, /\bv?\d+\.\d+\.\d+\b/.test(body)],
+    ['version', versionNames, SEMVER.test(body)],
     ['platform', PLATFORM, /\b(windows|macos|mac os|linux|ubuntu)\b/i.test(body)],
   ]
     .filter(([, names, fallback]) => !reportField(parsed, names) && !fallback)
     .map(([name]) => name);
-  if (missing.length) results.push(finding('issue-incomplete', 'blocking', { missing }));
-  if (!MEDIA.test(body)) results.push(finding('issue-media', 'suggestion'));
+  if (missing.length) results.push(finding('issue-incomplete', bugSeverity, { missing }));
+  if (bugSeverity === 'blocking' && !MEDIA.test(body))
+    results.push(finding('issue-media', 'suggestion'));
   return results;
 }

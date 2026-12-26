@@ -3,7 +3,12 @@
 import { appendFileSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkIssue, checkPullRequest, sizeOf } from './lib/checks.mjs';
+import {
+  checkIssue,
+  checkPullRequest,
+  isIssueClassificationLabel,
+  sizeOf,
+} from './lib/checks.mjs';
 import { merge, parseConfig, parseRemoteRef, resolveConfig } from './lib/config.mjs';
 import {
   compareFindings,
@@ -1154,12 +1159,14 @@ export async function triageIssue({
   if (skip && !force && !runAi) return log(`#${number} skipped: ${skip}`);
 
   const comments = await client.comments(number);
+  const issueType = issue.type?.name ?? null;
   const key = reviewKey({
     rulesVersion: version,
     kind: 'issue',
     title: issue.title,
     body: issue.body,
-    labels: labels.filter(name => name === config.issues.bugLabel),
+    labels: labels.filter(name => isIssueClassificationLabel(name, config)),
+    issueType,
   });
   const existing = ownComment(comments, botLogin);
   const unchanged = existing && readMarker(existing.body) === key && !force && !recheck;
@@ -1167,7 +1174,7 @@ export async function triageIssue({
   let findings = [];
   if (!unchanged) {
     const compared = compareFindings(
-      checkIssue({ title: issue.title, body: issue.body ?? '', labels, config }),
+      checkIssue({ title: issue.title, body: issue.body ?? '', labels, issueType, config }),
       parseMarker(existing?.body)?.seen ?? null
     );
     findings = compared.findings;
