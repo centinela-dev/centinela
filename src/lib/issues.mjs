@@ -1,5 +1,5 @@
 import { sha256 } from './core.mjs';
-import { resolveReviewLanguage } from './ai.mjs';
+import { applySingleCallCostCap, formatAiCostMarker, resolveReviewLanguage } from './ai.mjs';
 
 export const ISSUE_AI_MARKER = '<!-- centinela-issue-ai';
 
@@ -224,7 +224,17 @@ export async function triageIssueWithAi({
     .filter(Boolean)
     .join('\n\n');
 
-  const chosenModel = config.issues?.aiModel || config.ai?.fastModel || config.ai?.model;
+  const requestedModel = config.issues?.aiModel || config.ai?.fastModel || config.ai?.model;
+  const fallbackModel = config.ai?.fastModel || config.ai?.model;
+  const { model: chosenModel } = applySingleCallCostCap({
+    model: requestedModel,
+    explicitModel: Boolean(config.issues?.aiModel),
+    fallbackModel,
+    promptChars: SYSTEM.length + user.length,
+    maxOutputTokens: 8192,
+    config,
+    provider: model?.provider,
+  });
   const response = await model.messages.create({
     model: chosenModel,
     max_tokens: 8192,
@@ -297,10 +307,12 @@ export function renderIssueAiComment({
   closed = false,
   language = 'en',
   formality = 'usted',
+  cost = null,
 }) {
   const es = language === 'es';
   const tu = es && formality === 'tu';
   const out = [`${ISSUE_AI_MARKER} key=${issueAiKey(issue)} -->`];
+  if (cost) out.push(formatAiCostMarker(cost));
   out.push(clean(result.summary, 900), '');
 
   if (result.fixedByPr) {

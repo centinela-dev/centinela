@@ -1,6 +1,11 @@
-import { resolveReviewLanguage } from './ai.mjs';
-import { resolveModelForProvider } from './providers.mjs';
+import {
+  REPLY_MARKER,
+  applySingleCallCostCap,
+  formatAiCostMarker,
+  resolveReviewLanguage,
+} from './ai.mjs';
 
+export { REPLY_MARKER };
 export const FEEDBACK_MARKER = '<!-- centinela-feedback';
 
 export const THREAD_PROGRESS_SCHEMA = {
@@ -86,7 +91,17 @@ export async function answerThread({
     .filter(Boolean)
     .join('\n\n');
 
-  const chosenModel = config.conversation?.model || config.ai?.fastModel || config.ai?.model;
+  const requestedModel = config.conversation?.model || config.ai?.fastModel || config.ai?.model;
+  const fallbackModel = config.ai?.fastModel || config.ai?.model;
+  const { model: chosenModel } = applySingleCallCostCap({
+    model: requestedModel,
+    explicitModel: Boolean(config.conversation?.model),
+    fallbackModel,
+    promptChars: SYSTEM.length + user.length,
+    maxOutputTokens: 4096,
+    config,
+    provider: model?.provider,
+  });
   const response = await model.messages.create({
     model: chosenModel,
     max_tokens: 4096,
@@ -97,16 +112,45 @@ export async function answerThread({
     },
     messages: [{ role: 'user', content: user }],
   });
-  const text = response.content?.find(b => b.type === 'text')?.text ?? '';
+  const usedModel = response.model ?? chosenModel;
+  const usage = response.usage
+    ? {
+        input: response.usage.input_tokens ?? 0,
+        output: response.usage.output_tokens ?? 0,
+        ...(response.usage.cache_read_input_tokens
+          ? { cacheRead: response.usage.cache_read_input_tokens }
+          : {}),
+        ...(response.usage.cache_creation_input_tokens
+          ? { cacheWrite: response.usage.cache_creation_input_tokens }
+          : {}),
+      }
+    : null;
+  if (response.stop_reason === 'refusal') {
+    return { error: 'refusal', parentFp, usage, model: usedModel };
+  }
+  if (response.stop_reason === 'max_tokens') {
+    return { error: 'truncated', parentFp, usage, model: usedModel };
+  }
+  const text = (response.content?.find(b => b.type === 'text')?.text ?? '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '');
   try {
     const result = JSON.parse(text);
-    return { result, parentFp };
+    return { result, parentFp, usage, model: usedModel };
   } catch {
-    return { error: 'unreadable' };
+    return {
+      error: 'unreadable',
+      stopReason: response.stop_reason,
+      preview: text.slice(0, 120),
+      parentFp,
+      usage,
+      model: usedModel,
+    };
   }
 }
 
-export function renderThreadReply({ result, parentFp }) {
+export function renderThreadReply({ result, parentFp, cost = null }) {
   const clean = String(result.reply ?? '')
     .slice(0, 1200)
     .replace(/@(?=\w)/g, '@\u200b')
@@ -117,7 +161,8 @@ export function renderThreadReply({ result, parentFp }) {
     `outcome=${result.outcome}`,
     ...(parentFp ? [`fp=${parentFp}`] : []),
   ].join(' ');
-  return `${clean}\n\n${FEEDBACK_MARKER} ${meta} -->`;
+  const header = cost ? `${REPLY_MARKER}\n${formatAiCostMarker(cost)}\n` : `${REPLY_MARKER}\n`;
+  return `${header}${clean}\n\n${FEEDBACK_MARKER} ${meta} -->`;
 }
 
 function normalizeLogin(login) {
@@ -344,7 +389,17 @@ async function verifyThreadBatch({
     `Write each reason in ${resolveReviewLanguage({ language, config })}.`,
   ].join('\n\n');
 
-  const chosenModel = config.conversation?.model || config.ai?.fastModel || config.ai?.model;
+  const requestedModel = config.conversation?.model || config.ai?.fastModel || config.ai?.model;
+  const fallbackModel = config.ai?.fastModel || config.ai?.model;
+  const { model: chosenModel } = applySingleCallCostCap({
+    model: requestedModel,
+    explicitModel: Boolean(config.conversation?.model),
+    fallbackModel,
+    promptChars: PROGRESS_SYSTEM.length + user.length,
+    maxOutputTokens: 4096,
+    config,
+    provider: model?.provider,
+  });
   const response = await model.messages.create({
     model: chosenModel,
     max_tokens: 4096,
@@ -355,9 +410,7 @@ async function verifyThreadBatch({
     },
     messages: [{ role: 'user', content: user }],
   });
-  const usedModel =
-    response.model ??
-    resolveModelForProvider(chosenModel, { provider: model?.provider, tier: 'fast' });
+  const usedModel = response.model ?? chosenModel;
   const usage = response.usage
     ? {
         input: response.usage.input_tokens ?? 0,

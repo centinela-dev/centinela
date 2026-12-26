@@ -220,12 +220,12 @@
         "maxCostUsdPerReview": {
           "type": ["number", "null"],
           "minimum": 0,
-          "description": "Worst-case USD threshold (based on input tokens and max_tokens) that downgrades a review from deep to fast and disables exploration without hard-aborting."
+          "description": "Worst-case USD threshold (based on input tokens and max_tokens) that downgrades a PR review from deep to fast and disables exploration, and downgrades single-call paths (issues.aiModel, conversation.model, and thread verification) to ai.fastModel when cheaper, without hard-aborting."
         },
         "maxCostUsdPerMonth": {
           "type": ["number", "null"],
           "minimum": 0,
-          "description": "Monthly USD cap on the recorded cost of PR reviews in the repository, manual ones included; automatic reviews pause when it is reached or when the spend cannot be verified. Manual /centinela review stays available."
+          "description": "Monthly USD cap on recorded AI spend in the repository across PR reviews, thread verification, AI issue triage, and conversation replies (manual runs included; weekly learning spend is not recorded in comment cost markers). Automatic PR reviews, thread verification, AI issue triage, non-maintainer conversation replies, and automatic weekly learning pause when the cap is reached or spend cannot be verified. Explicit maintainer actions stay available."
         },
         "showCost": {
           "type": "boolean",
