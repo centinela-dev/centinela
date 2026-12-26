@@ -100,7 +100,7 @@ test('validateRelease accepts matching stable and prerelease tags and rejects in
   }
 });
 
-test('readNpmVersion uses npm.cmd with shell: true on win32 and npm without shell on POSIX', async () => {
+test('readNpmVersion invokes cmd.exe without shell on win32 and npm without shell on POSIX', async () => {
   const { readNpmVersion } = await import('../scripts/validate-release.mjs');
   assert.equal(typeof readNpmVersion, 'function');
 
@@ -110,19 +110,37 @@ test('readNpmVersion uses npm.cmd with shell: true on win32 and npm without shel
     return '11.21.3\r\n';
   };
 
-  assert.equal(readNpmVersion({ platform: 'win32', execFileSyncImpl: fakeExec }), '11.21.3');
+  assert.equal(
+    readNpmVersion({
+      platform: 'win32',
+      env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+      execFileSyncImpl: fakeExec,
+    }),
+    '11.21.3'
+  );
   assert.deepEqual(calls[0], {
-    bin: 'npm.cmd',
-    args: ['--version'],
+    bin: 'C:\\Windows\\System32\\cmd.exe',
+    args: ['/d', '/s', '/c', 'npm.cmd --version'],
     opts: {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
-      shell: true,
     },
   });
+  assert.equal('shell' in calls[0].opts, false);
+
+  assert.equal(readNpmVersion({ platform: 'win32', env: {}, execFileSyncImpl: fakeExec }), '11.21.3');
+  assert.deepEqual(calls[1], {
+    bin: 'cmd.exe',
+    args: ['/d', '/s', '/c', 'npm.cmd --version'],
+    opts: {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  });
+  assert.equal('shell' in calls[1].opts, false);
 
   assert.equal(readNpmVersion({ platform: 'linux', execFileSyncImpl: fakeExec }), '11.21.3');
-  assert.deepEqual(calls[1], {
+  assert.deepEqual(calls[2], {
     bin: 'npm',
     args: ['--version'],
     opts: {
@@ -130,7 +148,7 @@ test('readNpmVersion uses npm.cmd with shell: true on win32 and npm without shel
       stdio: ['ignore', 'pipe', 'pipe'],
     },
   });
-  assert.equal('shell' in calls[1].opts, false);
+  assert.equal('shell' in calls[2].opts, false);
 });
 
 test('validate-release CLI writes is_prerelease to GITHUB_OUTPUT in an isolated environment', async () => {

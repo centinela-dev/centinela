@@ -57,15 +57,20 @@ export function validateRelease({ refName, pkg, lockfile, npmVersion }) {
   return { version, isPrerelease };
 }
 
-export function readNpmVersion({ platform = process.platform, execFileSyncImpl = execFileSync } = {}) {
-  const isWin = platform === 'win32';
-  const npmBin = isWin ? 'npm.cmd' : 'npm';
+export function readNpmVersion({
+  platform = process.platform,
+  env = process.env,
+  execFileSyncImpl = execFileSync,
+} = {}) {
   const options = {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
-    ...(isWin ? { shell: true } : {}),
   };
-  return execFileSyncImpl(npmBin, ['--version'], options).trim();
+  if (platform === 'win32') {
+    const comSpec = env?.ComSpec || env?.COMSPEC || 'cmd.exe';
+    return execFileSyncImpl(comSpec, ['/d', '/s', '/c', 'npm.cmd --version'], options).trim();
+  }
+  return execFileSyncImpl('npm', ['--version'], options).trim();
 }
 
 if (isDirectExecution(import.meta.url)) {
