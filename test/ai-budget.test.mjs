@@ -22,6 +22,7 @@ import {
 import { resolveConfig } from '../src/lib/config.mjs';
 import { FEEDBACK_MARKER, countBotReplies, renderThreadReply } from '../src/lib/conversation.mjs';
 import { parseMarker, readMarker } from '../src/lib/core.mjs';
+import { createClient } from '../src/lib/github.mjs';
 import { ISSUE_AI_MARKER, readIssueAiKey, renderIssueAiComment } from '../src/lib/issues.mjs';
 import { estimateCostUsd } from '../src/lib/providers.mjs';
 import { renderComment, tuCoverageGaps } from '../src/lib/render.mjs';
@@ -32,6 +33,7 @@ import {
   runConversation,
   runLabeledAiReview,
   runLearn,
+  runLifecyclePass,
   triageIssue,
   triagePullRequest,
 } from '../src/centinela.mjs';
@@ -52,6 +54,7 @@ function makePrClient({
   comments = [],
   reviews = [],
   repoIssueCommentsImpl = async () => [],
+  repoReviewCommentsImpl = async () => [],
 } = {}) {
   const postedComments = [];
   const updatedComments = [];
@@ -84,6 +87,7 @@ function makePrClient({
     reviews: async () => reviews,
     reviewThreads: async () => [],
     repoIssueComments: repoIssueCommentsImpl,
+    repoReviewComments: repoReviewCommentsImpl,
     tree: async () => files.map(f => f.filename),
     fileAt: async () => null,
     commitTree: async () => 'tree123',
@@ -95,6 +99,10 @@ function makePrClient({
     ensureLabel: async () => {},
     addLabels: async (_n, ls) => labels.push(...ls),
     removeLabel: async () => {},
+    updateComment: async (id, body) => {
+      updatedComments.push(body);
+      return { status: 200, data: { id, body } };
+    },
     upsertComment: async (_n, existing, body) => {
       if (existing) updatedComments.push(body);
       else postedComments.push(body);
@@ -992,9 +1000,11 @@ test('triageIssue enforces monthly cap, records AI_COSTS_MARKER, patches failed 
     reReadComments = null,
   } = {}) => {
     const upserts = [];
+    const updates = [];
     let readCount = 0;
     return {
       upserts,
+      updates,
       issue: async () => ({
         number: 11,
         state: 'open',
@@ -1022,6 +1032,10 @@ test('triageIssue enforces monthly cap, records AI_COSTS_MARKER, patches failed 
       ensureLabel: async () => {},
       addLabels: async () => {},
       removeLabel: async () => {},
+      updateComment: async (id, body) => {
+        updates.push({ id, body });
+        return { status: 200, data: { id, body } };
+      },
       upsertComment: async (_n, existing, body) => {
         upserts.push({ existing, body });
         return { id: existing?.id ?? 50, body };
@@ -1201,9 +1215,10 @@ test('triageIssue enforces monthly cap, records AI_COSTS_MARKER, patches failed 
     log: () => {},
     clock: () => now,
   });
-  assert.equal(editFailClient.upserts.length, 1);
-  assert.ok(editFailClient.upserts[0].body.includes('Concurrent summary'));
-  assert.deepEqual(readAiCost(editFailClient.upserts[0].body), { month: '2026-12', usd: 0.007, partial: false });
+  assert.equal(editFailClient.upserts.length, 0);
+  assert.equal(editFailClient.updates.length, 1);
+  assert.ok(editFailClient.updates[0].body.includes('Concurrent summary'));
+  assert.deepEqual(readAiCost(editFailClient.updates[0].body), { month: '2026-12', usd: 0.007, partial: false });
 });
 
 test('runConversation enforces monthly cap for non-maintainers, records spend, posts fallback on billed failures, and downgrades model', async () => {
@@ -1934,4 +1949,590 @@ test('structural guard: every automatic AI entry point makes zero model calls wh
   });
 
   assert.equal(totalModelCalls, 0);
+});
+
+test('patchCommentCost uses PATCH-only updateComment and never POSTs a duplicate comment on 403/404', async () => {
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  const bot = { type: 'Bot', login: 'github-actions[bot]' };
+  const makeHttpMock = ({ patchStatus, prHeadSeq, existingComment }) => {
+    const requests = [];
+    let pullCalls = 0;
+    const fetchImpl = async (url, init = {}) => {
+      const method = init.method ?? 'GET';
+      requests.push({ method, url: String(url) });
+      const json = (data, status = 200) =>
+        new Response(JSON.stringify(data), {
+          status,
+          headers: { 'content-type': 'application/json' },
+        });
+      const u = String(url);
+      if (method === 'PATCH' && u.includes('/issues/comments/')) {
+        return new Response('nope', { status: patchStatus });
+      }
+      if (method === 'POST' && /\/issues\/\d+\/comments$/.test(u)) {
+        return json({ id: 999 }, 201);
+      }
+      if (method === 'GET' && /\/pulls\/42$/.test(u)) {
+        const sha = prHeadSeq[Math.min(pullCalls++, prHeadSeq.length - 1)];
+        return json({
+          number: 42,
+          state: 'open',
+          title: 'feat(core): add helper',
+          body: '## What\nAdds helper.\n\n## Why\nReuse logic.\n\n## How to test\nnpm test',
+          user: { login: 'outside-dev', type: 'User' },
+          author_association: 'CONTRIBUTOR',
+          changed_files: 1,
+          commits: 1,
+          head: { sha, ref: 'feat', repo: { full_name: 'outside-dev/repo' } },
+          base: { sha: '2'.repeat(40), ref: 'main', repo: { full_name: 'acme/repo' } },
+          labels: [],
+        });
+      }
+      if (method === 'GET' && /\/issues\/11$/.test(u)) {
+        return json({
+          number: 11,
+          state: 'open',
+          title: 'Add dark mode',
+          body: 'Please support dark mode across the settings page.',
+          user: { login: 'outside-dev', type: 'User' },
+          author_association: 'NONE',
+          labels: [],
+        });
+      }
+      if (method === 'GET' && /\/pulls\/42\/files/.test(u)) {
+        return json([{ filename: 'src/app.js', status: 'modified', sha: 'abc123', additions: 4, deletions: 1, changes: 5, patch: '@@ -1 +1 @@\n+const a = 1;' }]);
+      }
+      if (method === 'GET' && /\/pulls\/42\/commits/.test(u)) {
+        return json([{ sha: 'c1', commit: { message: 'feat(core): add helper', author: { name: 'Dev', email: 'dev@example.com' }, verification: { verified: true } } }]);
+      }
+      if (method === 'GET' && /\/issues\/(?:42|11)\/comments/.test(u)) {
+        return json([existingComment]);
+      }
+      if (method === 'POST' && u.endsWith('/graphql')) {
+        return json({
+          data: {
+            repository: {
+              pullRequest: {
+                reviewThreads: {
+                  nodes: [
+                    {
+                      id: 'T1',
+                      isResolved: false,
+                      isOutdated: false,
+                      path: 'src/app.js',
+                      line: 2,
+                      originalLine: 2,
+                      root: { nodes: [{ databaseId: 100, author: { login: 'github-actions[bot]' }, body: '<!-- centinela-ai-finding fp=abc sev=maintainer -->\nFix null guard' }] },
+                      recent: { nodes: [] },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        });
+      }
+      if (method === 'GET' && /\/repos\/acme\/repo$/.test(u)) {
+        return json({ default_branch: 'main', private: false });
+      }
+      if (method === 'GET' && /\/git\/trees\//.test(u)) {
+        return json({ tree: [{ type: 'blob', path: 'src/app.js' }] });
+      }
+      if (method === 'GET' && /\/contents\//.test(u)) {
+        return new Response('not found', { status: 404 });
+      }
+      if (method === 'GET' && /\/collaborators\//.test(u)) {
+        return json({ permission: 'read' });
+      }
+      if (method === 'GET' && /\/check-runs/.test(u)) {
+        return json({ check_runs: [] });
+      }
+      if (method === 'GET' && /\/search\/issues/.test(u)) {
+        return json({ items: [] });
+      }
+      if (method === 'POST' && /\/labels$/.test(u)) {
+        return json({}, 201);
+      }
+      return json([]);
+    };
+    return { client: createClient({ token: 't', repo: 'acme/repo', fetchImpl }), requests };
+  };
+
+  // 1. Head-moved triagePullRequest against PATCH 404 never POSTs a duplicate comment.
+  const prMock = makeHttpMock({
+    patchStatus: 404,
+    prHeadSeq: ['1'.repeat(40), '9'.repeat(40)],
+    existingComment: { id: 88, user: bot, body: '<!-- centinela key=dead0000 -->\nOld triage body' },
+  });
+  await triagePullRequest({
+    client: prMock.client,
+    config: resolveConfig({ mode: 'external', ai: { provider: 'anthropic', autoReview: 'off', maxCostUsdPerMonth: 1 } }),
+    number: 42,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'github-actions[bot]',
+    env: {},
+    model: {
+      provider: 'anthropic',
+      messages: {
+        create: async req => ({
+          model: req.model,
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: '{"decisions":[{"threadId":"T1","status":"still_open","reason":"Still open"}]}' }],
+          usage: { input_tokens: 1_000, output_tokens: 200 },
+        }),
+      },
+    },
+    log: () => {},
+    clock: () => now,
+  });
+  assert.equal(prMock.requests.filter(r => r.method === 'PATCH' && r.url.endsWith('/issues/comments/88')).length, 1);
+  assert.equal(prMock.requests.filter(r => r.method === 'POST' && r.url.endsWith('/issues/42/comments')).length, 0);
+
+  // 2. Failed triageIssue edit against PATCH 403 never POSTs a duplicate comment.
+  const issueMock = makeHttpMock({
+    patchStatus: 403,
+    prHeadSeq: ['1'.repeat(40)],
+    existingComment: { id: 77, user: bot, body: `${ISSUE_AI_MARKER} key=0000000000000000 -->\nOld issue AI body` },
+  });
+  await triageIssue({
+    client: issueMock.client,
+    config: resolveConfig({ mode: 'external', ai: { provider: 'anthropic', fastModel: 'claude-sonnet-5-5', maxCostUsdPerMonth: 1 } }),
+    number: 11,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'github-actions[bot]',
+    env: {},
+    model: {
+      provider: 'anthropic',
+      messages: {
+        create: async req => ({
+          model: req.model,
+          stop_reason: 'max_tokens',
+          content: [],
+          usage: { input_tokens: 1_000, output_tokens: 200 },
+        }),
+      },
+    },
+    log: () => {},
+    clock: () => now,
+  });
+  assert.equal(issueMock.requests.filter(r => r.method === 'PATCH' && r.url.endsWith('/issues/comments/77')).length, 1);
+  assert.equal(issueMock.requests.filter(r => r.method === 'POST' && r.url.endsWith('/issues/11/comments')).length, 0);
+});
+
+test('triagePullRequest, triageIssue, and runAiReview re-read comment cost before upsertComment so concurrent patchCommentCost writes are preserved', async () => {
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  const bot = { type: 'Bot', login: 'github-actions[bot]' };
+  // 10_000 in * $2/M + 2_000 out * $10/M = $0.04 on claude-sonnet-5-5.
+  const fourCentUsage = { input_tokens: 10_000, output_tokens: 2_000 };
+
+  // 1. triagePullRequest: Run 1 patches $0.05 while Run 2 verifyOpenThreads spends $0.04 -> final $0.09.
+  let prComments = [{ id: 88, user: bot, body: '<!-- centinela key=dead0000 -->\nOld body' }];
+  const prClient = makePrClient();
+  prClient.comments = async () => prComments;
+  prClient.reviewThreads = async () => [
+    {
+      id: 'T1',
+      isResolved: false,
+      isOutdated: false,
+      path: 'src/app.js',
+      line: 2,
+      originalLine: 2,
+      comments: {
+        nodes: [{ databaseId: 100, author: { login: 'github-actions[bot]' }, body: '<!-- centinela-ai-finding fp=abc sev=maintainer -->\nFix null guard' }],
+      },
+    },
+  ];
+  await triagePullRequest({
+    client: prClient,
+    config: resolveConfig({ mode: 'external', ai: { provider: 'anthropic', fastModel: 'claude-sonnet-5-5', autoReview: 'off', maxCostUsdPerMonth: 1 } }),
+    number: 42,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'github-actions[bot]',
+    env: {},
+    model: {
+      provider: 'anthropic',
+      messages: {
+        create: async () => {
+          // Interleave Run 1 patchCommentCost adding $0.05 before Run 2 writes.
+          prComments = [{ id: 88, user: bot, body: `<!-- centinela key=dead0000 -->\n${AI_COSTS_MARKER}2026-12:0.050000 -->\nOld body` }];
+          return {
+            model: 'claude-sonnet-5-5',
+            stop_reason: 'end_turn',
+            content: [{ type: 'text', text: '{"decisions":[{"threadId":"T1","status":"still_open","reason":"Still open"}]}' }],
+            usage: fourCentUsage,
+          };
+        },
+      },
+    },
+    log: () => {},
+    clock: () => now,
+  });
+  assert.equal(prClient.updatedComments.length, 1);
+  assert.deepEqual(readAiCost(prClient.updatedComments[0]), { month: '2026-12', usd: 0.09, partial: false });
+
+  // 2. triageIssue: Run 1 patches $0.05 on existing AI comment while Run 2 spends $0.04 -> final $0.09.
+  let issueComments = [{ id: 77, user: bot, body: `${ISSUE_AI_MARKER} key=0000000000000000 -->\nOld issue AI` }];
+  const issueUpserts = [];
+  await triageIssue({
+    client: {
+      issue: async () => ({
+        number: 11,
+        state: 'open',
+        title: 'Add dark mode',
+        body: 'Please support dark mode across the settings page.',
+        user: { login: 'outside-dev', type: 'User' },
+        author_association: 'NONE',
+        labels: [],
+      }),
+      comments: async () => issueComments,
+      repoIssueComments: async () => [],
+      repoReviewComments: async () => [],
+      repository: async () => ({ default_branch: 'main', private: false }),
+      collaboratorPermission: async () => 'read',
+      fileAt: async () => null,
+      tree: async () => [],
+      searchIssues: async () => [],
+      recentMergedPrs: async () => [],
+      ensureLabel: async () => {},
+      addLabels: async () => {},
+      removeLabel: async () => {},
+      upsertComment: async (_n, existing, body) => {
+        issueUpserts.push({ existing, body });
+        return { id: existing?.id ?? 77, body };
+      },
+    },
+    config: resolveConfig({ mode: 'external', ai: { provider: 'anthropic', fastModel: 'claude-sonnet-5-5', maxCostUsdPerMonth: 1 } }),
+    number: 11,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'github-actions[bot]',
+    env: {},
+    model: {
+      provider: 'anthropic',
+      messages: {
+        create: async () => {
+          issueComments = [{ id: 77, user: bot, body: `${ISSUE_AI_MARKER} key=0000000000000000 -->\n${AI_COSTS_MARKER}2026-12:0.050000 -->\nOld issue AI` }];
+          return {
+            model: 'claude-sonnet-5-5',
+            stop_reason: 'end_turn',
+            content: [{ type: 'text', text: '{"summary":"Repro needed","labels":[],"questions":[],"needsClarification":false,"contributionBrief":""}' }],
+            usage: fourCentUsage,
+          };
+        },
+      },
+    },
+    log: () => {},
+    clock: () => now,
+  });
+  assert.equal(issueUpserts.length, 1);
+  assert.deepEqual(readAiCost(issueUpserts[0].body), { month: '2026-12', usd: 0.09, partial: false });
+
+  // 3. runAiReview: Run 1 writes $0.05 while Run 2 spends $0.04 -> final $0.09; refresh error falls back cleanly.
+  let reviewCommentsList = [{ id: 55, user: bot, body: `${AI_MARKER} head=old -->\nOld review` }];
+  const reviewClient = makePrClient();
+  reviewClient.comments = async () => reviewCommentsList;
+  await runAiReview({
+    options: {
+      client: reviewClient,
+      config: resolveConfig({ ai: { provider: 'anthropic', fastModel: 'claude-sonnet-5-5', agentic: false, verify: false } }),
+      number: 42,
+      dryRun: false,
+      repo: 'acme/repo',
+      version: 'v1',
+      botLogin: 'github-actions[bot]',
+      log: () => {},
+      clock: () => now,
+    },
+    again: true,
+    tier: 'fast',
+    automatic: true,
+    env: {},
+    model: {
+      provider: 'anthropic',
+      capabilities: { maxInputTokens: 180_000, supportsCaching: true, supportsTools: true },
+      messages: { create: async () => ({ content: [], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }) },
+      beta: {
+        messages: {
+          stream: () => ({
+            finalMessage: async () => {
+              reviewCommentsList = [{ id: 55, user: bot, body: `${AI_MARKER} head=old -->\n${AI_COSTS_MARKER}2026-12:0.050000 -->\nOld review` }];
+              return {
+                model: 'claude-sonnet-5-5',
+                stop_reason: 'end_turn',
+                content: [{ type: 'text', text: '{"summary":"ok","findings":[]}' }],
+                usage: fourCentUsage,
+              };
+            },
+          }),
+        },
+      },
+    },
+  });
+  assert.equal(reviewClient.updatedComments.length, 1);
+  assert.deepEqual(readAiCost(reviewClient.updatedComments[0]), { month: '2026-12', usd: 0.09, partial: false });
+
+  // Refresh error falls back cleanly to pre-LLM snapshot ($0.04).
+  let fallbackReads = 0;
+  const fallbackClient = makePrClient();
+  fallbackClient.comments = async () => {
+    fallbackReads++;
+    if (fallbackReads > 1) throw new Error('transient 502');
+    return [{ id: 55, user: bot, body: `${AI_MARKER} head=old -->\nOld review` }];
+  };
+  await runAiReview({
+    options: {
+      client: fallbackClient,
+      config: resolveConfig({ ai: { provider: 'anthropic', fastModel: 'claude-sonnet-5-5', agentic: false, verify: false } }),
+      number: 42,
+      dryRun: false,
+      repo: 'acme/repo',
+      version: 'v1',
+      botLogin: 'github-actions[bot]',
+      log: () => {},
+      clock: () => now,
+    },
+    again: true,
+    tier: 'fast',
+    automatic: true,
+    env: {},
+    model: {
+      provider: 'anthropic',
+      capabilities: { maxInputTokens: 180_000, supportsCaching: true, supportsTools: true },
+      messages: { create: async () => ({ content: [], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }) },
+      beta: {
+        messages: {
+          stream: () => ({
+            finalMessage: async () => ({
+              model: 'claude-sonnet-5-5',
+              stop_reason: 'end_turn',
+              content: [{ type: 'text', text: '{"summary":"ok","findings":[]}' }],
+              usage: fourCentUsage,
+            }),
+          }),
+        },
+      },
+    },
+  });
+  assert.equal(fallbackClient.updatedComments.length, 1);
+  assert.deepEqual(readAiCost(fallbackClient.updatedComments[0]), { month: '2026-12', usd: 0.04, partial: false });
+});
+
+test('readMonthlyAiSpend fails closed with monthly-budget-unknown when client.repoReviewComments is missing', async () => {
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  const cfg = resolveConfig({
+    mode: 'external',
+    ai: { provider: 'anthropic', fastModel: 'claude-sonnet-5-5', maxCostUsdPerMonth: 0.01 },
+  });
+  let modelCalls = 0;
+  const countingModel = {
+    provider: 'anthropic',
+    messages: {
+      create: async () => {
+        modelCalls++;
+        return { model: 'claude-sonnet-5-5', stop_reason: 'end_turn', content: [{ type: 'text', text: '{}' }], usage: { input_tokens: 10, output_tokens: 10 } };
+      },
+    },
+  };
+
+  // 1. triageIssue without client.repoReviewComments pauses with monthly-budget-unknown.
+  const issueLogs = [];
+  await triageIssue({
+    client: {
+      issue: async () => ({
+        number: 11,
+        state: 'open',
+        title: 'Add dark mode',
+        body: 'Please support dark mode across the settings page.',
+        user: { login: 'outside-dev', type: 'User' },
+        author_association: 'NONE',
+        labels: [],
+      }),
+      comments: async () => [],
+      repoIssueComments: async () => [],
+      repository: async () => ({ default_branch: 'main', private: false }),
+      collaboratorPermission: async () => 'read',
+      fileAt: async () => null,
+      tree: async () => [],
+      ensureLabel: async () => {},
+      addLabels: async () => {},
+      removeLabel: async () => {},
+      upsertComment: async () => {},
+    },
+    config: cfg,
+    number: 11,
+    dryRun: false,
+    force: false,
+    repo: 'acme/repo',
+    version: 'v1',
+    botLogin: 'github-actions[bot]',
+    env: {},
+    model: countingModel,
+    log: m => issueLogs.push(m),
+    clock: () => now,
+  });
+  assert.equal(modelCalls, 0);
+  assert.ok(issueLogs.some(m => m.includes('monthly-budget-unknown')), `expected monthly-budget-unknown in ${JSON.stringify(issueLogs)}`);
+
+  // 2. runConversation without client.repoReviewComments pauses with monthly-budget-unknown.
+  const convLogs = [];
+  await runConversation({
+    options: {
+      client: {
+        issue: async () => ({
+          number: 12,
+          state: 'open',
+          title: 'Question',
+          body: 'How does this work?',
+          user: { login: 'outside-dev', type: 'User' },
+          author_association: 'NONE',
+          labels: [],
+        }),
+        comments: async () => [],
+        repoIssueComments: async () => [],
+        repository: async () => ({ default_branch: 'main', private: false }),
+        collaboratorPermission: async () => 'read',
+        fileAt: async () => null,
+        tree: async () => [],
+        comment: async () => {},
+      },
+      config: cfg,
+      number: 12,
+      dryRun: false,
+      repo: 'acme/repo',
+      version: 'v1',
+      botLogin: 'github-actions[bot]',
+      log: m => convLogs.push(m),
+      clock: () => now,
+    },
+    conversation: {
+      isReviewComment: false,
+      inReplyToId: null,
+      language: 'en',
+      comment: { id: 90, user: { login: 'outside-dev', type: 'User' }, author_association: 'NONE', body: '@centinela hi' },
+    },
+    env: {},
+    model: countingModel,
+  });
+  assert.equal(modelCalls, 0);
+  assert.ok(convLogs.some(m => m.includes('monthly-budget-unknown')), `expected monthly-budget-unknown in ${JSON.stringify(convLogs)}`);
+});
+
+test('Monday lifecycle runBackfill and runLearn share spendState so unposted backfill spend pauses weekly learning', async () => {
+  // 2026-12-14 is a Monday (UTC day === 1).
+  const monday = Date.parse('2026-12-14T12:00:00Z');
+  assert.equal(new Date(monday).getUTCDay(), 1);
+  let historyReads = 0;
+  let issueModelCalls = 0;
+  let learnModelCalls = 0;
+  const learnLogs = [];
+
+  const sharedClient = {
+    openItems: async () => [
+      {
+        number: 11,
+        state: 'open',
+        title: 'Add dark mode',
+        body: 'Please support dark mode across the settings page.',
+        user: { login: 'outside-dev', type: 'User' },
+        author_association: 'NONE',
+        labels: [],
+      },
+    ],
+    issue: async () => ({
+      number: 11,
+      state: 'open',
+      title: 'Add dark mode',
+      body: 'Please support dark mode across the settings page.',
+      user: { login: 'outside-dev', type: 'User' },
+      author_association: 'NONE',
+      labels: [],
+    }),
+    comments: async () => [],
+    repoIssueComments: async () => {
+      historyReads++;
+      return [];
+    },
+    repoReviewComments: async () => [
+      {
+        id: 1,
+        user: { login: 'maint', type: 'User' },
+        author_association: 'OWNER',
+        body: 'Always guard null before reading .length in handlers.',
+        path: 'src/app.js',
+        created_at: new Date(monday - 3600_000).toISOString(),
+      },
+    ],
+    mergedPulls: async () => [],
+    repository: async () => ({ default_branch: 'main', private: false }),
+    collaboratorPermission: async login => (login === 'maint' ? 'admin' : 'read'),
+    fileAt: async () => null,
+    tree: async () => ['src/app.js'],
+    searchIssues: async () => [],
+    recentMergedPrs: async () => [],
+    ensureLabel: async () => {},
+    addLabels: async () => {},
+    removeLabel: async () => {},
+    upsertComment: async () => {},
+    waitingOn: async () => [],
+  };
+
+  // Backfill first-time issue AI triage fails while spending $0.06 (15k in * $2/M + 3k out * $10/M).
+  const model = {
+    provider: 'anthropic',
+    messages: {
+      create: async req => {
+        if (JSON.stringify(req.messages).includes('Add dark mode')) {
+          issueModelCalls++;
+          return {
+            model: 'claude-sonnet-5-5',
+            stop_reason: 'max_tokens',
+            content: [],
+            usage: { input_tokens: 15_000, output_tokens: 3_000 },
+          };
+        }
+        learnModelCalls++;
+        return {
+          model: 'claude-sonnet-5-5',
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: '{"candidates":[]}' }],
+          usage: { input_tokens: 100, output_tokens: 50 },
+        };
+      },
+    },
+  };
+
+  const cfg = resolveConfig({
+    mode: 'external',
+    ai: { provider: 'anthropic', fastModel: 'claude-sonnet-5-5', maxCostUsdPerMonth: 0.05 },
+    learnings: { enabled: true, weeklyPr: true, harvestRegressions: false },
+  });
+
+  await runLifecyclePass({
+    options: {
+      client: sharedClient,
+      config: cfg,
+      dryRun: false,
+      force: false,
+      repo: 'acme/repo',
+      version: 'v1',
+      botLogin: 'github-actions[bot]',
+      log: m => learnLogs.push(m),
+      clock: () => monday,
+    },
+    env: {},
+    now: monday,
+    model,
+  });
+
+  assert.equal(issueModelCalls, 1);
+  assert.equal(learnModelCalls, 0);
+  assert.equal(historyReads, 1);
+  assert.ok(learnLogs.some(m => m.includes('weekly learning AI distillation paused (monthly-budget)')));
 });

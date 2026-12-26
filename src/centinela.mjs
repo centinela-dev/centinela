@@ -564,10 +564,10 @@ async function readMonthlyAiSpend({ client, botLogin, now }) {
     if (comments.length >= MONTHLY_COMMENTS_LIMIT) {
       return { ok: false, why: 'too many comments to read' };
     }
-    const reviewComments =
-      typeof client.repoReviewComments === 'function'
-        ? await client.repoReviewComments(monthStart, MONTHLY_COMMENTS_LIMIT)
-        : [];
+    if (typeof client.repoReviewComments !== 'function') {
+      return { ok: false, why: 'review comments reader unavailable' };
+    }
+    const reviewComments = await client.repoReviewComments(monthStart, MONTHLY_COMMENTS_LIMIT);
     if (reviewComments.length >= MONTHLY_COMMENTS_LIMIT) {
       return { ok: false, why: 'too many review comments to read' };
     }
@@ -596,7 +596,7 @@ function recordMonthlySpend(spendState, usageSummary) {
 
 /** Re-reads issue comments and updates only the target bot comment's cost marker line in place. */
 async function patchCommentCost({ client, number, matcher, usageSummary, now, log }) {
-  if (!usageSummary || !client.comments || !client.upsertComment) return;
+  if (!usageSummary || !client.comments || !client.updateComment) return;
   let latestComments;
   try {
     latestComments = await client.comments(number);
@@ -609,9 +609,34 @@ async function patchCommentCost({ client, number, matcher, usageSummary, now, lo
   const nextCost = addAiCost(readAiCost(target.body), { now, usd: usageSummary.usd });
   const patched = replaceAiCostMarker(target.body, nextCost);
   if (patched === target.body) return;
-  await client.upsertComment(number, target, patched).catch(error => {
+  try {
+    const result = await client.updateComment(target.id, patched);
+    if (result && result.data === null) {
+      log(`#${number} skipped persisting AI spend on comment (${result.status ?? 'not editable'})`);
+    }
+  } catch (error) {
     log(`#${number} could not persist AI spend on comment: ${error.message}`);
-  });
+  }
+}
+
+function mergeMonthlyCost(body, { now, usd, hasSpend }) {
+  const raw = readAiCost(body);
+  const existingCost = raw?.month === new Date(now).toISOString().slice(0, 7) ? raw : null;
+  return hasSpend ? addAiCost(existingCost, { now, usd }) : existingCost;
+}
+
+/** Re-reads comments right before writing so concurrent cost patches are not clobbered. */
+async function refreshCommentForCost({ client, number, existing, matcher, now, usd, hasSpend }) {
+  let target = existing;
+  if (client.comments) {
+    try {
+      const fresh = await client.comments(number);
+      target = matcher(fresh) ?? existing;
+    } catch {
+      // Fall back to the pre-LLM snapshot when the refresh fails.
+    }
+  }
+  return { target, cost: mergeMonthlyCost(target?.body, { now, usd, hasSpend }) };
 }
 
 /** Why the monthly USD cap pauses automatic AI, or null. Spend it cannot verify also pauses. */
@@ -1066,15 +1091,11 @@ export async function triagePullRequest({
     }
   }
 
-  const triageCostNow = clock();
-  const rawExistingTriageCost = readAiCost(existing?.body);
-  const existingTriageCost =
-    rawExistingTriageCost?.month === new Date(triageCostNow).toISOString().slice(0, 7)
-      ? rawExistingTriageCost
-      : null;
-  const triageCost = triageUsage
-    ? addAiCost(existingTriageCost, { now: triageCostNow, usd: triageUsage.usd })
-    : existingTriageCost;
+  const triageCost = mergeMonthlyCost(existing?.body, {
+    now: clock(),
+    usd: triageUsage?.usd,
+    hasSpend: triageUsage !== null,
+  });
 
   const walkthrough = buildWalkthrough({ files, config: effective, language });
   const body = renderComment({
@@ -1153,7 +1174,17 @@ export async function triagePullRequest({
     }
     return log(`#${number} moved to a new head; leaving it to the next run`);
   }
-  await client.upsertComment(number, existing, body);
+  const { target: latestExisting, cost: mergedTriageCost } = await refreshCommentForCost({
+    client,
+    number,
+    existing,
+    matcher: latest => ownComment(latest, botLogin),
+    now: clock(),
+    usd: triageUsage?.usd,
+    hasSpend: triageUsage !== null,
+  });
+  const finalBody = mergedTriageCost ? replaceAiCostMarker(body, mergedTriageCost) : body;
+  await client.upsertComment(number, latestExisting, finalBody);
   const managed = [
     ...sizeLabels,
     names.waitingOnAuthor.name,
@@ -1489,15 +1520,31 @@ export async function triageIssue({
         shouldClose = Boolean(fixingPr?.merged || fixingPr?.merged_at);
       }
       const costNow = clock();
-      const rawExistingCost = readAiCost(existingAi?.body);
-      const existingCost =
-        rawExistingCost?.month === new Date(costNow).toISOString().slice(0, 7)
-          ? rawExistingCost
-          : null;
-      const cost =
-        usageSummary !== null
-          ? addAiCost(existingCost, { now: costNow, usd: usageSummary.usd })
-          : existingCost;
+      const issueAiMatcher = latest =>
+        latest.findLast(
+          c =>
+            c.user?.type === 'Bot' &&
+            (!botLogin || c.user.login === botLogin) &&
+            c.body?.startsWith(`${ISSUE_AI_MARKER} `)
+        ) ?? null;
+      const { target: targetAi, cost } = dryRun
+        ? {
+            target: existingAi,
+            cost: mergeMonthlyCost(existingAi?.body, {
+              now: costNow,
+              usd: usageSummary?.usd,
+              hasSpend: usageSummary !== null,
+            }),
+          }
+        : await refreshCommentForCost({
+            client,
+            number,
+            existing: existingAi,
+            matcher: issueAiMatcher,
+            now: costNow,
+            usd: usageSummary?.usd,
+            hasSpend: usageSummary !== null,
+          });
       const commentBody = renderIssueAiComment({
         issue,
         result: outcome.result,
@@ -1510,7 +1557,7 @@ export async function triageIssue({
         log(commentBody);
         if (shouldClose) log(`#${number} would close as completed (fixed by #${outcome.result.fixedByPr})`);
       } else {
-        await client.upsertComment(number, existingAi, commentBody);
+        await client.upsertComment(number, targetAi, commentBody);
         if (config.issues?.autoLabel !== false && outcome.result.labels?.length) {
           const toAdd = outcome.result.labels.filter(l => !labels.includes(l));
           for (const name of toAdd) {
@@ -2054,10 +2101,31 @@ export async function runAiReview({
   if (modelCalls.length > 0 && runCostUsd === null) {
     log(`#${number} AI review cost unknown (model price not listed); this month's recorded spend is now partial`);
   }
-  const previousCost = readAiCost(existing?.body);
-  const cost = modelCalls.length
-    ? addAiCost(previousCost, { now: finishedAt, usd: runCostUsd })
-    : previousCost;
+  const aiReviewMatcher = latest =>
+    latest.findLast(
+      c =>
+        c.user?.type === 'Bot' &&
+        (!botLogin || c.user.login === botLogin) &&
+        c.body?.startsWith(`${AI_MARKER} `)
+    ) ?? null;
+  const { target: targetExisting, cost } = dryRun
+    ? {
+        target: existing,
+        cost: mergeMonthlyCost(existing?.body, {
+          now: finishedAt,
+          usd: runCostUsd,
+          hasSpend: modelCalls.length > 0,
+        }),
+      }
+    : await refreshCommentForCost({
+        client,
+        number,
+        existing,
+        matcher: aiReviewMatcher,
+        now: finishedAt,
+        usd: runCostUsd,
+        hasSpend: modelCalls.length > 0,
+      });
   // An incremental summary keeps earlier findings on files whose blob did not change.
   const carried =
     delta.incremental && outcome.result
@@ -2098,7 +2166,7 @@ export async function runAiReview({
     for (const f of inline) log(`inline ${f.file}:${f.line}\n${inlineComment(f, language)}`);
     return { prompt, outcome, inline };
   }
-  await client.upsertComment(number, existing, body);
+  await client.upsertComment(number, targetExisting, body);
   const authorIsMaintainer =
     typeof options.authorIsMaintainer === 'boolean' || !options.onRunComplete
       ? options.authorIsMaintainer === true
@@ -2407,8 +2475,10 @@ export async function runLearn({
   env = process.env,
   model = null,
   automatic = false,
+  spendState = null,
 }) {
   const { client, config, dryRun, botLogin, repo, log } = options;
+  const sharedSpend = spendState ?? options.spendState ?? null;
   const uiLanguage =
     config.language?.output === 'en' || config.language?.output === 'es'
       ? config.language.output
@@ -2469,6 +2539,7 @@ export async function runLearn({
       now,
       log,
       scope: 'weekly learning',
+      spendState: sharedSpend,
     });
     if (learnBudget) {
       log(`weekly learning AI distillation paused (${learnBudget.reason}); falling back to heuristic routing`);
@@ -2626,9 +2697,9 @@ export async function runLearn({
  * Open items from outside contributors that Centinela never reviewed, such as those opened
  * before it was installed. A few per day keep the run short.
  */
-export async function runBackfill(options, { limit = 10, scan = 50 } = {}) {
+export async function runBackfill(options, { limit = 10, scan = 50, spendState = null } = {}) {
   const { client, config, botLogin, log } = options;
-  const spendState = { spend: null };
+  const sharedSpend = spendState ?? options.spendState ?? { spend: null };
   let reviewed = 0;
   for (const item of (await client.openItems()).slice(0, scan)) {
     if (reviewed >= limit) break;
@@ -2657,13 +2728,41 @@ export async function runBackfill(options, { limit = 10, scan = 50 } = {}) {
     if (ownComment(await client.comments(item.number), botLogin)) continue;
     const triage = item.pull_request ? triagePullRequest : triageIssue;
     // A clean issue keeps no marker, so every pass sees it as new: reporting it would repeat daily.
-    await triage({ ...options, number: item.number, action: null, reportClean: false, spendState }).catch(error =>
-      log(`#${item.number} backfill failed: ${error.message}`)
-    );
+    await triage({
+      ...options,
+      number: item.number,
+      action: null,
+      reportClean: false,
+      spendState: sharedSpend,
+    }).catch(error => log(`#${item.number} backfill failed: ${error.message}`));
     reviewed++;
   }
   log(`backfill: ${reviewed} item(s) reviewed for the first time`);
   return reviewed;
+}
+
+/** Runs reminders, backfill, and Monday weekly learning with one shared monthly spend state. */
+export async function runLifecyclePass({
+  options,
+  env = process.env,
+  now = options.clock ? options.clock() : Date.now(),
+  model = null,
+}) {
+  const { client, config, dryRun, botLogin, log } = options;
+  const spendState = { spend: null };
+  await runLifecycle({ client, config, dryRun, botLogin, log, now });
+  await runBackfill({ ...options, env, ...(model ? { model } : {}) }, { spendState });
+  if (config.learnings?.weeklyPr && new Date(now).getUTCDay() === 1) {
+    await runLearn({
+      options,
+      openPr: !dryRun,
+      automatic: true,
+      now,
+      env,
+      model,
+      spendState,
+    }).catch(error => log(`weekly learning pass failed: ${error.message}`));
+  }
 }
 
 /**
@@ -2820,14 +2919,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
     return runLearn({ options, openPr: !target.dryRun, env });
   }
   if (target.kind === 'lifecycle') {
-    await runLifecycle({ client, config, dryRun: target.dryRun, botLogin, log: writeSummary });
-    await runBackfill(options);
-    if (config.learnings?.weeklyPr && new Date().getUTCDay() === 1) {
-      await runLearn({ options, openPr: !target.dryRun, automatic: true, env }).catch(error =>
-        writeSummary(`weekly learning pass failed: ${error.message}`)
-      );
-    }
-    return;
+    return runLifecyclePass({ options, env });
   }
   if (target.command) return runCommand({ command: target.command, options, kind: target.kind, env });
   if (target.conversation) return runConversation({ options, conversation: target.conversation, env });

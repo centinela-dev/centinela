@@ -296,6 +296,11 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
         body: { title, body, head, base },
       }).then(r => r.data);
     },
+    updateComment: (commentId, body) =>
+      request('PATCH', `/{repo}/issues/comments/${commentId}`, {
+        body: { body },
+        allow: [403, 404],
+      }),
     async upsertComment(number, existing, body) {
       // Another bot identity wrote the old comment and cannot be edited: post a new one.
       if (existing) {
