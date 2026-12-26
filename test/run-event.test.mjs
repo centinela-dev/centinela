@@ -813,7 +813,7 @@ test('ai-triage measures only its own duration, includes cache tokens, and emits
     provider: 'openai',
     messages: {
       create: async () => ({
-        model: 'gpt-4.1-mini',
+        model: 'gpt-6-luna',
         usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 400 },
         content: [
           {

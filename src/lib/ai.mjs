@@ -3,9 +3,11 @@ import { matcher, sha256 } from './core.mjs';
 import {
   createFetchProvider,
   estimateCostUsd,
+  modelSupportsChatTools,
   providerCapabilities,
   resolveModelForProvider,
   resolveProvider,
+  retiredProviderMessage,
 } from './providers.mjs';
 import { buildAgentPrompt, enforceCommentBudget, MAX_COMMENT_CHARS } from './walkthrough.mjs';
 
@@ -679,12 +681,16 @@ export function estimateMaxReviewCostUsd({
 
   const maxSteps =
     tier === 'fast' ? Math.min(2, config.ai?.maxToolSteps ?? 6) : (config.ai?.maxToolSteps ?? 6);
-  const runExplorer = Boolean(agentic) && caps?.supportsTools !== false && maxSteps > 0;
+  const exploreModel = resolveModelForProvider(config.ai?.fastModel || config.ai?.model, {
+    provider,
+    tier: 'fast',
+  });
+  const runExplorer =
+    Boolean(agentic) &&
+    caps?.supportsTools !== false &&
+    modelSupportsChatTools(exploreModel, provider) &&
+    maxSteps > 0;
   if (runExplorer) {
-    const exploreModel = resolveModelForProvider(config.ai?.fastModel || config.ai?.model, {
-      provider,
-      tier: 'fast',
-    });
     const baseInput = Math.min(inputTokens, Math.ceil(EXPLORE_MAX_PROMPT_CHARS / CHARS_PER_TOKEN));
     const stepGrowth =
       Math.ceil((EXPLORE_MAX_TOOL_CALLS_PER_STEP * MAX_TOOL_OUTPUT_CHARS) / CHARS_PER_TOKEN) +
@@ -1014,19 +1020,25 @@ export async function actionsIdentityToken(
   return (await response.json()).value;
 }
 
-/** Whether any supported AI provider is configured (WIF, Anthropic, Gemini, OpenAI, GitHub Models). */
+/** Whether any supported AI provider is configured (WIF, Anthropic, Gemini, OpenAI). */
 export function aiConfigured(env = process.env, config = {}) {
   return Boolean(resolveProvider(env, config));
 }
 
 /**
  * Creates a runtime-agnostic model client. Uses zero-SDK native `fetch` for API-key providers
- * (`anthropic`, `openai`, `gemini`, `github-models`), keeping the official Anthropic SDK only for
+ * (`anthropic`, `openai`, `gemini`), keeping the official Anthropic SDK only for
  * GitHub Actions Workload Identity Federation (WIF).
  */
 export async function createModel(env = process.env, fetchImpl = fetch, config = {}) {
   const provider = resolveProvider(env, config);
   if (!provider) {
+    const retired =
+      retiredProviderMessage(config?.ai?.provider) ??
+      (!config?.ai?.provider || config.ai.provider === 'auto'
+        ? retiredProviderMessage(env?.CENTINELA_AI_PROVIDER)
+        : null);
+    if (retired) throw new Error(`centinela: ${retired}`);
     throw new Error('centinela: no AI provider credentials configured');
   }
   if (provider !== 'anthropic-wif') {
@@ -1068,6 +1080,9 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
     provider: model?.provider,
     tier: 'fast',
   });
+  if (!modelSupportsChatTools(exploreModel, model?.provider)) {
+    return { context: '', steps: 0, usages: [] };
+  }
   const explorePayload = `Inspect this PR and fetch any missing cross-file context (callers, sibling implementations, desktop/Electron policies, sync contracts, overview readers, or open overlapping PRs).\n\n${prompt.user.slice(0, EXPLORE_MAX_PROMPT_CHARS)}`;
   // Cache the shared context prefix across multi-turn tool steps on the SAME model.
   const canCache =

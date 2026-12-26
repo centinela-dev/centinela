@@ -4,6 +4,15 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Model catalog & retirement warnings (`src/models.json`, `src/lib/providers.mjs`, `src/centinela.mjs`, `src/cli-review.mjs`, `src/cli-doctor.mjs`):** moved provider defaults, pricing, and deprecation metadata into `src/models.json`, added 30-day retirement warnings across all five configured model slots (`ai.model`, `ai.fastModel`, `ai.verifierModel`, `issues.aiModel`, `conversation.model`), and added an online provider model-list probe to `centinela doctor` (skipped with `--offline` or invalid configs).
+
+### Changed
+- **OpenAI default models (`src/models.json`, `src/lib/providers.mjs`, `src/lib/ai.mjs`):** updated OpenAI defaults from `gpt-5` / `gpt-4.1-mini` to `gpt-6.2-sol` / `gpt-6-luna`, cataloged `gpt-6.1-terra`, added Chat Completions tool-calling and low-effort reasoning compatibility (`reasoning_effort: "none"` for `gpt-6-luna` tool calls, `"low"` for small-cap structured calls on `gpt-6-luna` and `gpt-6.1-terra`, and skipping exploration on models without Chat Completions tool calling).
+
+### Removed
+- **Retired `github-models` provider (`src/lib/providers.mjs`, `src/lib/config.mjs`, `src/cli-init.mjs`, `src/cli-doctor.mjs`, `src/cli-review.mjs`, `src/centinela.mjs`, `schema/centinela.schema.json`, `.github/workflows/reusable-centinela.yml`, `action.yml`):** removed the retired GitHub Models provider (shut down July 30, 2026) with explicit migration messages. Existing Actions repositories pinned to `ai.provider: "github-models"` log an error and keep AI off while deterministic triage continues; `action.yml` retains `github-models-token` as a deprecated ignored input during the transition window.
+
 ## [1.16.2] - 2026-12-25
 
 ### Security

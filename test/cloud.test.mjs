@@ -2,7 +2,6 @@ import { strict as assert } from 'node:assert';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { combineReporters } from '../src/centinela.mjs';
-import { scaffoldForRepo } from '../src/cli-init.mjs';
 import { cloudReporter } from '../src/lib/cloud.mjs';
 
 const env = {
@@ -198,7 +197,6 @@ test('the Action and every workflow Centinela offers pass the cloud URL through'
   const workflows = {
     reusable: read('.github/workflows/reusable-centinela.yml'),
     example: read('examples/centinela.yml'),
-    'github-models': scaffoldForRepo({ dir: '.', provider: 'github-models' }).workflow,
   };
   for (const [name, workflow] of Object.entries(workflows)) {
     const steps = workflow.match(/uses: centinela-dev\/centinela@/g);

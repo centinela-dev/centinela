@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Onboarding CLI for adopting Centinela across repositories:
- *   centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|github-models|wif|none]
+ *   centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|wif|none]
  *                  [--formality usted|tu] [--output auto|en|es] [--maintainer login] [--shared owner/centinela-memory@main]
  *                  [--extends owner/repo/base.json@main] [--schedule] [--write]
  */
@@ -12,6 +12,7 @@ import { parseArgs } from 'node:util';
 import { EVENT_POLICY_DOCS } from './cli-doctor.mjs';
 import { resolveConfig } from './lib/config.mjs';
 import { detectPacks } from './lib/packs.mjs';
+import { retiredProviderMessage } from './lib/providers.mjs';
 
 export const EVENT_POLICY_WARNING = `Public repositories: GitHub blocks pull_request_target unless an Actions policy allows it (Settings > Actions > Policies). Run \`centinela doctor\` after pushing the workflow. See ${EVENT_POLICY_DOCS}`;
 
@@ -19,7 +20,7 @@ export const SCHEMA_URL =
   'https://raw.githubusercontent.com/centinela-dev/centinela/v1/schema/centinela.schema.json';
 
 const INIT_USAGE = `Usage:
-  centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|github-models|wif|none]
+  centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|wif|none]
                  [--formality usted|tu] [--output auto|en|es] [--maintainer <login>]
                  [--shared <owner/repo@ref>] [--extends <owner/repo/path.json@ref>] [--schedule] [--write]`;
 
@@ -47,7 +48,7 @@ function isDirectExecution(metaUrl) {
 }
 
 const VALID_MODES = new Set(['external', 'team', 'all']);
-const VALID_PROVIDERS = new Set(['auto', 'anthropic', 'openai', 'gemini', 'github-models', 'wif', 'none']);
+const VALID_PROVIDERS = new Set(['auto', 'anthropic', 'openai', 'gemini', 'wif', 'none']);
 const VALID_FORMALITIES = new Set(['usted', 'tu']);
 const VALID_OUTPUTS = new Set(['auto', 'en', 'es']);
 
@@ -107,7 +108,7 @@ export function suggestCustomRulesFromMarkdown(markdownText = '') {
 }
 
 // Mirrors the review job filter and concurrency of reusable-centinela.yml.
-function buildWorkflow({ mode = 'external', provider = 'auto', schedule = false } = {}) {
+function buildWorkflow({ mode = 'external', schedule = false } = {}) {
   const prEvent = mode === 'team' ? 'pull_request' : 'pull_request_target';
   const scheduleBlock = schedule
     ? `  schedule:\n    - cron: '23 9 * * *'\n`
@@ -132,55 +133,6 @@ on:
 ${scheduleBlock}  workflow_dispatch:
 
 permissions: {}`;
-
-  if (provider === 'github-models') {
-    const prCondition =
-      mode === 'team'
-        ? `(github.event_name == 'pull_request' &&\n      github.event.pull_request.head.repo.full_name == github.repository)`
-        : `github.event_name == 'pull_request_target'`;
-    return `${triggerBlock}
-
-jobs:
-  centinela:
-    if: >-
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'issue_comment' &&
-      github.event.comment.user.type != 'Bot' &&
-      (startsWith(github.event.comment.body, '/centinela') ||
-      contains(github.event.comment.body, '@centinela'))) ||
-      (github.event_name == 'pull_request_review_comment' &&
-      github.event.comment.user.type != 'Bot') ||
-      (github.event_name == 'pull_request_review' &&
-      github.event.review.state == 'approved' &&
-      github.event.review.user.type != 'Bot') ||
-      ((${prCondition} ||
-      github.event_name == 'issues') &&
-      ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
-      contains(fromJSON('["triage", "triage: approved", "bug"]'), github.event.label.name) ||
-      (github.event.action == 'labeled' &&
-      contains(fromJSON('["centinela: ai-review", "centinela: triage", "centinela: learn"]'), github.event.label.name))))
-    concurrency:
-      group: centinela-\${{ github.event.pull_request.number || github.event.issue.number }}
-      cancel-in-progress: "\${{ github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment' && !contains(fromJSON('[\\"centinela: ai-review\\", \\"centinela: triage\\", \\"centinela: learn\\"]'), github.event.label.name) }}"
-    runs-on: ubuntu-latest
-    timeout-minutes: 12
-    permissions:
-      contents: write
-      issues: write
-      pull-requests: write
-      statuses: write
-      checks: read
-      id-token: write
-      models: read
-    steps:
-      - uses: centinela-dev/centinela@v1
-        with:
-          cloud-url: \${{ vars.CENTINELA_CLOUD_URL }}
-          ai-provider: github-models
-          github-models-token: \${{ secrets.GITHUB_TOKEN }}
-`;
-  }
 
   // Keep id-token: write aligned with reusable-centinela.yml job permissions so Actions accepts callers.
   return `${triggerBlock}
@@ -218,9 +170,13 @@ export function scaffoldForRepo({
   if (!VALID_MODES.has(mode)) {
     throw new Error(`centinela init: invalid --mode "${mode}" (expected external, team, or all)`);
   }
+  const retired = retiredProviderMessage(provider);
+  if (retired) {
+    throw new Error(`centinela init: --provider "${provider}" is no longer supported — ${retired}`);
+  }
   if (!VALID_PROVIDERS.has(provider)) {
     throw new Error(
-      `centinela init: invalid --provider "${provider}" (expected auto, anthropic, openai, gemini, github-models, wif, or none)`
+      `centinela init: invalid --provider "${provider}" (expected auto, anthropic, openai, gemini, wif, or none)`
     );
   }
   if (formality && !VALID_FORMALITIES.has(formality)) {

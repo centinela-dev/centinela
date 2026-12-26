@@ -199,7 +199,7 @@
       "properties": {
         "provider": {
           "type": "string",
-          "enum": ["auto", "anthropic", "openai", "gemini", "github-models"],
+          "enum": ["auto", "anthropic", "openai", "gemini"],
           "default": "auto"
         },
         "model": { "type": "string" },

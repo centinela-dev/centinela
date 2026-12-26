@@ -1,14 +1,18 @@
 /**
- * Zero-dependency HTTP LLM providers (`anthropic`, `openai`, `gemini`, `github-models`) plus
+ * Zero-dependency HTTP LLM providers (`anthropic`, `openai`, `gemini`) plus
  * per-provider capability profiles and token-cost estimation. Portable across Actions, CLI, and
  * Cloudflare Workers (no runner globals or uninjected I/O).
  */
+import MODEL_CATALOG from '../models.json' with { type: 'json' };
+
+export { MODEL_CATALOG };
 
 const ANTHROPIC_API = 'https://api.anthropic.com/v1';
 const OPENAI_API = 'https://api.openai.com/v1';
-const GITHUB_MODELS_API = 'https://models.github.ai/inference';
 const GEMINI_API = 'https://generativelanguage.googleapis.com/v1beta';
 const REQUEST_TIMEOUT_MS = 8 * 60_000;
+const MS_PER_DAY = 86_400_000;
+export const DATED_MODEL_SNAPSHOT_RE = /-20\d{2}(?:-\d{2}-\d{2}|\d{4})$/;
 
 export const PROVIDER_CAPABILITIES = {
   'anthropic-wif': {
@@ -17,8 +21,8 @@ export const PROVIDER_CAPABILITIES = {
     supportsEffort: true,
     supportsTools: true,
     cacheReadMultiplier: 0.1,
-    defaultModel: 'claude-opus-5-5',
-    defaultFastModel: 'claude-sonnet-5-5',
+    defaultModel: MODEL_CATALOG.providers['anthropic-wif'].defaultModel,
+    defaultFastModel: MODEL_CATALOG.providers['anthropic-wif'].defaultFastModel,
   },
   anthropic: {
     maxInputTokens: 180_000,
@@ -26,8 +30,8 @@ export const PROVIDER_CAPABILITIES = {
     supportsEffort: true,
     supportsTools: true,
     cacheReadMultiplier: 0.1,
-    defaultModel: 'claude-opus-5-5',
-    defaultFastModel: 'claude-sonnet-5-5',
+    defaultModel: MODEL_CATALOG.providers.anthropic.defaultModel,
+    defaultFastModel: MODEL_CATALOG.providers.anthropic.defaultFastModel,
   },
   openai: {
     maxInputTokens: 120_000,
@@ -36,8 +40,8 @@ export const PROVIDER_CAPABILITIES = {
     supportsEffort: false,
     supportsTools: true,
     cacheReadMultiplier: 0.5,
-    defaultModel: 'gpt-5',
-    defaultFastModel: 'gpt-4.1-mini',
+    defaultModel: MODEL_CATALOG.providers.openai.defaultModel,
+    defaultFastModel: MODEL_CATALOG.providers.openai.defaultFastModel,
   },
   gemini: {
     maxInputTokens: 180_000,
@@ -46,22 +50,39 @@ export const PROVIDER_CAPABILITIES = {
     supportsEffort: false,
     supportsTools: true,
     cacheReadMultiplier: 0.25,
-    defaultModel: 'gemini-2.5-pro',
-    defaultFastModel: 'gemini-2.5-flash',
-  },
-  'github-models': {
-    maxInputTokens: 7_000,
-    maxOutputTokens: 16_384,
-    supportsCaching: false,
-    supportsEffort: false,
-    supportsTools: false,
-    cacheReadMultiplier: 0.5,
-    defaultModel: 'openai/gpt-4.1-mini',
-    defaultFastModel: 'openai/gpt-4.1-mini',
+    defaultModel: MODEL_CATALOG.providers.gemini.defaultModel,
+    defaultFastModel: MODEL_CATALOG.providers.gemini.defaultFastModel,
   },
 };
 
-/** USD per 1M tokens (input / output); used for operator telemetry and USD spending caps. */
+export const RETIRED_PROVIDERS = {
+  'github-models':
+    'GitHub Models was permanently retired on July 30, 2026. Switch to anthropic, openai, gemini, or auto.',
+};
+
+/** Returns the retirement notice when a provider value names a retired service, else null. */
+export function retiredProviderMessage(value) {
+  const normalized = String(value ?? '').trim().toLowerCase();
+  return Object.hasOwn(RETIRED_PROVIDERS, normalized) ? RETIRED_PROVIDERS[normalized] : null;
+}
+
+/** Looks up a model entry in `src/models.json`, normalizing dated snapshots (`-YYYY-MM-DD` / `-YYYYMMDD`). */
+export function catalogModelEntry(model) {
+  const id = String(model ?? '').trim();
+  if (!id) return null;
+  if (Object.hasOwn(MODEL_CATALOG.models, id)) return MODEL_CATALOG.models[id];
+  const base = id.replace(DATED_MODEL_SNAPSHOT_RE, '');
+  if (base !== id && Object.hasOwn(MODEL_CATALOG.models, base)) return MODEL_CATALOG.models[base];
+  return null;
+}
+
+/** Whether the model supports Chat Completions / provider tool calling. */
+export function modelSupportsChatTools(model, provider = null) {
+  if (catalogModelEntry(model)?.chatCompletionsTools === false) return false;
+  return providerCapabilities(provider).supportsTools !== false;
+}
+
+/** Fallback USD per 1M tokens for models not listed directly in `src/models.json`. */
 const MODEL_PRICING = [
   [/(?:fable|mythos)-5[-.]2/i, { in: 8, out: 40, cacheRead: 0.025 }],
   [/(?:fable|mythos)-5[-.]1/i, { in: 10, out: 50, cacheRead: 0.025 }],
@@ -90,10 +111,10 @@ export function estimateCostUsd({ model = '', usage = null, provider = null } = 
   const output = Number(usage.output ?? usage.output_tokens ?? 0) || 0;
   const cacheRead = Number(usage.cacheRead ?? usage.cache_read_input_tokens ?? 0) || 0;
   const cacheWrite = Number(usage.cacheWrite ?? usage.cache_creation_input_tokens ?? 0) || 0;
-  if (provider === 'github-models') {
-    return { usd: 0, input, output, cacheRead, cacheWrite };
-  }
-  const listed = MODEL_PRICING.find(([re]) => re.test(String(model)))?.[1] ?? null;
+  const listed =
+    catalogModelEntry(model)?.pricing ??
+    MODEL_PRICING.find(([re]) => re.test(String(model)))?.[1] ??
+    null;
   if (!listed) return { usd: null, input, output, cacheRead, cacheWrite };
   const isLong = listed.long && input + cacheRead + cacheWrite > listed.long.over;
   const rates = isLong ? { ...listed, ...listed.long } : listed;
@@ -108,7 +129,7 @@ export function estimateCostUsd({ model = '', usage = null, provider = null } = 
   return { usd, input, output, cacheRead, cacheWrite };
 }
 
-export const AI_PROVIDERS = ['auto', 'anthropic', 'openai', 'gemini', 'github-models'];
+export const AI_PROVIDERS = ['auto', 'anthropic', 'openai', 'gemini'];
 
 const envProvider = env => String(env.CENTINELA_AI_PROVIDER ?? '').trim().toLowerCase();
 
@@ -135,14 +156,12 @@ export function resolveProvider(env = {}, config = {}) {
     }
     if (configured === 'openai') return env.OPENAI_API_KEY ? 'openai' : null;
     if (configured === 'gemini') return env.GEMINI_API_KEY ? 'gemini' : null;
-    if (configured === 'github-models') return env.GITHUB_MODELS_TOKEN ? 'github-models' : null;
     return null;
   }
   if (hasWif) return 'anthropic-wif';
   if (env.ANTHROPIC_API_KEY) return 'anthropic';
   if (env.GEMINI_API_KEY) return 'gemini';
   if (env.OPENAI_API_KEY) return 'openai';
-  if (env.GITHUB_MODELS_TOKEN) return 'github-models';
   return null;
 }
 
@@ -155,7 +174,6 @@ function matchesProviderModel(name, provider) {
     return /^claude-/i.test(name);
   }
   if (provider === 'gemini') return /^gemini-/i.test(name);
-  if (provider === 'github-models') return /^[^/\s]+\/[^/\s]+$/.test(name);
   if (provider === 'openai') return !/^(?:claude-|gemini-)/i.test(name);
   return true;
 }
@@ -165,11 +183,169 @@ export function resolveModelForProvider(requested, { provider, tier = null } = {
   const caps = providerCapabilities(provider);
   const name = String(requested ?? '').trim();
   const inferredTier =
-    tier ?? (/sonnet|haiku|mini|flash|nano|lite/i.test(name) ? 'fast' : 'deep');
+    tier ?? (/sonnet|haiku|mini|flash|nano|lite|luna|terra/i.test(name) ? 'fast' : 'deep');
   const fallback = inferredTier === 'fast' ? caps.defaultFastModel : caps.defaultModel;
   if (!name) return fallback;
   if (!provider) return name;
   return matchesProviderModel(name, provider) ? name : fallback;
+}
+
+/** Returns retirement metadata when a model is already retired or within `warnDays` of retirement. */
+export function modelRetirementWarning(model, { now = Date.now(), warnDays = 30 } = {}) {
+  const id = String(model ?? '').trim();
+  const entry = catalogModelEntry(id);
+  if (!entry?.retiredOn) return null;
+  const retiredAt = Date.parse(`${entry.retiredOn}T00:00:00Z`);
+  if (!Number.isFinite(retiredAt)) return null;
+  const diffMs = retiredAt - now;
+  const replacement = entry.replacement ?? null;
+  const note = entry.replacementNote ? ` (${entry.replacementNote})` : '';
+  const replaceHint = replacement ? `; migrate to ${replacement}${note}` : '';
+  if (diffMs <= 0) {
+    return {
+      model: id,
+      status: 'retired',
+      retiredOn: entry.retiredOn,
+      daysRemaining: 0,
+      replacement,
+      replacementNote: entry.replacementNote ?? null,
+      message: `model "${id}" was retired on ${entry.retiredOn}${replaceHint}`,
+    };
+  }
+  if (diffMs <= warnDays * MS_PER_DAY) {
+    const daysRemaining = Math.ceil(diffMs / MS_PER_DAY);
+    return {
+      model: id,
+      status: 'retiring-soon',
+      retiredOn: entry.retiredOn,
+      daysRemaining,
+      replacement,
+      replacementNote: entry.replacementNote ?? null,
+      message: `model "${id}" retires on ${entry.retiredOn} (${daysRemaining} day${daysRemaining === 1 ? '' : 's'} remaining)${replaceHint}`,
+    };
+  }
+  return null;
+}
+
+/** Deduplicated list of resolved models across all 5 config model slots for the active provider. */
+export function configuredModelsForProvider(config = {}, provider = null) {
+  const slots = [
+    { value: config?.ai?.model, tier: 'deep' },
+    { value: config?.ai?.fastModel, tier: 'fast' },
+    { value: config?.ai?.verifierModel, tier: 'fast' },
+    { value: config?.issues?.aiModel, tier: null },
+    { value: config?.conversation?.model, tier: null },
+  ];
+  const seen = new Set();
+  const models = [];
+  for (const slot of slots) {
+    const raw = String(slot.value ?? '').trim();
+    if (!raw) continue;
+    const resolved = resolveModelForProvider(
+      raw,
+      slot.tier ? { provider, tier: slot.tier } : { provider }
+    );
+    if (resolved && !seen.has(resolved)) {
+      seen.add(resolved);
+      models.push(resolved);
+    }
+  }
+  return models;
+}
+
+/** Returns retirement warnings for all configured models of the active provider. */
+export function retiredModelsForConfig(
+  config = {},
+  { provider = null, now = Date.now(), warnDays = 30 } = {}
+) {
+  const warnings = [];
+  for (const model of configuredModelsForProvider(config, provider)) {
+    const warning = modelRetirementWarning(model, { now, warnDays });
+    if (warning) warnings.push(warning);
+  }
+  return warnings;
+}
+
+function redactSecret(text, secret) {
+  const raw = String(text ?? '');
+  if (!secret) return raw;
+  return raw.split(secret).join('[redacted]');
+}
+
+/**
+ * Probes the active provider's model listing endpoint with header-only auth and explicit timeout.
+ * Returns `null` for `anthropic-wif` (uses short-lived OIDC tokens not available locally).
+ */
+export async function listProviderModels({
+  provider,
+  env = {},
+  fetchImpl = fetch,
+  timeoutMs = 10_000,
+} = {}) {
+  const retired = retiredProviderMessage(provider);
+  if (retired) throw new Error(`centinela: ${retired}`);
+  if (provider === 'anthropic-wif') return null;
+
+  let url;
+  let headers;
+  let apiKey;
+  let extract;
+  if (provider === 'openai') {
+    apiKey = String(env.OPENAI_API_KEY ?? '').trim();
+    if (!apiKey) return { ok: false, status: null, error: 'missing OPENAI_API_KEY' };
+    const base = String(env.OPENAI_BASE_URL || OPENAI_API).replace(/\/+$/, '');
+    url = `${base}/models`;
+    headers = { authorization: `Bearer ${apiKey}` };
+    extract = data => (Array.isArray(data?.data) ? data.data.map(m => m?.id).filter(Boolean) : null);
+  } else if (provider === 'anthropic') {
+    apiKey = String(env.ANTHROPIC_API_KEY ?? '').trim();
+    if (!apiKey) return { ok: false, status: null, error: 'missing ANTHROPIC_API_KEY' };
+    const base = String(env.ANTHROPIC_BASE_URL || ANTHROPIC_API).replace(/\/+$/, '');
+    url = `${base}/models?limit=1000`;
+    headers = { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' };
+    extract = data => (Array.isArray(data?.data) ? data.data.map(m => m?.id).filter(Boolean) : null);
+  } else if (provider === 'gemini') {
+    apiKey = String(env.GEMINI_API_KEY ?? '').trim();
+    if (!apiKey) return { ok: false, status: null, error: 'missing GEMINI_API_KEY' };
+    const base = String(env.GEMINI_BASE_URL || GEMINI_API).replace(/\/+$/, '');
+    url = `${base}/models?pageSize=1000`;
+    headers = { 'x-goog-api-key': apiKey };
+    extract = data =>
+      Array.isArray(data?.models)
+        ? data.models.map(m => String(m?.name ?? '').replace(/^models\//, '')).filter(Boolean)
+        : null;
+  } else {
+    return { ok: false, status: null, error: `unsupported provider "${provider}"` };
+  }
+
+  let response;
+  try {
+    response = await fetchImpl(url, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (error) {
+    const message =
+      error?.name === 'TimeoutError'
+        ? `request timed out after ${timeoutMs}ms`
+        : redactSecret(error?.message || String(error), apiKey);
+    return { ok: false, status: null, error: message };
+  }
+  if (!response.ok) {
+    return { ok: false, status: response.status, error: `HTTP ${response.status}` };
+  }
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    return { ok: false, status: response.status, error: 'invalid JSON response' };
+  }
+  const models = extract(data);
+  if (!models) {
+    return { ok: false, status: response.status, error: 'unexpected model list response' };
+  }
+  return { ok: true, status: response.status, models };
 }
 
 function flattenText(value) {
@@ -385,7 +561,7 @@ export function createAnthropicFetchModel({ apiKey, baseUrl = ANTHROPIC_API, fet
   };
 }
 
-/** Zero-SDK OpenAI-compatible HTTP adapter (OpenAI, OpenRouter, Ollama, GitHub Models). */
+/** Zero-SDK OpenAI-compatible HTTP adapter (OpenAI, OpenRouter, Ollama). */
 export function createOpenAiFetchModel({
   apiKey,
   baseUrl = OPENAI_API,
@@ -439,16 +615,25 @@ export function createOpenAiFetchModel({
 
   async function create(params) {
     const model = resolveModelForProvider(params.model, { provider });
+    const entry = catalogModelEntry(model);
     const body = {
       model,
       messages: toOpenAiMessages(params.system, params.messages),
       max_completion_tokens: Math.min(params.max_tokens ?? 4096, caps.maxOutputTokens),
     };
-    if (params.tools?.length && caps.supportsTools) {
+    const canAttachTools = Boolean(
+      params.tools?.length && caps.supportsTools && modelSupportsChatTools(model, provider)
+    );
+    if (canAttachTools) {
       body.tools = params.tools.map(t => ({
         type: 'function',
         function: { name: t.name, description: t.description, parameters: t.input_schema },
       }));
+      if (entry?.chatCompletionsTools === 'none-effort') {
+        body.reasoning_effort = 'none';
+      }
+    } else if (params.output_config?.effort === 'low' && entry?.lowReasoningEffort) {
+      body.reasoning_effort = entry.lowReasoningEffort;
     }
     const schema = params.output_config?.format?.schema;
     if (schema) {
@@ -673,8 +858,10 @@ export function createGeminiFetchModel({ apiKey, baseUrl = GEMINI_API, fetchImpl
   };
 }
 
-/** Instantiates a zero-SDK HTTP provider model (`anthropic`, `openai`, `gemini`, or `github-models`). */
+/** Instantiates a zero-SDK HTTP provider model (`anthropic`, `openai`, or `gemini`). */
 export function createFetchProvider({ provider, env = {}, fetchImpl = fetch }) {
+  const retired = retiredProviderMessage(provider);
+  if (retired) throw new Error(`centinela: ${retired}`);
   if (provider === 'anthropic') {
     return createAnthropicFetchModel({
       apiKey: env.ANTHROPIC_API_KEY,
@@ -687,14 +874,6 @@ export function createFetchProvider({ provider, env = {}, fetchImpl = fetch }) {
       apiKey: env.OPENAI_API_KEY,
       baseUrl: env.OPENAI_BASE_URL || OPENAI_API,
       provider: 'openai',
-      fetchImpl,
-    });
-  }
-  if (provider === 'github-models') {
-    return createOpenAiFetchModel({
-      apiKey: env.GITHUB_MODELS_TOKEN,
-      baseUrl: env.GITHUB_MODELS_BASE_URL || GITHUB_MODELS_API,
-      provider: 'github-models',
       fetchImpl,
     });
   }
