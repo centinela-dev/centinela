@@ -25,6 +25,7 @@
     "./config": "./src/lib/config.mjs",
     "./conversation": "./src/lib/conversation.mjs",
     "./core": "./src/lib/core.mjs",
+    "./deps": "./src/lib/deps.mjs",
     "./enrich": "./src/lib/enrich.mjs",
     "./github": "./src/lib/github.mjs",
     "./hygiene": "./src/lib/hygiene.mjs",

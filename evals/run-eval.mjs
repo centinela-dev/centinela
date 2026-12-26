@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { askClaude, buildPrompt, createModel, validFindings } from '../src/lib/ai.mjs';
 import { checkIssue, checkPullRequest } from '../src/lib/checks.mjs';
 import { parseConfig, resolveConfig } from '../src/lib/config.mjs';
+import { extractDependencyChanges } from '../src/lib/deps.mjs';
 import { checkBranchState, checkCiFailures, checkMigrationCollisions, checkPrOverlap } from '../src/lib/hygiene.mjs';
 import { applySuppressions, detectRegressionPulls, planLearningUpdates } from '../src/lib/learnings.mjs';
 import { applyStack } from '../src/lib/packs.mjs';
@@ -88,6 +89,37 @@ export function evaluateCase(entry) {
       config,
     });
   } else {
+    let dependencies = entry.dependencies ?? [];
+    if (entry.depFiles) {
+      const depFiles = entry.depFiles;
+      const filesForDeps = entry.files?.length
+        ? entry.files
+        : Object.keys(depFiles).map(filename => ({ filename, status: 'modified' }));
+      const { selected, uncheckedCount } = extractDependencyChanges({
+        files: filesForDeps,
+        readFile: (filePath, ref) => depFiles[filePath]?.[ref] ?? null,
+        baseSha: 'base',
+        headSha: 'head',
+        packs: entry.packs ?? [],
+        repo: entry.repo ?? 'owner/repo',
+        limit: entry.depLimit ?? 10,
+      });
+      const extracted = selected.map(change => {
+        const version = change.displayVersion ?? change.version;
+        const meta =
+          change.lookupable !== false
+            ? (entry.depMetadata?.[`${change.name}@${version}`] ?? null)
+            : null;
+        return {
+          name: change.name,
+          version,
+          license: meta?.license ?? null,
+          ageDays: meta?.ageDays ?? null,
+        };
+      });
+      if (uncheckedCount > 0) extracted.push({ unchecked: true, count: uncheckedCount });
+      dependencies = [...extracted, ...dependencies];
+    }
     const raw = [
       ...checkPullRequest({
         totals: entry.totals ?? { files: (entry.files ?? []).length, commits: (entry.commits ?? []).length },
@@ -101,7 +133,7 @@ export function evaluateCase(entry) {
         workflows: entry.workflows ?? [],
         repo: entry.repo ?? 'owner/repo',
         localeGaps: entry.localeGaps ?? [],
-        dependencies: entry.dependencies ?? [],
+        dependencies,
         typos: entry.typos ?? [],
       }),
       ...checkBranchState({ pr: entry.pr ?? {}, behindBy: entry.behindBy ?? null, config }),
@@ -140,6 +172,7 @@ const DEFAULT_FIXTURES = [
   path.join(here, 'fixtures/regression-learning-cases.json'),
   path.join(here, 'fixtures/glob-cases.json'),
   path.join(here, 'fixtures/regex-safety-cases.json'),
+  path.join(here, 'fixtures/deps-cases.json'),
 ];
 
 export function runSuite(fixturePath = DEFAULT_FIXTURES) {

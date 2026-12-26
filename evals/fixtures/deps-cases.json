@@ -1,0 +1,143 @@
+[
+  {
+    "id": "deps-go-fresh-module-blocked",
+    "title": "feat: add fresh Go module",
+    "body": "Adds a Go dependency.",
+    "packs": ["go"],
+    "depFiles": {
+      "go.mod": {
+        "base": "module example.com/app\n\ngo 1.24\n",
+        "head": "module example.com/app\n\ngo 1.24\n\nrequire github.com/example/fresh v1.2.3\n"
+      }
+    },
+    "depMetadata": {
+      "github.com/example/fresh@v1.2.3": { "license": null, "ageDays": 2 }
+    },
+    "expect": {
+      "mustFind": ["dep-age"],
+      "mustNotFind": ["dep-license"]
+    }
+  },
+  {
+    "id": "deps-go-skipped-without-pack",
+    "title": "feat: add go.mod without go pack",
+    "body": "Introduces go.mod in a repo without the Go pack.",
+    "packs": [],
+    "depFiles": {
+      "go.mod": {
+        "base": "",
+        "head": "module example.com/app\n\ngo 1.24\n\nrequire github.com/example/fresh v1.2.3\n"
+      }
+    },
+    "depMetadata": {
+      "github.com/example/fresh@v1.2.3": { "license": null, "ageDays": 2 }
+    },
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["dep-age", "dependency"]
+    }
+  },
+  {
+    "id": "deps-rust-cargo-lock-blocked-license",
+    "title": "feat: add AGPL crate",
+    "body": "Adds a crate via Cargo.lock.",
+    "packs": ["rust"],
+    "depFiles": {
+      "Cargo.lock": {
+        "base": "version = 3\n",
+        "head": "version = 3\n\n[[package]]\nname = \"copyleft-crate\"\nversion = \"0.4.0\"\nsource = \"sparse+https://index.crates.io/\"\n"
+      }
+    },
+    "depMetadata": {
+      "copyleft-crate@0.4.0": { "license": "AGPL-3.0", "ageDays": 90 }
+    },
+    "expect": {
+      "mustFind": ["dep-license"],
+      "mustNotFind": ["dep-age"]
+    }
+  },
+  {
+    "id": "deps-rust-cargo-toml-fallback-fresh",
+    "title": "feat: add crate in Cargo.toml without lockfile",
+    "body": "Adds a crate directly in Cargo.toml.",
+    "packs": ["rust"],
+    "depFiles": {
+      "Cargo.toml": {
+        "base": "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        "head": "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nfresh-crate = \"0.2.0\"\n"
+      }
+    },
+    "depMetadata": {
+      "fresh-crate@0.2.0": { "license": "MIT", "ageDays": 1 }
+    },
+    "expect": {
+      "mustFind": ["dep-age"],
+      "mustNotFind": ["dep-license"]
+    }
+  },
+  {
+    "id": "deps-swift-resolved-fresh-github-package",
+    "title": "feat: add Swift package",
+    "body": "Adds a GitHub Swift package via Package.resolved.",
+    "packs": ["swift"],
+    "depFiles": {
+      "Package.resolved": {
+        "base": "{\"version\":2,\"pins\":[]}",
+        "head": "{\"version\":2,\"pins\":[{\"identity\":\"fresh-kit\",\"location\":\"https://github.com/org/fresh-kit.git\",\"state\":{\"version\":\"1.0.0\",\"revision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}]}"
+      }
+    },
+    "depMetadata": {
+      "fresh-kit@1.0.0": { "license": "MIT", "ageDays": 1 }
+    },
+    "expect": {
+      "mustFind": ["dep-age"],
+      "mustNotFind": ["dep-license"]
+    }
+  },
+  {
+    "id": "deps-non-lookupable-swift-and-cargo-git-fail-open",
+    "title": "feat: add non-GitHub Swift dep and Cargo git dep",
+    "body": "Adds dependencies that cannot be queried against public registries.",
+    "packs": ["rust", "swift"],
+    "depFiles": {
+      "Package.resolved": {
+        "base": "{\"version\":2,\"pins\":[]}",
+        "head": "{\"version\":2,\"pins\":[{\"identity\":\"gitlab-kit\",\"location\":\"https://gitlab.com/org/gitlab-kit.git\",\"state\":{\"version\":\"1.0.0\",\"revision\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}]}"
+      },
+      "Cargo.lock": {
+        "base": "version = 3\n",
+        "head": "version = 3\n\n[[package]]\nname = \"git-crate\"\nversion = \"0.1.0\"\nsource = \"git+https://github.com/org/git-crate#cccccccccccccccccccccccccccccccccccccccc\"\n"
+      }
+    },
+    "depMetadata": {
+      "gitlab-kit@1.0.0": { "license": "AGPL-3.0", "ageDays": 1 },
+      "git-crate@0.1.0": { "license": "AGPL-3.0", "ageDays": 1 }
+    },
+    "expect": {
+      "mustFind": ["dependency"],
+      "mustNotFind": ["dep-age", "dep-license"]
+    }
+  },
+  {
+    "id": "deps-lookup-cap-emits-dependency-unchecked",
+    "title": "feat: add multiple Go modules beyond cap",
+    "body": "Adds three Go modules with a per-PR lookup limit of one.",
+    "packs": ["go"],
+    "depLimit": 1,
+    "depFiles": {
+      "go.mod": {
+        "base": "module example.com/app\n\ngo 1.24\n",
+        "head": "module example.com/app\n\ngo 1.24\n\nrequire (\n\tgithub.com/example/a v1.0.0\n\tgithub.com/example/b v1.0.0\n\tgithub.com/example/c v1.0.0\n)\n"
+      }
+    },
+    "depMetadata": {
+      "github.com/example/a@v1.0.0": { "license": null, "ageDays": 60 },
+      "github.com/example/b@v1.0.0": { "license": null, "ageDays": 60 },
+      "github.com/example/c@v1.0.0": { "license": null, "ageDays": 60 }
+    },
+    "expect": {
+      "mustFind": ["dependency", "dependency-unchecked"],
+      "mustNotFind": ["dep-age", "dep-license"]
+    }
+  }
+]

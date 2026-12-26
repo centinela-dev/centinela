@@ -307,10 +307,14 @@ export function checkDependencies(ctx) {
   const results = [];
   const blocked = ctx.config.deps.blockedLicenses;
   for (const dep of ctx.dependencies ?? []) {
+    if (dep?.unchecked) {
+      results.push(finding('dependency-unchecked', 'maintainer', { count: dep.count }));
+      continue;
+    }
     const license = dep.license ?? '';
     if (blocked.some(prefix => license.toUpperCase().startsWith(prefix))) {
       results.push(finding('dep-license', 'blocking', dep));
-    } else if (dep.ageDays !== null && dep.ageDays < ctx.config.deps.minAgeDays) {
+    } else if (Number.isFinite(dep.ageDays) && dep.ageDays < ctx.config.deps.minAgeDays) {
       results.push(
         finding('dep-age', 'blocking', { ...dep, minAgeDays: ctx.config.deps.minAgeDays })
       );

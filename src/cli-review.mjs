@@ -350,9 +350,17 @@ function normalizeDeterministicFinding(f) {
           ? 'Structural rules (ast-grep) could not check this: it is too large, past the 40-file limit, missing from the diff, or ast-grep failed. A maintainer should review it by hand.'
           : f.id === 'pattern-line-too-long'
             ? `Project rules (${f.params.rules.map(rule => rule.id).join(', ')}) did not run on ${f.params.count} line(s) longer than ${f.params.maxLength} characters. Check by hand.`
-            : f.id === 'typo'
-          ? `Possible typo "${f.params?.typo}"${f.params?.corrections?.length ? ` (suggestions: ${f.params.corrections.join(', ')})` : ''}.`
-          : `Deterministic rule "${f.id}" matched.`;
+            : f.id === 'dep-license'
+              ? `Dependency "${f.params?.name}" is licensed "${f.params?.license}", which is blocked by project policy.`
+              : f.id === 'dep-age'
+                ? `Dependency "${f.params?.name}@${f.params?.version}" was published ${f.params?.ageDays} days ago (minimum ${f.params?.minAgeDays} days).`
+                : f.id === 'dependency'
+                  ? `New or changed dependency "${f.params?.name}@${f.params?.version}"${f.params?.license ? ` (${f.params.license})` : ''}.`
+                  : f.id === 'dependency-unchecked'
+                    ? `${f.params?.count === 1 ? '1 additional dependency change was' : `${f.params?.count} additional dependency changes were`} not checked automatically because the lookup limit or time budget was reached. Review by hand.`
+                    : f.id === 'typo'
+                      ? `Possible typo "${f.params?.typo}"${f.params?.corrections?.length ? ` (suggestions: ${f.params.corrections.join(', ')})` : ''}.`
+                      : `Deterministic rule "${f.id}" matched.`;
   return {
     id: f.id,
     category: f.id,
@@ -380,6 +388,7 @@ export async function reviewLocalRepo({
   model = null,
   source = null,
   warn = console.warn,
+  fetchImpl = fetch,
 } = {}) {
   const localSource = source ?? createGitLocalSource({ dir, staged, base });
   const config = loadLocalConfig({ dir: localSource.root, configFile, warn });
@@ -411,7 +420,15 @@ export async function reviewLocalRepo({
 
   const [gaps, dependencies, typos, astGrepFindings] = await Promise.all([
     localeGaps({ files, fileAt, headSha: 'head', parity: effective.language.localeParity }),
-    dependencyChanges({ files, fileAt, baseSha: 'base', headSha: 'head' }),
+    dependencyChanges({
+      files,
+      fileAt,
+      baseSha: 'base',
+      headSha: 'head',
+      packs: stack.packs,
+      githubToken: env.GITHUB_TOKEN ?? null,
+      fetchImpl,
+    }),
     effective.language.typos
       ? findTypos({
           files,

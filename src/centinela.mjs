@@ -599,6 +599,7 @@ export async function triagePullRequest({
   defaultBranch = null,
   engineVersion = null,
   clock = Date.now,
+  fetchImpl = fetch,
 }) {
   const startedAt = clock();
   const pr = await client.pull(number);
@@ -735,7 +736,18 @@ export async function triagePullRequest({
   }
   const [gaps, dependencies, typos, astGrepFindings, hygiene, learned] = await Promise.all([
     localeGaps({ files, fileAt, headSha: pr.head.sha, parity: config.language.localeParity }),
-    dependencyChanges({ files, fileAt, baseSha: pr.base.sha, headSha: pr.head.sha }),
+    dependencyChanges({
+      files,
+      fileAt,
+      baseSha: pr.base.sha,
+      headSha: pr.head.sha,
+      packs: stack.packs,
+      repo,
+      githubClient: client,
+      githubToken: env.GITHUB_TOKEN ?? null,
+      fetchImpl,
+      now: startedAt,
+    }),
     config.language.typos
       ? findTypos({
           files,
@@ -1122,6 +1134,7 @@ export async function triageIssue({
   defaultBranch = null,
   engineVersion = null,
   clock = Date.now,
+  fetchImpl = fetch,
 }) {
   const startedAt = clock();
   const issue = await client.issue(number);
