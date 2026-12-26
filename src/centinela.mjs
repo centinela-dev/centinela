@@ -429,13 +429,17 @@ export function parseTarget(argv, env) {
   };
 }
 
-/** Fail closed: missing head/base repo metadata (e.g. deleted fork) is treated as an untrusted fork. */
-export function isForkPullRequest(pr) {
-  return (
-    !pr?.head?.repo?.full_name ||
-    !pr?.base?.repo?.full_name ||
-    pr.head.repo.full_name.toLowerCase() !== pr.base.repo.full_name.toLowerCase()
-  );
+/**
+ * Detects fork pull requests, including deleted forks (`head.repo === null`).
+ * With `failClosed: true` (default), missing repo metadata is treated as a fork.
+ */
+export function isForkPullRequest(pr, { failClosed = true } = {}) {
+  if (pr?.head?.repo === null) return true;
+  const baseRepo = pr?.base?.repo?.full_name;
+  const headRepo = pr?.head?.repo?.full_name;
+  if (!baseRepo) return failClosed;
+  if (!headRepo) return true;
+  return headRepo.toLowerCase() !== baseRepo.toLowerCase();
 }
 
 /** Whether the run reads its config from the default branch, or null when nothing says so. */
@@ -634,7 +638,7 @@ export async function triagePullRequest({
   const pr = await client.pull(number);
   const labels = pr.labels.map(label => label.name);
   if (pr.state !== 'open' && !force) return log(`#${number} is ${pr.state}; nothing to do`);
-  const isForkPr = isForkPullRequest(pr);
+  const isForkPr = isForkPullRequest(pr, { failClosed: false });
   if (env.GITHUB_EVENT_NAME === 'pull_request' && isForkPr && !dryRun && !force) {
     return log(`#${number} skipped: fork pull request on read-only pull_request trigger`);
   }

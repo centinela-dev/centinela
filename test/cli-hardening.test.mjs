@@ -124,6 +124,8 @@ test('parseTarget rejects invalid --pr and workflow_dispatch review without numb
 test('security guards: triage collaborator cannot approve PR or trigger labeled actions, and closed/paused conversations are ignored', async () => {
   const config = resolveConfig({});
   assert.equal(isForkPullRequest({ head: {}, base: {} }), true);
+  assert.equal(isForkPullRequest({ head: { repo: null }, base: {} }, { failClosed: false }), true);
+  assert.equal(isForkPullRequest({ head: {}, base: {} }, { failClosed: false }), false);
   assert.equal(
     isForkPullRequest({ head: { repo: { full_name: 'a/b' } }, base: { repo: { full_name: 'a/b' } } }),
     false
