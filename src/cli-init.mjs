@@ -192,8 +192,6 @@ jobs:
     name: Centinela analyze
     if: >-
 ${eventFilter}
-    outputs:
-      plan-artifact: \${{ steps.plan.outputs.name }}
     concurrency:
       group: centinela-analyze-\${{ github.event.pull_request.number || github.event.issue.number }}
       cancel-in-progress: ${cancelExpr}
@@ -207,21 +205,17 @@ ${eventFilter}
       checks: read
       models: read
     steps:
-      - name: Plan artifact name
-        id: plan
-        shell: bash
-        run: echo "name=centinela-plan-\${GITHUB_RUN_ID}-\${GITHUB_RUN_ATTEMPT}" >> "\$GITHUB_OUTPUT"
       - uses: centinela-dev/centinela@v1
         with:
           mode: emit
-          plan-file: centinela-plan.json
+          plan-file: \${{ runner.temp }}/centinela-plan.json
           ai-provider: github-models
           github-models-token: \${{ secrets.GITHUB_TOKEN }}
       - name: Upload action plan
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: \${{ steps.plan.outputs.name }}
-          path: centinela-plan.json
+          name: centinela-plan-\${{ github.run_id }}-\${{ github.run_attempt }}
+          path: \${{ runner.temp }}/centinela-plan.json
           if-no-files-found: error
           retention-days: 1
 
@@ -246,13 +240,14 @@ ${eventFilter}
       - name: Download action plan
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: \${{ needs.analyze.outputs.plan-artifact }}
+          name: centinela-plan-\${{ github.run_id }}-\${{ github.run_attempt }}
+          path: \${{ runner.temp }}/centinela-plan
       - uses: centinela-dev/centinela@v1
         with:
           mode: apply
-          plan-file: centinela-plan.json
+          plan-file: \${{ runner.temp }}/centinela-plan/centinela-plan.json
           cloud-url: \${{ vars.CENTINELA_CLOUD_URL }}
-          allow-learning-prs: \${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/centinela learn')) || (github.event.action == 'labeled' && github.event.label.name == 'centinela: learn') }}
+          allow-learning-prs: "\${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/centinela learn')) || (github.event.action == 'labeled' && github.event.label.name == 'centinela: learn') }}"
 `;
   }
 

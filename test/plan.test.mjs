@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -8,6 +8,7 @@ import {
   main,
   parseTarget,
   runCommand,
+  runConversation,
   runLabeledAction,
   runLearn,
   triageIssue,
@@ -17,7 +18,9 @@ import { diagnoseRepo } from '../src/cli-doctor.mjs';
 import { runInitCli, scaffoldForRepo } from '../src/cli-init.mjs';
 import { AI_MARKER, addAiCost, readAiCost, readAiRunTimestamps } from '../src/lib/ai.mjs';
 import { resolveConfig } from '../src/lib/config.mjs';
+import { createClient } from '../src/lib/github.mjs';
 import { ISSUE_AI_MARKER } from '../src/lib/issues.mjs';
+import { renderLearnCommandReply } from '../src/lib/learnings.mjs';
 import {
   ACTION_PLAN_SCHEMA,
   DEFAULT_PLAN_LIMITS,
@@ -275,6 +278,11 @@ test('schema/action-plan.schema.json parses cleanly and covers all 16 action typ
   for (const variant of variants) {
     assert.equal(variant.additionalProperties, false, `variant ${variant.properties.type.const}`);
   }
+  const byType = Object.fromEntries(variants.map(v => [v.properties.type.const, v]));
+  assert.ok(byType.setStatus.required.includes('expectedHeadSha'));
+  assert.equal(byType.setStatus.properties.expectedHeadSha.type, 'string');
+  assert.ok(byType.upsertComment.properties.aiMeta.required.includes('hasModelCalls'));
+  assert.equal(byType.comment.properties.learnReply.additionalProperties, false);
 });
 
 test('validateActionPlan enforces schema, bounds, scoping, label allowlists, and repo-write rules', () => {
@@ -720,7 +728,7 @@ test('applyActionPlan deduplicates null existingCommentId and merges aiMeta cost
         markerKind: 'ai',
         existingCommentId: null,
         body: `${AI_MARKER} head=${SHA_A} -->\n<!-- centinela-ai-runs ${now1} -->\n<!-- centinela-ai-costs ${cost1.month}:${cost1.usd.toFixed(6)} -->\nFirst review`,
-        aiMeta: { runCostUsd: 0.05, finishedAt: now1, automatic: true },
+        aiMeta: { runCostUsd: 0.05, finishedAt: now1, automatic: true, hasModelCalls: true },
       },
     ],
   });
@@ -732,7 +740,7 @@ test('applyActionPlan deduplicates null existingCommentId and merges aiMeta cost
         markerKind: 'ai',
         existingCommentId: null,
         body: `${AI_MARKER} head=${SHA_B} -->\n<!-- centinela-ai-runs ${now2} -->\n<!-- centinela-ai-costs ${cost2.month}:${cost2.usd.toFixed(6)} -->\nSecond review`,
-        aiMeta: { runCostUsd: 0.07, finishedAt: now2, automatic: true },
+        aiMeta: { runCostUsd: 0.07, finishedAt: now2, automatic: true, hasModelCalls: true },
       },
     ],
   });
@@ -1723,11 +1731,16 @@ test('workflow and action.yml privilege separation audit across reusable, exampl
       assert.doesNotMatch(job.block, /app-private-key:/, `${label}/${job.name}: emit job must not receive app-private-key`);
       assert.doesNotMatch(job.block, /cloud-url:/, `${label}/${job.name}: emit job must not receive cloud-url`);
       assert.doesNotMatch(job.block, /run-events-file:/, `${label}/${job.name}: emit job must not receive run-events-file`);
-      assert.match(job.block, /outputs:\n {6}plan-artifact:/, `${label}/${job.name}: must expose outputs.plan-artifact`);
+      assert.doesNotMatch(job.block, /outputs:\n {6}plan-artifact:/, `${label}/${job.name}: must not expose untrusted outputs.plan-artifact`);
       assert.match(
         job.block,
         /uses: actions\/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9/,
         `${label}/${job.name}: must pin upload-artifact by SHA`
+      );
+      assert.match(
+        job.block,
+        /name:\s*centinela(?:-lifecycle)?-plan-\$\{\{\s*github\.run_id\s*\}\}-\$\{\{\s*github\.run_attempt\s*\}\}/,
+        `${label}/${job.name}: must upload deterministic artifact name`
       );
     }
 
@@ -1744,10 +1757,25 @@ test('workflow and action.yml privilege separation audit across reusable, exampl
         /uses: actions\/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333/,
         `${label}/${job.name}: must pin download-artifact by SHA`
       );
+      assert.doesNotMatch(
+        job.block,
+        /needs\.[a-z0-9_-]+\.outputs\.plan-artifact/,
+        `${label}/${job.name}: must not trust needs.<job>.outputs.plan-artifact`
+      );
       assert.match(
         job.block,
-        /name:\s*\$\{\{\s*needs\.[a-z0-9_-]+\.outputs\.plan-artifact\s*\}\}/,
-        `${label}/${job.name}: must download artifact via needs.<job>.outputs.plan-artifact`
+        /name:\s*centinela(?:-lifecycle)?-plan-\$\{\{\s*github\.run_id\s*\}\}-\$\{\{\s*github\.run_attempt\s*\}\}/,
+        `${label}/${job.name}: must download deterministic artifact name`
+      );
+      assert.match(
+        job.block,
+        /path:\s*\$\{\{\s*runner\.temp\s*\}\}\/centinela-plan\b/,
+        `${label}/${job.name}: must download action plan into runner.temp`
+      );
+      assert.match(
+        job.block,
+        /plan-file:\s*\$\{\{\s*runner\.temp\s*\}\}\/centinela-plan\/centinela-plan\.json\b/,
+        `${label}/${job.name}: must read action plan from runner.temp`
       );
     }
   }
@@ -1827,4 +1855,859 @@ test('workflow and action.yml privilege separation audit across reusable, exampl
   });
   assert.equal(validApply.status, 0);
   assert.equal(validApply.stdout.trim(), 'centinela[bot]|--apply plan.json --allow-repo-writes');
+});
+
+function assertValidYaml(label, content) {
+  const cleanEnv = { PATH: process.env.PATH };
+  let res = spawnSync(
+    'ruby',
+    ['-ryaml', '-e', 'doc = YAML.safe_load(STDIN.read); raise "empty" unless doc.is_a?(Hash)'],
+    { input: content, encoding: 'utf8', env: cleanEnv }
+  );
+  if (res.error?.code === 'ENOENT') {
+    res = spawnSync(
+      'python3',
+      ['-c', 'import sys, yaml; doc = yaml.safe_load(sys.stdin.read()); assert isinstance(doc, dict)'],
+      { input: content, encoding: 'utf8', env: cleanEnv }
+    );
+  }
+  assert.equal(res.status, 0, `${label} failed YAML parse:\n${res.stderr || res.stdout || res.error}`);
+}
+
+test('YAML syntax validation for reusable workflow, example, action.yml, and scaffoldForRepo outputs', () => {
+  const read = file => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+  assertValidYaml('.github/workflows/reusable-centinela.yml', read('.github/workflows/reusable-centinela.yml'));
+  assertValidYaml('examples/centinela.yml', read('examples/centinela.yml'));
+  assertValidYaml('action.yml', read('action.yml'));
+  assertValidYaml('scaffold github-models split', scaffoldForRepo({ dir: '.', provider: 'github-models' }).workflow);
+  assertValidYaml('scaffold github-models single', scaffoldForRepo({ dir: '.', provider: 'github-models', singleJob: true }).workflow);
+  assertValidYaml('scaffold anthropic split', scaffoldForRepo({ dir: '.', provider: 'anthropic' }).workflow);
+  assertValidYaml('scaffold anthropic single', scaffoldForRepo({ dir: '.', provider: 'anthropic', singleJob: true }).workflow);
+});
+
+test('setStatus, close, react, and lifecycle repo-write security boundaries', async () => {
+  const config = resolveConfig({
+    learnings: { shared: 'acme/memory/learnings@main' },
+  });
+  const prTarget = { kind: 'pr', number: 7, action: 'opened', eventName: 'pull_request_target' };
+  const issueTarget = { kind: 'issue', number: 12, action: 'opened', eventName: 'issues' };
+  const learnTarget = { kind: 'learn', number: null, action: null, eventName: 'workflow_dispatch' };
+  const lifecycleTarget = { kind: 'lifecycle', number: null, action: null, eventName: 'schedule' };
+
+  // setStatus rejects issue/learn targets, missing/null expectedHeadSha, mismatched sha, and stale/non-PR live targets
+  assert.throws(
+    () =>
+      validateActionPlan(
+        makePlan({
+          target: issueTarget,
+          actions: [{ type: 'setStatus', number: 12, sha: SHA_A, state: 'success', description: 'ok', expectedHeadSha: SHA_A }],
+        }),
+        { config, repo: REPO, target: issueTarget }
+      ),
+    /setStatus|issue|pr/i
+  );
+  assert.throws(
+    () =>
+      validateActionPlan(
+        makePlan({
+          target: learnTarget,
+          actions: [{ type: 'setStatus', number: 7, sha: SHA_A, state: 'success', description: 'ok', expectedHeadSha: SHA_A }],
+        }),
+        { config, repo: REPO, target: learnTarget }
+      ),
+    /setStatus|learn|pr/i
+  );
+  assert.throws(
+    () =>
+      validateActionPlan(
+        makePlan({
+          actions: [{ type: 'setStatus', number: 7, sha: SHA_A, state: 'success', description: 'ok' }],
+        }),
+        { config, repo: REPO, target: prTarget }
+      ),
+    /expectedHeadSha/i
+  );
+  assert.throws(
+    () =>
+      validateActionPlan(
+        makePlan({
+          actions: [{ type: 'setStatus', number: 7, sha: SHA_A, state: 'success', description: 'ok', expectedHeadSha: null }],
+        }),
+        { config, repo: REPO, target: prTarget }
+      ),
+    /expectedHeadSha/i
+  );
+  // Phase 1 verifies live PR head SHA on setStatus (lifecycle targeting non-PR or mismatched SHA skips with 0 writes)
+  const clientWrongHead = makeFakeClient({
+    pulls: { 7: makePr({ number: 7, head: { sha: SHA_B, ref: 'fix', repo: { full_name: REPO } } }) },
+  });
+  await applyActionPlan({
+    plan: makePlan({
+      target: lifecycleTarget,
+      actions: [
+        { type: 'setStatus', number: 7, sha: SHA_A, state: 'success', description: 'forged', expectedHeadSha: SHA_A },
+        { type: 'setStatus', number: 99, sha: SHA_A, state: 'success', description: 'not a pr', expectedHeadSha: SHA_A },
+      ],
+    }),
+    client: clientWrongHead,
+    config,
+    repo: REPO,
+    target: lifecycleTarget,
+    botLogin: 'github-actions[bot]',
+    log: () => {},
+  });
+  assert.equal(clientWrongHead.writes.length, 0);
+
+  // close(reason: 'completed') rejects pr targets and live PR items when pull: false
+  assert.throws(
+    () =>
+      validateActionPlan(
+        makePlan({
+          target: prTarget,
+          actions: [{ type: 'close', number: 7, pull: false, reason: 'completed', fixedByPr: 42 }],
+        }),
+        { config, repo: REPO, target: prTarget }
+      ),
+    /pull|completed|pr/i
+  );
+  const clientSpoofedPrClose = makeFakeClient({
+    pulls: { 42: makePr({ number: 42, merged: true, merged_at: '2026-01-01T00:00:00Z' }) },
+    issues: { 7: makeIssue({ number: 7, pull_request: { url: 'https://api.github.com/repos/acme/widgets/pulls/7' } }) },
+  });
+  await assert.rejects(
+    applyActionPlan({
+      plan: makePlan({
+        target: lifecycleTarget,
+        actions: [
+          { type: 'ensureLabel', name: 'size/S', color: '0e8a16' },
+          { type: 'close', number: 7, pull: false, reason: 'completed', fixedByPr: 42 },
+        ],
+      }),
+      client: clientSpoofedPrClose,
+      config,
+      repo: REPO,
+      target: lifecycleTarget,
+      botLogin: 'github-actions[bot]',
+      log: () => {},
+    }),
+    /pull request|issue/i
+  );
+  assert.equal(clientSpoofedPrClose.writes.length, 0);
+
+  // Also rejects not_planned close with pull: false when live item is a PR
+  const clientSpoofedStaleClose = makeFakeClient({
+    issues: { 7: makeIssue({ number: 7, pull_request: { url: 'https://api.github.com/repos/acme/widgets/pulls/7' } }) },
+  });
+  await assert.rejects(
+    applyActionPlan({
+      plan: makePlan({
+        target: lifecycleTarget,
+        actions: [{ type: 'close', number: 7, pull: false, reason: 'not_planned', fixedByPr: null }],
+      }),
+      client: clientSpoofedStaleClose,
+      config: resolveConfig({ lifecycle: { closeAfterDays: 14 } }),
+      repo: REPO,
+      target: lifecycleTarget,
+      botLogin: 'github-actions[bot]',
+      log: () => {},
+    }),
+    /pull request|issue/i
+  );
+  assert.equal(clientSpoofedStaleClose.writes.length, 0);
+
+  // react rejected outside issue_comment and without matching command.commentId
+  for (const badTarget of [
+    prTarget,
+    issueTarget,
+    lifecycleTarget,
+    learnTarget,
+    { kind: 'pr', number: 7, action: 'created', eventName: 'pull_request_review_comment', conversation: { comment: { id: 55 } } },
+    { kind: 'pr', number: 7, action: 'created', eventName: 'issue_comment', conversation: { comment: { id: 55 } } },
+  ]) {
+    assert.throws(
+      () =>
+        validateActionPlan(
+          makePlan({
+            target: { kind: badTarget.kind, number: badTarget.number, action: badTarget.action, eventName: badTarget.eventName },
+            actions: [{ type: 'react', commentId: 55, content: '+1' }],
+          }),
+          { config, repo: REPO, target: badTarget }
+        ),
+      /react|issue_comment|commentId/i,
+      `react should reject on ${badTarget.eventName}`
+    );
+  }
+  assert.doesNotThrow(() =>
+    validateActionPlan(
+      makePlan({
+        target: { kind: 'pr', number: 7, action: 'created', eventName: 'issue_comment' },
+        actions: [{ type: 'react', commentId: 55, content: '+1' }],
+      }),
+      {
+        config,
+        repo: REPO,
+        target: { kind: 'pr', number: 7, action: 'created', eventName: 'issue_comment', command: { name: 'review', commentId: 55 } },
+      }
+    )
+  );
+
+  // repo writes gated on learnings.enabled !== false and (for lifecycle) learnings.weeklyPr === true
+  const repoWriteActions = [
+    { type: 'ensureBranch', targetRepo: REPO, branch: 'chore/centinela-learnings', from: 'main' },
+    {
+      type: 'upsertRepoFile',
+      targetRepo: REPO,
+      filePath: '.github/centinela/learnings.json',
+      content: '{}',
+      branch: 'chore/centinela-learnings',
+      message: 'chore(centinela): update local learned rules',
+    },
+    {
+      type: 'openOrUpdatePull',
+      targetRepo: REPO,
+      head: 'chore/centinela-learnings',
+      base: 'main',
+      title: 'chore(centinela): update learned rules',
+      body: 'summary',
+    },
+  ];
+  for (const action of repoWriteActions) {
+    assert.throws(
+      () =>
+        validateActionPlan(makePlan({ target: learnTarget, actions: [action] }), {
+          config: resolveConfig({ learnings: { enabled: false } }),
+          repo: REPO,
+          target: learnTarget,
+          allowRepoWrites: true,
+        }),
+      /learnings\.enabled/i
+    );
+    assert.throws(
+      () =>
+        validateActionPlan(makePlan({ target: lifecycleTarget, actions: [action] }), {
+          config: resolveConfig({}),
+          repo: REPO,
+          target: lifecycleTarget,
+          allowRepoWrites: true,
+        }),
+      /weeklyPr/i
+    );
+    assert.doesNotThrow(() =>
+      validateActionPlan(makePlan({ target: lifecycleTarget, actions: [action] }), {
+        config: resolveConfig({ learnings: { weeklyPr: true } }),
+        repo: REPO,
+        target: lifecycleTarget,
+        allowRepoWrites: true,
+      })
+    );
+  }
+});
+
+test('maintainer-thread resolution gate enforces /centinela resolve on issue_comment and triggering thread on pull_request_review_comment, plus GraphQL __typename', async () => {
+  const config = resolveConfig({});
+  const threadA = {
+    id: 'PRRT_maint_A',
+    isResolved: false,
+    comments: {
+      nodes: [
+        {
+          databaseId: 401,
+          author: { __typename: 'Bot', login: 'centinela' },
+          body: '**For a maintainer** (`security`) — SQL risk\n\n<!-- centinela-ai-finding fp=11223344 sev=maintainer -->',
+        },
+        {
+          databaseId: 402,
+          author: { __typename: 'User', login: 'boss' },
+          body: '@centinela this is intentional',
+        },
+      ],
+    },
+  };
+  const threadB = {
+    id: 'PRRT_maint_B',
+    isResolved: false,
+    comments: {
+      nodes: [
+        {
+          databaseId: 501,
+          author: { __typename: 'Bot', login: 'centinela' },
+          body: '**For a maintainer** (`auth`) — Auth bypass\n\n<!-- centinela-ai-finding fp=55667788 sev=maintainer -->',
+        },
+      ],
+    },
+  };
+
+  // issue_comment /centinela help by verified maintainer CANNOT resolve maintainer thread
+  const clientHelp = makeFakeClient({
+    reviewThreadsByNum: { 7: [threadA] },
+    permissions: { boss: 'maintain' },
+  });
+  await assert.rejects(
+    applyActionPlan({
+      plan: makePlan({
+        target: { kind: 'pr', number: 7, action: 'created', eventName: 'issue_comment' },
+        actions: [{ type: 'resolveReviewThread', number: 7, threadId: 'PRRT_maint_A' }],
+      }),
+      client: clientHelp,
+      config,
+      repo: REPO,
+      target: {
+        kind: 'pr',
+        number: 7,
+        action: 'created',
+        eventName: 'issue_comment',
+        actor: { login: 'boss', association: 'MEMBER' },
+        command: { name: 'help', commentId: 70 },
+      },
+      botLogin: 'centinela[bot]',
+      log: () => {},
+    }),
+    /resolve|maintainer/i
+  );
+  assert.equal(clientHelp.writes.length, 0);
+
+  // issue_comment /centinela resolve by verified maintainer CAN resolve maintainer thread
+  const clientResolve = makeFakeClient({
+    reviewThreadsByNum: { 7: [threadA] },
+    permissions: { boss: 'maintain' },
+  });
+  await applyActionPlan({
+    plan: makePlan({
+      target: { kind: 'pr', number: 7, action: 'created', eventName: 'issue_comment' },
+      actions: [{ type: 'resolveReviewThread', number: 7, threadId: 'PRRT_maint_A' }],
+    }),
+    client: clientResolve,
+    config,
+    repo: REPO,
+    target: {
+      kind: 'pr',
+      number: 7,
+      action: 'created',
+      eventName: 'issue_comment',
+      actor: { login: 'boss', association: 'MEMBER' },
+      command: { name: 'resolve', commentId: 71 },
+    },
+    botLogin: 'centinela[bot]',
+    log: () => {},
+  });
+  assert.deepEqual(clientResolve.writes, [['resolveReviewThread', 'PRRT_maint_A']]);
+
+  // pull_request_review_comment by verified maintainer on threadA CAN resolve threadA
+  const reviewCommentTargetOnA = {
+    kind: 'pr',
+    number: 7,
+    action: 'created',
+    eventName: 'pull_request_review_comment',
+    actor: { login: 'boss', association: 'MEMBER' },
+    conversation: {
+      isReviewComment: true,
+      comment: { id: 402, in_reply_to_id: 401, user: { login: 'boss', type: 'User' }, author_association: 'MEMBER', body: '@centinela intentional' },
+      inReplyToId: 401,
+    },
+  };
+  const clientMatchThread = makeFakeClient({
+    reviewThreadsByNum: { 7: [threadA, threadB] },
+    permissions: { boss: 'maintain' },
+  });
+  await applyActionPlan({
+    plan: makePlan({
+      target: { kind: 'pr', number: 7, action: 'created', eventName: 'pull_request_review_comment' },
+      actions: [{ type: 'resolveReviewThreadForComment', number: 7, commentId: 401 }],
+    }),
+    client: clientMatchThread,
+    config,
+    repo: REPO,
+    target: reviewCommentTargetOnA,
+    botLogin: 'centinela[bot]',
+    log: () => {},
+  });
+  assert.deepEqual(clientMatchThread.writes, [['resolveReviewThreadForComment', 7, 401]]);
+
+  // pull_request_review_comment on threadA CANNOT resolve unrelated maintainer threadB
+  const clientOtherThread = makeFakeClient({
+    reviewThreadsByNum: { 7: [threadA, threadB] },
+    permissions: { boss: 'maintain' },
+  });
+  await assert.rejects(
+    applyActionPlan({
+      plan: makePlan({
+        target: { kind: 'pr', number: 7, action: 'created', eventName: 'pull_request_review_comment' },
+        actions: [{ type: 'resolveReviewThread', number: 7, threadId: 'PRRT_maint_B' }],
+      }),
+      client: clientOtherThread,
+      config,
+      repo: REPO,
+      target: reviewCommentTargetOnA,
+      botLogin: 'centinela[bot]',
+      log: () => {},
+    }),
+    /maintainer|thread/i
+  );
+  assert.equal(clientOtherThread.writes.length, 0);
+
+  // GraphQL author.__typename handling
+  // 1) botLogin: null accepts GraphQL Bot without [bot] suffix
+  const graphqlBotThread = {
+    id: 'PRRT_gql_bot',
+    isResolved: false,
+    comments: {
+      nodes: [
+        {
+          databaseId: 601,
+          author: { __typename: 'Bot', login: 'github-actions' },
+          body: '<!-- centinela-ai-finding fp=abcdef01 sev=suggestion -->\nnit',
+        },
+      ],
+    },
+  };
+  const clientNullBot = makeFakeClient({ reviewThreadsByNum: { 7: [graphqlBotThread] } });
+  await applyActionPlan({
+    plan: makePlan({ actions: [{ type: 'resolveReviewThread', number: 7, threadId: 'PRRT_gql_bot' }] }),
+    client: clientNullBot,
+    config,
+    repo: REPO,
+    target: { kind: 'pr', number: 7, action: 'synchronize', eventName: 'pull_request_target' },
+    botLogin: null,
+    log: () => {},
+  });
+  assert.deepEqual(clientNullBot.writes, [['resolveReviewThread', 'PRRT_gql_bot']]);
+
+  // 2) Human user with same bare login as bot (__typename: 'User') is rejected
+  const spoofedUserThread = {
+    id: 'PRRT_user_spoof',
+    isResolved: false,
+    comments: {
+      nodes: [
+        {
+          databaseId: 602,
+          author: { __typename: 'User', login: 'centinela' },
+          body: '<!-- centinela-ai-finding fp=abcdef02 sev=suggestion -->\nnit',
+        },
+      ],
+    },
+  };
+  const clientUserSpoof = makeFakeClient({ reviewThreadsByNum: { 7: [spoofedUserThread] } });
+  await assert.rejects(
+    applyActionPlan({
+      plan: makePlan({ actions: [{ type: 'resolveReviewThread', number: 7, threadId: 'PRRT_user_spoof' }] }),
+      client: clientUserSpoof,
+      config,
+      repo: REPO,
+      target: { kind: 'pr', number: 7, action: 'synchronize', eventName: 'pull_request_target' },
+      botLogin: 'centinela[bot]',
+      log: () => {},
+    }),
+    /ownership|bot/i
+  );
+  assert.equal(clientUserSpoof.writes.length, 0);
+
+  // 3) src/lib/github.mjs reviewThreads GraphQL query includes __typename and databaseId
+  let capturedQuery = '';
+  const ghClient = createClient({
+    token: 'tok',
+    repo: REPO,
+    fetchImpl: async (_url, opts) => {
+      capturedQuery = JSON.parse(opts.body).query;
+      return new Response(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  await ghClient.reviewThreads(7);
+  assert.match(capturedQuery, /databaseId/);
+  assert.match(capturedQuery, /author\s*\{\s*__typename\s+login\s*\}/);
+});
+
+test('--apply respects workflow_dispatch dry_run: true and rejects symlinks/directories before reading', async () => {
+  const tmpDir = mkdtempSync(path.join(tmpdir(), 'centinela-apply-guard-'));
+  try {
+    const planPath = path.join(tmpDir, 'plan.json');
+    const eventPath = path.join(tmpDir, 'dispatch.json');
+    const cfgPath = path.join(tmpDir, 'centinela.json');
+    writeFileSync(cfgPath, '{}');
+    writeFileSync(
+      planPath,
+      JSON.stringify(
+        makePlan({
+          target: { kind: 'lifecycle', number: null, action: null, eventName: 'workflow_dispatch' },
+          actions: [{ type: 'ensureLabel', name: 'size/S', color: '0e8a16' }],
+        })
+      )
+    );
+    writeFileSync(eventPath, JSON.stringify({ inputs: { mode: 'lifecycle', dry_run: 'true' } }));
+
+    // workflow_dispatch dry_run: true skips execution in --apply (isolated env, no ambient GITHUB_*)
+    const logs = [];
+    const res = await main(
+      ['--apply', planPath, '--config', cfgPath],
+      {
+        GITHUB_REPOSITORY: REPO,
+        GITHUB_TOKEN: 'tok',
+        GITHUB_EVENT_PATH: eventPath,
+        GITHUB_EVENT_NAME: 'workflow_dispatch',
+      },
+      msg => logs.push(msg)
+    );
+    assert.equal(res.executed, 0);
+    assert.equal(res.dryRun, true);
+    assert.ok(logs.some(l => /dry-run/i.test(l)));
+
+    // Symlink rejected before reading
+    const linkPath = path.join(tmpDir, 'plan-link.json');
+    symlinkSync(planPath, linkPath);
+    await assert.rejects(
+      main(['--apply', linkPath, '--config', cfgPath, '--pr', '7'], {
+        GITHUB_REPOSITORY: REPO,
+        GITHUB_TOKEN: 'tok',
+      }),
+      /regular file/i
+    );
+
+    // Directory rejected before reading
+    await assert.rejects(
+      main(['--apply', tmpDir, '--config', cfgPath, '--pr', '7'], {
+        GITHUB_REPOSITORY: REPO,
+        GITHUB_TOKEN: 'tok',
+      }),
+      /regular file/i
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('zero-call automatic AI error updates run timestamps without marking monthly spend partial (+)', async () => {
+  const config = resolveConfig({});
+  const target = { kind: 'pr', number: 7, action: 'synchronize', eventName: 'pull_request_target' };
+  const now1 = Date.UTC(2026, 4, 10, 12, 0, 0);
+  const now2 = Date.UTC(2026, 4, 10, 12, 5, 0);
+  const cost1 = addAiCost(null, { now: now1, usd: 0.05 });
+
+  // Missing hasModelCalls rejected by validator
+  assert.throws(
+    () =>
+      validateActionPlan(
+        makePlan({
+          actions: [
+            {
+              type: 'upsertComment',
+              number: 7,
+              markerKind: 'ai',
+              existingCommentId: null,
+              body: `${AI_MARKER} head=${SHA_A} -->\nbody`,
+              aiMeta: { runCostUsd: null, finishedAt: now2, automatic: true },
+            },
+          ],
+        }),
+        { config, repo: REPO, target }
+      ),
+    /hasModelCalls/i
+  );
+
+  // Zero-call error preserves existing exact monthly spend without partial '+'
+  const existingComment = {
+    id: 500,
+    user: { login: 'centinela[bot]', type: 'Bot' },
+    body: `${AI_MARKER} head=${SHA_A} -->\n<!-- centinela-ai-runs ${now1} -->\n<!-- centinela-ai-costs ${cost1.month}:${cost1.usd.toFixed(6)} -->\nPrevious review`,
+  };
+  const client = makeFakeClient({ botLogin: 'centinela[bot]', commentsByNum: { 7: [existingComment] } });
+  await applyActionPlan({
+    plan: makePlan({
+      actions: [
+        {
+          type: 'upsertComment',
+          number: 7,
+          markerKind: 'ai',
+          existingCommentId: 500,
+          body: `${AI_MARKER} head=${SHA_B} -->\n<!-- centinela-ai-runs ${now1},${now2} -->\n<!-- centinela-ai-costs ${cost1.month}:${cost1.usd.toFixed(6)} -->\nError before call`,
+          aiMeta: { runCostUsd: null, finishedAt: now2, automatic: true, hasModelCalls: false },
+        },
+      ],
+    }),
+    client,
+    config,
+    repo: REPO,
+    target,
+    botLogin: 'centinela[bot]',
+    log: () => {},
+  });
+  const live = client.commentsByNum.get(7)[0];
+  assert.deepEqual(readAiRunTimestamps(live.body), [now1, now2]);
+  assert.equal(readAiCost(live.body)?.usd, 0.05);
+  assert.equal(readAiCost(live.body)?.partial, false);
+
+  // Paid call with unknown model price (hasModelCalls: true, runCostUsd: null) DOES mark partial '+'
+  const clientPaidUnknown = makeFakeClient({ botLogin: 'centinela[bot]', commentsByNum: { 7: [{ ...existingComment }] } });
+  await applyActionPlan({
+    plan: makePlan({
+      actions: [
+        {
+          type: 'upsertComment',
+          number: 7,
+          markerKind: 'ai',
+          existingCommentId: 500,
+          body: `${AI_MARKER} head=${SHA_B} -->\n<!-- centinela-ai-runs ${now1},${now2} -->\n<!-- centinela-ai-costs ${cost1.month}:${cost1.usd.toFixed(6)}+ -->\nPaid unknown price`,
+          aiMeta: { runCostUsd: null, finishedAt: now2, automatic: true, hasModelCalls: true },
+        },
+      ],
+    }),
+    client: clientPaidUnknown,
+    config,
+    repo: REPO,
+    target,
+    botLogin: 'centinela[bot]',
+    log: () => {},
+  });
+  const livePartial = clientPaidUnknown.commentsByNum.get(7)[0];
+  assert.equal(readAiCost(livePartial.body)?.partial, true);
+});
+
+test('runConversation on human-authored review thread does not emit resolveReviewThreadForComment', async () => {
+  const config = resolveConfig({});
+  const target = {
+    kind: 'pr',
+    number: 7,
+    action: 'created',
+    eventName: 'pull_request_review_comment',
+    actor: { login: 'boss', association: 'MEMBER' },
+    conversation: {
+      isReviewComment: true,
+      inReplyToId: 700,
+      comment: {
+        id: 701,
+        in_reply_to_id: 700,
+        user: { login: 'boss', type: 'User' },
+        author_association: 'MEMBER',
+        body: '@centinela does this look okay to ignore?',
+      },
+      language: 'en',
+    },
+  };
+  const humanReviewComments = [
+    { id: 700, user: { login: 'alice', type: 'User' }, path: 'src/app.js', line: 10, body: 'Human review note' },
+    target.conversation.comment,
+  ];
+  const baseClient = makeFakeClient({
+    reviewCommentsByNum: { 7: humanReviewComments },
+    permissions: { boss: 'maintain' },
+  });
+  const recorder = createActionRecorder({ repo: REPO, target });
+  const emitClient = createEmittingClient(baseClient, recorder);
+  const model = {
+    messages: {
+      create: async () => ({
+        content: [{ type: 'text', text: JSON.stringify({ reply: 'Looks fine to keep as-is.', outcome: 'dismissed', learningCandidate: '' }) }],
+      }),
+    },
+  };
+
+  await runConversation({
+    options: { client: emitClient, config, number: 7, dryRun: false, botLogin: 'centinela[bot]', log: () => {} },
+    conversation: target.conversation,
+    model,
+  });
+
+  const plan = recorder.toPlan();
+  assert.equal(plan.actions.filter(a => a.type === 'resolveReviewThreadForComment').length, 0);
+  assert.equal(plan.actions.filter(a => a.type === 'replyToReviewComment').length, 1);
+
+  const applyClient = makeFakeClient({
+    reviewCommentsByNum: { 7: humanReviewComments },
+    permissions: { boss: 'maintain' },
+  });
+  await applyActionPlan({
+    plan,
+    client: applyClient,
+    config,
+    repo: REPO,
+    target,
+    botLogin: 'centinela[bot]',
+    log: () => {},
+  });
+  assert.equal(applyClient.writes.length, 1);
+  assert.equal(applyClient.writes[0][0], 'replyToReviewComment');
+  assert.equal(applyClient.writes[0][2], 700);
+  assert.match(applyClient.writes[0][3], /Looks fine to keep as-is/);
+});
+
+test('/centinela learn command reply parity between single mode and emit+apply', async () => {
+  const config = resolveConfig({ learnings: { enabled: true } });
+  const now = Date.now();
+  const recentIso = new Date(now - 2 * 24 * 60 * 60 * 1000).toISOString();
+  const learnState = {
+    permissions: { boss: 'maintain' },
+    closedPulls: [
+      {
+        number: 30,
+        merged_at: recentIso,
+        title: 'fix: handle null response in parser',
+        body: 'Fixes regression after #25',
+        head: { sha: SHA_A },
+        base: { sha: BASE_SHA },
+        user: { login: 'boss', type: 'User' },
+      },
+    ],
+    repoReviewComments: [
+      {
+        id: 801,
+        pull_request_url: 'https://api.github.com/repos/acme/widgets/pulls/30',
+        user: { login: 'boss', type: 'User' },
+        author_association: 'MEMBER',
+        path: 'src/app.js',
+        body: 'Always guard JSON.parse with try/catch in src/app.js.',
+        created_at: recentIso,
+        updated_at: recentIso,
+      },
+      {
+        id: 802,
+        pull_request_url: 'https://api.github.com/repos/acme/widgets/pulls/31',
+        user: { login: 'boss', type: 'User' },
+        author_association: 'MEMBER',
+        path: 'src/app.js',
+        body: 'Always guard JSON.parse with try/catch in src/app.js.',
+        created_at: recentIso,
+        updated_at: recentIso,
+      },
+    ],
+    reviews: [],
+    repoIssueComments: [],
+  };
+  const learnCmd = {
+    name: 'learn',
+    commentId: 99,
+    login: 'boss',
+    association: 'MEMBER',
+    bot: false,
+    itemAuthor: 'contributor',
+    language: 'en',
+  };
+  const learnCmdTarget = {
+    kind: 'pr',
+    number: 7,
+    action: 'created',
+    eventName: 'issue_comment',
+    actor: { login: 'boss', association: 'MEMBER' },
+    command: learnCmd,
+  };
+
+  // Direct unit test on applyActionPlan learnReply interpolation (local PR + proposals omitted vs fallback when local PR fails)
+  const sampleLearnData = {
+    addedLocal: [{ id: 'rule-1', rule: 'Guard JSON.parse' }],
+    addedShared: [],
+    retirements: [],
+    regressions: [{ fixPr: 30, title: 'fix: parser crash', files: ['src/app.js'], summary: 'null guard' }],
+    astGrepProposals: [],
+    pathInstructionProposals: [],
+  };
+  const expectedWithLocalPr = renderLearnCommandReply(sampleLearnData, {
+    repo: REPO,
+    language: 'en',
+    formality: 'usted',
+    localPrUrl: `https://github.com/${REPO}/pull/99`,
+    sharedPrUrl: null,
+  });
+  assert.match(expectedWithLocalPr, /https:\/\/github\.com\/acme\/widgets\/pull\/99/);
+  assert.doesNotMatch(expectedWithLocalPr, /fix: parser crash/);
+
+  // Single vs emit+apply end-to-end parity via runCommand('/centinela learn')
+  const singleClient = makeFakeClient(learnState);
+  await runCommand({
+    command: learnCmd,
+    kind: 'pr',
+    options: {
+      client: singleClient,
+      config,
+      number: 7,
+      dryRun: false,
+      repo: REPO,
+      botLogin: 'github-actions[bot]',
+      log: () => {},
+    },
+    env: {},
+  });
+
+  const emitBase = makeFakeClient(learnState);
+  const recorder = createActionRecorder({ repo: REPO, target: learnCmdTarget });
+  const emitClient = createEmittingClient(emitBase, recorder);
+  await runCommand({
+    command: learnCmd,
+    kind: 'pr',
+    options: {
+      client: emitClient,
+      config,
+      number: 7,
+      dryRun: false,
+      repo: REPO,
+      botLogin: 'github-actions[bot]',
+      log: () => {},
+    },
+    env: {},
+  });
+
+  const applyClient = makeFakeClient(learnState);
+  await applyActionPlan({
+    plan: recorder.toPlan(),
+    client: applyClient,
+    config,
+    repo: REPO,
+    target: learnCmdTarget,
+    botLogin: 'github-actions[bot]',
+    allowRepoWrites: true,
+    log: () => {},
+  });
+
+  const singleComment = singleClient.writes.find(w => w[0] === 'comment')?.[2];
+  const applyComment = applyClient.writes.find(w => w[0] === 'comment')?.[2];
+  assert.ok(singleComment, 'single mode should post learn reply');
+  assert.equal(applyComment, singleComment, 'emit+apply learn reply must match single mode byte-for-byte');
+  assert.match(applyComment, /https:\/\/github\.com\/acme\/widgets\/pull\/99/);
+  assert.doesNotMatch(applyComment, /### Post-merge regressions analyzed/);
+
+  // Fallback: when local repo write fails but shared hub PR succeeds, reply includes shared URL + proposals fallback
+  const sharedConfig = resolveConfig({ learnings: { enabled: true, shared: 'acme/memory/learnings@main' } });
+  const partialFailClient = makeFakeClient({
+    permissions: { boss: 'maintain' },
+    ensureBranchError: null,
+  });
+  const origEnsureBranch = partialFailClient.ensureBranch;
+  partialFailClient.ensureBranch = async payload => {
+    if (payload.targetRepo === REPO) throw new Error('403 local branch denied');
+    return origEnsureBranch(payload);
+  };
+  await applyActionPlan({
+    plan: makePlan({
+      target: { kind: 'pr', number: 7, action: 'created', eventName: 'issue_comment' },
+      actions: [
+        { type: 'ensureBranch', targetRepo: REPO, branch: 'chore/centinela-learnings', from: 'main' },
+        { type: 'openOrUpdatePull', targetRepo: REPO, head: 'chore/centinela-learnings', base: 'main', title: 'local', body: 'local' },
+        { type: 'ensureBranch', targetRepo: 'acme/memory', branch: 'chore/centinela-learnings-widgets', from: 'main' },
+        { type: 'openOrUpdatePull', targetRepo: 'acme/memory', head: 'chore/centinela-learnings-widgets', base: 'main', title: 'shared', body: 'shared' },
+        {
+          type: 'comment',
+          number: 7,
+          body: 'fallback',
+          suppressOnRepoWriteFailure: true,
+          learnReply: {
+            language: 'en',
+            formality: 'usted',
+            summary: '**Centinela learn**: +1 local, +1 shared, -0 retired, 1 post-merge regression (0 `rules.astGrep`, 0 `ai.pathInstructions`).',
+            localTarget: { targetRepo: REPO, head: 'chore/centinela-learnings' },
+            sharedTarget: { targetRepo: 'acme/memory', head: 'chore/centinela-learnings-widgets' },
+            proposalsBody: '### Post-merge regressions analyzed\n\n- **Hotfix** PR #30',
+          },
+        },
+      ],
+    }),
+    client: partialFailClient,
+    config: sharedConfig,
+    repo: REPO,
+    target: learnCmdTarget,
+    botLogin: 'github-actions[bot]',
+    allowRepoWrites: true,
+    log: () => {},
+  });
+  const partialComment = partialFailClient.writes.find(w => w[0] === 'comment')?.[2];
+  assert.match(partialComment, /https:\/\/github\.com\/acme\/memory\/pull\/99/);
+  assert.match(partialComment, /### Post-merge regressions analyzed/);
 });

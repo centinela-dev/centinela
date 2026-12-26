@@ -1,6 +1,18 @@
 #!/usr/bin/env node
 /** Autonomous triage, agentic review, issue management and self-learning for GitHub repos. */
-import { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  readdirSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkIssue, checkPullRequest, sizeOf } from './lib/checks.mjs';
@@ -101,6 +113,7 @@ import {
 } from './lib/conversation.mjs';
 import {
   applySuppressions,
+  buildLearnCommandReplyParts,
   distillRegressionsWithAi,
   distillSignalsWithAi,
   harvestSignals,
@@ -1581,15 +1594,39 @@ export async function runCommand({ command, options, kind, env = process.env }) 
       }
     );
     if (learned && !dryRun && options.number && client.comment) {
+      const formality = config.language?.formality === 'tu' ? 'tu' : 'usted';
       const reply = renderLearnCommandReply(learned, {
         repo: options.repo,
         language: learnLang,
-        formality: config.language?.formality,
+        formality,
         localPrUrl: learned.localPrUrl ?? null,
         sharedPrUrl: learned.sharedPrUrl ?? null,
       });
-      const commentCall = client.isEmitting
-        ? client.comment(options.number, reply, { suppressOnRepoWriteFailure: true })
+      let commentMeta = null;
+      if (client.isEmitting) {
+        const parts = buildLearnCommandReplyParts(learned, {
+          repo: options.repo,
+          language: learnLang,
+          formality,
+        });
+        commentMeta = {
+          suppressOnRepoWriteFailure: true,
+          ...(parts.hasAnything && (learned.localPrTarget || learned.sharedPrTarget)
+            ? {
+                learnReply: {
+                  language: learnLang,
+                  formality,
+                  summary: parts.summary,
+                  localTarget: learned.localPrTarget ?? null,
+                  sharedTarget: learned.sharedPrTarget ?? null,
+                  proposalsBody: parts.proposalsBody ?? null,
+                },
+              }
+            : {}),
+        };
+      }
+      const commentCall = commentMeta
+        ? client.comment(options.number, reply, commentMeta)
         : client.comment(options.number, reply);
       await commentCall.catch(() => null);
     }
@@ -2081,7 +2118,12 @@ export async function runAiReview({
       : null;
     const aiMeta =
       modelCalls.length > 0 || (automatic && (outcome.result || outcome.error))
-        ? { runCostUsd, finishedAt, automatic: Boolean(automatic) }
+        ? {
+            runCostUsd,
+            finishedAt,
+            automatic: Boolean(automatic),
+            hasModelCalls: modelCalls.length > 0,
+          }
         : null;
     await client.upsertComment(number, existing, body, {
       markerKind: 'ai',
@@ -2244,12 +2286,12 @@ export async function runConversation({
     (!botLogin || rootComment.user.login === botLogin) &&
     String(rootComment.body ?? '').includes('<!-- centinela-ai-finding');
   const canResolve =
-    maintainer ||
-    (ownRoot &&
-      !isMaintainerFindingBody(rootComment.body) &&
-      !isMaintainerFindingBody(parentComment?.body));
+    ownRoot &&
+    (maintainer ||
+      (!isMaintainerFindingBody(rootComment.body) &&
+        !isMaintainerFindingBody(parentComment?.body)));
   const effectiveResponse =
-    conversation.isReviewComment && !canResolve && response.result.outcome === 'dismissed'
+    conversation.isReviewComment && ownRoot && !canResolve && response.result.outcome === 'dismissed'
       ? {
           ...response,
           result: {
@@ -2421,6 +2463,8 @@ export async function runLearn({
 
   let localPrUrl = null;
   let sharedPrUrl = null;
+  let localPrTarget = null;
+  let sharedPrTarget = null;
   const branch = 'chore/centinela-learnings';
   if ((plan.addedLocal.length || plan.retirements.length) && client.ensureBranch) {
     await client.ensureBranch({ targetRepo: repo, branch, from: baseBranch });
@@ -2439,6 +2483,7 @@ export async function runLearn({
       body,
     });
     localPrUrl = pr?.html_url ?? null;
+    localPrTarget = { targetRepo: repo, head: branch };
   }
   if (sharedRef && plan.sharedUpdates.size && client.ensureBranch) {
     const sourceLabel = isPrivate ? `private-${sha256(repo).slice(0, 8)}` : repo.split('/').pop();
@@ -2479,6 +2524,7 @@ export async function runLearn({
       body: sharedBody,
     });
     sharedPrUrl = sharedPr?.html_url ?? null;
+    sharedPrTarget = { targetRepo: sharedRef.repo, head: sharedBranch };
   }
   if (
     !localPrUrl &&
@@ -2486,7 +2532,7 @@ export async function runLearn({
   ) {
     log(body);
   }
-  return { ...plan, body, localPrUrl, sharedPrUrl };
+  return { ...plan, body, localPrUrl, sharedPrUrl, localPrTarget, sharedPrTarget };
 }
 
 /**
@@ -2650,14 +2696,53 @@ export async function main(argv = process.argv.slice(2), env = process.env, log 
   };
 
   if (target.applyPath) {
-    const raw = readFileSync(target.applyPath, 'utf8');
+    if (target.dryRun) {
+      log(`dry-run: skipping --apply for ${target.applyPath}`);
+      return { executed: 0, reported: 0, skippedStale: 0, dryRun: true };
+    }
     const maxBytes = planLimitsForKind(target.kind).maxBytes;
-    const rawBytes = Buffer.byteLength(raw, 'utf8');
-    if (rawBytes > maxBytes) {
+    const stat = lstatSync(target.applyPath);
+    if (!stat.isFile()) {
+      throw new Error('centinela: action plan path must be a regular file');
+    }
+    if (stat.size > maxBytes) {
       throw new Error(
-        `centinela: action plan file is too large (${rawBytes} bytes > ${maxBytes} bytes limit)`
+        `centinela: action plan file is too large (${stat.size} bytes > ${maxBytes} bytes limit)`
       );
     }
+    const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+    let fd;
+    let rawBuf;
+    try {
+      fd = openSync(target.applyPath, openFlags);
+      const fdStat = fstatSync(fd);
+      if (!fdStat.isFile()) {
+        throw new Error('centinela: action plan path must be a regular file');
+      }
+      if (fdStat.size > maxBytes) {
+        throw new Error(
+          `centinela: action plan file is too large (${fdStat.size} bytes > ${maxBytes} bytes limit)`
+        );
+      }
+      const chunks = [];
+      let total = 0;
+      const chunk = Buffer.alloc(Math.min(65_536, maxBytes + 1));
+      while (true) {
+        const bytesRead = readSync(fd, chunk, 0, chunk.length, null);
+        if (bytesRead === 0) break;
+        total += bytesRead;
+        if (total > maxBytes) {
+          throw new Error(
+            `centinela: action plan file is too large (${total} bytes > ${maxBytes} bytes limit)`
+          );
+        }
+        chunks.push(Buffer.from(chunk.subarray(0, bytesRead)));
+      }
+      rawBuf = Buffer.concat(chunks, total);
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+    const raw = rawBuf.toString('utf8');
     let plan;
     try {
       plan = JSON.parse(raw);

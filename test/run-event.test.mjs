@@ -635,7 +635,7 @@ test('the reusable workflow passes run-events-file to publishing jobs and isolat
     if (isEmit) {
       assert.doesNotMatch(steps[centinelaIdx], /run-events-file:/);
       assert.doesNotMatch(steps[centinelaIdx], /app-private-key:/);
-      assert.match(steps[uploadIdx], /path: centinela-plan\.json/);
+      assert.match(steps[uploadIdx], /path: \$\{\{ runner\.temp \}\}\/centinela-plan\.json/);
     } else {
       assert.match(steps[centinelaIdx], /run-events-file: \$\{\{ inputs\.run-events-file \}\}/);
       const upload = steps[uploadIdx];

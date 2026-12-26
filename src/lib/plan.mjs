@@ -20,6 +20,7 @@ import {
 } from './conversation.mjs';
 import { readMarker } from './core.mjs';
 import { ISSUE_AI_MARKER } from './issues.mjs';
+import { formatLearnCommandReply } from './learnings.mjs';
 import {
   RUN_EVENT_KINDS,
   RUN_EVENT_OUTCOMES,
@@ -275,6 +276,7 @@ export function createEmittingClient(baseClient, recorder) {
       const action = { type: 'comment', number, body };
       if (meta?.fallbackBody != null) action.fallbackBody = meta.fallbackBody;
       if (meta?.resolveSummary) action.resolveSummary = meta.resolveSummary;
+      if (meta?.learnReply) action.learnReply = meta.learnReply;
       if (meta?.suppressOnRepoWriteFailure) action.suppressOnRepoWriteFailure = true;
       recorder.recordAction(action);
       return { status: 201, data: { id: null, body } };
@@ -333,8 +335,8 @@ export function createEmittingClient(baseClient, recorder) {
         sha,
         state,
         description: String(description ?? '').slice(0, 140),
+        expectedHeadSha: meta?.expectedHeadSha ?? sha,
       };
-      if (meta?.expectedHeadSha) action.expectedHeadSha = meta.expectedHeadSha;
       recorder.recordAction(action);
       return { status: 201, data: {} };
     },
@@ -605,6 +607,15 @@ export function validateActionPlan(
       throw new Error(`centinela: ${label} #${num} does not match target #${scopedNumber}`);
     }
   };
+  const checkRepoWriteAllowed = label => {
+    if (!allowRepoWrites) throw new Error(`centinela: ${label} requires allowRepoWrites`);
+    if (config.learnings?.enabled === false) {
+      throw new Error(`centinela: ${label} rejected because learnings.enabled is false`);
+    }
+    if (effectiveTarget.kind === 'lifecycle' && config.learnings?.weeklyPr !== true) {
+      throw new Error(`centinela: ${label} rejected during lifecycle because learnings.weeklyPr is not enabled`);
+    }
+  };
 
   for (let i = 0; i < plan.actions.length; i++) {
     const a = plan.actions[i];
@@ -668,7 +679,7 @@ export function validateActionPlan(
         }
         assertOptionalHeadSha(a.expectedHeadSha, `${p}.expectedHeadSha`);
         if (a.aiMeta !== undefined && a.aiMeta !== null) {
-          assertKeys(a.aiMeta, new Set(['runCostUsd', 'finishedAt', 'automatic']), `${p}.aiMeta`);
+          assertKeys(a.aiMeta, new Set(['runCostUsd', 'finishedAt', 'automatic', 'hasModelCalls']), `${p}.aiMeta`);
           if (
             a.aiMeta.runCostUsd !== null &&
             (typeof a.aiMeta.runCostUsd !== 'number' || !Number.isFinite(a.aiMeta.runCostUsd) || a.aiMeta.runCostUsd < 0)
@@ -679,13 +690,16 @@ export function validateActionPlan(
           if (typeof a.aiMeta.automatic !== 'boolean') {
             throw new Error(`centinela: ${p}.aiMeta.automatic must be boolean`);
           }
+          if (typeof a.aiMeta.hasModelCalls !== 'boolean') {
+            throw new Error(`centinela: ${p}.aiMeta.hasModelCalls must be boolean`);
+          }
         }
         break;
 
       case 'comment':
         assertKeys(
           a,
-          new Set(['type', 'number', 'body', 'fallbackBody', 'resolveSummary', 'suppressOnRepoWriteFailure']),
+          new Set(['type', 'number', 'body', 'fallbackBody', 'resolveSummary', 'learnReply', 'suppressOnRepoWriteFailure']),
           p
         );
         checkScopedNumber(a.number, `${p}.number`);
@@ -702,6 +716,34 @@ export function validateActionPlan(
             throw new Error(`centinela: ${p}.resolveSummary.formality is invalid`);
           }
           assertNonNegInt(a.resolveSummary.totalTargets, `${p}.resolveSummary.totalTargets`);
+        }
+        if (a.learnReply !== undefined && a.learnReply !== null) {
+          assertKeys(
+            a.learnReply,
+            new Set(['language', 'formality', 'summary', 'localTarget', 'sharedTarget', 'proposalsBody']),
+            `${p}.learnReply`
+          );
+          if (!['en', 'es'].includes(a.learnReply.language)) {
+            throw new Error(`centinela: ${p}.learnReply.language is invalid`);
+          }
+          if (!['tu', 'usted'].includes(a.learnReply.formality)) {
+            throw new Error(`centinela: ${p}.learnReply.formality is invalid`);
+          }
+          assertStr(a.learnReply.summary, { min: 1, max: 1000 }, `${p}.learnReply.summary`);
+          for (const key of ['localTarget', 'sharedTarget']) {
+            const ref = a.learnReply[key];
+            if (ref !== null) {
+              assertKeys(ref, new Set(['targetRepo', 'head']), `${p}.learnReply.${key}`);
+              assertStr(ref.targetRepo, { min: 3, max: 200, re: REPO_RE }, `${p}.learnReply.${key}.targetRepo`);
+              if (!allowedTargetRepos.has(ref.targetRepo)) {
+                throw new Error(`centinela: ${p}.learnReply.${key}.targetRepo "${ref.targetRepo}" is not allowed`);
+              }
+              assertStr(ref.head, { min: 1, max: 255, re: LEARNING_BRANCH_RE }, `${p}.learnReply.${key}.head`);
+            }
+          }
+          if (a.learnReply.proposalsBody !== null) {
+            assertStr(a.learnReply.proposalsBody, { min: 0, max: 65000 }, `${p}.learnReply.proposalsBody`);
+          }
         }
         if (a.suppressOnRepoWriteFailure !== undefined && typeof a.suppressOnRepoWriteFailure !== 'boolean') {
           throw new Error(`centinela: ${p}.suppressOnRepoWriteFailure must be boolean`);
@@ -768,22 +810,25 @@ export function validateActionPlan(
         if (a.fallbackContent !== undefined && a.fallbackContent !== null && a.fallbackContent !== 'confused') {
           throw new Error(`centinela: ${p}.fallbackContent must be "confused" or null`);
         }
-        if (effectiveTarget.eventName === 'issue_comment') {
-          const expectedCommentId = effectiveTarget.command?.commentId ?? effectiveTarget.conversation?.comment?.id;
-          if (!expectedCommentId || a.commentId !== expectedCommentId) {
-            throw new Error(`centinela: ${p}.commentId ${a.commentId} does not match triggering commentId`);
-          }
+        if (effectiveTarget.eventName !== 'issue_comment') {
+          throw new Error(`centinela: ${p} is only allowed on issue_comment command triggers`);
+        }
+        if (!effectiveTarget.command?.commentId || a.commentId !== effectiveTarget.command.commentId) {
+          throw new Error(`centinela: ${p}.commentId ${a.commentId} does not match triggering commentId`);
         }
         break;
 
       case 'setStatus':
         assertKeys(a, new Set(['type', 'number', 'sha', 'state', 'description', 'expectedHeadSha']), p);
+        if (effectiveTarget.kind !== 'pr' && effectiveTarget.kind !== 'lifecycle') {
+          throw new Error(`centinela: ${p} is only allowed for pr or lifecycle targets`);
+        }
         checkScopedNumber(a.number, `${p}.number`);
         assertStr(a.sha, { min: 40, max: 40, re: SHA40_RE }, `${p}.sha`);
         if (!STATUS_STATES.has(a.state)) throw new Error(`centinela: ${p}.state is invalid`);
         assertStr(a.description, { min: 0, max: 140 }, `${p}.description`);
-        assertOptionalHeadSha(a.expectedHeadSha, `${p}.expectedHeadSha`);
-        if (a.expectedHeadSha && a.sha !== a.expectedHeadSha) {
+        assertStr(a.expectedHeadSha, { min: 40, max: 40, re: SHA40_RE }, `${p}.expectedHeadSha`);
+        if (a.sha !== a.expectedHeadSha) {
           throw new Error(`centinela: ${p}.sha does not match expectedHeadSha`);
         }
         break;
@@ -794,6 +839,9 @@ export function validateActionPlan(
         if (typeof a.pull !== 'boolean') throw new Error(`centinela: ${p}.pull must be boolean`);
         if (a.reason === 'completed') {
           if (a.pull) throw new Error(`centinela: ${p} cannot close a pull request as completed`);
+          if (effectiveTarget.kind === 'pr' || effectiveTarget.kind === 'learn') {
+            throw new Error(`centinela: ${p} completed close is only allowed for issue or lifecycle targets`);
+          }
           if (config.issues?.autoCloseFixed === false) {
             throw new Error(`centinela: ${p} rejected because issues.autoCloseFixed is disabled`);
           }
@@ -814,7 +862,7 @@ export function validateActionPlan(
 
       case 'ensureBranch':
         assertKeys(a, new Set(['type', 'targetRepo', 'branch', 'from']), p);
-        if (!allowRepoWrites) throw new Error(`centinela: ${p} requires allowRepoWrites`);
+        checkRepoWriteAllowed(p);
         assertStr(a.targetRepo, { min: 3, max: 200, re: REPO_RE }, `${p}.targetRepo`);
         if (!allowedTargetRepos.has(a.targetRepo)) {
           throw new Error(`centinela: ${p}.targetRepo "${a.targetRepo}" is not allowed`);
@@ -825,7 +873,7 @@ export function validateActionPlan(
 
       case 'upsertRepoFile':
         assertKeys(a, new Set(['type', 'targetRepo', 'filePath', 'content', 'branch', 'message']), p);
-        if (!allowRepoWrites) throw new Error(`centinela: ${p} requires allowRepoWrites`);
+        checkRepoWriteAllowed(p);
         assertStr(a.targetRepo, { min: 3, max: 200, re: REPO_RE }, `${p}.targetRepo`);
         if (!allowedTargetRepos.has(a.targetRepo)) {
           throw new Error(`centinela: ${p}.targetRepo "${a.targetRepo}" is not allowed`);
@@ -839,7 +887,7 @@ export function validateActionPlan(
 
       case 'openOrUpdatePull':
         assertKeys(a, new Set(['type', 'targetRepo', 'head', 'base', 'title', 'body']), p);
-        if (!allowRepoWrites) throw new Error(`centinela: ${p} requires allowRepoWrites`);
+        checkRepoWriteAllowed(p);
         assertStr(a.targetRepo, { min: 3, max: 200, re: REPO_RE }, `${p}.targetRepo`);
         if (!allowedTargetRepos.has(a.targetRepo)) {
           throw new Error(`centinela: ${p}.targetRepo "${a.targetRepo}" is not allowed`);
@@ -899,7 +947,9 @@ function mergeAiCommentHeaders(body, liveBody, { aiMeta, deduplicated }) {
     mergedRuns = aiMeta.automatic
       ? [...new Set([...liveRuns, aiMeta.finishedAt])].sort((a, b) => a - b).slice(-MAX_RUN_TIMESTAMPS)
       : liveRuns;
-    mergedCost = addAiCost(liveCost, { now: aiMeta.finishedAt, usd: aiMeta.runCostUsd });
+    mergedCost = aiMeta.hasModelCalls
+      ? addAiCost(liveCost, { now: aiMeta.finishedAt, usd: aiMeta.runCostUsd })
+      : liveCost;
   } else if (deduplicated) {
     mergedRuns = liveRuns;
     mergedCost = liveCost;
@@ -940,6 +990,7 @@ export async function applyActionPlan({
 
   // Read-only caches populated during preflight and reused during execution.
   const pullCache = new Map();
+  const issueCache = new Map();
   const commentsCache = new Map();
   const reviewCommentsCache = new Map();
   const reviewThreadsCache = new Map();
@@ -948,6 +999,10 @@ export async function applyActionPlan({
   const getPull = async number => {
     if (!pullCache.has(number)) pullCache.set(number, await client.pull(number).catch(() => null));
     return pullCache.get(number);
+  };
+  const getIssue = async number => {
+    if (!issueCache.has(number)) issueCache.set(number, await client.issue(number).catch(() => null));
+    return issueCache.get(number);
   };
   const getComments = async number => {
     if (!commentsCache.has(number)) {
@@ -1068,32 +1123,68 @@ export async function applyActionPlan({
       }
       const root = thread.comments?.nodes?.[0] ?? null;
       const rootLogin = root?.author?.login ?? '';
+      const rootLower = rootLogin.toLowerCase();
+      const isGraphqlBotType = !root?.author?.__typename || root.author.__typename === 'Bot';
       const authenticBot =
         Boolean(root) &&
         isCentinelaThread(thread, botLogin) &&
+        isGraphqlBotType &&
         (botLogin
-          ? normalizeLogin(rootLogin) === normalizeLogin(botLogin)
-          : rootLogin.toLowerCase().endsWith('[bot]'));
+          ? rootLower === botLogin.replace(/\[bot\]$/i, '').toLowerCase() ||
+            rootLower === botLogin.toLowerCase()
+          : root?.author?.__typename === 'Bot' || rootLower.endsWith('[bot]'));
       if (!authenticBot) {
         throw new Error(
           `centinela: ${a.type} refused because thread ${thread.id} failed bot ownership verification`
         );
       }
       if (isMaintainerFindingBody(root.body ?? '')) {
-        const interactive =
-          effectiveEventName === 'issue_comment' || effectiveEventName === 'pull_request_review_comment';
-        if (!interactive || !(await checkActorMaintainer())) {
+        let authorized = false;
+        if (effectiveEventName === 'issue_comment') {
+          authorized = effectiveTarget.command?.name === 'resolve';
+        } else if (effectiveEventName === 'pull_request_review_comment') {
+          const triggerComment = effectiveTarget.conversation?.comment ?? null;
+          const triggerCommentId = triggerComment?.id ?? null;
+          const triggerInReplyToId =
+            effectiveTarget.conversation?.inReplyToId ?? triggerComment?.in_reply_to_id ?? null;
+          const nodes = thread.comments?.nodes ?? [];
+          if (triggerCommentId || triggerInReplyToId) {
+            authorized = nodes.some(
+              c =>
+                (triggerCommentId !== null && c.databaseId === triggerCommentId) ||
+                (triggerInReplyToId !== null && c.databaseId === triggerInReplyToId)
+            );
+            if (!authorized && triggerComment && client.reviewComments) {
+              const comments = await getReviewComments(a.number).catch(() => []);
+              const triggerRoot = threadRootComment(comments, triggerComment);
+              if (triggerRoot?.id && root?.databaseId === triggerRoot.id) {
+                authorized = true;
+              }
+            }
+          }
+        }
+        if (!authorized || !(await checkActorMaintainer())) {
           throw new Error(
-            `centinela: resolving maintainer-severity thread ${thread.id} requires an interactive verified maintainer`
+            `centinela: resolving maintainer-severity thread ${thread.id} requires a verified maintainer via /centinela resolve or a reply on that thread`
           );
         }
       }
-    } else if (a.type === 'close' && a.reason === 'completed') {
-      const fixingPr = await getPull(a.fixedByPr);
-      if (!fixingPr?.merged && !fixingPr?.merged_at) {
-        throw new Error(
-          `centinela: refusing to close #${a.number} because PR #${a.fixedByPr} is not merged`
-        );
+    } else if (a.type === 'close') {
+      if (!a.pull) {
+        const item = await getIssue(a.number);
+        if (!item || item.pull_request) {
+          throw new Error(
+            `centinela: refusing to close #${a.number} as an issue because it is a pull request or unavailable`
+          );
+        }
+      }
+      if (a.reason === 'completed') {
+        const fixingPr = await getPull(a.fixedByPr);
+        if (!fixingPr?.merged && !fixingPr?.merged_at) {
+          throw new Error(
+            `centinela: refusing to close #${a.number} because PR #${a.fixedByPr} is not merged`
+          );
+        }
       }
     } else if (
       (a.type === 'ensureBranch' || a.type === 'upsertRepoFile' || a.type === 'openOrUpdatePull') &&
@@ -1111,6 +1202,7 @@ export async function applyActionPlan({
   const resolveTargetsByPr = new Map();
   const attemptedTargetRepos = new Set();
   const failedTargetRepos = new Set();
+  const openedPrUrls = new Map();
   const staleTriageNumbers = new Set();
   let executed = 0;
 
@@ -1193,6 +1285,21 @@ export async function applyActionPlan({
           body = formatResolveThreadsMessage({
             ...a.resolveSummary,
             resolvedCount: resolveStatsByPr.get(a.number)?.resolvedCount ?? 0,
+          });
+        } else if (a.learnReply) {
+          const localPrUrl = a.learnReply.localTarget
+            ? openedPrUrls.get(`${a.learnReply.localTarget.targetRepo}:${a.learnReply.localTarget.head}`) ?? null
+            : null;
+          const sharedPrUrl = a.learnReply.sharedTarget
+            ? openedPrUrls.get(`${a.learnReply.sharedTarget.targetRepo}:${a.learnReply.sharedTarget.head}`) ?? null
+            : null;
+          body = formatLearnCommandReply({
+            summary: a.learnReply.summary,
+            language: a.learnReply.language,
+            formality: a.learnReply.formality,
+            localPrUrl,
+            sharedPrUrl,
+            proposalsBody: a.learnReply.proposalsBody ?? null,
           });
         }
         await client.comment(a.number, body);
@@ -1316,13 +1423,16 @@ export async function applyActionPlan({
               message: a.message,
             });
           } else {
-            await client.openOrUpdatePull({
+            const opened = await client.openOrUpdatePull({
               targetRepo: a.targetRepo,
               head: a.head,
               base: a.base,
               title: a.title,
               body: a.body,
             });
+            if (opened?.html_url) {
+              openedPrUrls.set(`${a.targetRepo}:${a.head}`, opened.html_url);
+            }
           }
           executed++;
         } catch (error) {

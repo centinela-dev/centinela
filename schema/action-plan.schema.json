@@ -77,11 +77,12 @@
               "aiMeta": {
                 "type": ["object", "null"],
                 "additionalProperties": false,
-                "required": ["runCostUsd", "finishedAt", "automatic"],
+                "required": ["runCostUsd", "finishedAt", "automatic", "hasModelCalls"],
                 "properties": {
                   "runCostUsd": { "type": ["number", "null"], "minimum": 0 },
                   "finishedAt": { "type": "integer", "minimum": 1 },
-                  "automatic": { "type": "boolean" }
+                  "automatic": { "type": "boolean" },
+                  "hasModelCalls": { "type": "boolean" }
                 }
               }
             }
@@ -103,6 +104,35 @@
                   "language": { "enum": ["en", "es"] },
                   "formality": { "enum": ["tu", "usted"] },
                   "totalTargets": { "type": "integer", "minimum": 0 }
+                }
+              },
+              "learnReply": {
+                "type": ["object", "null"],
+                "additionalProperties": false,
+                "required": ["language", "formality", "summary", "localTarget", "sharedTarget", "proposalsBody"],
+                "properties": {
+                  "language": { "enum": ["en", "es"] },
+                  "formality": { "enum": ["tu", "usted"] },
+                  "summary": { "type": "string", "minLength": 1, "maxLength": 1000 },
+                  "localTarget": {
+                    "type": ["object", "null"],
+                    "additionalProperties": false,
+                    "required": ["targetRepo", "head"],
+                    "properties": {
+                      "targetRepo": { "type": "string", "pattern": "^[\\w.-]+/[\\w.-]+$" },
+                      "head": { "type": "string", "minLength": 1, "maxLength": 255 }
+                    }
+                  },
+                  "sharedTarget": {
+                    "type": ["object", "null"],
+                    "additionalProperties": false,
+                    "required": ["targetRepo", "head"],
+                    "properties": {
+                      "targetRepo": { "type": "string", "pattern": "^[\\w.-]+/[\\w.-]+$" },
+                      "head": { "type": "string", "minLength": 1, "maxLength": 255 }
+                    }
+                  },
+                  "proposalsBody": { "type": ["string", "null"], "maxLength": 65000 }
                 }
               },
               "suppressOnRepoWriteFailure": { "type": "boolean" }
@@ -196,14 +226,14 @@
           {
             "type": "object",
             "additionalProperties": false,
-            "required": ["type", "number", "sha", "state", "description"],
+            "required": ["type", "number", "sha", "state", "description", "expectedHeadSha"],
             "properties": {
               "type": { "const": "setStatus" },
               "number": { "type": "integer", "minimum": 1 },
               "sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
               "state": { "enum": ["success", "failure", "pending"] },
               "description": { "type": "string", "maxLength": 140 },
-              "expectedHeadSha": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}$" }
+              "expectedHeadSha": { "type": "string", "pattern": "^[0-9a-f]{40}$" }
             }
           },
           {
