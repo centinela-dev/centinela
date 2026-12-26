@@ -5,6 +5,8 @@
  */
 
 const ANTHROPIC_API = 'https://api.anthropic.com/v1';
+const ANTHROPIC_API_VERSION = '2026-10-21';
+const ANTHROPIC_LEGACY_API_VERSION = '2023-06-01';
 const OPENAI_API = 'https://api.openai.com/v1';
 const GITHUB_MODELS_API = 'https://models.github.ai/inference';
 const GEMINI_API = 'https://generativelanguage.googleapis.com/v1beta';
@@ -335,11 +337,31 @@ export async function parseAnthropicSse(response) {
   return { model, stop_reason, content, usage };
 }
 
+function anthropicApiVersion(baseUrl = ANTHROPIC_API) {
+  try {
+    const url = new URL(baseUrl);
+    const isOfficial =
+      url.protocol === 'https:' &&
+      url.hostname.toLowerCase() === 'api.anthropic.com' &&
+      url.port === '' &&
+      url.username === '' &&
+      url.password === '';
+    return isOfficial ? ANTHROPIC_API_VERSION : ANTHROPIC_LEGACY_API_VERSION;
+  } catch {
+    return ANTHROPIC_LEGACY_API_VERSION;
+  }
+}
+
 /** Zero-SDK Anthropic HTTP adapter using `x-api-key` header and real SSE streaming. */
-export function createAnthropicFetchModel({ apiKey, baseUrl = ANTHROPIC_API, fetchImpl = fetch }) {
+export function createAnthropicFetchModel({
+  apiKey,
+  baseUrl = ANTHROPIC_API,
+  apiVersion = anthropicApiVersion(baseUrl),
+  fetchImpl = fetch,
+}) {
   const headers = (betas = []) => ({
     'x-api-key': apiKey,
-    'anthropic-version': '2023-06-01',
+    'anthropic-version': apiVersion,
     'content-type': 'application/json',
     ...(betas.length ? { 'anthropic-beta': betas.join(',') } : {}),
   });

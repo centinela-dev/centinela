@@ -44,6 +44,7 @@ import {
   verifyFindings,
 } from '../src/lib/ai.mjs';
 import {
+  createAnthropicFetchModel,
   createFetchProvider,
   estimateCostUsd,
   invalidProviderSetting,
@@ -4618,4 +4619,224 @@ test('tracked files point at the centinela-dev org and never at the unrelated ce
     if (unscopedNpx.test(text)) hits.push(`${file}: unscoped npx`);
   }
   assert.deepEqual(hits, []);
+});
+
+test('createAnthropicFetchModel sends anthropic-version 2026-10-21 for api.anthropic.com and 2023-06-01 for custom base URLs', async () => {
+  const sseBody = () => {
+    const sseText = [
+      'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":42,"cache_read_input_tokens":5}}}\n\n',
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"{\\"ok\\":true}"}}\n\n',
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}\n\n',
+    ].join('');
+    return new ReadableStream({
+      start(ctrl) {
+        ctrl.enqueue(new TextEncoder().encode(sseText));
+        ctrl.close();
+      },
+    });
+  };
+
+  const calls = [];
+  const makeFetch = ({ sse = false } = {}) => async (url, init) => {
+    calls.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+    if (sse) return { ok: true, body: sseBody() };
+    return {
+      ok: true,
+      json: async () => ({
+        model: 'claude-opus-5-5',
+        stop_reason: 'end_turn',
+        content: [{ type: 'text', text: 'ok' }],
+        usage: { input_tokens: 10, output_tokens: 2 },
+        input_tokens: 10,
+      }),
+    };
+  };
+
+  // Default api.anthropic.com endpoints: messages.create, countTokens, beta.messages.stream.
+  const model = createFetchProvider({
+    provider: 'anthropic',
+    env: { ANTHROPIC_API_KEY: 'sk-test' },
+    fetchImpl: makeFetch(),
+  });
+  await model.messages.create({
+    model: 'claude-opus-5-5',
+    max_tokens: 64,
+    messages: [{ role: 'user', content: 'hi' }],
+    betas: ['server-side-fallback-2026-07-01'],
+    fallbacks: 'default',
+  });
+  await model.messages.countTokens({
+    model: 'claude-opus-5-5',
+    system: 'sys',
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+
+  const streamModel = createFetchProvider({
+    provider: 'anthropic',
+    env: { ANTHROPIC_API_KEY: 'sk-test' },
+    fetchImpl: makeFetch({ sse: true }),
+  });
+  const streamed = await streamModel.beta.messages
+    .stream({
+      model: 'claude-opus-5-5',
+      max_tokens: 64,
+      messages: [{ role: 'user', content: 'hi' }],
+      betas: ['server-side-fallback-2026-07-01'],
+      fallbacks: 'default',
+      output_config: { format: { type: 'json_schema', schema: { type: 'object' } } },
+    })
+    .finalMessage();
+
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].url, 'https://api.anthropic.com/v1/messages');
+  assert.equal(calls[0].headers['x-api-key'], 'sk-test');
+  assert.equal(calls[0].headers['anthropic-version'], '2026-10-21');
+  assert.equal(calls[0].headers['anthropic-beta'], 'server-side-fallback-2026-07-01');
+  for (const deprecated of ['temperature', 'top_p', 'top_k', 'betas', 'fallbacks']) {
+    assert.equal(deprecated in calls[0].body, false, `create payload omits ${deprecated}`);
+  }
+
+  assert.equal(calls[1].url, 'https://api.anthropic.com/v1/messages/count_tokens');
+  assert.equal(calls[1].headers['anthropic-version'], '2026-10-21');
+
+  assert.equal(calls[2].url, 'https://api.anthropic.com/v1/messages');
+  assert.equal(calls[2].headers['anthropic-version'], '2026-10-21');
+  assert.equal(calls[2].headers['anthropic-beta'], 'server-side-fallback-2026-07-01');
+  assert.equal(calls[2].body.stream, true);
+  assert.deepEqual(calls[2].body.output_config, { format: { type: 'json_schema', schema: { type: 'object' } } });
+  for (const deprecated of ['temperature', 'top_p', 'top_k']) {
+    assert.equal(deprecated in calls[2].body, false, `stream payload omits ${deprecated}`);
+  }
+  assert.equal(streamed.content[0].text, '{"ok":true}');
+  assert.equal(streamed.usage.output_tokens, 7);
+
+  // Official host variations still select 2026-10-21.
+  for (const baseUrl of ['https://API.ANTHROPIC.COM/v1/', 'https://api.anthropic.com:443/v1']) {
+    const seen = [];
+    const official = createFetchProvider({
+      provider: 'anthropic',
+      env: { ANTHROPIC_API_KEY: 'sk-test', ANTHROPIC_BASE_URL: baseUrl },
+      fetchImpl: async (_url, init) => {
+        seen.push(init.headers['anthropic-version']);
+        return { ok: true, json: async () => ({ content: [], usage: {} }) };
+      },
+    });
+    await official.messages.create({ model: 'claude-opus-5-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] });
+    assert.deepEqual(seen, ['2026-10-21'], `official URL ${baseUrl} sends 2026-10-21`);
+  }
+
+  // Custom or spoofed base URLs retain 2023-06-01 for proxy compatibility.
+  for (const baseUrl of [
+    'https://proxy.example.com/anthropic/v1',
+    'http://localhost:8080/v1',
+    'https://api.anthropic.com.evil.example/v1',
+    'http://api.anthropic.com/v1',
+    'https://api.anthropic.com:8443/v1',
+    'https://user:pass@api.anthropic.com/v1',
+    'not-a-url',
+  ]) {
+    const seen = [];
+    const custom = createFetchProvider({
+      provider: 'anthropic',
+      env: { ANTHROPIC_API_KEY: 'sk-test', ANTHROPIC_BASE_URL: baseUrl },
+      fetchImpl: async (_url, init) => {
+        seen.push(init.headers['anthropic-version']);
+        return { ok: true, json: async () => ({ content: [], usage: {} }) };
+      },
+    });
+    await custom.messages.create({ model: 'claude-opus-5-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] });
+    assert.deepEqual(seen, ['2023-06-01'], `custom URL ${baseUrl} retains 2023-06-01`);
+  }
+
+  // Explicit apiVersion override takes precedence over URL derivation.
+  const overrideSeen = [];
+  const overrideFetch = async (_url, init) => {
+    overrideSeen.push(init.headers['anthropic-version']);
+    return { ok: true, json: async () => ({ content: [], usage: {} }) };
+  };
+  await createAnthropicFetchModel({
+    apiKey: 'sk-test',
+    baseUrl: 'https://proxy.example.com/v1',
+    apiVersion: '2026-10-21',
+    fetchImpl: overrideFetch,
+  }).messages.create({ model: 'claude-opus-5-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] });
+  await createAnthropicFetchModel({
+    apiKey: 'sk-test',
+    apiVersion: '2023-06-01',
+    fetchImpl: overrideFetch,
+  }).messages.create({ model: 'claude-opus-5-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] });
+  assert.deepEqual(overrideSeen, ['2026-10-21', '2023-06-01']);
+});
+
+test('@anthropic-ai/sdk pin is 1.25.0 and matches createAnthropicFetchModel anthropic-version header', async t => {
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const pkg = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
+  const lock = JSON.parse(await readFile(path.join(root, 'package-lock.json'), 'utf8'));
+
+  assert.equal(pkg.dependencies['@anthropic-ai/sdk'], '1.25.0');
+  assert.equal(lock.packages[''].dependencies['@anthropic-ai/sdk'], '1.25.0');
+  assert.equal(lock.packages['node_modules/@anthropic-ai/sdk'].version, '1.25.0');
+
+  let Anthropic;
+  try {
+    ({ default: Anthropic } = await import('@anthropic-ai/sdk'));
+  } catch (err) {
+    if (err?.code === 'ERR_MODULE_NOT_FOUND' || err?.code === 'MODULE_NOT_FOUND') {
+      t.skip('@anthropic-ai/sdk is not installed in node_modules');
+      return;
+    }
+    throw err;
+  }
+
+  const readVersionHeader = headers => {
+    if (!headers) return undefined;
+    if (typeof headers.get === 'function') return headers.get('anthropic-version');
+    const entry = Object.entries(headers).find(([k]) => k.toLowerCase() === 'anthropic-version');
+    return entry?.[1];
+  };
+
+  let sdkVersion;
+  const sdkClient = new Anthropic({
+    apiKey: 'sk-test',
+    authToken: null,
+    baseURL: 'https://api.anthropic.com',
+    maxRetries: 0,
+    fetch: async (_url, init) => {
+      sdkVersion = readVersionHeader(init?.headers);
+      return new Response(
+        JSON.stringify({
+          id: 'msg_test',
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-opus-5-5',
+          content: [{ type: 'text', text: 'ok' }],
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 1, output_tokens: 1 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    },
+  });
+  await sdkClient.messages.create({
+    model: 'claude-opus-5-5',
+    max_tokens: 16,
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+
+  let fetchModelVersion;
+  await createAnthropicFetchModel({
+    apiKey: 'sk-test',
+    fetchImpl: async (_url, init) => {
+      fetchModelVersion = readVersionHeader(init?.headers);
+      return { ok: true, json: async () => ({ content: [], usage: {} }) };
+    },
+  }).messages.create({
+    model: 'claude-opus-5-5',
+    max_tokens: 16,
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+
+  assert.equal(sdkVersion, '2026-10-21');
+  assert.equal(fetchModelVersion, sdkVersion);
 });

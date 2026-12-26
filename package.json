@@ -71,6 +71,6 @@
     "centinela-init": "src/cli-init.mjs"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "1.6.0"
+    "@anthropic-ai/sdk": "1.25.0"
   }
 }
