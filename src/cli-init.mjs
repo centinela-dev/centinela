@@ -111,30 +111,31 @@ function assertSafeWriteTarget(targetPath, label, { expectDir = false } = {}) {
 
 /** Writes `.github/centinela.json` and `.github/workflows/centinela.yml` for a scaffold plan. */
 export function writeInitFiles(dir, plan) {
+  const targetDir = path.resolve(dir);
   let dirStat = null;
   try {
-    dirStat = lstatSync(dir);
+    dirStat = lstatSync(targetDir);
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error;
   }
   if (!dirStat) {
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(targetDir, { recursive: true });
   } else if (dirStat.isSymbolicLink()) {
     try {
-      if (!statSync(dir).isDirectory()) {
-        throw new Error(`centinela init: expected directory at ${dir}`);
+      if (!statSync(targetDir).isDirectory()) {
+        throw new Error(`centinela init: expected directory at ${targetDir}`);
       }
     } catch (error) {
-      if (error?.code === 'ENOENT') {
-        throw new Error(`centinela init: refusing to follow broken symlink at ${dir}`);
+      if (error?.code === 'ENOENT' || error?.code === 'ELOOP') {
+        throw new Error(`centinela init: refusing to follow broken symlink at ${targetDir}`);
       }
       throw error;
     }
   } else if (!dirStat.isDirectory()) {
-    throw new Error(`centinela init: expected directory at ${dir}`);
+    throw new Error(`centinela init: expected directory at ${targetDir}`);
   }
 
-  const rootReal = realpathSync(dir);
+  const rootReal = realpathSync(targetDir);
   const githubDir = path.join(rootReal, '.github');
   const workflowsDir = path.join(githubDir, 'workflows');
   const configPath = path.join(githubDir, 'centinela.json');

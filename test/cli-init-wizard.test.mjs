@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -535,11 +535,13 @@ test('runCli preserves synchronous return for non-wizard init and awaits interac
 test('wizard and writeInitFiles detect dangling symlinks and refuse to follow symlinks outside repo', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'centinela-wizard-symlink-'));
   try {
-    // (a) Dangling symlink .github/centinela.json -> ../outside.json
+    // (a) Dangling symlink .github/centinela.json -> ../../outside.json
     const repoA = path.join(root, 'repo-a');
     const outsideFile = path.join(root, 'outside.json');
+    const configLinkA = path.join(repoA, '.github/centinela.json');
     await mkdir(path.join(repoA, '.github'), { recursive: true });
-    await symlink('../outside.json', path.join(repoA, '.github/centinela.json'));
+    await symlink('../../outside.json', configLinkA);
+    assert.equal(path.resolve(path.dirname(configLinkA), await readlink(configLinkA)), outsideFile);
 
     // Wizard detects dangling symlink as existing and defaults overwrite prompt to [y/N].
     const ttyDefault = makeMockTty('\n\n\n\n2\nn\n\n');
@@ -563,9 +565,11 @@ test('wizard and writeInitFiles detect dangling symlinks and refuse to follow sy
     // (b) Symlinked .github directory -> ../outside-github
     const repoB = path.join(root, 'repo-b');
     const outsideDir = path.join(root, 'outside-github');
+    const githubLinkB = path.join(repoB, '.github');
     await mkdir(repoB, { recursive: true });
     await mkdir(outsideDir, { recursive: true });
-    await symlink('../outside-github', path.join(repoB, '.github'));
+    await symlink('../outside-github', githubLinkB);
+    assert.equal(path.resolve(path.dirname(githubLinkB), await readlink(githubLinkB)), outsideDir);
 
     const planB = scaffoldForRepo({ dir: repoB, provider: 'none' });
     assert.throws(() => writeInitFiles(repoB, planB), /symlink/i);
@@ -575,9 +579,11 @@ test('wizard and writeInitFiles detect dangling symlinks and refuse to follow sy
     // (c) Symlinked .github/workflows directory and dangling workflow file symlink are also refused.
     const repoC = path.join(root, 'repo-c');
     const outsideWfDir = path.join(root, 'outside-workflows');
+    const wfDirLinkC = path.join(repoC, '.github/workflows');
     await mkdir(path.join(repoC, '.github'), { recursive: true });
     await mkdir(outsideWfDir, { recursive: true });
-    await symlink('../outside-workflows', path.join(repoC, '.github/workflows'));
+    await symlink('../../outside-workflows', wfDirLinkC);
+    assert.equal(path.resolve(path.dirname(wfDirLinkC), await readlink(wfDirLinkC)), outsideWfDir);
 
     const planC = scaffoldForRepo({ dir: repoC, provider: 'none' });
     assert.throws(() => writeInitFiles(repoC, planC), /symlink/i);
@@ -585,8 +591,10 @@ test('wizard and writeInitFiles detect dangling symlinks and refuse to follow sy
 
     const repoD = path.join(root, 'repo-d');
     const outsideWfFile = path.join(root, 'outside.yml');
+    const wfFileLinkD = path.join(repoD, '.github/workflows/centinela.yml');
     await mkdir(path.join(repoD, '.github/workflows'), { recursive: true });
-    await symlink('../../outside.yml', path.join(repoD, '.github/workflows/centinela.yml'));
+    await symlink('../../../outside.yml', wfFileLinkD);
+    assert.equal(path.resolve(path.dirname(wfFileLinkD), await readlink(wfFileLinkD)), outsideWfFile);
 
     const planD = scaffoldForRepo({ dir: repoD, provider: 'none' });
     assert.throws(() => writeInitFiles(repoD, planD), /symlink/i);
@@ -614,17 +622,31 @@ test('writeInitFiles creates a non-existent target directory while still rejecti
     assert.equal(existsSync(path.join(cliNewDir, '.github/centinela.json')), true);
     assert.equal(existsSync(path.join(cliNewDir, '.github/workflows/centinela.yml')), true);
 
-    // 3. Broken symlink at target dir is still rejected and never creates the link target.
+    // 3. Broken symlink at target dir (with or without trailing slash) is rejected without creating the target.
     const brokenDir = path.join(root, 'broken-dir');
-    await symlink('../does-not-exist', brokenDir);
+    const brokenTarget = path.join(root, 'does-not-exist');
+    await symlink('does-not-exist', brokenDir);
+    assert.equal(path.resolve(path.dirname(brokenDir), await readlink(brokenDir)), brokenTarget);
     assert.throws(() => writeInitFiles(brokenDir, plan), /symlink/i);
-    assert.equal(existsSync(path.join(root, 'does-not-exist')), false);
+    assert.throws(() => writeInitFiles(`${brokenDir}/`, plan), /symlink/i);
+    assert.equal(existsSync(brokenTarget), false);
 
-    // 4. Symlink target inside .github is still rejected.
+    // 4. Symlink loop at target dir (with or without trailing slash) is rejected cleanly.
+    const loopDir = path.join(root, 'loop-dir');
+    await symlink('loop-dir', loopDir);
+    assert.throws(() => writeInitFiles(loopDir, plan), /symlink/i);
+    assert.throws(() => writeInitFiles(`${loopDir}/`, plan), /symlink/i);
+
+    // 5. Symlink target inside .github is still rejected.
     const symlinkRepo = path.join(root, 'symlink-repo');
     const outsideConfig = path.join(root, 'outside.json');
+    const symlinkConfigPath = path.join(symlinkRepo, '.github/centinela.json');
     await mkdir(path.join(symlinkRepo, '.github'), { recursive: true });
-    await symlink('../outside.json', path.join(symlinkRepo, '.github/centinela.json'));
+    await symlink('../../outside.json', symlinkConfigPath);
+    assert.equal(
+      path.resolve(path.dirname(symlinkConfigPath), await readlink(symlinkConfigPath)),
+      outsideConfig
+    );
     assert.throws(() => writeInitFiles(symlinkRepo, plan), /symlink/i);
     assert.equal(existsSync(outsideConfig), false);
   } finally {
