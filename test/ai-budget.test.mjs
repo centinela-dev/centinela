@@ -16,7 +16,7 @@ import {
   sumMonthlyCostUsd,
 } from '../src/lib/ai.mjs';
 import { resolveConfig } from '../src/lib/config.mjs';
-import { estimateCostUsd } from '../src/lib/providers.mjs';
+import { PROVIDER_CAPABILITIES, estimateCostUsd } from '../src/lib/providers.mjs';
 import { renderComment, tuCoverageGaps } from '../src/lib/render.mjs';
 import { MAX_COMMENT_CHARS } from '../src/lib/walkthrough.mjs';
 import { runAiReview, runLabeledAiReview, triagePullRequest } from '../src/centinela.mjs';
@@ -148,6 +148,30 @@ test('Claude prices match the published USD per 1M tokens', () => {
   // Haiku 5.5 costs more once the prompt passes 100k tokens.
   assert.equal(cost('claude-haiku-5-5', { input: 100_000 }), 0.01);
   assert.equal(cost('claude-haiku-5-5', { input: 200_000 }), 0.1);
+});
+
+test('Gemini prices match published USD per 1M tokens and all provider defaults have listed prices', () => {
+  // [model, input, output, cache read]
+  const published = [
+    ['gemini-3.8-flash', 1.5, 7.5, 0.15],
+    ['gemini-3.5-flash-lite', 0.3, 2.5, 0.03],
+    ['gemini-2.5-pro', 1.5, 7.5, 0.15],
+    ['gemini-2.5-flash', 0.3, 2.5, 0.03],
+    ['gemini-2.5-flash-lite', 0.1, 0.4, 0.025],
+  ];
+  const cost = (model, usage) => estimateCostUsd({ model, provider: 'gemini', usage }).usd;
+  for (const [model, input, output, cacheRead] of published) {
+    assert.equal(cost(model, { input: 1_000_000 }), input, `${model} input`);
+    assert.equal(cost(model, { output: 1_000_000 }), output, `${model} output`);
+    assert.equal(cost(model, { cacheRead: 1_000_000 }), cacheRead, `${model} cache read`);
+  }
+
+  for (const [provider, caps] of Object.entries(PROVIDER_CAPABILITIES)) {
+    for (const model of [caps.defaultModel, caps.defaultFastModel]) {
+      const est = estimateCostUsd({ model, provider, usage: { input: 1_000, output: 1_000 } });
+      assert.notEqual(est.usd, null, `${provider} default ${model} must have a listed price`);
+    }
+  }
 });
 
 test('estimateMaxReviewCostUsd and applyReviewCostCap downgrade by worst-case cost and respect PR size', () => {

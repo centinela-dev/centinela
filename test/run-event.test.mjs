@@ -782,10 +782,11 @@ test('ai-review reports author.maintainer, resolved error model, empty explorati
   assert.equal(event.outcome, 'truncated');
   assert.equal(event.author.maintainer, true);
   assert.equal(event.usage.provider, 'gemini');
-  assert.deepEqual(event.usage.models, ['gemini-2.5-flash']);
+  assert.deepEqual(event.usage.models, ['gemini-3.5-flash-lite']);
   assert.equal(event.usage.input, 10_000);
   assert.equal(event.usage.output, 2_000);
   assert.equal(event.usage.cacheRead, 500);
+  assert.equal(Number(event.usage.usd.toFixed(6)), 0.008015);
   assert.ok(event.usage.usd < 0.02, `expected Gemini flash cost, got ${event.usage.usd}`);
 });
 

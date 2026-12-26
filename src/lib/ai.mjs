@@ -1120,6 +1120,13 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
       }).catch(err => `Tool error: ${err.message}`);
       results.push({ type: 'tool_result', tool_use_id: use.id, content: out });
     }
+    for (const use of toolUses.slice(EXPLORE_MAX_TOOL_CALLS_PER_STEP)) {
+      results.push({
+        type: 'tool_result',
+        tool_use_id: use.id,
+        content: 'Skipped: per-step tool call limit reached.',
+      });
+    }
     messages.push({ role: 'user', content: results });
   }
   return {
