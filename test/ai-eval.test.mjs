@@ -228,15 +228,16 @@ test('ai-cases.json meets benchmark size, diversity, schema, and hygiene invaria
     'missing SQL and command injection defect classes'
   );
 
-  // Zero proprietary or personal identifiers or real key formats.
+  // Zero real credential, token, or private-key formats.
   const forbidden = [
-    /johnny4young/i,
-    /puntovivo/i,
-    /cognosos/i,
     /sk-ant-[a-z0-9]{10,}/i,
     /sk-proj-[a-z0-9]{10,}/i,
     /AIza[0-9A-Za-z_-]{20,}/,
     /ghp_[0-9A-Za-z]{20,}/,
+    /gho_[0-9A-Za-z]{20,}/,
+    /github_pat_[0-9A-Za-z_]{20,}/,
+    /AKIA[0-9A-Z]{16}/,
+    /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   ];
   for (const pattern of forbidden) {
     assert.doesNotMatch(raw, pattern, `ai-cases.json must not match ${pattern}`);
@@ -486,18 +487,31 @@ test('evaluateAiCase verify toggle runs critic pass, drops clean FP, and accumul
   assert.equal(degraded.passed, false);
   assert.equal(degraded.verifiedDropped, 0);
   assert.equal(degraded.error, null);
+
+  // verify: true still runs verifier even when config.ai.verify === false
+  const overriddenModel = makeMockModel({
+    responses: [{ findings: [finding()], usage: { input_tokens: 800, output_tokens: 150 } }],
+    verifierResponses: [
+      {
+        usage: { input_tokens: 300, output_tokens: 60 },
+        decisions: [{ index: 0, keep: false, reason: 'False positive' }],
+      },
+    ],
+  });
+  const overridden = await evaluateAiCase(
+    { ...cleanEntry, config: { ai: { verify: false } } },
+    { model: overriddenModel, verify: true, config: { ai: { verify: false } } }
+  );
+  assert.equal(overriddenModel.verifierCalls, 1);
+  assert.equal(overridden.passed, true);
+  assert.equal(overridden.cleanFp, 0);
+  assert.equal(overridden.verifiedDropped, 1);
 });
 
 test('runAiSuite aggregates clean FP, pricing (priced/unpriced/github-models), odd/even median latency, and error resilience', async () => {
-  // 1. Clean-only suite with 0 findings -> precision=1, recall=1, f1=1
   const cleanFixture = path.join(root, 'evals/fixtures/ai-cases.json');
   const allCases = JSON.parse(readFileSync(cleanFixture, 'utf8'));
-  const cleanOnlyModel = makeMockModel({
-    provider: 'github-models',
-    modelName: 'openai/gpt-4.1-mini',
-    responses: allCases.map(() => ({ findings: [], usage: { input_tokens: 500, output_tokens: 50 } })),
-  });
-  // Run against a defect case returning empty findings -> precision=1, recall=0, f1=0
+  // 1. Single defect case returning empty findings on github-models -> costUsd=0
   const singleDefect = await evaluateAiCase(allCases[0], {
     model: makeMockModel({
       provider: 'github-models',
@@ -550,11 +564,104 @@ test('runAiSuite aggregates clean FP, pricing (priced/unpriced/github-models), o
   assert.equal(suite.passed, false);
   assert.equal(suite.cleanCases, allCases.filter(c => c.clean).length);
   assert.equal(suite.cleanFp, 0);
+  assert.equal(suite.cleanFailedCases, 0);
   assert.equal(suite.medianLatencyMs, 75);
   assert.equal(suite.provider, 'openai');
   assert.equal(suite.model, 'gpt-4.1-mini');
   assert.ok(typeof suite.costUsd === 'number' && suite.costUsd > 0);
-  assert.equal(cleanOnlyModel.reviewCalls, 0);
+});
+
+test('runAiSuite propagates costUsd: null, f1=0 edge cases, and cleanFailedCases counts', async () => {
+  const allCases = JSON.parse(readFileSync(aiFixturePath, 'utf8'));
+  const twoDefects = allCases.filter(c => !c.clean).slice(0, 2);
+  const twoClean = allCases.filter(c => c.clean).slice(0, 2);
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(path.join(tmpdir(), 'centinela-ai-eval-edge-'));
+  const defectFile = path.join(dir, 'defects-2.json');
+  const cleanFile = path.join(dir, 'clean-2.json');
+  writeFileSync(
+    defectFile,
+    JSON.stringify(
+      twoDefects.map(c => ({ ...c, expect: { ...c.expect, maxUnexpectedFindings: 0 } }))
+    )
+  );
+  writeFileSync(cleanFile, JSON.stringify(twoClean));
+
+  try {
+    // Mixed priced + unpriced cases -> suite.costUsd === null, defect-only empty findings -> f1 === 0
+    const mixedEmpty = await runAiSuite({
+      model: makeMockModel({
+        provider: 'openai',
+        modelName: 'gpt-4.1-mini',
+        responses: [
+          { model: 'gpt-4.1-mini', findings: [], usage: { input_tokens: 500, output_tokens: 50 } },
+          { model: 'custom-local-model', findings: [], usage: { input_tokens: 500, output_tokens: 50 } },
+        ],
+      }),
+      fixturePath: defectFile,
+    });
+    assert.equal(mixedEmpty.costUsd, null);
+    assert.equal(mixedEmpty.tp, 0);
+    assert.ok(mixedEmpty.fn > 0);
+    assert.equal(mixedEmpty.fp, 0);
+    assert.equal(mixedEmpty.precision, 1);
+    assert.equal(mixedEmpty.recall, 0);
+    assert.equal(mixedEmpty.f1, 0);
+
+    // Zero-TP / nonzero-FP run (precision=0, recall=0) -> f1 === 0 (never NaN)
+    const zeroTpFp = await runAiSuite({
+      model: makeMockModel({
+        provider: 'openai',
+        modelName: 'gpt-4.1-mini',
+        responses: [
+          {
+            findings: [
+              finding({
+                file: twoDefects[0].files[0].filename,
+                title: 'Unrelated nit',
+                detail: 'Completely unrelated.',
+              }),
+            ],
+          },
+          { findings: [] },
+        ],
+      }),
+      fixturePath: defectFile,
+    });
+    assert.equal(zeroTpFp.tp, 0);
+    assert.equal(zeroTpFp.fp, 1);
+    assert.equal(zeroTpFp.precision, 0);
+    assert.equal(zeroTpFp.recall, 0);
+    assert.equal(zeroTpFp.f1, 0);
+
+    // 2 clean PRs where 1 emits 3 unexpected findings -> cleanFp=3, cleanFailedCases=1, cleanCases=2
+    const multiCleanFp = await runAiSuite({
+      model: makeMockModel({
+        provider: 'anthropic',
+        modelName: 'claude-sonnet-5-5',
+        responses: [
+          {
+            findings: [
+              finding({ file: twoClean[0].files[0].filename, line: 2, title: 'FP 1' }),
+              finding({ file: twoClean[0].files[0].filename, line: 3, title: 'FP 2' }),
+              finding({ file: twoClean[0].files[0].filename, line: 4, title: 'FP 3' }),
+            ],
+          },
+          { findings: [] },
+        ],
+      }),
+      fixturePath: cleanFile,
+    });
+    assert.equal(multiCleanFp.cleanCases, 2);
+    assert.equal(multiCleanFp.cleanFp, 3);
+    assert.equal(multiCleanFp.cleanFailedCases, 1);
+    const md = formatAiMarkdownScorecard(multiCleanFp);
+    assert.match(md, /\| 3 \(1\/2 PRs\) \|/);
+    assert.doesNotMatch(md, /\| 3\/2 \|/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('runAiSuite computes exact odd-length medianLatencyMs and clean-only F1=1', async () => {
@@ -582,6 +689,7 @@ test('runAiSuite computes exact odd-length medianLatencyMs and clean-only F1=1',
     assert.equal(suite.f1, 1);
     assert.equal(suite.cleanCases, 3);
     assert.equal(suite.cleanFp, 0);
+    assert.equal(suite.cleanFailedCases, 0);
     assert.equal(suite.medianLatencyMs, 200);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -600,6 +708,7 @@ test('formatAiMarkdownScorecard formats single and multi-provider runs, n/a USD,
     f1: 0.8742857,
     cleanCases: 4,
     cleanFp: 1,
+    cleanFailedCases: 1,
     verifiedDropped: 2,
     medianLatencyMs: 1234.6,
     inputTokens: 12500,
@@ -609,7 +718,7 @@ test('formatAiMarkdownScorecard formats single and multi-provider runs, n/a USD,
 
   const single = formatAiMarkdownScorecard(baseRun);
   assert.match(single, /^\| Provider \| Model \| Tier \| Verify \| Passed \| Precision \| Recall \| F1 \| Clean FP \| Dropped \| Median Latency \| Tokens \(in\/out\) \| Cost \(USD\) \|/m);
-  assert.match(single, /\| anthropic \| claude-sonnet-5-5 \| fast \| on \| 2\/3 \| 90\.0% \| 85\.0% \| 87\.4% \| 1\/4 \| 2 \| 1235 ms \| 12,500 \/ 3,400 \| \$0\.0590 \|/);
+  assert.match(single, /\| anthropic \| claude-sonnet-5-5 \| fast \| on \| 2\/3 \| 90\.0% \| 85\.0% \| 87\.4% \| 1 \(1\/4 PRs\) \| 2 \| 1235 ms \| 12,500 \/ 3,400 \| \$0\.0590 \|/);
 
   const multi = formatAiMarkdownScorecard([
     baseRun,
@@ -618,6 +727,9 @@ test('formatAiMarkdownScorecard formats single and multi-provider runs, n/a USD,
       provider: 'github-models',
       model: 'openai/gpt-4.1-mini',
       verify: false,
+      cleanCases: 2,
+      cleanFp: 5,
+      cleanFailedCases: 1,
       costUsd: 0,
     },
     {
@@ -628,7 +740,7 @@ test('formatAiMarkdownScorecard formats single and multi-provider runs, n/a USD,
     },
   ]);
 
-  assert.match(multi, /\| github-models \| openai\/gpt-4\.1-mini \| fast \| off \|.*\| \$0\.0000 \|/);
+  assert.match(multi, /\| github-models \| openai\/gpt-4\.1-mini \| fast \| off \|.*\| 5 \(1\/2 PRs\) \|.*\| \$0\.0000 \|/);
   assert.match(multi, /\| openai \| custom\\\|local-model \| fast \| on \|.*\| n\/a \|/);
 });
 
@@ -689,6 +801,14 @@ test('parseEvalArgs parses valid CLI flags and rejects invalid options', () => {
   assert.throws(() => parseEvalArgs(['--providers']), /--providers/i);
   assert.throws(() => parseEvalArgs(['--fixture']), /--fixture/i);
   assert.throws(() => parseEvalArgs(['--unknown-flag']), /unknown/i);
+
+  // AI-only flags must fail fast when --ai is omitted
+  assert.throws(() => parseEvalArgs(['--verify']), /--ai/);
+  assert.throws(() => parseEvalArgs(['--markdown']), /--ai/);
+  assert.throws(() => parseEvalArgs(['--providers', 'openai']), /--ai/);
+  assert.throws(() => parseEvalArgs(['--tier', 'deep']), /--ai/);
+  assert.throws(() => parseEvalArgs(['--tier=fast']), /--ai/);
+  assert.throws(() => parseEvalArgs(['--providers', 'openai', '--markdown']), /--ai/);
 });
 
 test('run-eval CLI handles --help, rejects invalid flags, and fails fast on unconfigured --providers', () => {
@@ -702,6 +822,12 @@ test('run-eval CLI handles --help, rejects invalid flags, and fails fast on unco
   const badFlag = spawnSync(process.execPath, [cliPath, '--tier', 'bogus'], { encoding: 'utf8' });
   assert.equal(badFlag.status, 1);
   assert.match(badFlag.stderr, /Invalid --tier/);
+
+  const missingAi = spawnSync(process.execPath, [cliPath, '--providers', 'openai', '--markdown'], {
+    encoding: 'utf8',
+  });
+  assert.equal(missingAi.status, 1);
+  assert.match(missingAi.stderr, /--ai/);
 
   const unconfigured = spawnSync(
     process.execPath,

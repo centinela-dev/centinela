@@ -301,7 +301,7 @@ export async function evaluateAiCase(
         files: entry.files ?? [],
         contents,
         rules: entry.rules ?? [],
-        config: effectiveConfig,
+        config: { ...effectiveConfig, ai: { ...effectiveConfig.ai, verify: true } },
       });
       findings = verified.findings;
       verifiedDropped = verified.dropped ?? 0;
@@ -383,6 +383,7 @@ export async function runAiSuite({
   const fp = results.reduce((n, r) => n + r.fp, 0);
   const cleanCases = results.filter(r => r.clean).length;
   const cleanFp = results.reduce((n, r) => n + (r.cleanFp ?? 0), 0);
+  const cleanFailedCases = results.filter(r => r.clean && (r.cleanFp ?? 0) > 0).length;
   const verifiedDropped = results.reduce((n, r) => n + (r.verifiedDropped ?? 0), 0);
   const inputTokens = results.reduce((n, r) => n + (r.usage?.input ?? 0), 0);
   const outputTokens = results.reduce((n, r) => n + (r.usage?.output ?? 0), 0);
@@ -411,6 +412,7 @@ export async function runAiSuite({
     f1,
     cleanCases,
     cleanFp,
+    cleanFailedCases,
     verifiedDropped,
     inputTokens,
     outputTokens,
@@ -442,7 +444,15 @@ export function formatAiMarkdownScorecard(runs) {
     const cost =
       run.costUsd === null || run.costUsd === undefined ? 'n/a' : `$${run.costUsd.toFixed(4)}`;
     const tokens = `${(run.inputTokens ?? 0).toLocaleString('en-US')} / ${(run.outputTokens ?? 0).toLocaleString('en-US')}`;
-    return `| ${escapeCell(run.provider ?? 'unknown')} | ${escapeCell(run.model ?? 'unknown')} | ${escapeCell(run.tier ?? 'fast')} | ${run.verify ? 'on' : 'off'} | ${passed}/${total} | ${(run.precision * 100).toFixed(1)}% | ${(run.recall * 100).toFixed(1)}% | ${(run.f1 * 100).toFixed(1)}% | ${run.cleanFp ?? 0}/${run.cleanCases ?? 0} | ${run.verifiedDropped ?? 0} | ${Math.round(run.medianLatencyMs ?? 0)} ms | ${tokens} | ${cost} |`;
+    const cleanCases = run.cleanCases ?? 0;
+    const cleanFp = run.cleanFp ?? 0;
+    const cleanFailed =
+      run.cleanFailedCases ??
+      (Array.isArray(run.results) && run.results.some(r => 'clean' in r)
+        ? run.results.filter(r => r.clean && (r.cleanFp ?? 0) > 0).length
+        : Math.min(cleanFp, cleanCases));
+    const cleanCell = `${cleanFp} (${cleanFailed}/${cleanCases} PRs)`;
+    return `| ${escapeCell(run.provider ?? 'unknown')} | ${escapeCell(run.model ?? 'unknown')} | ${escapeCell(run.tier ?? 'fast')} | ${run.verify ? 'on' : 'off'} | ${passed}/${total} | ${(run.precision * 100).toFixed(1)}% | ${(run.recall * 100).toFixed(1)}% | ${(run.f1 * 100).toFixed(1)}% | ${cleanCell} | ${run.verifiedDropped ?? 0} | ${Math.round(run.medianLatencyMs ?? 0)} ms | ${tokens} | ${cost} |`;
   });
   return [header, divider, ...rows].join('\n');
 }
@@ -458,6 +468,7 @@ export function parseEvalArgs(argv = []) {
     fixture: null,
     help: false,
   };
+  let tierExplicit = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--ai') {
@@ -474,6 +485,7 @@ export function parseEvalArgs(argv = []) {
         throw new Error(`Invalid --tier value "${value ?? ''}"; expected fast or deep`);
       }
       opts.tier = value;
+      tierExplicit = true;
     } else if (arg === '--providers' || arg.startsWith('--providers=')) {
       const raw = arg.includes('=') ? arg.slice('--providers='.length) : argv[++i];
       const parsed = String(raw ?? '')
@@ -498,6 +510,16 @@ export function parseEvalArgs(argv = []) {
       opts.fixture = value;
     } else {
       throw new Error(`Unknown option: ${arg}`);
+    }
+  }
+  if (!opts.help && !opts.ai) {
+    const aiOnly = [];
+    if (opts.verify) aiOnly.push('--verify');
+    if (opts.markdown) aiOnly.push('--markdown');
+    if (opts.providers.length) aiOnly.push('--providers');
+    if (tierExplicit) aiOnly.push('--tier');
+    if (aiOnly.length) {
+      throw new Error(`${aiOnly.join(', ')} require${aiOnly.length === 1 ? 's' : ''} --ai`);
     }
   }
   return opts;
@@ -571,7 +593,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         }
         const costText = ai.costUsd === null ? 'n/a' : `$${ai.costUsd.toFixed(4)}`;
         console.log(
-          `\nAI Summary (${ai.provider ?? 'unknown'}/${ai.model}, tier=${ai.tier}, verify=${ai.verify ? 'on' : 'off'}): ${ai.results.filter(r => r.passed).length}/${ai.results.length} passed · precision=${(ai.precision * 100).toFixed(1)}% · recall=${(ai.recall * 100).toFixed(1)}% · F1=${(ai.f1 * 100).toFixed(1)}% · cleanFP=${ai.cleanFp}/${ai.cleanCases} · dropped=${ai.verifiedDropped} · median=${Math.round(ai.medianLatencyMs)}ms · tokens=${ai.inputTokens}in/${ai.outputTokens}out · cost=${costText}`
+          `\nAI Summary (${ai.provider ?? 'unknown'}/${ai.model}, tier=${ai.tier}, verify=${ai.verify ? 'on' : 'off'}): ${ai.results.filter(r => r.passed).length}/${ai.results.length} passed · precision=${(ai.precision * 100).toFixed(1)}% · recall=${(ai.recall * 100).toFixed(1)}% · F1=${(ai.f1 * 100).toFixed(1)}% · cleanFP=${ai.cleanFp} (${ai.cleanFailedCases}/${ai.cleanCases} PRs) · dropped=${ai.verifiedDropped} · median=${Math.round(ai.medianLatencyMs)}ms · tokens=${ai.inputTokens}in/${ai.outputTokens}out · cost=${costText}`
         );
       }
     }
