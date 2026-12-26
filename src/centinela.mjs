@@ -856,7 +856,11 @@ export async function triagePullRequest({
         log(`thread verification failed: ${error.message}`);
         return { resolved: [], stillOpen: candidateThreads, usage: null };
       });
-      if (check.error) log(`thread verification: ${check.error}`);
+      if (check.error) {
+        log(
+          `thread verification: ${check.error}${check.reasoningTokens ? ` (${check.reasoningTokens} reasoning tokens)` : ''}`
+        );
+      }
       if (check.calls?.length) triageCalls.push(...check.calls);
       if (check.usage?.input) {
         log(
@@ -1290,7 +1294,9 @@ export async function triageIssue({
         }
       );
     if (outcome.error) {
-      log(`#${number} AI triage failed: ${outcome.error}${outcome.stopReason ? ` (${outcome.stopReason})` : ''}${outcome.preview ? ` · ${outcome.preview}` : ''}`);
+      log(
+        `#${number} AI triage failed: ${outcome.error}${outcome.reasoningTokens ? ` (${outcome.reasoningTokens} reasoning tokens)` : ''}${outcome.stopReason ? ` (${outcome.stopReason})` : ''}${outcome.preview ? ` · ${outcome.preview}` : ''}`
+      );
       // A failed call publishes nothing but was still paid for.
       if (!dryRun) await reportAiTriage(outcome.error);
     }
@@ -2049,7 +2055,11 @@ export async function runConversation({
     language: conversation.language,
     config,
   });
-  if (!response.result) return log('could not generate thread reply');
+  if (!response.result) {
+    return log(
+      `could not generate thread reply${response.error ? `: ${response.error}` : ''}${response.reasoningTokens ? ` (${response.reasoningTokens} reasoning tokens)` : ''}`
+    );
+  }
   // Never let a non-maintainer conversationally auto-resolve a maintainer-severity thread.
   const ownRoot =
     rootComment?.user?.type === 'Bot' &&

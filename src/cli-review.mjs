@@ -514,7 +514,9 @@ export async function reviewLocalRepo({
     }
     const outcome = await askClaude({ model: activeModel, prompt, config: effective, tier: 'fast' });
     if (outcome.error) {
-      throw new Error(`centinela review --ai: model returned "${outcome.error}"`);
+      throw new Error(
+        `centinela review --ai: model returned "${outcome.error}"${outcome.reasoningTokens ? ` (${outcome.reasoningTokens} reasoning tokens)` : ''}`
+      );
     }
     if (outcome.result) {
       let verified = validFindings(outcome.result, prompt.files);

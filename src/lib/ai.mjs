@@ -2,6 +2,7 @@ import path from 'node:path';
 import { matcher, sha256 } from './core.mjs';
 import {
   createFetchProvider,
+  effectiveMaxOutputTokens,
   estimateCostUsd,
   providerCapabilities,
   resolveModelForProvider,
@@ -685,24 +686,30 @@ export function estimateMaxReviewCostUsd({
       provider,
       tier: 'fast',
     });
+    const exploreOutput = effectiveMaxOutputTokens({
+      model: exploreModel,
+      provider,
+      maxTokens: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
+      effort: 'low',
+    });
     const baseInput = Math.min(inputTokens, Math.ceil(EXPLORE_MAX_PROMPT_CHARS / CHARS_PER_TOKEN));
     const stepGrowth =
       Math.ceil((EXPLORE_MAX_TOOL_CALLS_PER_STEP * MAX_TOOL_OUTPUT_CHARS) / CHARS_PER_TOKEN) +
-      EXPLORE_STEP_MAX_OUTPUT_TOKENS;
+      exploreOutput;
     const canCacheExplorer = maxSteps > 1 && cachingEnabled;
     let deltaAccumulated = 0;
     for (let i = 0; i < maxSteps; i++) {
       const stepUsage = canCacheExplorer
         ? i === 0
-          ? { cacheWrite: baseInput, output: EXPLORE_STEP_MAX_OUTPUT_TOKENS }
+          ? { cacheWrite: baseInput, output: exploreOutput }
           : {
               cacheRead: baseInput,
               input: Math.max(0, Math.min(effectiveMaxInput, baseInput + deltaAccumulated) - baseInput),
-              output: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
+              output: exploreOutput,
             }
         : {
             input: Math.min(effectiveMaxInput, baseInput + deltaAccumulated),
-            output: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
+            output: exploreOutput,
           };
       const cost = estimateCostUsd({ model: exploreModel, provider, usage: stepUsage });
       if (!cost || cost.usd === null) return null;
@@ -719,10 +726,14 @@ export function estimateMaxReviewCostUsd({
     effectiveMaxInput,
     inputTokens + (runExplorer ? Math.ceil(EXPLORE_MAX_SUMMARY_CHARS / CHARS_PER_TOKEN) : 0)
   );
-  const mainOutput = Math.min(
-    tier === 'fast' ? FAST_MAX_OUTPUT_TOKENS : DEEP_MAX_OUTPUT_TOKENS,
-    caps?.maxOutputTokens ?? Infinity
-  );
+  const chosenEffort =
+    tier === 'fast' ? (config.ai?.fastEffort || 'medium') : (config.ai?.effort || 'high');
+  const mainOutput = effectiveMaxOutputTokens({
+    model: mainModel,
+    provider,
+    maxTokens: tier === 'fast' ? FAST_MAX_OUTPUT_TOKENS : DEEP_MAX_OUTPUT_TOKENS,
+    effort: chosenEffort,
+  });
   const cacheWrite = cachingEnabled ? Math.min(mainInput, Math.ceil(MAX_RULES_CHARS / CHARS_PER_TOKEN)) : 0;
   const mainCost = estimateCostUsd({
     model: mainModel,
@@ -741,6 +752,12 @@ export function estimateMaxReviewCostUsd({
       config.ai?.verifierModel || config.ai?.fastModel || config.ai?.model,
       { provider, tier: 'fast' }
     );
+    const verifierOutput = effectiveMaxOutputTokens({
+      model: verifierModel,
+      provider,
+      maxTokens: VERIFIER_MAX_OUTPUT_TOKENS,
+      effort: 'low',
+    });
     const verifierInput = Math.min(
       effectiveMaxInput,
       Math.min(mainInput, Math.ceil(VERIFIER_MAX_EVIDENCE_CHARS / CHARS_PER_TOKEN)) +
@@ -749,7 +766,7 @@ export function estimateMaxReviewCostUsd({
     const verifierCost = estimateCostUsd({
       model: verifierModel,
       provider,
-      usage: { input: verifierInput, output: VERIFIER_MAX_OUTPUT_TOKENS },
+      usage: { input: verifierInput, output: verifierOutput },
     });
     if (!verifierCost || verifierCost.usd === null) return null;
     total += verifierCost.usd;
@@ -830,12 +847,14 @@ export function checkAutoReviewQuota({
 export function formatUsageTelemetry({ model = '', usage = null, provider = null } = {}) {
   const cost = estimateCostUsd({ model, usage, provider });
   if (!cost) return '';
+  const reasoning = Number(usage?.reasoning ?? usage?.reasoning_tokens ?? 0) || 0;
+  const reasoningPart = reasoning > 0 ? ` (${reasoning} reasoning)` : '';
   const cachePart =
     cost.cacheRead || cost.cacheWrite
       ? `, cache ${cost.cacheRead} read / ${cost.cacheWrite} write`
       : '';
   const usdPart = cost.usd === null ? '' : ` (~$${cost.usd.toFixed(4)})`;
-  return `${cost.input} input, ${cost.output} output${cachePart} tokens${usdPart}`;
+  return `${cost.input} input, ${cost.output} output${reasoningPart}${cachePart} tokens${usdPart}`;
 }
 
 /**
@@ -1092,15 +1111,18 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
     const response = await model.messages.create({
       model: exploreModel,
       max_tokens: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
+      ...(model?.capabilities?.supportsEffort !== false ? { output_config: { effort: 'low' } } : {}),
       system: EXPLORER_SYSTEM,
       tools: AGENTIC_TOOLS,
       messages,
     });
+    const reasoning = response.usage?.reasoning_tokens ?? 0;
     usages.push({
       input: response.usage?.input_tokens ?? 0,
       output: response.usage?.output_tokens ?? 0,
       cacheRead: response.usage?.cache_read_input_tokens ?? 0,
       cacheWrite: response.usage?.cache_creation_input_tokens ?? 0,
+      ...(reasoning > 0 ? { reasoning } : {}),
     });
     const toolUses = (response.content ?? []).filter(b => b.type === 'tool_use');
     const textBlock = (response.content ?? []).find(b => b.type === 'text');
@@ -1303,11 +1325,13 @@ export async function verifyFindings({
       },
     ],
   });
+  const reasoning = response.usage?.reasoning_tokens ?? 0;
   const usage = {
     input: response.usage?.input_tokens ?? 0,
     output: response.usage?.output_tokens ?? 0,
     cacheRead: response.usage?.cache_read_input_tokens ?? 0,
     cacheWrite: response.usage?.cache_creation_input_tokens ?? 0,
+    ...(reasoning > 0 ? { reasoning } : {}),
   };
   const text = response.content?.find(b => b.type === 'text')?.text ?? '';
   try {
@@ -1378,15 +1402,24 @@ export async function askClaude({ model, prompt, config, tier = 'deep' }) {
       messages: [{ role: 'user', content: userContent }],
     })
     .finalMessage();
+  const reasoning = response.usage?.reasoning_tokens ?? 0;
   const usage = {
     input: response.usage?.input_tokens ?? 0,
     output: response.usage?.output_tokens ?? 0,
     cacheRead: response.usage?.cache_read_input_tokens ?? 0,
     cacheWrite: response.usage?.cache_creation_input_tokens ?? 0,
+    ...(reasoning > 0 ? { reasoning } : {}),
   };
   const usedModel = response.model ?? chosenModel;
   if (response.stop_reason === 'refusal') return { error: 'refusal', usage, model: usedModel };
-  if (response.stop_reason === 'max_tokens') return { error: 'truncated', usage, model: usedModel };
+  if (response.stop_reason === 'max_tokens') {
+    return {
+      error: 'truncated',
+      usage,
+      model: usedModel,
+      ...(reasoning > 0 ? { reasoningTokens: reasoning } : {}),
+    };
+  }
   const text = response.content.find(block => block.type === 'text')?.text ?? '';
   try {
     return { result: JSON.parse(text), usage, model: usedModel, tier };
@@ -1508,6 +1541,8 @@ const TEXT = {
       refusal: 'The model declined to review this diff. A maintainer needs to review it by hand.',
       truncated:
         'The review ran out of room before finishing. Try again after splitting the pull request.',
+      truncatedWithReasoning: n =>
+        `The review ran out of room before finishing (${n.toLocaleString('en')} reasoning tokens). Try again with a lower \`ai.effort\` or after splitting the pull request.`,
       unreadable:
         'The review came back in an unexpected shape. Ask again with `/centinela review --again`.',
     },
@@ -1545,6 +1580,8 @@ const TEXT = {
       refusal: 'El modelo no quiso revisar este diff. Un mantenedor debe revisarlo a mano.',
       truncated:
         'La revisión se quedó sin espacio antes de terminar. Inténtelo de nuevo después de dividir la pull request.',
+      truncatedWithReasoning: n =>
+        `La revisión se quedó sin espacio antes de terminar (${n.toLocaleString('es')} tokens de razonamiento). Inténtelo de nuevo con un \`ai.effort\` más bajo o después de dividir la pull request.`,
       unreadable:
         'La revisión volvió con un formato inesperado. Pídala de nuevo con `/centinela review --again`.',
     },
@@ -1560,6 +1597,8 @@ const TEXT_ES_TU = {
     ...TEXT.es.error,
     truncated:
       'La revisión se quedó sin espacio antes de terminar. Inténtalo de nuevo después de dividir la pull request.',
+    truncatedWithReasoning: n =>
+      `La revisión se quedó sin espacio antes de terminar (${n.toLocaleString('es')} tokens de razonamiento). Inténtalo de nuevo con un \`ai.effort\` más bajo o después de dividir la pull request.`,
     unreadable:
       'La revisión volvió con un formato inesperado. Pídela de nuevo con `/centinela review --again`.',
   },
@@ -1699,7 +1738,12 @@ export function renderAiComment({
   if (outcome.tooLarge) {
     sections.push({ key: 'status', text: text.tooLarge(tokens) });
   } else if (outcome.error) {
-    sections.push({ key: 'status', text: text.error[outcome.error] });
+    const reasoning = outcome.reasoningTokens ?? outcome.usage?.reasoning ?? 0;
+    const errorText =
+      outcome.error === 'truncated' && reasoning > 0
+        ? text.error.truncatedWithReasoning(reasoning)
+        : text.error[outcome.error];
+    sections.push({ key: 'status', text: errorText });
   } else {
     const findings = validFindings(outcome.result, files);
     const assessedIssues = validLinkedIssues(outcome.result, linkedIssues);

@@ -235,6 +235,7 @@ export async function triageIssueWithAi({
     },
     messages: [{ role: 'user', content: user }],
   });
+  const reasoning = response.usage?.reasoning_tokens ?? 0;
   const usage = {
     input: response.usage?.input_tokens ?? 0,
     output: response.usage?.output_tokens ?? 0,
@@ -244,9 +245,17 @@ export async function triageIssueWithAi({
     ...(response.usage?.cache_creation_input_tokens
       ? { cacheWrite: response.usage.cache_creation_input_tokens }
       : {}),
+    ...(reasoning > 0 ? { reasoning } : {}),
   };
   const usedModel = response.model ?? chosenModel;
-  if (response.stop_reason === 'max_tokens') return { error: 'truncated', usage, model: usedModel };
+  if (response.stop_reason === 'max_tokens') {
+    return {
+      error: 'truncated',
+      usage,
+      model: usedModel,
+      ...(reasoning > 0 ? { reasoningTokens: reasoning } : {}),
+    };
+  }
   const text = (response.content?.find(b => b.type === 'text')?.text ?? '')
     .trim()
     .replace(/^```(?:json)?\s*/i, '')

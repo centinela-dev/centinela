@@ -552,13 +552,38 @@ test('worst-case estimate adds the explorer, review and verifier calls', () => {
   // Sonnet verifier: 60k characters of evidence and 30k of candidates (39,131 tokens) at $2, and
   // 4,096 output at $10.
   assert.equal(estimate({ agentic: false, verify: true }), 1.519222);
-  // The OpenAI adapter never asks for more than 16,384 output tokens.
-  const openai = estimateMaxReviewCostUsd({
+  // OpenAI and Gemini estimates match per-model output caps plus reasoning headroom.
+  const openaiDeep = estimateMaxReviewCostUsd({
     promptTokens: 20_000,
-    config: resolveConfig({ ai: { model: 'gpt-5', agentic: false, verify: false } }),
+    config: resolveConfig({ ai: { model: 'gpt-5', effort: 'high', agentic: false, verify: false } }),
     provider: 'openai',
+    tier: 'deep',
   });
-  assert.equal(openai, estimateCostUsd({ model: 'gpt-5', usage: { input: 20_000, output: 16_384 } }).usd);
+  assert.equal(openaiDeep, estimateCostUsd({ model: 'gpt-5', usage: { input: 20_000, output: 80_384 } }).usd);
+  const openai4o = estimateMaxReviewCostUsd({
+    promptTokens: 20_000,
+    config: resolveConfig({ ai: { model: 'gpt-4o', effort: 'high', agentic: false, verify: false } }),
+    provider: 'openai',
+    tier: 'deep',
+  });
+  assert.equal(openai4o, estimateCostUsd({ model: 'gpt-4o', usage: { input: 20_000, output: 16_384 } }).usd);
+  const openaiFast = estimateMaxReviewCostUsd({
+    promptTokens: 20_000,
+    config: resolveConfig({ ai: { fastModel: 'gpt-4.1-mini', fastEffort: 'medium', agentic: false, verify: false } }),
+    provider: 'openai',
+    tier: 'fast',
+  });
+  assert.equal(openaiFast, estimateCostUsd({ model: 'gpt-4.1-mini', usage: { input: 20_000, output: 16_000 } }).usd);
+  const geminiFast = estimateMaxReviewCostUsd({
+    promptTokens: 20_000,
+    config: resolveConfig({ ai: { fastModel: 'gemini-2.5-flash', fastEffort: 'medium', agentic: false, verify: false } }),
+    provider: 'gemini',
+    tier: 'fast',
+  });
+  assert.equal(
+    geminiFast,
+    estimateCostUsd({ model: 'gemini-2.5-flash', usage: { input: 20_000, output: 16_000 + 8_192 } }).usd
+  );
   // Two explorer steps re-send the 30k prompt, and the second also carries the first one's output.
   assert.ok(estimate({ agentic: true, verify: false }) > review + (2 * 30_000 * 2 + 2 * 2_048 * 10) / 1e6);
 });
