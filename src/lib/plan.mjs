@@ -20,7 +20,7 @@ import {
 } from './conversation.mjs';
 import { readMarker } from './core.mjs';
 import { ISSUE_AI_MARKER } from './issues.mjs';
-import { formatLearnCommandReply } from './learnings.mjs';
+import { MAX_LEARN_PROPOSALS_BODY_CHARS, formatLearnCommandReply } from './learnings.mjs';
 import {
   RUN_EVENT_KINDS,
   RUN_EVENT_OUTCOMES,
@@ -553,6 +553,27 @@ function validateLearnFilePath({ targetRepo, filePath, repo, config }) {
   }
 }
 
+function assertRepoWriteAllowed({ label, allowRepoWrites, config, target }) {
+  if (!allowRepoWrites) throw new Error(`centinela: ${label} requires allowRepoWrites`);
+  if (config.learnings?.enabled === false) {
+    throw new Error(`centinela: ${label} rejected because learnings.enabled is false`);
+  }
+  if (target.kind === 'learn') return;
+  if (target.kind === 'lifecycle') {
+    if (config.learnings?.weeklyPr !== true) {
+      throw new Error(`centinela: ${label} rejected during lifecycle because learnings.weeklyPr is not enabled`);
+    }
+    return;
+  }
+  if (target.kind === 'pr' || target.kind === 'issue') {
+    const learnLabel = config.labels?.learn?.name || 'centinela: learn';
+    const isLearnCommand = target.eventName === 'issue_comment' && target.command?.name === 'learn';
+    const isLearnLabel = target.action === 'labeled' && target.eventLabel === learnLabel;
+    if (isLearnCommand || isLearnLabel) return;
+  }
+  throw new Error(`centinela: ${label} rejected because trigger is not an authorized learn trigger`);
+}
+
 /**
  * Validates an action plan against schema, per-kind bounds, trusted config allowlists,
  * target scoping, and privilege boundaries. Throws on any violation.
@@ -607,15 +628,8 @@ export function validateActionPlan(
       throw new Error(`centinela: ${label} #${num} does not match target #${scopedNumber}`);
     }
   };
-  const checkRepoWriteAllowed = label => {
-    if (!allowRepoWrites) throw new Error(`centinela: ${label} requires allowRepoWrites`);
-    if (config.learnings?.enabled === false) {
-      throw new Error(`centinela: ${label} rejected because learnings.enabled is false`);
-    }
-    if (effectiveTarget.kind === 'lifecycle' && config.learnings?.weeklyPr !== true) {
-      throw new Error(`centinela: ${label} rejected during lifecycle because learnings.weeklyPr is not enabled`);
-    }
-  };
+  const checkRepoWriteAllowed = label =>
+    assertRepoWriteAllowed({ label, allowRepoWrites, config, target: effectiveTarget });
 
   for (let i = 0; i < plan.actions.length; i++) {
     const a = plan.actions[i];
@@ -742,7 +756,11 @@ export function validateActionPlan(
             }
           }
           if (a.learnReply.proposalsBody !== null) {
-            assertStr(a.learnReply.proposalsBody, { min: 0, max: 65000 }, `${p}.learnReply.proposalsBody`);
+            assertStr(
+              a.learnReply.proposalsBody,
+              { min: 0, max: MAX_LEARN_PROPOSALS_BODY_CHARS },
+              `${p}.learnReply.proposalsBody`
+            );
           }
         }
         if (a.suppressOnRepoWriteFailure !== undefined && typeof a.suppressOnRepoWriteFailure !== 'boolean') {
@@ -1187,11 +1205,15 @@ export async function applyActionPlan({
         }
       }
     } else if (
-      (a.type === 'ensureBranch' || a.type === 'upsertRepoFile' || a.type === 'openOrUpdatePull') &&
-      (effectiveTarget.kind === 'pr' || effectiveTarget.kind === 'issue')
+      a.type === 'ensureBranch' ||
+      a.type === 'upsertRepoFile' ||
+      a.type === 'openOrUpdatePull'
     ) {
-      if (!(await checkActorMaintainer())) {
-        throw new Error(`centinela: ${a.type} from a PR/issue trigger requires a verified maintainer`);
+      assertRepoWriteAllowed({ label: a.type, allowRepoWrites, config, target: effectiveTarget });
+      if (effectiveTarget.kind === 'pr' || effectiveTarget.kind === 'issue') {
+        if (!(await checkActorMaintainer())) {
+          throw new Error(`centinela: ${a.type} from a PR/issue trigger requires a verified maintainer`);
+        }
       }
     }
   }

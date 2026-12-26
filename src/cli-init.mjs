@@ -247,7 +247,7 @@ ${eventFilter}
           mode: apply
           plan-file: \${{ runner.temp }}/centinela-plan/centinela-plan.json
           cloud-url: \${{ vars.CENTINELA_CLOUD_URL }}
-          allow-learning-prs: "\${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/centinela learn')) || (github.event.action == 'labeled' && github.event.label.name == 'centinela: learn') }}"
+          allow-learning-prs: "\${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (!github.event.inputs.mode || github.event.inputs.mode == 'lifecycle' || github.event.inputs.mode == 'learn')) || (github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/centinela learn')) || (github.event.action == 'labeled' && github.event.label.name == 'centinela: learn') }}"
 `;
   }
 

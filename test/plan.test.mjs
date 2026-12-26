@@ -20,7 +20,7 @@ import { AI_MARKER, addAiCost, readAiCost, readAiRunTimestamps } from '../src/li
 import { resolveConfig } from '../src/lib/config.mjs';
 import { createClient } from '../src/lib/github.mjs';
 import { ISSUE_AI_MARKER } from '../src/lib/issues.mjs';
-import { renderLearnCommandReply } from '../src/lib/learnings.mjs';
+import { formatLearnCommandReply, renderLearnCommandReply } from '../src/lib/learnings.mjs';
 import {
   ACTION_PLAN_SCHEMA,
   DEFAULT_PLAN_LIMITS,
@@ -283,6 +283,7 @@ test('schema/action-plan.schema.json parses cleanly and covers all 16 action typ
   assert.equal(byType.setStatus.properties.expectedHeadSha.type, 'string');
   assert.ok(byType.upsertComment.properties.aiMeta.required.includes('hasModelCalls'));
   assert.equal(byType.comment.properties.learnReply.additionalProperties, false);
+  assert.equal(byType.comment.properties.learnReply.properties.proposalsBody.maxLength, 62000);
 });
 
 test('validateActionPlan enforces schema, bounds, scoping, label allowlists, and repo-write rules', () => {
@@ -2710,4 +2711,290 @@ test('/centinela learn command reply parity between single mode and emit+apply',
   const partialComment = partialFailClient.writes.find(w => w[0] === 'comment')?.[2];
   assert.match(partialComment, /https:\/\/github\.com\/acme\/memory\/pull\/99/);
   assert.match(partialComment, /### Post-merge regressions analyzed/);
+});
+
+test('repo writes require an authorized learn trigger across validateActionPlan, applyActionPlan, and workflows', async () => {
+  const config = resolveConfig({ learnings: { enabled: true } });
+  const customLabelConfig = resolveConfig({
+    learnings: { enabled: true },
+    labels: { learn: { name: 'custom: learn', color: '0e8a16' } },
+  });
+  const repoWriteActions = [
+    { type: 'ensureBranch', targetRepo: REPO, branch: 'chore/centinela-learnings', from: 'main' },
+    {
+      type: 'upsertRepoFile',
+      targetRepo: REPO,
+      filePath: '.github/centinela/learnings.json',
+      content: '{}',
+      branch: 'chore/centinela-learnings',
+      message: 'chore(centinela): update local learned rules',
+    },
+    {
+      type: 'openOrUpdatePull',
+      targetRepo: REPO,
+      head: 'chore/centinela-learnings',
+      base: 'main',
+      title: 'chore(centinela): update learned rules',
+      body: 'summary',
+    },
+  ];
+
+  // Parse real event payloads to verify parseTarget exposes the exact trigger metadata used by the gate.
+  const tmpDir = mkdtempSync(path.join(tmpdir(), 'centinela-repo-write-gate-'));
+  try {
+    const parseEvent = (eventName, payload) => {
+      const p = path.join(tmpDir, `${eventName}-${Math.random().toString(36).slice(2)}.json`);
+      writeFileSync(p, JSON.stringify(payload), 'utf8');
+      return parseTarget(['--allow-repo-writes'], {
+        GITHUB_EVENT_NAME: eventName,
+        GITHUB_EVENT_PATH: p,
+        GITHUB_SHA: BASE_SHA,
+      });
+    };
+
+    const dispatchReviewTarget = parseEvent('workflow_dispatch', {
+      inputs: { mode: 'review', number: '7', dry_run: 'false' },
+      sender: { login: 'boss' },
+    });
+    const dispatchTriageTarget = parseEvent('workflow_dispatch', {
+      inputs: { mode: 'triage', number: '12', dry_run: 'false' },
+      sender: { login: 'boss' },
+    });
+    const fakeLearnCommentTarget = parseEvent('issue_comment', {
+      action: 'created',
+      issue: { number: 7, pull_request: { url: 'https://api.github.com/repos/acme/widgets/pulls/7' }, user: { login: 'author' } },
+      comment: { id: 90, body: '/centinela learning something', user: { login: 'boss', type: 'User' }, author_association: 'OWNER' },
+      sender: { login: 'boss' },
+    });
+    assert.equal(fakeLearnCommentTarget.command, null);
+
+    const wrongCommandTarget = parseEvent('issue_comment', {
+      action: 'created',
+      issue: { number: 7, pull_request: { url: 'https://api.github.com/repos/acme/widgets/pulls/7' }, user: { login: 'author' } },
+      comment: { id: 91, body: '/centinela review', user: { login: 'boss', type: 'User' }, author_association: 'OWNER' },
+      sender: { login: 'boss' },
+    });
+    const wrongLabelTarget = parseEvent('pull_request_target', {
+      action: 'labeled',
+      label: { name: 'centinela: ai-review' },
+      pull_request: { number: 7, base: { sha: BASE_SHA }, head: { sha: SHA_A } },
+      sender: { login: 'boss' },
+    });
+    const openedPrTarget = parseEvent('pull_request_target', {
+      action: 'opened',
+      pull_request: { number: 7, base: { sha: BASE_SHA }, head: { sha: SHA_A } },
+      sender: { login: 'boss' },
+    });
+
+    const disallowedTargets = [
+      ['workflow_dispatch mode=review', dispatchReviewTarget],
+      ['workflow_dispatch mode=triage', dispatchTriageTarget],
+      ['issue_comment /centinela learning ...', fakeLearnCommentTarget],
+      ['issue_comment /centinela review', wrongCommandTarget],
+      ['pull_request_target labeled non-learn', wrongLabelTarget],
+      ['pull_request_target opened', openedPrTarget],
+    ];
+
+    for (const [label, badTarget] of disallowedTargets) {
+      for (const action of repoWriteActions) {
+        const plan = makePlan({
+          target: {
+            kind: badTarget.kind,
+            number: badTarget.number ?? null,
+            action: badTarget.action ?? null,
+            eventName: badTarget.eventName ?? null,
+          },
+          actions: [action],
+        });
+        assert.throws(
+          () =>
+            validateActionPlan(plan, {
+              config,
+              repo: REPO,
+              target: badTarget,
+              allowRepoWrites: true,
+            }),
+          /learn|trigger/i,
+          `validateActionPlan must reject ${action.type} on ${label}`
+        );
+        const client = makeFakeClient({ permissions: { boss: 'admin' } });
+        await assert.rejects(
+          applyActionPlan({
+            plan,
+            client,
+            config,
+            repo: REPO,
+            target: badTarget,
+            botLogin: 'centinela[bot]',
+            allowRepoWrites: true,
+            log: () => {},
+          }),
+          /learn|trigger/i,
+          `applyActionPlan must reject ${action.type} on ${label}`
+        );
+        assert.equal(client.writes.length, 0, `zero writes expected for rejected ${label}`);
+      }
+    }
+
+    // Authorized triggers MUST still pass validateActionPlan and applyActionPlan.
+    const realLearnCommentTarget = parseEvent('issue_comment', {
+      action: 'created',
+      issue: { number: 7, pull_request: { url: 'https://api.github.com/repos/acme/widgets/pulls/7' }, user: { login: 'author' } },
+      comment: { id: 92, body: '/centinela learn', user: { login: 'boss', type: 'User' }, author_association: 'OWNER' },
+      sender: { login: 'boss' },
+    });
+    const realLearnPrLabelTarget = parseEvent('pull_request_target', {
+      action: 'labeled',
+      label: { name: 'centinela: learn' },
+      pull_request: { number: 7, base: { sha: BASE_SHA }, head: { sha: SHA_A } },
+      sender: { login: 'boss' },
+    });
+    const realLearnIssueLabelTarget = parseEvent('issues', {
+      action: 'labeled',
+      label: { name: 'centinela: learn' },
+      issue: { number: 12 },
+      sender: { login: 'boss' },
+    });
+    const customLearnLabelTarget = parseEvent('pull_request_target', {
+      action: 'labeled',
+      label: { name: 'custom: learn' },
+      pull_request: { number: 7, base: { sha: BASE_SHA }, head: { sha: SHA_A } },
+      sender: { login: 'boss' },
+    });
+    const dispatchLearnTarget = parseEvent('workflow_dispatch', {
+      inputs: { mode: 'learn', dry_run: 'false' },
+      sender: { login: 'boss' },
+    });
+    const lifecycleWeeklyTarget = parseEvent('schedule', {});
+
+    const allowedCases = [
+      ['issue_comment /centinela learn', realLearnCommentTarget, config],
+      ['pull_request_target labeled centinela: learn', realLearnPrLabelTarget, config],
+      ['issues labeled centinela: learn', realLearnIssueLabelTarget, config],
+      ['pull_request_target labeled custom learn label', customLearnLabelTarget, customLabelConfig],
+      ['workflow_dispatch mode=learn', dispatchLearnTarget, config],
+      ['schedule lifecycle with weeklyPr: true', lifecycleWeeklyTarget, resolveConfig({ learnings: { enabled: true, weeklyPr: true } })],
+    ];
+    for (const [label, okTarget, cfg] of allowedCases) {
+      const plan = makePlan({
+        target: {
+          kind: okTarget.kind,
+          number: okTarget.number ?? null,
+          action: okTarget.action ?? null,
+          eventName: okTarget.eventName ?? null,
+        },
+        actions: repoWriteActions,
+      });
+      assert.doesNotThrow(
+        () => validateActionPlan(plan, { config: cfg, repo: REPO, target: okTarget, allowRepoWrites: true }),
+        `validateActionPlan must allow repo writes on ${label}`
+      );
+      const client = makeFakeClient({ permissions: { boss: 'admin' } });
+      await applyActionPlan({
+        plan,
+        client,
+        config: cfg,
+        repo: REPO,
+        target: okTarget,
+        botLogin: 'centinela[bot]',
+        allowRepoWrites: true,
+        log: () => {},
+      });
+      assert.equal(client.writes.length, 3, `expected 3 repo writes on ${label}`);
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // Workflows must not unconditionally grant allow-learning-prs: 'true' on lifecycle/workflow_dispatch.
+  const read = file => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+  for (const [label, yml] of [
+    ['.github/workflows/reusable-centinela.yml', read('.github/workflows/reusable-centinela.yml')],
+    ['examples/centinela.yml', read('examples/centinela.yml')],
+    ['scaffold github-models split', scaffoldForRepo({ dir: '.', provider: 'github-models' }).workflow],
+  ]) {
+    assert.doesNotMatch(
+      yml,
+      /allow-learning-prs:\s*['"]?true['"]?/,
+      `${label} must not grant unconditional allow-learning-prs: true`
+    );
+    assert.match(
+      yml,
+      /allow-learning-prs:.*github\.event\.inputs\.mode\s*==\s*'lifecycle'.*github\.event\.inputs\.mode\s*==\s*'learn'/,
+      `${label} must scope workflow_dispatch allow-learning-prs to lifecycle/learn modes`
+    );
+  }
+});
+
+test('learnReply caps proposalsBody at 62,000 chars and keeps rendered comment within GitHub 65,000-char limit', async () => {
+  const config = resolveConfig({ learnings: { enabled: true, shared: 'acme/memory/learnings@main' } });
+  const learnCmdTarget = {
+    kind: 'pr',
+    number: 7,
+    action: 'created',
+    eventName: 'issue_comment',
+    actor: { login: 'boss', association: 'OWNER' },
+    command: { name: 'learn', commentId: 91 },
+  };
+  const makeLearnCommentPlan = (summary, proposalsBody) =>
+    makePlan({
+      target: { kind: 'pr', number: 7, action: 'created', eventName: 'issue_comment' },
+      actions: [
+        {
+          type: 'comment',
+          number: 7,
+          body: 'fallback',
+          learnReply: {
+            language: 'es',
+            formality: 'usted',
+            summary,
+            localTarget: null,
+            sharedTarget: { targetRepo: 'acme/memory', head: 'chore/centinela-learnings-widgets' },
+            proposalsBody,
+          },
+        },
+      ],
+    });
+
+  // Oversized proposalsBody (> 62,000 chars) rejected by validateActionPlan
+  assert.throws(
+    () =>
+      validateActionPlan(makeLearnCommentPlan('s'.repeat(1000), 'p'.repeat(62001)), {
+        config,
+        repo: REPO,
+        target: learnCmdTarget,
+      }),
+    /proposalsBody|length/i
+  );
+
+  // Max-sized summary (1,000) + proposalsBody (62,000) + sharedPrUrl line stays <= 65,000 chars
+  const maxPlan = makeLearnCommentPlan('s'.repeat(1000), 'p'.repeat(62000));
+  assert.doesNotThrow(() =>
+    validateActionPlan(maxPlan, { config, repo: REPO, target: learnCmdTarget })
+  );
+  const directRendered = formatLearnCommandReply({
+    summary: 's'.repeat(1000),
+    language: 'es',
+    formality: 'usted',
+    localPrUrl: null,
+    sharedPrUrl: 'https://github.com/acme/memory/pull/123456',
+    proposalsBody: 'p'.repeat(65000),
+  });
+  assert.ok(
+    directRendered.length <= 65000,
+    `formatLearnCommandReply length ${directRendered.length} must be <= 65000`
+  );
+
+  const client = makeFakeClient({ permissions: { boss: 'admin' } });
+  await applyActionPlan({
+    plan: maxPlan,
+    client,
+    config,
+    repo: REPO,
+    target: learnCmdTarget,
+    botLogin: 'centinela[bot]',
+    log: () => {},
+  });
+  const posted = client.writes.find(w => w[0] === 'comment')?.[2];
+  assert.ok(posted && posted.length <= 65000, `posted learnReply length ${posted?.length} must be <= 65000`);
 });

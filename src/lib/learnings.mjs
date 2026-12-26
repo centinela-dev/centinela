@@ -1685,6 +1685,14 @@ export function renderLearningPrBody(plan, { repo, language = 'en', formality = 
   return lines.join('\n').trim();
 }
 
+export const MAX_LEARN_PROPOSALS_BODY_CHARS = 62_000;
+export const MAX_LEARN_REPLY_CHARS = 65_000;
+
+function capText(text, max) {
+  if (typeof text !== 'string' || text.length <= max) return text;
+  return max <= 1 ? text.slice(0, max) : `${text.slice(0, max - 1).trimEnd()}…`;
+}
+
 /** Shared formatter for `/centinela learn` replies across single and emit+apply modes. */
 export function formatLearnCommandReply({
   summary,
@@ -1714,7 +1722,7 @@ export function formatLearnCommandReply({
   if (!localPrUrl && proposalsBody) {
     lines.push('', proposalsBody);
   }
-  return lines.join('\n').trim();
+  return capText(lines.join('\n').trim(), MAX_LEARN_REPLY_CHARS);
 }
 
 /** Computes the static summary line and optional inline proposals fallback for `/centinela learn`. */
@@ -1748,18 +1756,21 @@ export function buildLearnCommandReplyParts(
 
   const proposalsBody =
     regCount || astCount || pathCount
-      ? renderLearningPrBody(
-          {
-            addedLocal: [],
-            addedShared: [],
-            retirements: [],
-            promotions: [],
-            regressions: plan.regressions ?? [],
-            astGrepProposals: plan.astGrepProposals ?? [],
-            pathInstructionProposals: plan.pathInstructionProposals ?? [],
-            postMergeFixes: [],
-          },
-          { repo, language, formality }
+      ? capText(
+          renderLearningPrBody(
+            {
+              addedLocal: [],
+              addedShared: [],
+              retirements: [],
+              promotions: [],
+              regressions: plan.regressions ?? [],
+              astGrepProposals: plan.astGrepProposals ?? [],
+              pathInstructionProposals: plan.pathInstructionProposals ?? [],
+              postMergeFixes: [],
+            },
+            { repo, language, formality }
+          ),
+          MAX_LEARN_PROPOSALS_BODY_CHARS
         )
       : null;
 

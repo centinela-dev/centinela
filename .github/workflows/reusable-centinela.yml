@@ -242,7 +242,7 @@ jobs:
           run-events-file: ${{ inputs.run-events-file }}
           cloud-url: ${{ inputs.cloud-url || vars.CENTINELA_CLOUD_URL }}
           shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
-          allow-learning-prs: 'true'
+          allow-learning-prs: "${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (!github.event.inputs.mode || github.event.inputs.mode == 'lifecycle' || github.event.inputs.mode == 'learn')) }}"
           app-client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}
           app-private-key: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
           ai-provider: ${{ vars.CENTINELA_AI_PROVIDER }}
@@ -339,7 +339,7 @@ jobs:
           run-events-file: ${{ inputs.run-events-file }}
           cloud-url: ${{ inputs.cloud-url || vars.CENTINELA_CLOUD_URL }}
           shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
-          allow-learning-prs: 'true'
+          allow-learning-prs: "${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (!github.event.inputs.mode || github.event.inputs.mode == 'lifecycle' || github.event.inputs.mode == 'learn')) }}"
           app-client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}
           app-private-key: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
       - name: Upload run events

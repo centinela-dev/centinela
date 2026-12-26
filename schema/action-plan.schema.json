@@ -132,7 +132,7 @@
                       "head": { "type": "string", "minLength": 1, "maxLength": 255 }
                     }
                   },
-                  "proposalsBody": { "type": ["string", "null"], "maxLength": 65000 }
+                  "proposalsBody": { "type": ["string", "null"], "maxLength": 62000 }
                 }
               },
               "suppressOnRepoWriteFailure": { "type": "boolean" }
