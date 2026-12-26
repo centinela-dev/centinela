@@ -25,14 +25,14 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const TEMPORARY = new Set([408, 429, 502, 503, 504]);
 
 /** The wait a `Retry-After` header asks for, in seconds or as a date; 0 when absent or unreadable. */
-function askedMs(value) {
+function askedMs(value, now = Date.now) {
   const seconds = Number(value);
-  const ms = value?.trim() && Number.isFinite(seconds) ? seconds * 1_000 : Date.parse(value) - Date.now();
+  const ms = value?.trim() && Number.isFinite(seconds) ? seconds * 1_000 : Date.parse(value) - now();
   return ms > 0 ? ms : 0;
 }
 
 /** Sends one event; a failure comes back with whether, and how soon, the server may accept it. */
-async function deliver(fetchImpl, endpoint, token, body) {
+async function deliver(fetchImpl, endpoint, token, body, now = Date.now) {
   let response;
   try {
     response = await fetchImpl(endpoint, {
@@ -52,13 +52,13 @@ async function deliver(fetchImpl, endpoint, token, body) {
   return {
     error: new Error(`Centinela Cloud answered ${response.status}${reason}`),
     retryMs: TEMPORARY.has(response.status)
-      ? askedMs(response.headers.get('retry-after')) || RETRY_MS
+      ? askedMs(response.headers.get('retry-after'), now) || RETRY_MS
       : null,
   };
 }
 
 /** A run event reporter for `CENTINELA_CLOUD_URL`, or null when it is unset. */
-export function cloudReporter(env = {}, fetchImpl = fetch, wait = sleep) {
+export function cloudReporter(env = {}, fetchImpl = fetch, wait = sleep, now = Date.now) {
   const baseUrl =
     typeof env.CENTINELA_CLOUD_URL === 'string' ? env.CENTINELA_CLOUD_URL.trim() : '';
   if (!baseUrl) return null;
@@ -71,7 +71,7 @@ export function cloudReporter(env = {}, fetchImpl = fetch, wait = sleep) {
     // The server ignores an event it already stored. During an outage only the first event waits,
     // so a run with many cannot use up the job's time.
     for (let left = down ? 0 : ATTEMPTS - 1; ; left--) {
-      const failure = await deliver(fetchImpl, endpoint, token, body);
+      const failure = await deliver(fetchImpl, endpoint, token, body, now);
       down = Boolean(failure?.retryMs);
       if (!failure) return;
       // A wait past the limit costs more job time than one event is worth.

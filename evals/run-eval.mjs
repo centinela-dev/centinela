@@ -101,6 +101,7 @@ export function evaluateCase(entry) {
         workflows: entry.workflows ?? [],
         repo: entry.repo ?? 'owner/repo',
         localeGaps: entry.localeGaps ?? [],
+        glossary: entry.glossary ?? null,
         dependencies: entry.dependencies ?? [],
         typos: entry.typos ?? [],
       }),
@@ -140,6 +141,7 @@ const DEFAULT_FIXTURES = [
   path.join(here, 'fixtures/regression-learning-cases.json'),
   path.join(here, 'fixtures/glob-cases.json'),
   path.join(here, 'fixtures/regex-safety-cases.json'),
+  path.join(here, 'fixtures/core-rules-cases.json'),
 ];
 
 export function runSuite(fixturePath = DEFAULT_FIXTURES) {
