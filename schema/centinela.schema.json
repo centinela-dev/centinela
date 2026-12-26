@@ -238,7 +238,7 @@
         "rules": {
           "type": "array",
           "description": "Base-branch canonical relative POSIX paths or globs loaded as AI review rules (supports Agent Skills SKILL.md frontmatter and optional paths/globs scoping).",
-          "items": { "type": "string", "minLength": 1, "pattern": "^[^\\\\\\r\\n]*\\S[^\\\\\\r\\n]*$" }
+          "items": { "type": "string", "minLength": 1, "pattern": "^[ ]*[^\\u0000-\\u0020\\u007f\\\\][^\\u0000-\\u001f\\u007f\\\\]*$" }
         },
         "pathInstructions": {
           "type": "array",

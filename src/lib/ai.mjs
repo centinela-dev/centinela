@@ -373,6 +373,7 @@ function isSafeRelativeGlob(raw) {
 
 function stripInlineComment(line) {
   let quote = null;
+  let atTokenStart = true;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     if (quote === "'") {
@@ -383,10 +384,15 @@ function stripInlineComment(line) {
     } else if (quote === '"') {
       if (ch === '\\') i++;
       else if (ch === '"') quote = null;
-    } else if (ch === "'" || ch === '"') {
+    } else if ((ch === "'" || ch === '"') && atTokenStart) {
       quote = ch;
+      atTokenStart = false;
     } else if (ch === '#' && (i === 0 || line[i - 1] === ' ' || line[i - 1] === '\t')) {
       return line.slice(0, i).trimEnd();
+    } else if (ch === ',' || ch === '[' || ch === ':') {
+      atTokenStart = true;
+    } else if (ch !== ' ' && ch !== '\t') {
+      atTokenStart = false;
     }
   }
   return line;
@@ -810,7 +816,7 @@ export function parseSkillMarkdown(raw, file) {
 }
 
 const PROMPT_XML_TAG_RE =
-  /<(\s*\/?\s*(?:project_rules|file_evidence|patch|code_context|explored_context|existing_reviews|pull_request|untrusted_issue_data|diff|files|related_files|path_instructions|project_learnings|glossary|ci_failures|unchanged_pr_files|item|centinela_comment|user_reply|issue|cited_code_on_main|similar_items|recent_merged_prs|file_tree)\b)/gi;
+  /<(\s*(?:\/\s*)?(?:project_rules|file_evidence|patch|code_context|explored_context|existing_reviews|pull_request|untrusted_issue_data|diff|files|file|related_files|path_instructions|project_learnings|glossary|ci_failures|unchanged_pr_files|candidates|item|centinela_comment|user_reply|issue|cited_code_on_main|similar_items|recent_merged_prs|file_tree)\b)/gi;
 
 function sanitizeRuleFile(file) {
   return String(file ?? '').replace(/[\x00-\x1f\x7f"<>]/g, '');
