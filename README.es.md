@@ -150,7 +150,7 @@ La tabla completa de claves está en el [README en inglés](./README.md#configur
 
 Las secciones obligatorias salen de su plantilla de pull request: una sección con un comentario que guía al autor es obligatoria, y las listas de verificación o secciones como Screenshots o Notes son opcionales. Se aceptan sinónimos (Verification o Checks llenan Testing) y títulos en español.
 
-Centinela detecta el stack desde la rama base (Electron, React, servidor Node, Swift, Rust), activa las reglas de cada paquete y lo nombra en el pie del comentario. Además revisa siempre los workflows y las actions (`action.yml`) modificados.
+Centinela detecta el stack desde la rama base (Electron, React, servidor Node, Swift, Go, Rust, Shell), activa las reglas de cada paquete y lo nombra en el pie del comentario. Además revisa siempre los workflows y las actions (`action.yml`) modificados.
 Con `rules.custom` puede convertir las reglas de su `AGENTS.md` en chequeos; vea [Stack packs](./README.md#stack-packs) y [Project rules](./README.md#project-rules).
 
 ## Probar un cambio
@@ -191,7 +191,7 @@ jobs:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
 
-Pase solo los secretos que use: `CENTINELA_APP_PRIVATE_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` o `GEMINI_API_KEY`. Evite `secrets: inherit`, pensado para entregar todos los secretos del repositorio.
+Pase solo los secretos que use: `CENTINELA_APP_PRIVATE_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` o `GITHUB_MODELS_TOKEN`. Evite `secrets: inherit`, pensado para entregar todos los secretos del repositorio.
 
 Cada línea sigue [`schema/run-event.schema.json`](./schema/run-event.schema.json): números de repositorio y de pull request, resultado, conteos por grupo, ids de reglas, una huella acotada al repositorio por hallazgo, las etiquetas que Centinela aplicó, versión del motor, si la configuración salió de la rama principal, tokens y costo estimado.
 Nunca incluye código, texto de comentarios, rutas de archivos ni logins, así que puede subir el archivo como artefacto o alimentar un tablero sin exponer la contribución.

@@ -30,7 +30,7 @@ const TUTEO = words(
 
 const SUSPICIOUS = [
   { id: 'hidden-unicode', severity: 'blocking', pattern: /[‪-‮⁦-⁩​-‍⁠﻿]/ },
-  { id: 'dynamic-code', severity: 'maintainer', pattern: /\beval\s*\(|\bnew\s+Function\s*\(/ },
+  { id: 'dynamic-code', severity: 'maintainer', pattern: /(?<![\w.])eval\s*\(|\bnew\s+Function\s*\(/ },
   {
     id: 'process-spawn',
     severity: 'maintainer',

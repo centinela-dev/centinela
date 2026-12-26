@@ -360,5 +360,43 @@
         "workflow-timeout"
       ]
     }
+  },
+  {
+    "id": "dynamic-code-method-eval",
+    "kind": "pr",
+    "title": "feat(ml): switch model to evaluation mode",
+    "body": "## What\nSets inference mode.\n## Why\nDisable dropout.\n## How to test\n1. Run inference.",
+    "files": [
+      {
+        "filename": "scripts/infer.py",
+        "status": "modified",
+        "additions": 2,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,2 @@\n+model.eval()\n+self.encoder.eval()\n"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["dynamic-code"]
+    }
+  },
+  {
+    "id": "dynamic-code-bare-eval",
+    "kind": "pr",
+    "title": "feat(calc): parse expression",
+    "body": "## What\nParses expression.\n## Why\nEvaluate user input.\n## How to test\n1. Run calc.",
+    "files": [
+      {
+        "filename": "src/calc.js",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,1 @@\n+export const run = expr => eval(expr);\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["dynamic-code"],
+      "mustNotFind": []
+    }
   }
 ]

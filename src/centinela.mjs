@@ -1718,11 +1718,15 @@ export async function runAiReview({
       config,
       tier: effectiveTier,
     });
-    const exploreModel = resolveModelForProvider(config.ai.fastModel || config.ai.model, {
-      provider: activeModel?.provider,
-      tier: 'fast',
-    });
-    for (const usage of explored.usages) logUsage('explore', exploreModel, usage);
+    const exploreModel =
+      explored.requestedModel ??
+      resolveModelForProvider(config.ai.fastModel || config.ai.model, {
+        provider: activeModel?.provider,
+        tier: 'fast',
+      });
+    for (const usage of explored.usages) {
+      logUsage('explore', usage.model ?? explored.model ?? exploreModel, usage);
+    }
     if (explored.context) {
       exploredSummary = explored.context;
       log(`agentic exploration: ${explored.steps} tool call(s)`);
@@ -1780,10 +1784,12 @@ export async function runAiReview({
     if (verified.dropped > 0) log(`verifier filtered ${verified.dropped} low-signal finding(s)`);
     logUsage(
       'verify',
-      resolveModelForProvider(config.ai.verifierModel || config.ai.fastModel || config.ai.model, {
-        provider: activeModel?.provider,
-        tier: 'fast',
-      }),
+      verified.model ??
+        verified.requestedModel ??
+        resolveModelForProvider(config.ai.verifierModel || config.ai.fastModel || config.ai.model, {
+          provider: activeModel?.provider,
+          tier: 'fast',
+        }),
       verified.usage
     );
     outcome.result = { ...outcome.result, findings: verified.findings };

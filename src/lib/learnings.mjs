@@ -1077,7 +1077,13 @@ export async function distillSignalsWithAi({
   const usage = {
     input: response.usage?.input_tokens ?? 0,
     output: response.usage?.output_tokens ?? 0,
+    ...(response.usage?.reasoning_tokens
+      ? { reasoning_tokens: response.usage.reasoning_tokens }
+      : {}),
   };
+  if (response.stop_reason === 'max_tokens') {
+    return { candidates: null, usage, error: 'truncated' };
+  }
   const text = (response.content?.find(b => b.type === 'text')?.text ?? '')
     .trim()
     .replace(/^```(?:json)?\s*/i, '')
@@ -1352,7 +1358,19 @@ export async function distillRegressionsWithAi({
   const usage = {
     input: response.usage?.input_tokens ?? 0,
     output: response.usage?.output_tokens ?? 0,
+    ...(response.usage?.reasoning_tokens
+      ? { reasoning_tokens: response.usage.reasoning_tokens }
+      : {}),
   };
+  if (response.stop_reason === 'max_tokens') {
+    return {
+      learnings: null,
+      astGrepCandidates: [],
+      pathInstructionCandidates: [],
+      usage,
+      error: 'truncated',
+    };
+  }
   const text = (response.content?.find(b => b.type === 'text')?.text ?? '')
     .trim()
     .replace(/^```(?:json)?\s*/i, '')

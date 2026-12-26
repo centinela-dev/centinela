@@ -202,7 +202,9 @@ Each pack adds rules for added lines and paths that need screenshots, tests or a
 | React       | a `react` dependency                                | `dangerouslySetInnerHTML`, async functions passed to `useEffect`                                                                      |
 | Node server | `fastify`, `express`, `@trpc/server`, `koa`, `hono` | Sync I/O in server code, SQL built with template interpolation                                                                        |
 | Swift       | `Package.swift`, an Xcode project or `project.yml`  | Uncommented `@unchecked Sendable`, `nonisolated(unsafe)`, `DispatchQueue.main.sync`, thread sleeps, hand edits to an XcodeGen project |
+| Go          | `go.mod`                                            | `http.DefaultClient`/package-level helpers, SQL built with `fmt.Sprintf`, ignored I/O or DB errors, goroutines without context, changes to `go.mod`/`go.sum` |
 | Rust        | `Cargo.toml`                                        | `unsafe` code, changes to `build.rs`                                                                                                  |
+| Shell       | a root `*.sh` script (without `package.json`, `go.mod` or `Cargo.toml`) | `eval` in shell scripts (`**/*.sh`, `bin/**`)                                                                                         |
 
 Changed workflows and actions (`action.yml`) are always checked: untrusted text in `run:` scripts, `pull_request_target`, `workflow_run` and `issue_comment` jobs that reference the PR head, `permissions: write-all`, third-party actions without a SHA pin, and jobs without `timeout-minutes`.
 
@@ -272,7 +274,7 @@ jobs:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
 
-Pass only the secrets you use: `CENTINELA_APP_PRIVATE_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY`. Avoid `secrets: inherit`, which is meant to hand over every secret in the repository.
+Pass only the secrets you use: `CENTINELA_APP_PRIVATE_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` or `GITHUB_MODELS_TOKEN`. Avoid `secrets: inherit`, which is meant to hand over every secret in the repository.
 
 Each line follows [`schema/run-event.schema.json`](./schema/run-event.schema.json): repository and pull request numbers, outcome, counts per group, rule ids, a repository-scoped fingerprint per finding, the labels Centinela set, engine version, whether the config came from the default branch, tokens and estimated cost.
 It never carries code, comment text, file paths or logins, so you can upload the file as an artifact or feed a dashboard without exposing the contribution.

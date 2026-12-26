@@ -45,6 +45,24 @@ function alternatives(body) {
 /** Escapes a real file name so it matches only itself: no wildcard, alternation or escape survives. */
 export const escapeGlob = name => name.replace(/[*?{}\\]/g, '\\$&');
 
+function endsWithDeep(tokens) {
+  if (!tokens.length) return false;
+  const last = tokens[tokens.length - 1];
+  if (last === 'deep') return true;
+  return typeof last === 'object' && last.options.some(endsWithDeep);
+}
+
+/** Appends a trailing `/` into a brace option so `**` followed by `/` behaves as zero-or-more `dirs`. */
+function appendSlash(tokens) {
+  if (!tokens.length) return ['/'];
+  const last = tokens[tokens.length - 1];
+  if (last === 'deep') return [...tokens.slice(0, -1), 'dirs'];
+  if (typeof last === 'object' && endsWithDeep([last])) {
+    return [...tokens.slice(0, -1), { options: last.options.map(appendSlash) }];
+  }
+  return [...tokens, '/'];
+}
+
 /** Tokens of a glob: literal characters, `one`, `star`, `deep`, `dirs` and `{ options }` for `{a,b}`. */
 function tokenize(glob) {
   const tokens = [];
@@ -69,8 +87,14 @@ function tokenize(glob) {
       const end = closingBrace(glob, i);
       const options = alternatives(glob.slice(i + 1, end));
       if (options.length > 1) {
-        tokens.push({ options: options.map(tokenize) });
-        i = end;
+        let parsed = options.map(tokenize);
+        if (glob[end + 1] === '/' && parsed.some(endsWithDeep)) {
+          parsed = parsed.map(appendSlash);
+          i = end + 1;
+        } else {
+          i = end;
+        }
+        tokens.push({ options: parsed });
       } else tokens.push(char);
     } else {
       tokens.push(char);

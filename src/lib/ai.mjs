@@ -1057,11 +1057,11 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
     typeof model?.messages?.create !== 'function' ||
     !client
   ) {
-    return { context: '', steps: 0, usages: [] };
+    return { context: '', steps: 0, usages: [], model: null, requestedModel: null };
   }
   const maxSteps = tier === 'fast' ? Math.min(2, config.ai.maxToolSteps ?? 6) : (config.ai.maxToolSteps ?? 6);
   if (maxSteps <= 0) {
-    return { context: '', steps: 0, usages: [] };
+    return { context: '', steps: 0, usages: [], model: null, requestedModel: null };
   }
 
   const exploreModel = resolveModelForProvider(config.ai.fastModel || config.ai.model, {
@@ -1087,6 +1087,7 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
   // One entry per request: some models price each request by its own prompt length.
   const usages = [];
   let summary = '';
+  let lastModel = null;
 
   for (let i = 0; i < maxSteps; i++) {
     const response = await model.messages.create({
@@ -1096,11 +1097,14 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
       tools: AGENTIC_TOOLS,
       messages,
     });
+    const stepModel = response.model ?? exploreModel;
+    lastModel = stepModel;
     usages.push({
       input: response.usage?.input_tokens ?? 0,
       output: response.usage?.output_tokens ?? 0,
       cacheRead: response.usage?.cache_read_input_tokens ?? 0,
       cacheWrite: response.usage?.cache_creation_input_tokens ?? 0,
+      model: stepModel,
     });
     const toolUses = (response.content ?? []).filter(b => b.type === 'tool_use');
     const textBlock = (response.content ?? []).find(b => b.type === 'text');
@@ -1126,6 +1130,8 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
     context: summary.slice(0, EXPLORE_MAX_SUMMARY_CHARS),
     steps,
     usages,
+    model: lastModel ?? exploreModel,
+    requestedModel: exploreModel,
   };
 }
 
@@ -1149,7 +1155,53 @@ function extractRelevantPatchHunks(patch = '', targetFindings = [], maxChars = 4
   return source.slice(0, maxChars);
 }
 
-function buildVerifierEvidence({
+const PATCH_TAG_OVERHEAD = '<patch>\n\n</patch>'.length;
+const CODE_TAG_OVERHEAD = '<code_context>\n\n</code_context>'.length;
+
+function fitFileEvidenceBlock({ file, patchSnippet = '', codeContext = '', maxChars }) {
+  const open = `<file_evidence path="${file}">`;
+  const close = '</file_evidence>';
+  const wrap = (patch, code) =>
+    [
+      open,
+      patch ? `<patch>\n${patch}\n</patch>` : '',
+      code ? `<code_context>\n${code}\n</code_context>` : '',
+      close,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+  const full = wrap(patchSnippet, codeContext);
+  if (full.length <= maxChars) return full;
+
+  const innerBudget = maxChars - open.length - close.length - 2;
+  if (innerBudget <= 0) return `${open}\n${close}`;
+
+  if (patchSnippet && codeContext) {
+    const bothOverhead = PATCH_TAG_OVERHEAD + 1 + CODE_TAG_OVERHEAD;
+    if (innerBudget >= bothOverhead + 40) {
+      const avail = innerBudget - bothOverhead;
+      let patchLimit = Math.min(patchSnippet.length, Math.floor(avail / 2));
+      const codeLimit = Math.min(codeContext.length, avail - patchLimit);
+      patchLimit = Math.min(patchSnippet.length, avail - codeLimit);
+      return wrap(patchSnippet.slice(0, patchLimit), codeContext.slice(0, codeLimit));
+    }
+    if (innerBudget > PATCH_TAG_OVERHEAD) {
+      return wrap(patchSnippet.slice(0, innerBudget - PATCH_TAG_OVERHEAD), '');
+    }
+    return `${open}\n${close}`;
+  }
+  if (patchSnippet) {
+    return innerBudget > PATCH_TAG_OVERHEAD
+      ? wrap(patchSnippet.slice(0, innerBudget - PATCH_TAG_OVERHEAD), '')
+      : `${open}\n${close}`;
+  }
+  return innerBudget > CODE_TAG_OVERHEAD
+    ? wrap('', codeContext.slice(0, innerBudget - CODE_TAG_OVERHEAD))
+    : `${open}\n${close}`;
+}
+
+export function buildVerifierEvidence({
   findings,
   files = [],
   contents = new Map(),
@@ -1186,16 +1238,15 @@ function buildVerifierEvidence({
       }
     }
     if (!patchSnippet && !snippets.length) continue;
-    const block = [
-      `<file_evidence path="${file}">`,
-      patchSnippet ? `<patch>\n${patchSnippet}\n</patch>` : '',
-      snippets.length ? `<code_context>\n${snippets.join('\n...\n')}\n</code_context>` : '',
-      `</file_evidence>`,
-    ]
-      .filter(Boolean)
-      .join('\n');
-    if (used + block.length > maxChars && blocks.length > 0) break;
-    blocks.push(block.slice(0, Math.max(500, maxChars - used)));
+    const codeContext = snippets.join('\n...\n');
+    const remaining = maxChars - used;
+    const fullBlock = fitFileEvidenceBlock({ file, patchSnippet, codeContext, maxChars: Infinity });
+    if (fullBlock.length > remaining && blocks.length > 0) break;
+    const block =
+      fullBlock.length <= remaining
+        ? fullBlock
+        : fitFileEvidenceBlock({ file, patchSnippet, codeContext, maxChars: remaining });
+    blocks.push(block);
     used += block.length;
   }
 
@@ -1220,7 +1271,10 @@ function buildVerifierEvidence({
     .slice(0, 20)
     .map(r => `- ${r.user ?? 'reviewer'} on ${r.path ?? 'PR'}:${r.line ?? 0}: ${String(r.body ?? '').replace(/\s+/g, ' ').slice(0, 200)}`);
   if (existingLines.length && used < maxChars) {
-    blocks.push(`<existing_reviews>\n${existingLines.join('\n').slice(0, Math.max(400, maxChars - used))}\n</existing_reviews>`);
+    const existingBudget = maxChars - used - '<existing_reviews>\n\n</existing_reviews>'.length;
+    if (existingBudget > 0) {
+      blocks.push(`<existing_reviews>\n${existingLines.join('\n').slice(0, existingBudget)}\n</existing_reviews>`);
+    }
   }
   return blocks.join('\n\n');
 }
@@ -1245,7 +1299,13 @@ export async function verifyFindings({
     config.ai?.verify === false ||
     typeof model?.messages?.create !== 'function'
   ) {
-    return { findings, dropped: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+    return {
+      findings,
+      dropped: 0,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      model: null,
+      requestedModel: null,
+    };
   }
   const verifierModel = resolveModelForProvider(
     config.ai.verifierModel || config.ai.fastModel || config.ai.model,
@@ -1309,6 +1369,7 @@ export async function verifyFindings({
     cacheRead: response.usage?.cache_read_input_tokens ?? 0,
     cacheWrite: response.usage?.cache_creation_input_tokens ?? 0,
   };
+  const usedModel = response.model ?? verifierModel;
   const text = response.content?.find(b => b.type === 'text')?.text ?? '';
   try {
     const parsed = JSON.parse(text);
@@ -1321,9 +1382,15 @@ export async function verifyFindings({
         decision?.severity ? { ...findings[i], severity: decision.severity } : findings[i]
       );
     }
-    return { findings: kept, dropped: findings.length - kept.length, usage };
+    return {
+      findings: kept,
+      dropped: findings.length - kept.length,
+      usage,
+      model: usedModel,
+      requestedModel: verifierModel,
+    };
   } catch {
-    return { findings, dropped: 0, usage };
+    return { findings, dropped: 0, usage, model: usedModel, requestedModel: verifierModel };
   }
 }
 

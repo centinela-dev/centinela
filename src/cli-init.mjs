@@ -200,6 +200,7 @@ jobs:
       ANTHROPIC_API_KEY: \${{ secrets.ANTHROPIC_API_KEY }}
       OPENAI_API_KEY: \${{ secrets.OPENAI_API_KEY }}
       GEMINI_API_KEY: \${{ secrets.GEMINI_API_KEY }}
+      GITHUB_MODELS_TOKEN: \${{ secrets.GITHUB_MODELS_TOKEN }}
 `;
 }
 

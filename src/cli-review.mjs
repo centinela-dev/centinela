@@ -29,6 +29,7 @@ import {
 } from './lib/checks.mjs';
 import { parseConfig, resolveConfig } from './lib/config.mjs';
 import { dependencyChanges, findAstGrepFindings, findTypos, localeGaps } from './lib/enrich.mjs';
+import { applySuppressions, parseLearningsDoc } from './lib/learnings.mjs';
 import { applyStack, detectStack } from './lib/packs.mjs';
 import { resolveUiLanguage } from './lib/render.mjs';
 import { buildAgentPrompt, buildWalkthrough, estimateEffort } from './lib/walkthrough.mjs';
@@ -204,6 +205,17 @@ function isSafeRef(ref) {
   return typeof ref === 'string' && ref.trim().length > 0 && !ref.trim().startsWith('-') && !/[\0\r\n]/.test(ref);
 }
 
+/** Parses owner and `owner/repo` slug from common HTTPS or SSH git remote URLs. */
+export function parseGitRemoteRepo(remoteUrl = '') {
+  const raw = String(remoteUrl ?? '').trim();
+  if (!raw) return { owner: '', repo: '' };
+  const match = raw.match(
+    /^(?:(?:https?|ssh):\/\/(?:[^@/\s]+@)?[^/\s:]+(?::\d+)?\/|[^@/\s:]+@[^/\s:]+:)([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/
+  );
+  if (!match) return { owner: '', repo: '' };
+  return { owner: match[1], repo: `${match[1]}/${match[2]}` };
+}
+
 /**
  * Local Git ReviewSource exposing the same read-only contract as the GitHub API client.
  * In `--staged` mode, file reads come strictly from the git index (`git show :<path>`),
@@ -236,6 +248,12 @@ export function createGitLocalSource({ dir = '.', staged = false, base = null } 
   }
 
   const mode = staged ? 'staged' : base ? 'base' : 'worktree';
+  let remoteRepo = { owner: '', repo: '' };
+  try {
+    remoteRepo = parseGitRemoteRepo(runGit(root, ['remote', 'get-url', 'origin']).trim());
+  } catch {
+    // Local repo without an origin remote keeps empty owner/repo.
+  }
 
   const readWorktreeFile = filePath => {
     if (!filePath || filePath.includes('\0') || path.isAbsolute(filePath)) return null;
@@ -264,6 +282,8 @@ export function createGitLocalSource({ dir = '.', staged = false, base = null } 
   return {
     root,
     mode,
+    owner: remoteRepo.owner,
+    repo: remoteRepo.repo,
     async tree() {
       try {
         const raw = runGit(root, ['-c', 'core.quotepath=false', 'ls-files', '-z']);
@@ -351,8 +371,10 @@ function normalizeDeterministicFinding(f) {
           : f.id === 'pattern-line-too-long'
             ? `Project rules (${f.params.rules.map(rule => rule.id).join(', ')}) did not run on ${f.params.count} line(s) longer than ${f.params.maxLength} characters. Check by hand.`
             : f.id === 'typo'
-          ? `Possible typo "${f.params?.typo}"${f.params?.corrections?.length ? ` (suggestions: ${f.params.corrections.join(', ')})` : ''}.`
-          : `Deterministic rule "${f.id}" matched.`;
+              ? `Possible typo "${f.params?.typo}"${f.params?.corrections?.length ? ` (suggestions: ${f.params.corrections.join(', ')})` : ''}.`
+              : f.id === 'secret'
+                ? `It looks like a credential ${f.params?.provider ? `for ${f.params.provider}` : 'or private key'}. Remove it and rotate it if it was real.`
+                : `Deterministic rule "${f.id}" matched.`;
   return {
     id: f.id,
     category: f.id,
@@ -431,6 +453,18 @@ export async function reviewLocalRepo({
       : [],
   ]);
 
+  let learned = null;
+  if (effective.learnings?.enabled !== false) {
+    const localPath = effective.learnings?.localPath || '.github/centinela/learnings.json';
+    const rawLearnings =
+      (await fileAt(localPath, 'base').catch(() => null)) ??
+      (localSource.mode === 'worktree' ? await fileAt(localPath, 'head').catch(() => null) : null);
+    if (rawLearnings) learned = parseLearningsDoc(rawLearnings);
+  }
+
+  const repo = localSource.repo ?? '';
+  const owner = localSource.owner ?? (repo ? repo.split('/')[0] : '');
+
   const ctx = {
     totals: { files: files.length, commits: 1 },
     title: '',
@@ -441,9 +475,9 @@ export async function reviewLocalRepo({
     config: effective,
     rules,
     workflows,
-    repo: '',
+    repo,
     localeGaps: gaps,
-    glossary: null,
+    glossary: learned?.glossary ?? null,
     dependencies,
     typos: typos ?? [],
     warn,
@@ -454,11 +488,13 @@ export async function reviewLocalRepo({
     ...checkLanguage(ctx),
     ...checkSensitive(ctx),
     ...checkPatterns(ctx),
-    ...(effective.rules.workflows === false ? [] : checkWorkflows({ ...ctx, owner: '' })),
+    ...(effective.rules.workflows === false ? [] : checkWorkflows({ ...ctx, owner })),
     ...checkDependencies(ctx),
     ...(astGrepFindings ?? []),
   ];
-  const deterministic = deterministicRaw.map(normalizeDeterministicFinding);
+  const deterministic = applySuppressions(deterministicRaw, learned?.suppressions ?? []).map(
+    normalizeDeterministicFinding
+  );
 
   let aiFindings = [];
   if (ai) {

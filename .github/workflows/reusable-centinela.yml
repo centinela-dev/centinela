@@ -36,6 +36,9 @@ on:
       GEMINI_API_KEY:
         description: Google Gemini API key.
         required: false
+      GITHUB_MODELS_TOKEN:
+        description: GitHub token with models:read for GitHub Models.
+        required: false
 
 permissions: {}
 
