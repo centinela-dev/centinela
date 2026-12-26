@@ -61,7 +61,7 @@ A maintainer applies the `centinela: ai-review` label to a pull request, or comm
 
 - Only maintainers can ask for it, and it runs once per commit, so its cost stays in your hands.
 - The diff and description are passed as untrusted data, the model has no tools, and its findings never change the Centinela status.
-- It reads the files in `ai.rules` (`AGENTS.md` and `CLAUDE.md` by default) from the base branch as project rules.
+- It reads the files in `ai.rules` (`REVIEW.md`, `AGENTS.md` and `CLAUDE.md` by default) from the base branch as project rules.
 - Full files are added up to `ai.maxFileTokens` (60,000 by default); a diff above `ai.maxInputTokens` (180,000) is not sent. A review of a mid-sized pull request costs a few tens of cents.
 - A later review never repeats an inline comment it already posted.
 
@@ -153,7 +153,7 @@ The policy is an allowlist for that file: it must list every event the workflow 
 ## Configuration
 
 `.github/centinela.json` is merged over [src/defaults.json](./src/defaults.json) and supports editor autocomplete via `"$schema": "https://raw.githubusercontent.com/centinela-dev/centinela/v1/schema/centinela.schema.json"`: objects merge key by key, and lists replace the default list.
-The exception is `paths.sensitive`, which always keeps the built-in floor (workflows, lockfiles, `CODEOWNERS`, licenses, security policy, `.npmrc`).
+The exception is `paths.sensitive`, which always keeps the built-in floor (workflows, lockfiles, `CODEOWNERS`, licenses, security policy, default project rule files `REVIEW.md`, `AGENTS.md` and `CLAUDE.md`, `.npmrc`) plus every path listed in `ai.rules`.
 
 | Key                                                      | Purpose                                                                                     |
 | -------------------------------------------------------- | ------------------------------------------------------------------------------------------- |

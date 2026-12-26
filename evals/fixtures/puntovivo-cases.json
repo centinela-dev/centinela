@@ -360,5 +360,68 @@
         "workflow-timeout"
       ]
     }
+  },
+  {
+    "id": "sensitive-root-review-md",
+    "kind": "pr",
+    "number": 910,
+    "title": "docs(review): update REVIEW.md",
+    "body": "## What\nUpdates root REVIEW.md.\n## Why\nTighten review guidelines.\n## How to test\n1. Review the markdown diff.",
+    "files": [
+      {
+        "filename": "REVIEW.md",
+        "status": "modified",
+        "additions": 3,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,3 @@\n+Always check error handling.\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["sensitive-paths"],
+      "mustNotFind": []
+    }
+  },
+  {
+    "id": "sensitive-custom-ai-rules-path",
+    "kind": "pr",
+    "number": 911,
+    "config": {
+      "ai": { "rules": ["docs/review-rules.md"] }
+    },
+    "title": "docs(review): update custom rule file",
+    "body": "## What\nUpdates custom rule file.\n## Why\nAdd checklist item.\n## How to test\n1. Review the markdown diff.",
+    "files": [
+      {
+        "filename": "docs/review-rules.md",
+        "status": "modified",
+        "additions": 2,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,2 @@\n+Check SQL parameters.\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["sensitive-paths"],
+      "mustNotFind": []
+    }
+  },
+  {
+    "id": "non-sensitive-nested-review-md",
+    "kind": "pr",
+    "number": 912,
+    "title": "docs(guide): update nested REVIEW.md",
+    "body": "## What\nUpdates nested documentation.\n## Why\nClarify guide.\n## How to test\n1. Read docs/REVIEW.md.",
+    "files": [
+      {
+        "filename": "docs/REVIEW.md",
+        "status": "modified",
+        "additions": 2,
+        "deletions": 0,
+        "patch": "@@ -1,0 +1,2 @@\n+Documentation note.\n"
+      }
+    ],
+    "expect": {
+      "mustFind": [],
+      "mustNotFind": ["sensitive-paths"]
+    }
   }
 ]

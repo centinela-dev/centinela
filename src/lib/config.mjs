@@ -1,5 +1,5 @@
 import defaults from '../defaults.json' with { type: 'json' };
-import { regexRisk } from './core.mjs';
+import { escapeGlob, regexRisk } from './core.mjs';
 import { AI_PROVIDERS } from './providers.mjs';
 
 export const DEFAULTS = defaults;
@@ -12,6 +12,7 @@ export const SENSITIVE_FLOOR = [
   'LICENSE*',
   'SECURITY.md',
   '**/SECURITY.md',
+  ...DEFAULTS.ai.rules,
   '.npmrc',
   '**/.npmrc',
   '.yarnrc*',
@@ -156,6 +157,11 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
   }
   if (!Array.isArray(config.ai.rules) || !config.ai.rules.every(p => typeof p === 'string'))
     throw new Error('centinela: ai.rules must be a list of repository paths');
+  const rulePaths = config.ai.rules
+    .map(p => p.trim().replace(/^(?:\.\/|\/)+/, ''))
+    .filter(Boolean)
+    .map(escapeGlob);
+  config.paths.sensitive = [...new Set([...config.paths.sensitive, ...rulePaths])];
   if (config.ai.pathInstructions !== undefined) {
     if (!Array.isArray(config.ai.pathInstructions)) {
       throw new Error('centinela: ai.pathInstructions must be a list of { paths, instructions } entries');

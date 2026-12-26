@@ -235,7 +235,11 @@
         "maxInputTokens": { "type": "integer", "minimum": 1 },
         "maxFileTokens": { "type": "integer", "minimum": 0 },
         "maxRelatedTokens": { "type": "integer", "minimum": 0 },
-        "rules": { "type": "array", "items": { "type": "string" } },
+        "rules": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Repository paths read from the base branch as project rules (defaults to REVIEW.md, AGENTS.md, CLAUDE.md)."
+        },
         "pathInstructions": {
           "type": "array",
           "description": "Glob-scoped review instructions injected only when matching files change.",

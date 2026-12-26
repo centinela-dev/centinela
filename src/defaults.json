@@ -128,7 +128,7 @@
     "maxInputTokens": 180000,
     "maxFileTokens": 60000,
     "maxRelatedTokens": 20000,
-    "rules": ["AGENTS.md", "CLAUDE.md"],
+    "rules": ["REVIEW.md", "AGENTS.md", "CLAUDE.md"],
     "pathInstructions": [],
     "profile": "chill",
     "agentPrompt": "auto",
