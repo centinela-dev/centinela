@@ -251,6 +251,120 @@ export function combineReporters(reporters) {
   };
 }
 
+export const ACTION_OUTPUT_KEYS = [
+  'outcome',
+  'blocking-count',
+  'maintainer-count',
+  'suggestion-count',
+  'size-label',
+  'estimated-cost-usd',
+];
+
+const ACTION_OUTCOMES = new Set(['success', 'failure', 'skipped']);
+const ACTION_COUNT_RE = /^\d+$/;
+const ACTION_SIZE_LABEL_RE = /^[A-Za-z0-9._+-]{1,16}$/;
+const ACTION_COST_RE = /^\d+(?:\.\d{1,6})?$/;
+const AI_FAILURE_OUTCOMES = new Set(['refusal', 'truncated', 'unreadable']);
+
+function formatOutputUsd(totalUsd) {
+  if (!Number.isFinite(totalUsd) || totalUsd <= 0) return '';
+  const formatted = totalUsd
+    .toFixed(6)
+    .replace(/(\.\d*?[1-9])0+$/, '$1')
+    .replace(/\.0+$/, '');
+  return formatted === '0' ? '' : formatted;
+}
+
+/** Aggregates metadata-only run events into the 6 GitHub Action outputs. */
+export function summarizeActionOutputs(events = [], { failed = false } = {}) {
+  const list = Array.isArray(events) ? events.filter(Boolean) : [];
+  let outcome = 'skipped';
+  if (failed === true) {
+    outcome = 'failure';
+  } else if (list.length > 0) {
+    // Deterministic triage decides the PR/issue gate; auto AI errors never flip a passing gate.
+    const triageStates = list
+      .filter(e => e.phase === 'triage' && (e.state === 'success' || e.state === 'failure'))
+      .map(e => e.state);
+    if (triageStates.length > 0) {
+      outcome = triageStates.includes('failure') ? 'failure' : 'success';
+    } else if (list.some(e => AI_FAILURE_OUTCOMES.has(e.outcome))) {
+      outcome = 'failure';
+    } else if (list.some(e => e.outcome === 'ok')) {
+      outcome = 'success';
+    }
+  }
+
+  let blocking = 0;
+  let maintainer = 0;
+  let suggestion = 0;
+  const distinctNumbers = new Set();
+  let lastSizeLabel = '';
+  let totalUsd = 0;
+  let unknownCost = false;
+
+  for (const event of list) {
+    const counts = event.counts;
+    if (Number.isSafeInteger(counts?.blocking) && counts.blocking > 0) blocking += counts.blocking;
+    if (Number.isSafeInteger(counts?.maintainer) && counts.maintainer > 0) {
+      maintainer += counts.maintainer;
+    }
+    if (Number.isSafeInteger(counts?.suggestion) && counts.suggestion > 0) {
+      suggestion += counts.suggestion;
+    }
+    if (event.number != null) distinctNumbers.add(event.number);
+    const label = typeof event.size?.label === 'string' ? event.size.label : '';
+    if (ACTION_SIZE_LABEL_RE.test(label)) lastSizeLabel = label;
+    if (event.usage != null && typeof event.usage === 'object') {
+      const usd = event.usage.usd;
+      if (typeof usd !== 'number' || !Number.isFinite(usd) || usd < 0) unknownCost = true;
+      else totalUsd += usd;
+    }
+  }
+
+  return {
+    outcome,
+    'blocking-count': String(blocking),
+    'maintainer-count': String(maintainer),
+    'suggestion-count': String(suggestion),
+    'size-label': distinctNumbers.size <= 1 ? lastSizeLabel : '',
+    'estimated-cost-usd': unknownCost ? '' : formatOutputUsd(totalUsd),
+  };
+}
+
+function sanitizeActionOutputValue(key, raw) {
+  const value = typeof raw === 'string' ? raw : typeof raw === 'number' ? String(raw) : '';
+  if (key === 'outcome') return ACTION_OUTCOMES.has(value) ? value : 'skipped';
+  if (key === 'blocking-count' || key === 'maintainer-count' || key === 'suggestion-count') {
+    return ACTION_COUNT_RE.test(value) ? value : '0';
+  }
+  if (key === 'size-label') return ACTION_SIZE_LABEL_RE.test(value) ? value : '';
+  if (key === 'estimated-cost-usd') return ACTION_COST_RE.test(value) && value !== '0' ? value : '';
+  return '';
+}
+
+/** Formats the 6 action outputs as strict single-line `key=value` entries for `$GITHUB_OUTPUT`. */
+export function formatActionOutputs(outputs = {}) {
+  return ACTION_OUTPUT_KEYS.map(
+    key => `${key}=${sanitizeActionOutputValue(key, outputs?.[key])}\n`
+  ).join('');
+}
+
+/** Appends action outputs to `$GITHUB_OUTPUT` when set; best-effort so it never masks a review error. */
+export function writeActionOutputs(outputs, env = {}, { append = null, log = null } = {}) {
+  const file = typeof env?.GITHUB_OUTPUT === 'string' ? env.GITHUB_OUTPUT.trim() : '';
+  if (!file) return false;
+  const payload = formatActionOutputs(outputs);
+  const write = append ?? ((target, text) => appendFileSync(target, text));
+  try {
+    write(file, payload);
+    return true;
+  } catch (error) {
+    log?.(`action outputs not written: ${error?.message ?? String(error)}`);
+    return false;
+  }
+}
+
 export function parseTarget(argv, env) {
   const flag = name => {
     const index = argv.indexOf(name);
@@ -1941,6 +2055,13 @@ export async function runAiReview({
         isNew: !previousAi.has(findingFingerprint(f)),
       })),
       resolved: [...previousAi].filter(fp => !shownAi.has(fp)).length,
+      size:
+        Array.isArray(files) &&
+        files.every(f => Number.isFinite(f?.additions) && Number.isFinite(f?.deletions)) &&
+        Array.isArray(config?.size?.ignore) &&
+        config?.labels?.size
+          ? sizeOf(files, config)
+          : null,
       usage: modelCalls,
       startedAt,
       endedAt: Math.max(startedAt, clock()),
@@ -2442,94 +2563,112 @@ export async function runLabeledAiReview(options) {
 }
 
 export async function main(argv = process.argv.slice(2), env = process.env, log = console.log) {
-  const target = parseTarget(argv, env);
-  const repo = env.GITHUB_REPOSITORY;
-  const token = env.GITHUB_TOKEN ?? env.GH_TOKEN;
-  const config = await loadConfig({
-    client: createClient({ token, repo }),
-    file: target.configFile,
-    ref: target.ref,
-    warn: log,
-  });
-  const badProvider = invalidProviderSetting(env);
-  if (badProvider && (config.ai?.provider ?? 'auto') === 'auto') {
-    log(`centinela: CENTINELA_AI_PROVIDER="${badProvider}" is not one of ${AI_PROVIDERS.join(', ')}; AI stays off until it is fixed`);
-  }
-  const client = createClient({ token, repo, statusContext: config.statusContext });
-  const botLogin =
-    env.CENTINELA_BOT_LOGIN || (env.GITHUB_ACTIONS === 'true' ? 'github-actions[bot]' : null);
-  if (
-    target.kind !== 'lifecycle' &&
-    target.kind !== 'learn' &&
-    !relevantEvent(target, config)
-  )
-    return log(`label ${target.eventLabel} does not affect the review`);
-  const writeSummary = message => {
-    log(message);
-    if (target.dryRun && env.GITHUB_STEP_SUMMARY) {
-      try {
-        appendFileSync(env.GITHUB_STEP_SUMMARY, `${message}\n\n`);
-      } catch {
-        // Summary file is best-effort.
+  const outputPath = typeof env?.GITHUB_OUTPUT === 'string' ? env.GITHUB_OUTPUT.trim() : '';
+  const recordedEvents = [];
+  let failed = false;
+  try {
+    const target = parseTarget(argv, env);
+    const repo = env.GITHUB_REPOSITORY;
+    const token = env.GITHUB_TOKEN ?? env.GH_TOKEN;
+    const config = await loadConfig({
+      client: createClient({ token, repo }),
+      file: target.configFile,
+      ref: target.ref,
+      warn: log,
+    });
+    const badProvider = invalidProviderSetting(env);
+    if (badProvider && (config.ai?.provider ?? 'auto') === 'auto') {
+      log(`centinela: CENTINELA_AI_PROVIDER="${badProvider}" is not one of ${AI_PROVIDERS.join(', ')}; AI stays off until it is fixed`);
+    }
+    const client = createClient({ token, repo, statusContext: config.statusContext });
+    const botLogin =
+      env.CENTINELA_BOT_LOGIN || (env.GITHUB_ACTIONS === 'true' ? 'github-actions[bot]' : null);
+    if (
+      target.kind !== 'lifecycle' &&
+      target.kind !== 'learn' &&
+      !relevantEvent(target, config)
+    )
+      return log(`label ${target.eventLabel} does not affect the review`);
+    const writeSummary = message => {
+      log(message);
+      if (target.dryRun && env.GITHUB_STEP_SUMMARY) {
+        try {
+          appendFileSync(env.GITHUB_STEP_SUMMARY, `${message}\n\n`);
+        } catch {
+          // Summary file is best-effort.
+        }
       }
+    };
+    const reporters = [runEventSink(env), cloudReporter(env)];
+    if (outputPath) reporters.push(event => recordedEvents.push(event));
+    const options = {
+      client,
+      config,
+      version: rulesVersion(config),
+      // Inside Actions the identity is always known; dry runs accept any bot.
+      botLogin,
+      number: target.number,
+      dryRun: target.dryRun,
+      action: target.action,
+      eventHeadSha: target.eventHeadSha,
+      eventLabel: target.eventLabel,
+      force: target.force,
+      ref: target.ref,
+      repo,
+      log: writeSummary,
+      onRunComplete: combineReporters(reporters),
+      repositoryIds: { id: env.GITHUB_REPOSITORY_ID, ownerId: env.GITHUB_REPOSITORY_OWNER_ID },
+      defaultBranch: configOnDefaultBranch(target, env),
+      engineVersion: engineVersion(),
+    };
+    if (target.kind === 'learn') {
+      return await runLearn({ options, openPr: !target.dryRun, env });
     }
-  };
-  const options = {
-    client,
-    config,
-    version: rulesVersion(config),
-    // Inside Actions the identity is always known; dry runs accept any bot.
-    botLogin,
-    number: target.number,
-    dryRun: target.dryRun,
-    action: target.action,
-    eventHeadSha: target.eventHeadSha,
-    eventLabel: target.eventLabel,
-    force: target.force,
-    ref: target.ref,
-    repo,
-    log: writeSummary,
-    onRunComplete: combineReporters([runEventSink(env), cloudReporter(env)]),
-    repositoryIds: { id: env.GITHUB_REPOSITORY_ID, ownerId: env.GITHUB_REPOSITORY_OWNER_ID },
-    defaultBranch: configOnDefaultBranch(target, env),
-    engineVersion: engineVersion(),
-  };
-  if (target.kind === 'learn') {
-    return runLearn({ options, openPr: !target.dryRun, env });
-  }
-  if (target.kind === 'lifecycle') {
-    await runLifecycle({ client, config, dryRun: target.dryRun, botLogin, log: writeSummary });
-    await runBackfill(options);
-    if (config.learnings?.weeklyPr && new Date().getUTCDay() === 1) {
-      await runLearn({ options, openPr: !target.dryRun, env }).catch(error =>
-        writeSummary(`weekly learning pass failed: ${error.message}`)
+    if (target.kind === 'lifecycle') {
+      await runLifecycle({ client, config, dryRun: target.dryRun, botLogin, log: writeSummary });
+      await runBackfill(options);
+      if (config.learnings?.weeklyPr && new Date().getUTCDay() === 1) {
+        await runLearn({ options, openPr: !target.dryRun, env }).catch(error =>
+          writeSummary(`weekly learning pass failed: ${error.message}`)
+        );
+      }
+      return;
+    }
+    if (target.command) {
+      return await runCommand({ command: target.command, options, kind: target.kind, env });
+    }
+    if (target.conversation) {
+      return await runConversation({ options, conversation: target.conversation, env });
+    }
+    if (
+      target.kind === 'pr' &&
+      target.action === 'labeled' &&
+      target.eventLabel === config.labels.aiReview?.name
+    )
+      return await runLabeledAiReview(options);
+    if (
+      target.kind === 'issue' &&
+      target.action === 'labeled' &&
+      target.eventLabel === config.labels.aiTriage?.name
+    )
+      return await runLabeledAction(options, config.labels.aiTriage.name, () =>
+        triageIssue({ ...options, runAi: true, env, labelEvent: target })
       );
+    if (target.action === 'labeled' && target.eventLabel === config.labels.learn?.name)
+      return await runLabeledAction(options, config.labels.learn.name, () =>
+        runLearn({ options, openPr: !target.dryRun, env })
+      );
+    return target.kind === 'pr'
+      ? await triagePullRequest({ ...options, env })
+      : await triageIssue({ ...options, env, labelEvent: target });
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    if (outputPath) {
+      writeActionOutputs(summarizeActionOutputs(recordedEvents, { failed }), env, { log });
     }
-    return;
   }
-  if (target.command) return runCommand({ command: target.command, options, kind: target.kind, env });
-  if (target.conversation) return runConversation({ options, conversation: target.conversation, env });
-  if (
-    target.kind === 'pr' &&
-    target.action === 'labeled' &&
-    target.eventLabel === config.labels.aiReview?.name
-  )
-    return runLabeledAiReview(options);
-  if (
-    target.kind === 'issue' &&
-    target.action === 'labeled' &&
-    target.eventLabel === config.labels.aiTriage?.name
-  )
-    return runLabeledAction(options, config.labels.aiTriage.name, () =>
-      triageIssue({ ...options, runAi: true, env, labelEvent: target })
-    );
-  if (target.action === 'labeled' && target.eventLabel === config.labels.learn?.name)
-    return runLabeledAction(options, config.labels.learn.name, () =>
-      runLearn({ options, openPr: !target.dryRun, env })
-    );
-  return target.kind === 'pr'
-    ? triagePullRequest({ ...options, env })
-    : triageIssue({ ...options, env, labelEvent: target });
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

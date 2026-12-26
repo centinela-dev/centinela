@@ -36,6 +36,25 @@ on:
       GEMINI_API_KEY:
         description: Google Gemini API key.
         required: false
+    outputs:
+      outcome:
+        description: Review outcome (success, failure, or skipped).
+        value: ${{ jobs.review.outputs.outcome || jobs.lifecycle.outputs.outcome }}
+      blocking-count:
+        description: Number of blocking findings published in this run.
+        value: ${{ jobs.review.outputs.blocking-count || jobs.lifecycle.outputs.blocking-count }}
+      maintainer-count:
+        description: Number of maintainer-attention findings published in this run.
+        value: ${{ jobs.review.outputs.maintainer-count || jobs.lifecycle.outputs.maintainer-count }}
+      suggestion-count:
+        description: Number of suggestion findings published in this run.
+        value: ${{ jobs.review.outputs.suggestion-count || jobs.lifecycle.outputs.suggestion-count }}
+      size-label:
+        description: PR size bucket label (e.g. XS, S, M, L, XL); empty for issues, skipped runs, or multi-item runs.
+        value: ${{ jobs.review.outputs.size-label || jobs.lifecycle.outputs.size-label }}
+      estimated-cost-usd:
+        description: Estimated AI spend in USD for this run; empty when no AI call ran or model pricing is unknown.
+        value: ${{ jobs.review.outputs.estimated-cost-usd || jobs.lifecycle.outputs.estimated-cost-usd }}
 
 permissions: {}
 
@@ -72,8 +91,16 @@ jobs:
       statuses: write
       checks: read
       id-token: write
+    outputs:
+      outcome: ${{ steps.centinela.outputs.outcome }}
+      blocking-count: ${{ steps.centinela.outputs.blocking-count }}
+      maintainer-count: ${{ steps.centinela.outputs.maintainer-count }}
+      suggestion-count: ${{ steps.centinela.outputs.suggestion-count }}
+      size-label: ${{ steps.centinela.outputs.size-label }}
+      estimated-cost-usd: ${{ steps.centinela.outputs.estimated-cost-usd }}
     steps:
-      - uses: centinela-dev/centinela@v1
+      - id: centinela
+        uses: centinela-dev/centinela@v1
         with:
           typos: ${{ inputs.typos }}
           ast-grep: ${{ inputs.ast-grep }}
@@ -117,8 +144,16 @@ jobs:
       statuses: write
       checks: read
       id-token: write
+    outputs:
+      outcome: ${{ steps.centinela.outputs.outcome }}
+      blocking-count: ${{ steps.centinela.outputs.blocking-count }}
+      maintainer-count: ${{ steps.centinela.outputs.maintainer-count }}
+      suggestion-count: ${{ steps.centinela.outputs.suggestion-count }}
+      size-label: ${{ steps.centinela.outputs.size-label }}
+      estimated-cost-usd: ${{ steps.centinela.outputs.estimated-cost-usd }}
     steps:
-      - uses: centinela-dev/centinela@v1
+      - id: centinela
+        uses: centinela-dev/centinela@v1
         with:
           typos: ${{ inputs.typos }}
           ast-grep: ${{ inputs.ast-grep }}

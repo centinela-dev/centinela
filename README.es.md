@@ -200,6 +200,33 @@ Si el servidor no responde o no está disponible, Centinela lo intenta hasta tre
 El job se autentica con su propia identidad de GitHub Actions, así que necesita `id-token: write` y ningún secreto adicional; la audiencia del token es el origen de la URL; está apagado mientras no lo defina. Ese token también nombra el repositorio, la rama y el actor, así que el servidor los ve aunque el evento no los incluya.
 Desde código, pase `onRunComplete(event)` a `triagePullRequest`, `triageIssue` o `runAiReview`; un reporter que lanza un error se registra y nunca hace fallar la revisión.
 
+## Salidas de la acción
+
+Tanto `centinela-dev/centinela@v1` como `.github/workflows/reusable-centinela.yml` exponen seis salidas solo con metadatos para pasos y jobs posteriores:
+
+| Salida | Valor |
+| --- | --- |
+| `outcome` | `success`, `failure` o `skipped` (`skipped` en ejecuciones en seco o contribuciones omitidas; un error de la IA automática nunca cambia a `failure` un triage determinístico que pasó). |
+| `blocking-count` | Número de hallazgos bloqueantes publicados en esta ejecución (`0` cuando no hay). |
+| `maintainer-count` | Número de hallazgos que requieren revisión de un mantenedor (`0` cuando no hay). |
+| `suggestion-count` | Número de sugerencias publicadas en esta ejecución (`0` cuando no hay). |
+| `size-label` | Etiqueta de tamaño del PR (por ejemplo `XS`, `S`, `M`, `L`, `XL`); vacía en issues, ejecuciones omitidas o pasadas de mantenimiento con varios elementos. |
+| `estimated-cost-usd` | Costo estimado de IA en USD de esta ejecución; vacío si no hubo llamadas a modelos o el precio del modelo es desconocido. |
+
+```yaml
+- id: centinela
+  uses: centinela-dev/centinela@v1
+
+- name: Avisar si hay hallazgos bloqueantes
+  if: ${{ steps.centinela.outputs.outcome == 'failure' }}
+  env:
+    BLOCKING: ${{ steps.centinela.outputs.blocking-count }}
+    SIZE: ${{ steps.centinela.outputs.size-label }}
+  run: echo "Centinela encontró $BLOCKING hallazgo(s) bloqueante(s) en PR tamaño $SIZE"
+```
+
+Si usa el workflow reusable, lea las mismas claves desde `needs.<job>.outputs.*` en un job posterior.
+
 ## Versiones
 
 Fije `centinela-dev/centinela@v1` para la última versión compatible, o un SHA completo para revisar usted mismo cada actualización.

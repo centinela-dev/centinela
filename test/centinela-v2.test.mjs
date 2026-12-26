@@ -1379,7 +1379,8 @@ test('src/lib stays runtime-agnostic and decoupled from GitHub Actions and CLI g
   const libDir = new URL('../src/lib/', import.meta.url);
   const files = (await readdir(libDir)).filter(name => name.endsWith('.mjs'));
   assert.ok(files.length > 0);
-  const forbidden = /\b(GITHUB_EVENT_PATH|GITHUB_ACTIONS|GITHUB_STEP_SUMMARY|process\.argv|process\.exit)\b/;
+  const forbidden =
+    /\b(GITHUB_EVENT_PATH|GITHUB_ACTIONS|GITHUB_STEP_SUMMARY|GITHUB_OUTPUT|process\.argv|process\.exit)\b/;
   for (const name of files) {
     const source = await readFile(new URL(name, libDir), 'utf8');
     assert.doesNotMatch(

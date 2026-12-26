@@ -281,6 +281,33 @@ When the server does not answer or is unavailable, Centinela tries up to three t
 The job signs in with its own GitHub Actions identity, so it needs `id-token: write` and no extra secret; the token's audience is the origin of the URL; it is off unless you set it. That token also names the repository, branch and actor, so the server sees them even though the event does not.
 From code, pass `onRunComplete(event)` to `triagePullRequest`, `triageIssue` or `runAiReview`; a reporter that throws is logged and never fails the review.
 
+## Action outputs
+
+Both `centinela-dev/centinela@v1` and `.github/workflows/reusable-centinela.yml` expose six metadata-only outputs for downstream steps and jobs:
+
+| Output | Value |
+| --- | --- |
+| `outcome` | `success`, `failure`, or `skipped` (`skipped` on dry runs or skipped items; auto AI errors never flip a passing deterministic triage gate to `failure`). |
+| `blocking-count` | Number of blocking findings published in this run (`0` when none). |
+| `maintainer-count` | Number of maintainer-attention findings published in this run (`0` when none). |
+| `suggestion-count` | Number of suggestion findings published in this run (`0` when none). |
+| `size-label` | PR size bucket label (for example `XS`, `S`, `M`, `L`, `XL`); empty for issues, skipped runs, or multi-item lifecycle runs. |
+| `estimated-cost-usd` | Estimated AI spend in USD for this run; empty when no AI call ran or model pricing is unknown. |
+
+```yaml
+- id: centinela
+  uses: centinela-dev/centinela@v1
+
+- name: Notify on blocking findings
+  if: ${{ steps.centinela.outputs.outcome == 'failure' }}
+  env:
+    BLOCKING: ${{ steps.centinela.outputs.blocking-count }}
+    SIZE: ${{ steps.centinela.outputs.size-label }}
+  run: echo "Centinela found $BLOCKING blocking issue(s) on PR size $SIZE"
+```
+
+When calling the reusable workflow, read the same keys from `needs.<job>.outputs.*` in a downstream job.
+
 ## Versions
 
 Pin `centinela-dev/centinela@v1` for the latest compatible release, or a full commit SHA to review every update yourself.
