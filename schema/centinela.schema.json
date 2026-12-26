@@ -208,6 +208,8 @@
         "fastEffort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
         "exploreModel": {
           "type": ["string", "null"],
+          "minLength": 1,
+          "pattern": "\\S",
           "default": null,
           "description": "Optional model override for the agentic explorer phase; defaults to ai.fastModel."
         },

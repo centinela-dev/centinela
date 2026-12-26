@@ -1102,10 +1102,10 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
   const exploreModel = resolveExploreModel(config, model?.provider);
   const explorePayload = `Inspect this PR and fetch any missing cross-file context (callers, sibling implementations, desktop/Electron policies, sync contracts, overview readers, or open overlapping PRs).\n\n${prompt.user.slice(0, EXPLORE_MAX_PROMPT_CHARS)}`;
   // Keep at most two sliding breakpoints (prior read + current write) so tool results cache across steps.
-  const canCache =
-    maxSteps > 1 &&
-    config.ai.promptCaching !== false &&
-    model?.capabilities?.supportsCaching !== false;
+  const supportsCaching =
+    model?.capabilities?.supportsCaching ??
+    (model?.provider ? providerCapabilities(model.provider).supportsCaching : true);
+  const canCache = maxSteps > 1 && config.ai.promptCaching !== false && supportsCaching !== false;
   const messages = [
     {
       role: 'user',

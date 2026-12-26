@@ -1861,6 +1861,48 @@ test('exploreContext uses sliding-window prompt cache breakpoints across multi-s
       assert.deepEqual(collectBreakpoints(req.messages), [], `${provider} promptCaching=${promptCaching}`);
     }
   }
+
+  // 5. Omitting model.capabilities falls back to providerCapabilities(model.provider).
+  for (const provider of ['openai', 'gemini']) {
+    const reqs = [];
+    let step = 0;
+    await exploreContext({
+      model: {
+        provider,
+        messages: {
+          create: async req => {
+            reqs.push(req);
+            step++;
+            return step < 3
+              ? {
+                  stop_reason: 'tool_use',
+                  content: [{ type: 'tool_use', id: `p${step}`, name: 'list_dir', input: { path: 'src' } }],
+                  usage: { input_tokens: 500, output_tokens: 20 },
+                }
+              : {
+                  stop_reason: 'end_turn',
+                  content: [{ type: 'text', text: 'No cache.' }],
+                  usage: { input_tokens: 500, output_tokens: 20 },
+                };
+          },
+        },
+      },
+      prompt: { user: 'z'.repeat(8000) },
+      client: {},
+      pr: { number: 1, base: { sha: 'a' }, head: { sha: 'b' } },
+      tracked: ['src/a.js'],
+      config: resolveConfig({ ai: { promptCaching: true, maxToolSteps: 4 } }),
+      tier: 'deep',
+    });
+    assert.equal(reqs.length, 3);
+    for (const req of reqs) {
+      assert.deepEqual(
+        collectBreakpoints(req.messages),
+        [],
+        `${provider} without capabilities emits zero breakpoints`
+      );
+    }
+  }
 });
 
 test('exploreContext resolves ai.exploreModel override, falls back to fastModel, and remaps foreign providers', async () => {

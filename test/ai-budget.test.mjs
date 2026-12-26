@@ -743,6 +743,8 @@ test('resolveConfig and schema validate ai.exploreModel', async () => {
   );
   assert.deepEqual(schema.properties.ai.properties.exploreModel.type, ['string', 'null']);
   assert.equal(schema.properties.ai.properties.exploreModel.default, null);
+  assert.equal(schema.properties.ai.properties.exploreModel.minLength, 1);
+  assert.equal(schema.properties.ai.properties.exploreModel.pattern, '\\S');
 });
 
 test('estimateMaxReviewCostUsd and checkMonthlyAiBudget respect ai.exploreModel and sliding-window caching', async () => {
