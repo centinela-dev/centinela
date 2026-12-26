@@ -453,7 +453,7 @@ test('CLI JSON outputs stay clean when rules.custom triggers regex warnings', as
 
     // Doctor --json captures warning inside checks[].
     const doctorOut = [];
-    runDoctorCli(['--dir', dir, '--config', configPath, '--offline', '--json'], line => doctorOut.push(line));
+    await runDoctorCli(['--dir', dir, '--config', configPath, '--offline', '--json'], line => doctorOut.push(line));
     const doctorJson = JSON.parse(doctorOut.join('\n'));
     assert.ok(
       doctorJson.checks.some(c => c.name === 'config-regex' && c.status === 'warn' && /may stall the review/.test(c.detail))

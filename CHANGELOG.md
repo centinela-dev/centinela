@@ -4,6 +4,13 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Automated npm releases with provenance (`.github/workflows/release.yml`, `scripts/validate-release.mjs`):** tagging `vX.Y.Z` (or a prerelease tag `vX.Y.Z-rc.N`) on `main` verifies the repository gates in a read-only job and publishes `centinela-dev` via npm OIDC Trusted Publishing with `--provenance` in an isolated job (routing prereleases to the `next` dist-tag).
+- **Outdated CLI version check (`src/cli-doctor.mjs`):** `centinela doctor` checks the installed version against the latest published `centinela-dev` release on npm and warns when behind (skipped with `--offline` or if the registry is unreachable).
+
+### Changed
+- **Pinned npm CLI installation docs (`README.md`, `README.es.md`, `src/cli.mjs`):** switched primary CLI setup and global install examples from unpinned `github:centinela-dev/centinela` to `centinela-dev@1` and documented provenance verification.
+
 ## [1.16.2] - 2026-12-25
 
 ### Security

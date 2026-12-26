@@ -99,15 +99,15 @@ Once a day it also gives a first review to open contributions it never saw, such
 To onboard another repository in one step with the CLI:
 
 ```bash
-npx github:centinela-dev/centinela init --dir ../<repo> --mode all --provider anthropic --write
-npx github:centinela-dev/centinela check-config ../<repo>/.github/centinela.json
-npx github:centinela-dev/centinela doctor --dir ../<repo>
-npx github:centinela-dev/centinela review --staged --format prompt
+npx centinela-dev@1 init --dir ../<repo> --mode all --provider anthropic --write
+npx centinela-dev@1 check-config ../<repo>/.github/centinela.json
+npx centinela-dev@1 doctor --dir ../<repo>
+npx centinela-dev@1 review --staged --format prompt
 ```
 
-Or install globally (`npm i -g github:centinela-dev/centinela`) to run `centinela init`, `centinela doctor`, and `centinela review` directly.
+Or install globally (`npm i -g centinela-dev@1`) to run `centinela init`, `centinela doctor`, and `centinela review` directly. Pin an exact release with `centinela-dev@<version>`, or use `npx github:centinela-dev/centinela` only when testing unpublished changes from `main`.
 
-Run `centinela doctor` to verify Node version, config schema, local BYOK credentials, `typos`/`ast-grep` binaries, workflow alignment, and, in public repositories, the [event policy](#public-repositories-allow-pull_request_target) (read-only through `gh`; `--offline` skips it). Run `centinela review` locally before opening a PR (`--staged` reads directly from the git index, `--base main` diffs against a branch, `--ai` enables BYOK AI review, and `--format prompt` outputs a structured prompt for coding agents such as Claude Code, Cursor or Antigravity).
+Run `centinela doctor` to verify Node version, config schema, local BYOK credentials, `typos`/`ast-grep` binaries, workflow alignment, whether a newer `centinela-dev` version is published on npm, and, in public repositories, the [event policy](#public-repositories-allow-pull_request_target) (read-only through `gh`; `--offline` skips the npm and `gh` network checks). Run `centinela review` locally before opening a PR (`--staged` reads directly from the git index, `--base main` diffs against a branch, `--ai` enables BYOK AI review, and `--format prompt` outputs a structured prompt for coding agents such as Claude Code, Cursor or Antigravity).
 
 Use `--mode team` for private/internal repositories (generates a safer `pull_request` workflow), `--mode external` for outside-contributor triage, or `--mode all` for both. Add `--schedule` if you also want daily stale reminders and backfill. With `pull_request`, the workflow file comes from the pull request branch, so `team` trusts every same-repo author not to edit it.
 
@@ -285,6 +285,7 @@ From code, pass `onRunComplete(event)` to `triagePullRequest`, `triageIssue` or 
 
 Pin `centinela-dev/centinela@v1` for the latest compatible release, or a full commit SHA to review every update yourself.
 A new rule or message changes the rules version, so each open contribution is reviewed once more after you update.
+The npm package (`centinela-dev`) is published from GitHub Actions on every release tag with provenance attestations. Inspect registry attestations with `npm view centinela-dev@<version> dist.attestations`, or run `npm audit signatures` inside a project that installs `centinela-dev` locally.
 
 ## License
 
