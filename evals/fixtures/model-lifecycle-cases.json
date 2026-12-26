@@ -218,5 +218,28 @@
       "mustFind": ["model-retired"],
       "mustNotFind": []
     }
+  },
+  {
+    "id": "model-lifecycle-python-pep570-and-html-attr",
+    "now": "2026-12-26T00:00:00Z",
+    "title": "feat(api): add completion helper",
+    "body": "Adds helper.\n\n## Why\nAPI helper.\n\n## How to test\nRun tests.",
+    "author": "contributor",
+    "files": [
+      {
+        "filename": "src/complete.py",
+        "status": "added",
+        "patch": "@@ -0,0 +1,2 @@\n+def complete(prompt: str, /, model: str = \"openai/gpt-4o\", ratio: float = 1 / 2):\n"
+      },
+      {
+        "filename": "src/page.html",
+        "status": "added",
+        "patch": "@@ -0,0 +1,2 @@\n+<img src=/logo.png><Chat model=\"gpt-4o\" />\n"
+      }
+    ],
+    "expect": {
+      "mustFind": ["model-retired"],
+      "mustNotFind": []
+    }
   }
 ]

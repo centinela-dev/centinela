@@ -122,10 +122,13 @@ test('findRetiredModelsOnLine precision, recall, and edge cases', () => {
   assert.deepEqual(ids('OPENAI_MODEL=o3', { isConfig: true }), ['o3']);
   assert.deepEqual(ids('default_model = "o3"'), ['o3']);
   assert.deepEqual(ids("const defaultModel = 'o3';"), ['o3']);
+  assert.deepEqual(ids("const AIModel = 'o3';"), ['o3']);
+  assert.deepEqual(ids("const APIModel = 'o3';"), ['o3']);
   assert.deepEqual(ids('model_id: o3', { isConfig: true, isYaml: true }), ['o3']);
   assert.deepEqual(ids("const llmClient = 'o1';"), ['o1']);
   assert.deepEqual(ids("{ id: 'o1', label: 'Option 1' }"), []);
   assert.deepEqual(ids("const remodel = 'o1';"), []);
+  assert.deepEqual(ids("const MODELING = 'o3';"), []);
   assert.deepEqual(ids("const modeling = 'o3';"), []);
   assert.deepEqual(ids("const code = 'o3';"), []);
   assert.deepEqual(ids('result = o3'), []);
@@ -150,8 +153,15 @@ test('findRetiredModelsOnLine precision, recall, and edge cases', () => {
   assert.deepEqual(ids('#![allow(dead_code)] const M: &str = "gpt-5";'), ['gpt-5']);
   assert.deepEqual(ids('let model = #"gpt-5"#'), ['gpt-5']);
   assert.deepEqual(ids('let model = ##"gpt-5"##'), ['gpt-5']);
+  assert.deepEqual(ids('  #"gpt-5"#,'), ['gpt-5']);
+  assert.deepEqual(ids('  ##"gpt-5"##,'), ['gpt-5']);
   assert.deepEqual(ids('const MODEL: &\'static str = "gpt-5"; // don\'t change'), ['gpt-5']);
   assert.deepEqual(ids('fn f<\'a>(s: &\'a str) { const m = "gpt-5"; } // it\'s fine'), ['gpt-5']);
+  assert.deepEqual(ids('fn f<T: \'static>() { const M = "gpt-5"; } // don\'t'), ['gpt-5']);
+  assert.deepEqual(ids('fn f(x: Box<dyn Trait + \'static>) { const M = "gpt-5"; } // don\'t'), ['gpt-5']);
+  assert.deepEqual(ids('fn f<\'a, \'b>() { const M = "gpt-5"; } // don\'t'), ['gpt-5']);
+  assert.deepEqual(ids('model: \'gpt-4o\''), ['gpt-4o']);
+  assert.deepEqual(ids("('gpt-5')"), ['gpt-5']);
   assert.deepEqual(ids('<p>Don\'t use "gpt-5", it\'s retired</p>'), ['gpt-5']);
   assert.deepEqual(ids("m = r'gpt-5'"), ['gpt-5']);
   assert.deepEqual(ids("a='\\' b='gpt-4o'", { isConfig: true }), ['gpt-4o']);
@@ -162,6 +172,9 @@ test('findRetiredModelsOnLine precision, recall, and edge cases', () => {
   assert.deepEqual(ids('const re = /\\/"/; const m = "gpt-4o";'), ['gpt-4o']);
   assert.deepEqual(ids('return /"/g.test(s) ? "gpt-4o" : "gpt-6-luna";'), ['gpt-4o']);
   assert.deepEqual(ids('const ratio = a / b; const m = "gpt-4o";'), ['gpt-4o']);
+  assert.deepEqual(ids('def complete(prompt: str, /, model: str = "openai/gpt-4o"):'), ['gpt-4o']);
+  assert.deepEqual(ids('def complete(prompt: str, /, model: str = "gpt-4o", ratio: float = 1 / 2):'), ['gpt-4o']);
+  assert.deepEqual(ids('<img src=/logo.png><Chat model="gpt-4o" />'), ['gpt-4o']);
   assert.deepEqual(ids('<p>Don\'t</p><Chat model="gpt-4o" />'), ['gpt-4o']);
   assert.deepEqual(ids('A=/foo MODEL="gpt-4o" B=/bar', { isConfig: true }), ['gpt-4o']);
 
@@ -219,6 +232,11 @@ test('findRetiredModelsOnLine precision, recall, and edge cases', () => {
     ["const m = 'gpt-6.2-sol'; // was 'gpt-5'"],
     ["const m = 'gpt-6.2-sol'; /* was 'gpt-5' */"],
     ["const m = 'gpt-6.2-sol' # was 'gpt-5'"],
+    ['model: gpt-6.2-sol #"gpt-5"#', { isConfig: true, isYaml: true }],
+    ["model = 'gpt-6.2-sol' #\"old\" 'gpt-5'"],
+    ['/* note */ # was "gpt-5"'],
+    ['<!-- note --> # was "gpt-5"'],
+    ['const obj = { msg: \'do not use "gpt-5"\', model: \'gpt-6.2-sol\' };'],
     ['<Chat model="gpt-6.2-sol" /><!-- was "gpt-5" -->'],
     ['- gpt-5', { isConfig: false, isYaml: false }],
   ];
@@ -251,6 +269,10 @@ test('findRetiredModelsOnLine runs in linear time on pathological lines', () => 
     ['repeated single quotes', "'".repeat(50_000)],
     ['repeated html comment openers', '<!--'.repeat(20_000)],
     ['repeated unclosed regex char class', '= /a[b '.repeat(10_000)],
+    ['repeated rejected regex char class', `${'= /a[b '.repeat(10_000)}]/z`],
+    ['repeated swift raw openers', '#"'.repeat(20_000)],
+    ['repeated hash characters', '#'.repeat(50_000)],
+    ['inline repeated hash characters', `a ${'#'.repeat(50_000)}`],
   ];
   for (const [label, line] of stressCases) {
     const start = performance.now();

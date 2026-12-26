@@ -108,9 +108,10 @@ export const CONTEXT_REQUIRED_IDS = new Set(['o1', 'o3']);
 
 const MS_PER_DAY = 86_400_000;
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
-const COMMENT_LINE = /^\s*(?:\/\/|\*(?:\s|$|\/)|#(?!\s*define\b|!?\[))/;
+const COMMENT_LINE = /^\s*(?:\/\/|\*(?:\s|$|\/)|#(?!\s*define\b|!?\[|#*\"))/;
+const CONFIG_COMMENT_LINE = /^\s*(?:\/\/|\*(?:\s|$|\/)|#)/;
 const MODEL_CONTEXT_RE =
-  /(?:^|[^A-Za-z])(?:(?:models?|openai|openAI|openAi|llm|Models?|OpenAI|OpenAi|Llm)(?=$|[^a-z])|(?:MODELS?|OPENAI|LLM)(?=$|[^A-Za-z]|[A-Z][a-z]))|[a-z](?:Models?|OpenAI|OpenAi|LLM|Llm)(?=$|[^a-z])/;
+  /(?:^|[^A-Za-z])(?:(?:models?|openai|openAI|openAi|llm|Models?|OpenAI|OpenAi|Llm)(?=$|[^a-z])|(?:MODELS?|OPENAI|LLM)(?=$|[^A-Za-z]|[A-Z][a-z]))|[A-Za-z](?:Models?|OpenAI|OpenAi|Llm)(?=$|[^a-z])|[a-z]LLM(?=$|[^a-z])/;
 const PY_STRING_PREFIXES = new Set(['r', 'f', 'b', 'u', 'rf', 'fr', 'rb', 'br']);
 const REGEX_PREFIX_CHARS = new Set([
   '=', '(', ',', ':', '[', '{', ';', '!', '?', '&', '|', '^', '~', '+', '-', '*', '%',
@@ -118,6 +119,27 @@ const REGEX_PREFIX_CHARS = new Set([
 const REGEX_PREFIX_KEYWORDS = new Set([
   'return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete', 'await', 'yield', 'new', 'else', 'do',
 ]);
+const REGEX_FLAGS_RE = /^[dgimsuvy]*$/;
+const REGEX_FOLLOW_KEYWORDS = new Set(['in', 'instanceof', 'of']);
+const RUST_LIFETIME_PREV = new Set(['&', '<', ':', '+', ',']);
+const RUST_LIFETIME_AFTER = new Set(['>', ')', ',', '+', ';', '{', '}', ']', '=']);
+const REGEX_LITERAL_EXTENSIONS = [
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.jsx',
+  '.ts',
+  '.mts',
+  '.cts',
+  '.tsx',
+  '.vue',
+  '.svelte',
+  '.astro',
+  '.rb',
+  '.pl',
+  '.pm',
+  '.awk',
+];
 
 const CONFIG_EXTENSIONS = [
   '.yml',
@@ -150,6 +172,11 @@ function basenameLower(filename = '') {
 function isYamlFile(filename = '') {
   const base = basenameLower(filename);
   return base.endsWith('.yml') || base.endsWith('.yaml');
+}
+
+function isRegexLiteralFile(filename = '') {
+  const base = basenameLower(filename);
+  return REGEX_LITERAL_EXTENSIONS.some(ext => base.endsWith(ext));
 }
 
 export function isConfigFile(filename = '') {
@@ -246,12 +273,91 @@ function isSingleQuotePrefixBlocked(text, i) {
   return !PY_STRING_PREFIXES.has(text.slice(start, i).toLowerCase());
 }
 
+function rustLifetimeEnd(text, i, prevNonSpace) {
+  if (!RUST_LIFETIME_PREV.has(prevNonSpace)) return -1;
+  const first = text[i + 1];
+  if (!first || !/[A-Za-z_]/.test(first)) return -1;
+  let end = i + 2;
+  while (end < text.length && /[A-Za-z0-9_]/.test(text[end])) end++;
+  const next = text[end];
+  if (!next || RUST_LIFETIME_AFTER.has(next)) return end;
+  if (next === ' ' || next === '\t') {
+    let k = end;
+    while (k < text.length && (text[k] === ' ' || text[k] === '\t')) k++;
+    if (k >= text.length || RUST_LIFETIME_AFTER.has(text[k])) return end;
+  }
+  return -1;
+}
+
+function tryScanRegexLiteral(text, i, prevNonSpace) {
+  // Reject Python PEP 570 positional-only parameter separator: `def f(a, /, b)` or `def f(a, /)`.
+  if (prevNonSpace === ',') {
+    const next = text[i + 1];
+    if ((next === ',' || next === ')') && text[i + 2] !== '/') {
+      return { end: -1, scanned: 1, unclosed: false };
+    }
+    if (next === ' ' || next === '\t') {
+      let k = i + 1;
+      while (k < text.length && (text[k] === ' ' || text[k] === '\t')) k++;
+      if (text[k] === ',' || text[k] === ')') {
+        return { end: -1, scanned: k - i, unclosed: false };
+      }
+    }
+  }
+  let j = i + 1;
+  let inClass = false;
+  let closed = false;
+  let sawHtmlTagBoundary = false;
+  while (j < text.length) {
+    const c = text[j];
+    if (c === '\\') {
+      j += 2;
+      continue;
+    }
+    if (c === '[') inClass = true;
+    else if (c === ']' && inClass) inClass = false;
+    else if (c === '>' && !inClass && text[j + 1] === '<') sawHtmlTagBoundary = true;
+    else if (c === '/' && !inClass) {
+      closed = true;
+      break;
+    }
+    j++;
+  }
+  const scanned = j - i;
+  if (!closed) return { end: -1, scanned, unclosed: true };
+  if (sawHtmlTagBoundary || text[j + 1] === '>') {
+    return { end: -1, scanned, unclosed: false };
+  }
+  let f = j + 1;
+  while (f < text.length && isIdentChar(text[f])) f++;
+  if (f > j + 1 && !REGEX_FLAGS_RE.test(text.slice(j + 1, f))) {
+    return { end: -1, scanned: f - i, unclosed: false };
+  }
+  let after = f;
+  while (after < text.length && (text[after] === ' ' || text[after] === '\t')) after++;
+  if (after < text.length && /[0-9]/.test(text[after])) {
+    return { end: -1, scanned: after - i, unclosed: false };
+  }
+  if (after < text.length && /[A-Za-z_$]/.test(text[after])) {
+    let wEnd = after + 1;
+    while (wEnd < text.length && isIdentChar(text[wEnd])) wEnd++;
+    if (!REGEX_FOLLOW_KEYWORDS.has(text.slice(after, wEnd))) {
+      return { end: -1, scanned: wEnd - i, unclosed: false };
+    }
+  }
+  return { end: j, scanned, unclosed: false };
+}
+
 /** Linear-time scanner for quoted literals, skipping comments/regexes and recovering from lone quotes. */
-function extractQuotedLiterals(text, { isConfig = false, isYaml = false } = {}) {
+function extractQuotedLiterals(
+  text,
+  { isConfig = false, isYaml = false, allowRegex = !isConfig && !isYaml } = {}
+) {
   const literals = [];
   const unclosed = new Set();
   const unclosedRaw = new Set();
   let unclosedRegex = false;
+  let regexWastedChars = 0;
   let seenNonSpace = false;
   let prevNonSpace = '';
   let inWord = false;
@@ -287,38 +393,23 @@ function extractQuotedLiterals(text, { isConfig = false, isYaml = false } = {}) 
       continue;
     }
 
-    if (ch === '/' && !isConfig && !isYaml && !unclosedRegex) {
+    if (ch === '/' && allowRegex && !unclosedRegex && regexWastedChars <= text.length) {
       const canStartRegex =
         prevNonSpace === '' ||
         REGEX_PREFIX_CHARS.has(prevNonSpace) ||
         (lastWordStart >= 0 && REGEX_PREFIX_KEYWORDS.has(text.slice(lastWordStart, lastWordEnd)));
       if (canStartRegex) {
-        let j = i + 1;
-        let inClass = false;
-        let closed = false;
-        while (j < text.length) {
-          const c = text[j];
-          if (c === '\\') {
-            j += 2;
-            continue;
-          }
-          if (c === '[') inClass = true;
-          else if (c === ']' && inClass) inClass = false;
-          else if (c === '/' && !inClass) {
-            closed = true;
-            break;
-          }
-          j++;
-        }
-        if (closed) {
+        const probe = tryScanRegexLiteral(text, i, prevNonSpace);
+        if (probe.end >= 0) {
           inWord = false;
           lastWordStart = -1;
           prevNonSpace = '/';
           seenNonSpace = true;
-          i = j;
+          i = probe.end;
           continue;
         }
-        unclosedRegex = true;
+        regexWastedChars += probe.scanned;
+        if (probe.unclosed) unclosedRegex = true;
       }
     }
 
@@ -326,29 +417,36 @@ function extractQuotedLiterals(text, { isConfig = false, isYaml = false } = {}) 
       let k = i;
       while (k < text.length && text[k] === '#') k++;
       const hashes = k - i;
-      if (text[k] === '"') {
+      if (!isConfig && !isYaml && text[k] === '"') {
+        const delim = `"${'#'.repeat(hashes)}`;
+        const close = hashes <= 4 && !unclosedRaw.has(hashes) ? text.indexOf(delim, k + 1) : -1;
+        if (close >= 0) {
+          seenNonSpace = true;
+          inWord = false;
+          lastWordStart = -1;
+          literals.push(text.slice(k + 1, close));
+          prevNonSpace = '#';
+          i = close + hashes;
+          continue;
+        }
+        // Unclosed #+" after whitespace or at line start is a # comment, not a Swift raw string.
+        if (!seenNonSpace || /\s/.test(text[i - 1])) break;
+        if (hashes <= 4) unclosedRaw.add(hashes);
         seenNonSpace = true;
         inWord = false;
         lastWordStart = -1;
-        if (hashes <= 2 && !unclosedRaw.has(hashes)) {
-          const delim = hashes === 1 ? '"#' : '"##';
-          const close = text.indexOf(delim, k + 1);
-          if (close >= 0) {
-            literals.push(text.slice(k + 1, close));
-            prevNonSpace = '#';
-            i = close + hashes;
-            continue;
-          }
-          unclosedRaw.add(hashes);
-          prevNonSpace = '"';
-          i = k;
-          continue;
-        }
-        prevNonSpace = '#';
-        i = unclosedRaw.has(hashes) ? k : k - 1;
+        prevNonSpace = '"';
+        i = k;
         continue;
       }
-      if (seenNonSpace && /\s/.test(text[i - 1])) break;
+      if (isConfig || isYaml) {
+        if (!seenNonSpace || /\s/.test(text[i - 1])) break;
+      } else if (
+        (seenNonSpace && /\s/.test(text[i - 1])) ||
+        (!seenNonSpace && !/^(?:\s*define\b|!?\[)/.test(text.slice(i + 1, i + 16)))
+      ) {
+        break;
+      }
       seenNonSpace = true;
       inWord = false;
       lastWordStart = -1;
@@ -359,11 +457,21 @@ function extractQuotedLiterals(text, { isConfig = false, isYaml = false } = {}) 
 
     if (ch === "'" || ch === '"' || ch === '`') {
       seenNonSpace = true;
-      if (ch === "'" && isSingleQuotePrefixBlocked(text, i)) {
-        inWord = false;
-        lastWordStart = -1;
-        prevNonSpace = ch;
-        continue;
+      if (ch === "'") {
+        if (isSingleQuotePrefixBlocked(text, i)) {
+          inWord = false;
+          lastWordStart = -1;
+          prevNonSpace = ch;
+          continue;
+        }
+        const lifetimeEnd = !isConfig && !isYaml ? rustLifetimeEnd(text, i, prevNonSpace) : -1;
+        if (lifetimeEnd > i) {
+          inWord = false;
+          lastWordStart = -1;
+          prevNonSpace = text[lifetimeEnd - 1];
+          i = lifetimeEnd - 1;
+          continue;
+        }
       }
       if (unclosed.has(ch)) {
         inWord = false;
@@ -477,10 +585,15 @@ function resolveModelEntry(token, byId, getModelContext) {
 /** Finds unique retired or soon-to-retire catalog entries referenced on a single added line. */
 export function findRetiredModelsOnLine(
   text,
-  { isConfig = false, isYaml = false, byId = MODEL_LIFECYCLE_BY_ID } = {}
+  {
+    isConfig = false,
+    isYaml = false,
+    allowRegex = !isConfig && !isYaml,
+    byId = MODEL_LIFECYCLE_BY_ID,
+  } = {}
 ) {
-  if (!text || COMMENT_LINE.test(text)) return [];
-  const candidates = extractQuotedLiterals(text, { isConfig, isYaml });
+  if (!text || (isConfig || isYaml ? CONFIG_COMMENT_LINE : COMMENT_LINE).test(text)) return [];
+  const candidates = extractQuotedLiterals(text, { isConfig, isYaml, allowRegex });
   if (isConfig || isYaml) {
     candidates.push(...extractConfigTokens(text, isYaml));
   }
@@ -520,8 +633,9 @@ export function checkRetiredModels({
     if (isTest(file.filename) || isSkippedDocPath(file.filename)) continue;
     const isConfig = isConfigFile(file.filename);
     const isYaml = isYamlFile(file.filename);
+    const allowRegex = !isConfig && !isYaml && isRegexLiteralFile(file.filename);
     for (const { line, text } of addedLines(file.patch)) {
-      const matches = findRetiredModelsOnLine(text, { isConfig, isYaml, byId });
+      const matches = findRetiredModelsOnLine(text, { isConfig, isYaml, allowRegex, byId });
       for (const matched of matches) {
         const { severity, daysUntil } = modelRetirementSeverity(matched.retiresOn, nowMs);
         results.push({
