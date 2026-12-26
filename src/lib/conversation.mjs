@@ -1,4 +1,5 @@
 import { resolveReviewLanguage } from './ai.mjs';
+import { sanitizeProse } from './core.mjs';
 import { resolveModelForProvider } from './providers.mjs';
 
 export const FEEDBACK_MARKER = '<!-- centinela-feedback';
@@ -107,12 +108,7 @@ export async function answerThread({
 }
 
 export function renderThreadReply({ result, parentFp }) {
-  const clean = String(result.reply ?? '')
-    .slice(0, 1200)
-    .replace(/@(?=\w)/g, '@\u200b')
-    .replace(/!\[/g, '[')
-    .replace(/</g, '&lt;')
-    .trim();
+  const clean = sanitizeProse(result.reply ?? '', 1200, { collapseNewlines: false });
   const meta = [
     `outcome=${result.outcome}`,
     ...(parentFp ? [`fp=${parentFp}`] : []),
@@ -257,6 +253,7 @@ export async function verifyOpenThreads(args) {
   const seed = Number.parseInt(String(args.pr?.head?.sha ?? '').slice(0, 8), 16) || 0;
   const offset = threads.length > cap ? seed % threads.length : 0;
   const ordered = [...threads.slice(offset), ...threads.slice(0, offset)];
+  const contentCache = new Map();
   for (let i = 0; i < ordered.length; i += THREAD_BATCH) {
     const batch = ordered.slice(i, i + THREAD_BATCH);
     if (i / THREAD_BATCH >= MAX_THREAD_BATCHES) {
@@ -264,7 +261,7 @@ export async function verifyOpenThreads(args) {
       continue;
     }
     // A failed batch stays open without discarding verdicts already paid for in earlier batches.
-    const result = await verifyThreadBatch({ ...args, threads: batch }).catch(err => ({
+    const result = await verifyThreadBatch({ ...args, threads: batch, contentCache }).catch(err => ({
       resolved: [],
       stillOpen: batch,
       usage: null,
@@ -296,11 +293,12 @@ async function verifyThreadBatch({
   fileAt,
   language = 'en',
   config,
+  contentCache = new Map(),
 }) {
   if (!threads.length || !model) return { resolved: [], stillOpen: threads, usage: null };
   const bounded = threads.slice(0, THREAD_BATCH);
   const fileMap = new Map(files.map(f => [f.filename, f]));
-  const contentCache = new Map();
+  const toFetch = [];
   for (const t of bounded) {
     if (!t.path || contentCache.has(t.path)) continue;
     const entry = fileMap.get(t.path);
@@ -308,8 +306,13 @@ async function verifyThreadBatch({
       contentCache.set(t.path, null);
       continue;
     }
-    const text = fileAt ? await fileAt(t.path, pr.head.sha).catch(() => null) : null;
-    contentCache.set(t.path, text);
+    if (!toFetch.includes(t.path)) toFetch.push(t.path);
+  }
+  if (toFetch.length) {
+    const fetched = await Promise.all(
+      toFetch.map(async p => [p, fileAt ? await fileAt(p, pr.head.sha).catch(() => null) : null])
+    );
+    for (const [p, text] of fetched) contentCache.set(p, text);
   }
 
   const blocks = bounded.map(t => {
@@ -383,12 +386,7 @@ async function verifyThreadBatch({
   for (const t of threads) {
     const decision = byId.get(t.id);
     if (decision?.status === 'addressed') {
-      const reason = String(decision.reason ?? '')
-        .slice(0, 200)
-        .replace(/@(?=\w)/g, '@\u200b')
-        .replace(/!\[/g, '[')
-        .replace(/</g, '&lt;')
-        .trim();
+      const reason = sanitizeProse(decision.reason ?? '', 200);
       resolved.push({ ...t, reason });
     } else {
       stillOpen.push(t);

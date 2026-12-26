@@ -595,8 +595,25 @@ export function readMarker(text = '') {
   return parseMarker(text)?.key ?? null;
 }
 
-export function readApproval(text = '') {
-  return parseMarker(text)?.approved ?? null;
+/**
+ * Neutralizes `@mentions`, Markdown images, and raw HTML outside backtick code spans so untrusted
+ * model/PR prose can be rendered safely in GitHub comments without corrupting inline code.
+ */
+export function sanitizeProse(text = '', max = 700, { collapseNewlines = true } = {}) {
+  let raw = String(text ?? '').slice(0, max);
+  if (collapseNewlines) raw = raw.replace(/\s*\n\s*/g, ' ');
+  return raw
+    .split(/(`[^`]*`)/)
+    .map(part =>
+      part.startsWith('`') && part.endsWith('`') && part.length > 1
+        ? part
+        : part
+            .replace(/@(?=\w)/g, '@\u200b')
+            .replace(/!\[/g, '[')
+            .replace(/</g, '&lt;')
+    )
+    .join('')
+    .trim();
 }
 
 const MAX_SEEN = 100;

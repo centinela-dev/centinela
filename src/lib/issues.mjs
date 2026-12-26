@@ -1,4 +1,4 @@
-import { sha256 } from './core.mjs';
+import { sanitizeProse, sha256 } from './core.mjs';
 import { resolveReviewLanguage } from './ai.mjs';
 
 export const ISSUE_AI_MARKER = '<!-- centinela-issue-ai';
@@ -100,12 +100,13 @@ export async function loadLinkedIssues({ client, pr, repo = '', limit = 3 } = {}
   if (!client?.issue || !pr) return [];
   const nums = extractLinkedIssueNumbers({ title: pr.title, body: pr.body, repo, limit });
   if (!nums.length) return [];
+  const items = await Promise.all(nums.map(num => client.issue(num).catch(() => null)));
   const loaded = [];
-  for (const num of nums) {
-    const item = await client.issue(num).catch(() => null);
+  for (let i = 0; i < nums.length; i++) {
+    const item = items[i];
     if (!item || item.pull_request) continue;
     loaded.push({
-      number: num,
+      number: nums[i],
       title: String(item.title ?? '').slice(0, 200),
       state: String(item.state ?? 'open'),
       body: String(item.body ?? '').slice(0, 1500),
@@ -135,9 +136,16 @@ export async function loadCitedCode({ client, body, ref = 'main', tracked = [] }
   if (!client?.fileAt) return [];
   const known = tracked.length ? new Set(tracked) : null;
   const refs = extractCitedLocations(body).filter(r => !known || known.has(r.file));
+  if (!refs.length) return [];
+  const uniqueFiles = [...new Set(refs.map(r => r.file))];
+  const texts = new Map(
+    await Promise.all(
+      uniqueFiles.map(async file => [file, await client.fileAt(file, ref).catch(() => null)])
+    )
+  );
   const snippets = [];
   for (const loc of refs) {
-    const text = await client.fileAt(loc.file, ref).catch(() => null);
+    const text = texts.get(loc.file);
     if (!text) continue;
     const lines = text.split('\n');
     const from = Math.max(1, loc.start - 12);
@@ -283,13 +291,7 @@ export const issueAiKey = issue =>
 export const readIssueAiKey = (body = '') =>
   body.match(/^<!-- centinela-issue-ai key=([a-f0-9]+) -->/)?.[1] ?? null;
 
-const clean = (text = '', max = 900) =>
-  String(text)
-    .slice(0, max)
-    .replace(/@(?=\w)/g, '@\u200b')
-    .replace(/!\[/g, '[')
-    .replace(/</g, '&lt;')
-    .trim();
+const clean = (text = '', max = 900) => sanitizeProse(text, max, { collapseNewlines: false });
 
 export function renderIssueAiComment({
   issue,

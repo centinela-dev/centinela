@@ -339,6 +339,15 @@ export function checkPatterns(ctx) {
   const isTest = matcher(ctx.config.paths.tests);
   const rules = [...(ctx.rules ?? []), ...customRules(ctx.config)];
   const skippedByFile = new Map();
+  const parsedLines = new Map();
+  const linesFor = file => {
+    let list = parsedLines.get(file.filename);
+    if (!list) {
+      list = addedLines(file.patch);
+      parsedLines.set(file.filename, list);
+    }
+    return list;
+  };
   for (const rule of rules) {
     const inPaths = rule.paths ? matcher(rule.paths) : () => true;
     const excluded = matcher(rule.exclude ?? []);
@@ -353,7 +362,7 @@ export function checkPatterns(ctx) {
         results.push(finding(rule.id, rule.severity, params, { file: name }));
         continue;
       }
-      for (const { line, text } of addedLines(file.patch)) {
+      for (const { line, text } of linesFor(file)) {
         if (enforceLineLimit && text.length > MAX_PATTERN_LINE_LENGTH) {
           const skipped = skippedByFile.get(name) ?? { lines: new Set(), custom: new Set(), rules: [] };
           skippedByFile.set(name, skipped);

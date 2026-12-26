@@ -1,4 +1,4 @@
-import { addedLines, matcher } from './core.mjs';
+import { matcher } from './core.mjs';
 
 export const MAX_COMMENT_CHARS = 55_000;
 
@@ -41,22 +41,38 @@ const CONFIG_PATTERNS = [
 
 const CODE_EXT = /\.(?:[cm]?[jt]sx?|go|rs|py|rb|java|kt|swift|c|cc|cpp|h|hpp|cs|php|sh)$/;
 
+const MATCH_DB = matcher(DB_PATTERNS);
+const MATCH_DOC = matcher(DOC_PATTERNS);
+const MATCH_CONFIG = matcher(CONFIG_PATTERNS);
+const DEFAULT_TEST_PATTERNS = ['**/*.test.*', '**/*.spec.*', '**/test/**', '**/tests/**'];
+const DEFAULT_UI_PATTERNS = ['**/*.tsx', '**/*.jsx', '**/*.vue', '**/*.svelte', '**/*.css', '**/*.scss', '**/*.html'];
+const DEFAULT_SOURCE_PATTERNS = ['src/**', 'lib/**', 'cmd/**', 'internal/**', 'pkg/**'];
+const MATCH_DEFAULT_TESTS = matcher(DEFAULT_TEST_PATTERNS);
+const MATCH_DEFAULT_UI = matcher(DEFAULT_UI_PATTERNS);
+const MATCH_DEFAULT_SOURCE = matcher(DEFAULT_SOURCE_PATTERNS);
+
+function layerMatchers(config) {
+  return {
+    isTest: config?.paths?.tests ? matcher(config.paths.tests) : MATCH_DEFAULT_TESTS,
+    isUi: config?.paths?.ui ? matcher(config.paths.ui) : MATCH_DEFAULT_UI,
+    isSource: config?.paths?.source ? matcher(config.paths.source) : MATCH_DEFAULT_SOURCE,
+  };
+}
+
+function classifyWith(name, matchers) {
+  if (!name) return 'other';
+  if (matchers.isTest(name)) return 'tests';
+  if (MATCH_DOC(name)) return 'docs';
+  if (MATCH_DB(name)) return 'db';
+  if (MATCH_CONFIG(name)) return 'config';
+  if (matchers.isUi(name)) return 'ui';
+  if (matchers.isSource(name) || CODE_EXT.test(name)) return 'api';
+  return 'other';
+}
+
 /** Classifies a repository path into an ordered architectural layer. */
 export function classifyLayer(filename = '', config = {}) {
-  const name = String(filename ?? '');
-  if (!name) return 'other';
-  const isTest = matcher(config?.paths?.tests ?? ['**/*.test.*', '**/*.spec.*', '**/test/**', '**/tests/**']);
-  if (isTest(name)) return 'tests';
-  if (matcher(DOC_PATTERNS)(name)) return 'docs';
-  if (matcher(DB_PATTERNS)(name)) return 'db';
-  if (matcher(CONFIG_PATTERNS)(name)) return 'config';
-  const isUi = matcher(
-    config?.paths?.ui ?? ['**/*.tsx', '**/*.jsx', '**/*.vue', '**/*.svelte', '**/*.css', '**/*.scss', '**/*.html']
-  );
-  if (isUi(name)) return 'ui';
-  const isSource = matcher(config?.paths?.source ?? ['src/**', 'lib/**', 'cmd/**', 'internal/**', 'pkg/**']);
-  if (isSource(name) || CODE_EXT.test(name)) return 'api';
-  return 'other';
+  return classifyWith(String(filename ?? ''), layerMatchers(config));
 }
 
 const EXPORT_PATTERNS = [
@@ -116,20 +132,29 @@ function fileChangedLines(file) {
 }
 
 /** Deterministic zero-API review effort estimate on a 1–5 scale. */
-export function estimateEffort({ files = [], config = {} }) {
-  const ignored = matcher([...(config?.size?.ignore ?? []), ...(config?.paths?.generated ?? [])]);
+export function estimateEffort({ files = [], config = {}, _analyzed = null }) {
+  const matchers = _analyzed ? null : layerMatchers(config);
+  const ignored = _analyzed ? null : matcher([...(config?.size?.ignore ?? []), ...(config?.paths?.generated ?? [])]);
   const sensitive = matcher(config?.paths?.sensitive ?? []);
-  const relevant = files.filter(f => f?.filename && !ignored(f.filename));
+  const entries =
+    _analyzed ??
+    files
+      .filter(f => f?.filename && !ignored(f.filename))
+      .map(file => ({
+        file,
+        layer: classifyWith(file.filename, matchers),
+        sigs: extractExportedSignatures(file.patch),
+      }));
   let lines = 0;
   let sensitiveCount = 0;
   let exportedChanges = 0;
   const layerSet = new Set();
 
-  for (const file of relevant) {
+  for (const { file, layer, sigs } of entries) {
     lines += fileChangedLines(file);
     if (sensitive(file.filename)) sensitiveCount++;
-    layerSet.add(classifyLayer(file.filename, config));
-    exportedChanges += extractExportedSignatures(file.patch).length;
+    layerSet.add(layer);
+    exportedChanges += sigs.length;
   }
 
   let score = 1;
@@ -145,7 +170,7 @@ export function estimateEffort({ files = [], config = {} }) {
   return {
     score,
     lines,
-    fileCount: relevant.length,
+    fileCount: entries.length,
     layers,
     sensitiveCount,
     exportedChanges,
@@ -227,20 +252,25 @@ const WALKTHROUGH_TEXT = {
 export function buildWalkthrough({ files = [], config = {}, language = 'en' } = {}) {
   if (config?.pullRequest?.walkthrough === false) return null;
   const ignored = matcher([...(config?.size?.ignore ?? []), ...(config?.paths?.generated ?? [])]);
-  const relevant = files.filter(f => f?.filename && !ignored(f.filename));
-  const effort = estimateEffort({ files: relevant, config });
+  const matchers = layerMatchers(config);
+  const analyzed = files
+    .filter(f => f?.filename && !ignored(f.filename))
+    .map(file => ({
+      file,
+      layer: classifyWith(file.filename, matchers),
+      sigs: extractExportedSignatures(file.patch),
+    }));
+  const effort = estimateEffort({ files, config, _analyzed: analyzed });
   if (effort.fileCount < 3 || effort.lines < 40) return null;
 
   const grouped = new Map();
   const exportNotes = [];
-  for (const file of relevant) {
-    const layer = classifyLayer(file.filename, config);
+  for (const { file, layer, sigs } of analyzed) {
     const list = grouped.get(layer) ?? [];
     list.push(file);
     grouped.set(layer, list);
-    const sigs = extractExportedSignatures(file.patch, 6);
     if (sigs.length) {
-      exportNotes.push({ file: file.filename, sigs });
+      exportNotes.push({ file: file.filename, sigs: sigs.slice(0, 6) });
     }
   }
   const orderedGroups = LAYER_ORDER.filter(l => grouped.has(l)).map(layer => ({
@@ -372,9 +402,4 @@ export function enforceCommentBudget(sections = [], maxChars = MAX_COMMENT_CHARS
     }
   }
   return rendered.slice(0, maxChars);
-}
-
-/** Counts added lines in a file patch (exported for local CLI parity). */
-export function countAddedLines(patch = '') {
-  return addedLines(patch).length;
 }

@@ -6,10 +6,10 @@
  *   centinela doctor [flags]        Diagnose config, provider credentials, binaries, and workflow
  *   centinela check-config [path]   Validate a Centinela config file locally
  */
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { isDirectExecution } from './cli-utils.mjs';
 import { parseConfig } from './lib/config.mjs';
 import { runDoctorCli } from './cli-doctor.mjs';
 import { runInitCli } from './cli-init.mjs';
@@ -31,15 +31,6 @@ Usage:
 
 const CHECK_CONFIG_USAGE = `Usage:
   centinela check-config [path]   Validate .github/centinela.json (or a given file)`;
-
-function isDirectExecution(metaUrl) {
-  if (!process.argv[1]) return false;
-  try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(metaUrl));
-  } catch {
-    return path.resolve(process.argv[1]) === fileURLToPath(metaUrl);
-  }
-}
 
 export function checkConfigFile(filePath = '.github/centinela.json', { warn = null } = {}) {
   const resolved = path.resolve(filePath);
