@@ -93,7 +93,7 @@ Events that run on pull request merge refs (`pull_request` in `mode: "team"`, `p
 )
 ```
 
-On `refs/pull/<n>/merge`, the workflow file comes from the pull request itself, so `startsWith(".../centinela.yml@refs/pull/")` trusts everyone with push access to edit `centinela.yml`; leave the second clause out unless WIF is needed on those events, and never weaken `@refs/heads/main` for `pull_request_target`. List only the events your workflow enables. If you also run the Tier 2 template, accept `centinela-execute.yml` too. Renaming the file or the default branch makes Claude answer 401 until you update the rule.
+On `refs/pull/<n>/merge`, the workflow file comes from the pull request itself, so `startsWith(".../centinela.yml@refs/pull/")` trusts everyone with push access to edit `centinela.yml`; leave the second clause out unless WIF is needed on those events, and never weaken `@refs/heads/main` for `pull_request_target`. On private or internal repositories, keep *"Send write tokens to workflows from pull requests"* disabled so read-only fork pull requests cannot mint OIDC tokens matching `@refs/pull/`. When calling the reusable workflow, also pin `claims.job_workflow_ref` in the PR-ref clause (for example, `&& claims.job_workflow_ref.startsWith("centinela-dev/centinela/.github/workflows/reusable-centinela.yml@")`) so a pull request editing `centinela.yml` cannot replace the reusable workflow call with an arbitrary step that exchanges the token directly. List only the events your workflow enables. If you also run the Tier 2 template, accept `centinela-execute.yml` too. Renaming the file or the default branch makes Claude answer 401 until you update the rule.
 
 A dedicated workspace with a monthly spend limit caps what reviews can cost.
 

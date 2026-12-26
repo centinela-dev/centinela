@@ -3847,6 +3847,35 @@ test('findReusableSecretsInherit detects secrets: inherit on Centinela reusable 
     { job: 'local-unquoted', target: 'reusable-centinela.yml' },
   ]);
 
+  // Extended YAML forms: multiline plain, block scalar, flow map, escapes, anchors/tags, quoted keys, decoy jobs:.
+  const extended = [
+    'name: "CI',
+    'jobs:',
+    '  decoy:',
+    '    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1',
+    '    secrets: inherit',
+    '"',
+    '"jobs" :',
+    '  multiline-plain:',
+    '    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1',
+    '    secrets:',
+    '      inherit',
+    '  block-folded:',
+    '    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1',
+    '    secrets: >-',
+    '      inherit',
+    '  flow-job: { "uses": "centinela-dev/centinela/.github/workflows/reusable-centinela-execute.yml@v1", "secrets": "\\x69nherit" }',
+    '  tagged:',
+    '    "uses": &u ./.github/workflows/reusable-centinela.yml',
+    '    "secrets": !!str &s inherit',
+  ].join('\n');
+  assert.deepEqual(findReusableSecretsInherit(extended), [
+    { job: 'multiline-plain', target: 'reusable-centinela.yml' },
+    { job: 'block-folded', target: 'reusable-centinela.yml' },
+    { job: 'flow-job', target: 'reusable-centinela-execute.yml' },
+    { job: 'tagged', target: 'reusable-centinela.yml' },
+  ]);
+
   // Stays linear on crafted long workflow lines.
   const longLine = `    uses: ${' '.repeat(200_000)}centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1`;
   const longSecrets = `    secrets: ${' '.repeat(200_000)}'inherit"`;
@@ -4015,11 +4044,25 @@ test('WIF CEL federation rules in README.md and README.es.md match and separate 
   const extractTextBlocks = md =>
     [...md.matchAll(/```text\r?\n([\s\S]*?)```/g)].map(m => m[1]);
 
-  const enBlocks = extractTextBlocks(await read('README.md'));
-  const esBlocks = extractTextBlocks(await read('README.es.md'));
+  const en = await read('README.md');
+  const es = await read('README.es.md');
+  const enBlocks = extractTextBlocks(en);
+  const esBlocks = extractTextBlocks(es);
   assert.equal(enBlocks.length, 2, 'README.md documents both base and combined WIF CEL rules');
   assert.equal(esBlocks.length, 2, 'README.es.md documents both base and combined WIF CEL rules');
   assert.deepEqual(enBlocks, esBlocks, 'WIF CEL blocks are byte-for-byte identical between EN and ES');
+
+  for (const [lang, doc] of [
+    ['README.md', en],
+    ['README.es.md', es],
+  ]) {
+    assert.match(doc, /Send write tokens to workflows from pull requests/, `${lang} documents fork write-token setting`);
+    assert.match(
+      doc,
+      /claims\.job_workflow_ref\.startsWith\("centinela-dev\/centinela\/\.github\/workflows\/reusable-centinela\.yml@"\)/,
+      `${lang} documents pinning claims.job_workflow_ref`
+    );
+  }
 
   const prRefEvents = ['pull_request', 'pull_request_review', 'pull_request_review_comment'];
   for (const block of enBlocks) {

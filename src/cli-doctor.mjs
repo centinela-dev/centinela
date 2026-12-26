@@ -97,7 +97,7 @@ const REUSABLE_CENTINELA_TARGET = /(?:^|\/)(reusable-centinela(?:-execute)?\.yml
 /** Finds jobs that pass `secrets: inherit` to Centinela's reusable workflows. */
 export function findReusableSecretsInherit(rawText = '') {
   const matches = [];
-  for (const job of jobs(stripYamlComments(rawText))) {
+  for (const job of jobs(String(rawText ?? ''))) {
     if (!job.secretsInherit || !job.uses) continue;
     const target = job.uses.match(REUSABLE_CENTINELA_TARGET)?.[1];
     if (target) matches.push({ job: job.name, target });
