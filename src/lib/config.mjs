@@ -121,6 +121,13 @@ export function resolveConfig(project = {}, { warn = null } = {}) {
     if (config.ai[key] && !['low', 'medium', 'high', 'xhigh', 'max'].includes(config.ai[key]))
       throw new Error(`centinela: ai.${key} must be low, medium, high, xhigh or max`);
   }
+  if (
+    config.ai.exploreModel !== null &&
+    config.ai.exploreModel !== undefined &&
+    (typeof config.ai.exploreModel !== 'string' || !config.ai.exploreModel.trim())
+  ) {
+    throw new Error('centinela: ai.exploreModel must be a non-empty string or null');
+  }
   if (!['chill', 'assertive'].includes(config.ai.profile)) {
     throw new Error('centinela: ai.profile must be chill or assertive');
   }

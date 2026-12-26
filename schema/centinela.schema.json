@@ -206,6 +206,13 @@
         "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
         "fastModel": { "type": "string" },
         "fastEffort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
+        "exploreModel": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "pattern": "\\S",
+          "default": null,
+          "description": "Optional model override for the agentic explorer phase; defaults to ai.fastModel."
+        },
         "verifierModel": { "type": "string" },
         "autoReview": { "type": "string", "enum": ["off", "tiered", "always"] },
         "deepFromSize": { "type": "string" },

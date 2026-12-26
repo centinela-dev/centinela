@@ -659,6 +659,14 @@ export function sumMonthlyCostUsd({ comments = [], botLogin = null, now = Date.n
   return Number(total.toFixed(6));
 }
 
+export function resolveExploreModel(config = {}, provider = null) {
+  const explicit = typeof config.ai?.exploreModel === 'string' ? config.ai.exploreModel.trim() : '';
+  return resolveModelForProvider(explicit || config.ai?.fastModel || config.ai?.model, {
+    provider,
+    tier: 'fast',
+  });
+}
+
 /**
  * Estimates worst-case USD cost for one AI review across exploration, main review, and verification.
  * Returns null if any active model has unknown pricing so callers fail open instead of assuming $0.
@@ -681,33 +689,29 @@ export function estimateMaxReviewCostUsd({
     tier === 'fast' ? Math.min(2, config.ai?.maxToolSteps ?? 6) : (config.ai?.maxToolSteps ?? 6);
   const runExplorer = Boolean(agentic) && caps?.supportsTools !== false && maxSteps > 0;
   if (runExplorer) {
-    const exploreModel = resolveModelForProvider(config.ai?.fastModel || config.ai?.model, {
-      provider,
-      tier: 'fast',
-    });
+    const exploreModel = resolveExploreModel(config, provider);
     const baseInput = Math.min(inputTokens, Math.ceil(EXPLORE_MAX_PROMPT_CHARS / CHARS_PER_TOKEN));
     const stepGrowth =
       Math.ceil((EXPLORE_MAX_TOOL_CALLS_PER_STEP * MAX_TOOL_OUTPUT_CHARS) / CHARS_PER_TOKEN) +
       EXPLORE_STEP_MAX_OUTPUT_TOKENS;
     const canCacheExplorer = maxSteps > 1 && cachingEnabled;
-    let deltaAccumulated = 0;
     for (let i = 0; i < maxSteps; i++) {
+      const prevTotal = i === 0 ? 0 : Math.min(effectiveMaxInput, baseInput + (i - 1) * stepGrowth);
+      const currTotal = Math.min(effectiveMaxInput, baseInput + i * stepGrowth);
+      const delta = Math.max(0, currTotal - prevTotal);
       const stepUsage = canCacheExplorer
         ? i === 0
           ? { cacheWrite: baseInput, output: EXPLORE_STEP_MAX_OUTPUT_TOKENS }
-          : {
-              cacheRead: baseInput,
-              input: Math.max(0, Math.min(effectiveMaxInput, baseInput + deltaAccumulated) - baseInput),
-              output: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
-            }
+          : i < maxSteps - 1
+            ? { cacheRead: prevTotal, cacheWrite: delta, output: EXPLORE_STEP_MAX_OUTPUT_TOKENS }
+            : { cacheRead: prevTotal, input: delta, output: EXPLORE_STEP_MAX_OUTPUT_TOKENS }
         : {
-            input: Math.min(effectiveMaxInput, baseInput + deltaAccumulated),
+            input: currTotal,
             output: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
           };
       const cost = estimateCostUsd({ model: exploreModel, provider, usage: stepUsage });
       if (!cost || cost.usd === null) return null;
       total += cost.usd;
-      deltaAccumulated += stepGrowth;
     }
   }
 
@@ -1046,6 +1050,37 @@ export async function createModel(env = process.env, fetchImpl = fetch, config =
   return client;
 }
 
+function contentChars(content) {
+  if (typeof content === 'string') return content.length;
+  if (!Array.isArray(content)) return 0;
+  let chars = 0;
+  for (const block of content) {
+    if (!block) continue;
+    if (typeof block.text === 'string') chars += block.text.length;
+    if (typeof block.content === 'string') chars += block.content.length;
+    if (typeof block.name === 'string') chars += block.name.length;
+    if (block.input !== undefined) {
+      try {
+        chars += JSON.stringify(block.input).length;
+      } catch {
+        // Ignore unserializable tool inputs when estimating the cache threshold.
+      }
+    }
+  }
+  return chars;
+}
+
+function withCacheBreakpoints(messages, indices) {
+  if (!indices || indices.size === 0) return messages.slice();
+  return messages.map((msg, idx) => {
+    if (!indices.has(idx) || !Array.isArray(msg.content) || msg.content.length === 0) return msg;
+    const content = msg.content.slice();
+    const lastIdx = content.length - 1;
+    content[lastIdx] = { ...content[lastIdx], cache_control: { type: 'ephemeral' } };
+    return { ...msg, content };
+  });
+}
+
 /**
  * Phase 1 of an agentic review: lets a fast model call read-only GitHub API tools to inspect
  * callers, sibling modules, IPC policies or sync contracts not in the diff.
@@ -1057,45 +1092,52 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
     typeof model?.messages?.create !== 'function' ||
     !client
   ) {
-    return { context: '', steps: 0, usages: [] };
+    return { context: '', steps: 0, usages: [], model: null };
   }
   const maxSteps = tier === 'fast' ? Math.min(2, config.ai.maxToolSteps ?? 6) : (config.ai.maxToolSteps ?? 6);
   if (maxSteps <= 0) {
-    return { context: '', steps: 0, usages: [] };
+    return { context: '', steps: 0, usages: [], model: null };
   }
 
-  const exploreModel = resolveModelForProvider(config.ai.fastModel || config.ai.model, {
-    provider: model?.provider,
-    tier: 'fast',
-  });
+  const exploreModel = resolveExploreModel(config, model?.provider);
   const explorePayload = `Inspect this PR and fetch any missing cross-file context (callers, sibling implementations, desktop/Electron policies, sync contracts, overview readers, or open overlapping PRs).\n\n${prompt.user.slice(0, EXPLORE_MAX_PROMPT_CHARS)}`;
-  // Cache the shared context prefix across multi-turn tool steps on the SAME model.
-  const canCache =
-    maxSteps > 1 &&
-    config.ai.promptCaching !== false &&
-    model?.capabilities?.supportsCaching !== false &&
-    explorePayload.length >= MIN_CACHE_CHARS_FAST;
+  // Keep at most two sliding breakpoints (prior read + current write) so tool results cache across steps.
+  const supportsCaching =
+    model?.capabilities?.supportsCaching ??
+    (model?.provider ? providerCapabilities(model.provider).supportsCaching : true);
+  const canCache = maxSteps > 1 && config.ai.promptCaching !== false && supportsCaching !== false;
   const messages = [
     {
       role: 'user',
-      content: canCache
-        ? [{ type: 'text', text: explorePayload, cache_control: { type: 'ephemeral' } }]
-        : explorePayload,
+      // Keep messages[0].content shape stable across turns so the cached prefix hash never drifts.
+      content:
+        canCache && explorePayload.length >= MIN_CACHE_CHARS_FAST
+          ? [{ type: 'text', text: explorePayload }]
+          : explorePayload,
     },
   ];
+  let promptChars = explorePayload.length;
+  let lastCachedIdx = -1;
   let steps = 0;
   // One entry per request: some models price each request by its own prompt length.
   const usages = [];
   let summary = '';
 
   for (let i = 0; i < maxSteps; i++) {
+    const currIdx = messages.length - 1;
+    const shouldCacheCurrent =
+      canCache && i < maxSteps - 1 && promptChars >= MIN_CACHE_CHARS_FAST;
+    const breakpointIndices = new Set();
+    if (lastCachedIdx >= 0) breakpointIndices.add(lastCachedIdx);
+    if (shouldCacheCurrent) breakpointIndices.add(currIdx);
     const response = await model.messages.create({
       model: exploreModel,
       max_tokens: EXPLORE_STEP_MAX_OUTPUT_TOKENS,
       system: EXPLORER_SYSTEM,
       tools: AGENTIC_TOOLS,
-      messages,
+      messages: withCacheBreakpoints(messages, breakpointIndices),
     });
+    if (shouldCacheCurrent) lastCachedIdx = currIdx;
     usages.push({
       input: response.usage?.input_tokens ?? 0,
       output: response.usage?.output_tokens ?? 0,
@@ -1121,11 +1163,13 @@ export async function exploreContext({ model, prompt, client, pr, tracked = [], 
       results.push({ type: 'tool_result', tool_use_id: use.id, content: out });
     }
     messages.push({ role: 'user', content: results });
+    promptChars += contentChars(response.content) + contentChars(results);
   }
   return {
     context: summary.slice(0, EXPLORE_MAX_SUMMARY_CHARS),
     steps,
     usages,
+    model: exploreModel,
   };
 }
 

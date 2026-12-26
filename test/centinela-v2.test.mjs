@@ -1666,6 +1666,286 @@ test('prompt caching avoids one-shot diff surcharge, caches large exploreContext
   assert.doesNotMatch(verifierPayload, /UNRELATED/);
 });
 
+test('exploreContext uses sliding-window prompt cache breakpoints across multi-step loops', async () => {
+  const collectBreakpoints = messages => {
+    const marks = [];
+    for (let mi = 0; mi < messages.length; mi++) {
+      const content = messages[mi].content;
+      if (!Array.isArray(content)) continue;
+      for (let bi = 0; bi < content.length; bi++) {
+        if (content[bi]?.cache_control?.type === 'ephemeral') {
+          marks.push([mi, bi]);
+        }
+      }
+    }
+    return marks;
+  };
+
+  // 1. 6-step Anthropic explorer with 2 tool calls per step:
+  // keeps <= 2 breakpoints per request, slides across turns, avoids write surcharge on final step,
+  // preserves snapshot immutability, and keeps messages[0].content shape stable.
+  const deepReqs = [];
+  let deepStep = 0;
+  await exploreContext({
+    model: {
+      provider: 'anthropic',
+      capabilities: { supportsCaching: true, supportsTools: true },
+      messages: {
+        create: async req => {
+          deepReqs.push(req);
+          deepStep++;
+          return deepStep < 6
+            ? {
+                stop_reason: 'tool_use',
+                content: [
+                  { type: 'tool_use', id: `t${deepStep}a`, name: 'list_dir', input: { path: 'src' } },
+                  { type: 'tool_use', id: `t${deepStep}b`, name: 'list_dir', input: { path: 'test' } },
+                ],
+                usage: { input_tokens: 1000, output_tokens: 50 },
+              }
+            : {
+                stop_reason: 'end_turn',
+                content: [{ type: 'text', text: 'Done.' }],
+                usage: { input_tokens: 1000, output_tokens: 50 },
+              };
+        },
+      },
+    },
+    prompt: { user: 'x'.repeat(8000) },
+    client: {},
+    pr: { number: 1, base: { sha: 'a' }, head: { sha: 'b' } },
+    tracked: ['src/a.js', 'test/a.test.js'],
+    config: resolveConfig({ ai: { maxToolSteps: 6 } }),
+    tier: 'deep',
+  });
+  assert.equal(deepReqs.length, 6);
+  assert.equal(deepReqs[0].messages.length, 1, 'prior request snapshot is not mutated by later steps');
+  assert.deepEqual(collectBreakpoints(deepReqs[0].messages), [[0, 0]]);
+  assert.deepEqual(collectBreakpoints(deepReqs[1].messages), [[0, 0], [2, 1]]);
+  assert.deepEqual(collectBreakpoints(deepReqs[2].messages), [[2, 1], [4, 1]]);
+  assert.deepEqual(collectBreakpoints(deepReqs[3].messages), [[4, 1], [6, 1]]);
+  assert.deepEqual(collectBreakpoints(deepReqs[4].messages), [[6, 1], [8, 1]]);
+  assert.deepEqual(
+    collectBreakpoints(deepReqs[5].messages),
+    [[8, 1]],
+    'final step reads prior cache without paying cache write on the final turn'
+  );
+  for (const req of deepReqs) {
+    assert.ok(collectBreakpoints(req.messages).length <= 2);
+    assert.ok(Array.isArray(req.messages[0].content), 'messages[0].content stays an array across all steps');
+  }
+
+  // 2. 2-step fast-tier explorer: step 0 writes messages[0], final step 1 reads messages[0] without marking messages[2].
+  const fastReqs = [];
+  let fastStep = 0;
+  await exploreContext({
+    model: {
+      provider: 'anthropic',
+      capabilities: { supportsCaching: true, supportsTools: true },
+      messages: {
+        create: async req => {
+          fastReqs.push(req);
+          fastStep++;
+          return fastStep === 1
+            ? {
+                stop_reason: 'tool_use',
+                content: [{ type: 'tool_use', id: 'f1', name: 'list_dir', input: { path: 'src' } }],
+                usage: { input_tokens: 500, output_tokens: 30 },
+              }
+            : {
+                stop_reason: 'end_turn',
+                content: [{ type: 'text', text: 'Fast summary.' }],
+                usage: { input_tokens: 500, output_tokens: 30 },
+              };
+        },
+      },
+    },
+    prompt: { user: 'y'.repeat(8000) },
+    client: {},
+    pr: { number: 1, base: { sha: 'a' }, head: { sha: 'b' } },
+    tracked: ['src/a.js'],
+    config: resolveConfig({ ai: { maxToolSteps: 6 } }),
+    tier: 'fast',
+  });
+  assert.equal(fastReqs.length, 2);
+  assert.deepEqual(collectBreakpoints(fastReqs[0].messages), [[0, 0]]);
+  assert.deepEqual(collectBreakpoints(fastReqs[1].messages), [[0, 0]]);
+
+  // 3. Small initial prompt that grows past MIN_CACHE_CHARS_FAST via tool results activates caching later
+  // while keeping messages[0].content as a plain string.
+  const growReqs = [];
+  let growStep = 0;
+  const bigFile = Array.from({ length: 120 }, (_, i) => `const line${i} = '${'a'.repeat(80)}';`).join('\n');
+  await exploreContext({
+    model: {
+      provider: 'anthropic',
+      capabilities: { supportsCaching: true, supportsTools: true },
+      messages: {
+        create: async req => {
+          growReqs.push(req);
+          growStep++;
+          return growStep < 4
+            ? {
+                stop_reason: 'tool_use',
+                content: [
+                  {
+                    type: 'tool_use',
+                    id: `g${growStep}`,
+                    name: 'read_file',
+                    input: { path: 'src/big.js', startLine: 1, endLine: 120 },
+                  },
+                ],
+                usage: { input_tokens: 1000, output_tokens: 30 },
+              }
+            : {
+                stop_reason: 'end_turn',
+                content: [{ type: 'text', text: 'Grown summary.' }],
+                usage: { input_tokens: 1000, output_tokens: 30 },
+              };
+        },
+      },
+    },
+    prompt: { user: 'short diff' },
+    client: { fileAt: async () => bigFile },
+    pr: { number: 1, base: { sha: 'a' }, head: { sha: 'b' } },
+    config: resolveConfig({ ai: { maxToolSteps: 4 } }),
+    tier: 'deep',
+  });
+  assert.equal(growReqs.length, 4);
+  assert.deepEqual(collectBreakpoints(growReqs[0].messages), []);
+  assert.deepEqual(collectBreakpoints(growReqs[1].messages), [[2, 0]]);
+  assert.deepEqual(collectBreakpoints(growReqs[2].messages), [[2, 0], [4, 0]]);
+  assert.deepEqual(collectBreakpoints(growReqs[3].messages), [[4, 0]]);
+  for (const req of growReqs) {
+    assert.equal(typeof req.messages[0].content, 'string', 'small initial prompt keeps string shape across steps');
+  }
+
+  // 4. Non-caching provider and promptCaching: false emit zero cache_control markers across all steps.
+  for (const [provider, supportsCaching, promptCaching] of [
+    ['openai', false, true],
+    ['anthropic', true, false],
+  ]) {
+    const reqs = [];
+    let step = 0;
+    await exploreContext({
+      model: {
+        provider,
+        capabilities: { supportsCaching, supportsTools: true },
+        messages: {
+          create: async req => {
+            reqs.push(req);
+            step++;
+            return step < 3
+              ? {
+                  stop_reason: 'tool_use',
+                  content: [{ type: 'tool_use', id: `n${step}`, name: 'list_dir', input: { path: 'src' } }],
+                  usage: { input_tokens: 500, output_tokens: 20 },
+                }
+              : {
+                  stop_reason: 'end_turn',
+                  content: [{ type: 'text', text: 'No cache.' }],
+                  usage: { input_tokens: 500, output_tokens: 20 },
+                };
+          },
+        },
+      },
+      prompt: { user: 'z'.repeat(8000) },
+      client: {},
+      pr: { number: 1, base: { sha: 'a' }, head: { sha: 'b' } },
+      tracked: ['src/a.js'],
+      config: resolveConfig({ ai: { promptCaching, maxToolSteps: 4 } }),
+      tier: 'deep',
+    });
+    assert.equal(reqs.length, 3);
+    for (const req of reqs) {
+      assert.deepEqual(collectBreakpoints(req.messages), [], `${provider} promptCaching=${promptCaching}`);
+    }
+  }
+
+  // 5. Omitting model.capabilities falls back to providerCapabilities(model.provider).
+  for (const provider of ['openai', 'gemini']) {
+    const reqs = [];
+    let step = 0;
+    await exploreContext({
+      model: {
+        provider,
+        messages: {
+          create: async req => {
+            reqs.push(req);
+            step++;
+            return step < 3
+              ? {
+                  stop_reason: 'tool_use',
+                  content: [{ type: 'tool_use', id: `p${step}`, name: 'list_dir', input: { path: 'src' } }],
+                  usage: { input_tokens: 500, output_tokens: 20 },
+                }
+              : {
+                  stop_reason: 'end_turn',
+                  content: [{ type: 'text', text: 'No cache.' }],
+                  usage: { input_tokens: 500, output_tokens: 20 },
+                };
+          },
+        },
+      },
+      prompt: { user: 'z'.repeat(8000) },
+      client: {},
+      pr: { number: 1, base: { sha: 'a' }, head: { sha: 'b' } },
+      tracked: ['src/a.js'],
+      config: resolveConfig({ ai: { promptCaching: true, maxToolSteps: 4 } }),
+      tier: 'deep',
+    });
+    assert.equal(reqs.length, 3);
+    for (const req of reqs) {
+      assert.deepEqual(
+        collectBreakpoints(req.messages),
+        [],
+        `${provider} without capabilities emits zero breakpoints`
+      );
+    }
+  }
+});
+
+test('exploreContext resolves ai.exploreModel override, falls back to fastModel, and remaps foreign providers', async () => {
+  const run = async (provider, ai) => {
+    const seenModels = [];
+    const res = await exploreContext({
+      model: {
+        provider,
+        capabilities: { supportsCaching: provider === 'anthropic', supportsTools: true },
+        messages: {
+          create: async req => {
+            seenModels.push(req.model);
+            return {
+              stop_reason: 'end_turn',
+              content: [{ type: 'text', text: 'Context.' }],
+              usage: { input_tokens: 100, output_tokens: 10 },
+            };
+          },
+        },
+      },
+      prompt: { user: 'diff' },
+      client: {},
+      pr: { number: 1, base: { sha: 'a' }, head: { sha: 'b' } },
+      config: resolveConfig({ ai }),
+      tier: 'deep',
+    });
+    return { seenModels, model: res.model };
+  };
+
+  assert.deepEqual(
+    await run('anthropic', { fastModel: 'claude-sonnet-5-5', exploreModel: 'claude-haiku-5-5' }),
+    { seenModels: ['claude-haiku-5-5'], model: 'claude-haiku-5-5' }
+  );
+  assert.deepEqual(
+    await run('anthropic', { fastModel: 'claude-sonnet-5-5', exploreModel: null }),
+    { seenModels: ['claude-sonnet-5-5'], model: 'claude-sonnet-5-5' }
+  );
+  assert.deepEqual(
+    await run('openai', { fastModel: 'claude-sonnet-5-5', exploreModel: 'claude-haiku-5-5' }),
+    { seenModels: ['gpt-4.1-mini'], model: 'gpt-4.1-mini' }
+  );
+});
+
 test('zero-SDK multi-provider adapters (anthropic, openai, github-models, gemini) use header auth and cost telemetry', async () => {
   assert.equal(resolveProvider({ ANTHROPIC_API_KEY: 'sk-ant-1' }), 'anthropic');
   assert.equal(resolveProvider({ GEMINI_API_KEY: 'gem-1' }), 'gemini');
