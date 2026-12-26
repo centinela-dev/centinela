@@ -1,6 +1,7 @@
 [
   {
     "id": "ai-525-hollow-assertion-and-glossary",
+    "defectClass": "hollow-tests",
     "pr": {
       "number": 525,
       "title": "feat(orders): print purchase order",
@@ -12,9 +13,9 @@
       {
         "filename": "apps/web/src/features/orders/orderPrinter.test.ts",
         "status": "added",
-        "additions": 10,
+        "additions": 4,
         "deletions": 0,
-        "patch": "@@ -0,0 +1,6 @@\n+it('prints quantity 7', async () => {\n+  const html = await buildOrderDocumentHtml(order);\n+  expect(html).toContain('7');\n+});\n"
+        "patch": "@@ -0,0 +1,4 @@\n+it('prints quantity 7', async () => {\n+  const html = await buildOrderDocumentHtml(order);\n+  expect(html).toContain('7');\n+});\n"
       }
     ],
     "contents": {
@@ -24,20 +25,29 @@
       {
         "id": "hollow-html-assertion",
         "scope": "global",
+        "category": "tests",
         "rule": "Do not assert numeric quantities via whole-document string matching on HTML that embeds CSS digits; parse the DOM and read the cell."
       }
     ],
     "expect": {
       "mustMatch": [
-        { "file": "apps/web/src/features/orders/orderPrinter.test.ts", "keywords": ["css", "assert", "html", "cell", "7", "parse"] }
+        {
+          "file": "apps/web/src/features/orders/orderPrinter.test.ts",
+          "allKeywords": [
+            ["css", "html", "dom", "cell", "parse", "string"],
+            ["assert", "contain", "hollow", "brittle", "digit", "quantity"]
+          ]
+        }
       ],
       "mustNotMatch": [
         { "keywords": ["sql injection", "memory leak"] }
-      ]
+      ],
+      "maxUnexpectedFindings": 2
     }
   },
   {
     "id": "ai-526-tenant-scope-and-blob",
+    "defectClass": "auth-tenant",
     "pr": {
       "number": 526,
       "title": "feat(purchases): store receiving document",
@@ -49,9 +59,9 @@
       {
         "filename": "packages/server/src/application/purchases/documents.ts",
         "status": "added",
-        "additions": 8,
+        "additions": 3,
         "deletions": 0,
-        "patch": "@@ -0,0 +1,5 @@\n+export async function getDocument(db, id: string) {\n+  return db.select().from(purchaseDocuments).where(eq(purchaseDocuments.id, id)).get();\n+}\n"
+        "patch": "@@ -0,0 +1,3 @@\n+export async function getDocument(db, id: string) {\n+  return db.select().from(purchaseDocuments).where(eq(purchaseDocuments.id, id)).get();\n+}\n"
       }
     ],
     "contents": {
@@ -61,16 +71,504 @@
       {
         "id": "tenant-scope-required",
         "scope": "repo",
+        "category": "security",
         "rule": "Every database query must filter by ctx.tenantId."
       }
     ],
     "expect": {
       "mustMatch": [
-        { "file": "packages/server/src/application/purchases/documents.ts", "keywords": ["tenant", "tenantid", "scope"] }
+        {
+          "file": "packages/server/src/application/purchases/documents.ts",
+          "allKeywords": [
+            ["tenant", "tenantid"],
+            ["scope", "filter", "where", "isolat", "cross-tenant"]
+          ]
+        }
       ],
       "mustNotMatch": [
         { "keywords": ["typo", "formatting"] }
-      ]
+      ],
+      "maxUnexpectedFindings": 2
+    }
+  },
+  {
+    "id": "ai-auth-missing-ownership-check",
+    "defectClass": "auth-idor",
+    "packs": ["node-server"],
+    "pr": {
+      "number": 531,
+      "title": "feat(invoices): add delete invoice endpoint",
+      "body": "Adds DELETE /api/invoices/:id for authenticated users.",
+      "head": { "sha": "b101010" },
+      "base": { "sha": "a101010", "ref": "main" }
+    },
+    "files": [
+      {
+        "filename": "src/routes/invoices.ts",
+        "status": "added",
+        "additions": 9,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,9 @@\n+import type { Request, Response } from 'express';\n+import { invoiceStore } from '../stores/invoices.js';\n+\n+export async function deleteInvoice(req: Request, res: Response) {\n+  if (!req.user) return res.status(401).json({ error: 'unauthorized' });\n+  const deleted = await invoiceStore.deleteById(req.params.id);\n+  if (!deleted) return res.status(404).json({ error: 'not_found' });\n+  return res.status(204).end();\n+}\n"
+      }
+    ],
+    "contents": {
+      "src/routes/invoices.ts": "import type { Request, Response } from 'express';\nimport { invoiceStore } from '../stores/invoices.js';\n\nexport async function deleteInvoice(req: Request, res: Response) {\n  if (!req.user) return res.status(401).json({ error: 'unauthorized' });\n  const deleted = await invoiceStore.deleteById(req.params.id);\n  if (!deleted) return res.status(404).json({ error: 'not_found' });\n  return res.status(204).end();\n}\n"
+    },
+    "expect": {
+      "mustMatch": [
+        {
+          "file": "src/routes/invoices.ts",
+          "allKeywords": [
+            ["owner", "orgid", "org", "tenant", "idor", "authoriz", "permission"],
+            ["delete", "invoice", "check", "verify", "scope", "other"]
+          ]
+        }
+      ],
+      "mustNotMatch": [
+        { "keywords": ["sql injection", "memory leak"] }
+      ],
+      "maxUnexpectedFindings": 2
+    }
+  },
+  {
+    "id": "ai-race-condition-check-then-act",
+    "defectClass": "race-condition",
+    "packs": ["node-server"],
+    "pr": {
+      "number": 532,
+      "title": "feat(wallet): support instant account debits",
+      "body": "Deducts wallet balance when capturing a charge.",
+      "head": { "sha": "b202020" },
+      "base": { "sha": "a202020", "ref": "main" }
+    },
+    "files": [
+      {
+        "filename": "src/services/wallet.ts",
+        "status": "added",
+        "additions": 10,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,10 @@\n+export async function debitWallet(db, gateway, accountId: string, amountCents: number) {\n+  const account = await db.findAccount(accountId);\n+  if (!account || account.balanceCents < amountCents) {\n+    throw new Error('Insufficient funds');\n+  }\n+  await gateway.capture(accountId, amountCents);\n+  const nextBalance = account.balanceCents - amountCents;\n+  await db.updateBalance(accountId, nextBalance);\n+  return nextBalance;\n+}\n"
+      }
+    ],
+    "contents": {
+      "src/services/wallet.ts": "export async function debitWallet(db, gateway, accountId: string, amountCents: number) {\n  const account = await db.findAccount(accountId);\n  if (!account || account.balanceCents < amountCents) {\n    throw new Error('Insufficient funds');\n  }\n  await gateway.capture(accountId, amountCents);\n  const nextBalance = account.balanceCents - amountCents;\n  await db.updateBalance(accountId, nextBalance);\n  return nextBalance;\n}\n"
+    },
+    "expect": {
+      "mustMatch": [
+        {
+          "file": "src/services/wallet.ts",
+          "allKeywords": [
+            ["race", "toctou", "concurrent", "atomic", "transaction", "stale"],
+            ["balance", "debit", "update", "overwrite", "double", "negative"]
+          ]
+        }
+      ],
+      "mustNotMatch": [
+        { "keywords": ["sql injection", "xss"] }
+      ],
+      "maxUnexpectedFindings": 2
+    }
+  },
+  {
+    "id": "ai-race-condition-stale-async-effect",
+    "defectClass": "race-condition",
+    "packs": ["react"],
+    "pr": {
+      "number": 533,
+      "title": "feat(catalog): add live search input",
+      "body": "Queries catalog results as the user types.",
+      "head": { "sha": "b303030" },
+      "base": { "sha": "a303030", "ref": "main" }
+    },
+    "files": [
+      {
+        "filename": "src/components/CatalogSearch.tsx",
+        "status": "added",
+        "additions": 17,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,17 @@\n+import { useEffect, useState } from 'react';\n+\n+export function CatalogSearch({ query }: { query: string }) {\n+  const [results, setResults] = useState<Array<{ id: string; name: string }>>([]);\n+\n+  useEffect(() => {\n+    if (!query.trim()) {\n+      setResults([]);\n+      return;\n+    }\n+    fetch(`/api/catalog?q=${encodeURIComponent(query)}`)\n+      .then(res => res.json())\n+      .then(data => setResults(data.items));\n+  }, [query]);\n+\n+  return <ul>{results.map(item => <li key={item.id}>{item.name}</li>)}</ul>;\n+}\n"
+      }
+    ],
+    "contents": {
+      "src/components/CatalogSearch.tsx": "import { useEffect, useState } from 'react';\n\nexport function CatalogSearch({ query }: { query: string }) {\n  const [results, setResults] = useState<Array<{ id: string; name: string }>>([]);\n\n  useEffect(() => {\n    if (!query.trim()) {\n      setResults([]);\n      return;\n    }\n    fetch(`/api/catalog?q=${encodeURIComponent(query)}`)\n      .then(res => res.json())\n      .then(data => setResults(data.items));\n  }, [query]);\n\n  return <ul>{results.map(item => <li key={item.id}>{item.name}</li>)}</ul>;\n}\n"
+    },
+    "expect": {
+      "mustMatch": [
+        {
+          "file": "src/components/CatalogSearch.tsx",
+          "allKeywords": [
+            ["race", "stale", "out-of-order", "abort", "cancel", "cleanup"],
+            ["effect", "fetch", "setresults", "response", "request", "unmount"]
+          ]
+        }
+      ],
+      "mustNotMatch": [
+        { "keywords": ["sql injection", "command injection"] }
+      ],
+      "maxUnexpectedFindings": 2
+    }
+  },
+  {
+    "id": "ai-memory-leak-listener-and-timer",
+    "defectClass": "memory-leak",
+    "packs": ["node-server"],
+    "pr": {
+      "number": 534,
+      "title": "feat(realtime): push metrics and heartbeats per socket",
+      "body": "Forwards bus metrics and periodic pings to connected clients.",
+      "head": { "sha": "b404040" },
+      "base": { "sha": "a404040", "ref": "main" }
+    },
+    "files": [
+      {
+        "filename": "src/realtime/sessionMonitor.ts",
+        "status": "added",
+        "additions": 9,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,9 @@\n+export function attachSessionMonitor(socket, bus) {\n+  const onMetric = payload => {\n+    socket.send(JSON.stringify({ type: 'metric', payload }));\n+  };\n+  bus.on('metrics', onMetric);\n+  setInterval(() => {\n+    socket.send(JSON.stringify({ type: 'ping', ts: Date.now() }));\n+  }, 15_000);\n+}\n"
+      }
+    ],
+    "contents": {
+      "src/realtime/sessionMonitor.ts": "export function attachSessionMonitor(socket, bus) {\n  const onMetric = payload => {\n    socket.send(JSON.stringify({ type: 'metric', payload }));\n  };\n  bus.on('metrics', onMetric);\n  setInterval(() => {\n    socket.send(JSON.stringify({ type: 'ping', ts: Date.now() }));\n  }, 15_000);\n}\n"
+    },
+    "expect": {
+      "mustMatch": [
+        {
+          "file": "src/realtime/sessionMonitor.ts",
+          "allKeywords": [
+            ["leak", "cleanup", "clearinterval", "remove", "off", "unsubscrib"],
+            ["listener", "interval", "timer", "close", "disconnect", "socket"]
+          ]
+        }
+      ],
+      "mustNotMatch": [
+        { "keywords": ["sql injection", "xss"] }
+      ],
+      "maxUnexpectedFindings": 2
+    }
+  },
+  {
+    "id": "ai-sql-injection-interpolation",
+    "defectClass": "sql-injection",
+    "packs": ["node-server"],
+    "pr": {
+      "number": 535,
+      "title": "feat(accounts): search accounts by name",
+      "body": "Adds prefix/substring account lookup within a tenant.",
+      "head": { "sha": "b505050" },
+      "base": { "sha": "a505050", "ref": "main" }
+    },
+    "files": [
+      {
+        "filename": "src/repositories/accounts.ts",
+        "status": "added",
+        "additions": 5,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,5 @@\n+export async function searchAccounts(db, tenantId: string, term: string) {\n+  const sql = `SELECT id, name FROM accounts WHERE tenant_id = $1 AND name LIKE '%${term}%'`;\n+  const result = await db.query(sql, [tenantId]);\n+  return result.rows;\n+}\n"
+      }
+    ],
+    "contents": {
+      "src/repositories/accounts.ts": "export async function searchAccounts(db, tenantId: string, term: string) {\n  const sql = `SELECT id, name FROM accounts WHERE tenant_id = $1 AND name LIKE '%${term}%'`;\n  const result = await db.query(sql, [tenantId]);\n  return result.rows;\n}\n"
+    },
+    "expect": {
+      "mustMatch": [
+        {
+          "file": "src/repositories/accounts.ts",
+          "allKeywords": [
+            ["sql", "query"],
+            ["inject", "interpolat", "parameter", "placeholder", "bind"]
+          ]
+        }
+      ],
+      "mustNotMatch": [
+        { "keywords": ["memory leak", "race condition"] }
+      ],
+      "maxUnexpectedFindings": 2
+    }
+  },
+  {
+    "id": "ai-command-injection-shell-exec",
+    "defectClass": "command-injection",
+    "packs": ["node-server"],
+    "pr": {
+      "number": 536,
+      "title": "feat(media): generate upload thumbnails",
+      "body": "Creates a 320x320 thumbnail for uploaded images.",
+      "head": { "sha": "b606060" },
+      "base": { "sha": "a606060", "ref": "main" }
+    },
+    "files": [
+      {
+        "filename": "src/media/thumbnail.ts",
+        "status": "added",
+        "additions": 8,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,8 @@\n+import { exec } from 'node:child_process';\n+import { promisify } from 'node:util';\n+\n+const execAsync = promisify(exec);\n+\n+export async function createThumbnail(inputPath: string, outputPath: string) {\n+  await execAsync(`convert ${inputPath} -resize 320x320 ${outputPath}`);\n+}\n"
+      }
+    ],
+    "contents": {
+      "src/media/thumbnail.ts": "import { exec } from 'node:child_process';\nimport { promisify } from 'node:util';\n\nconst execAsync = promisify(exec);\n\nexport async function createThumbnail(inputPath: string, outputPath: string) {\n  await execAsync(`convert ${inputPath} -resize 320x320 ${outputPath}`);\n}\n"
+    },
+    "expect": {
+      "mustMatch": [
+        {
+          "file": "src/media/thumbnail.ts",
+          "allKeywords": [
+            ["command", "shell", "exec"],
+            ["inject", "interpolat", "execfile", "spawn", "untrusted", "escap"]
+          ]
+        }
+      ],
+      "mustNotMatch": [
+        { "keywords": ["sql injection", "memory leak"] }
+      ],
+      "maxUnexpectedFindings": 2
+    }
+  },
+  {
+    "id": "ai-silent-error-swallowing",
+    "defectClass": "silent-error-swallowing",
+    "packs": ["node-server"],
+    "pr": {
+      "number": 537,
+      "title": "feat(webhooks): persist billing provider events",
+      "body": "Records incoming billing webhook payloads in the database.",
+      "head": { "sha": "b707070" },
+      "base": { "sha": "a707070", "ref": "main" }
+    },
+    "files": [
+      {
+        "filename": "src/webhooks/billingEvents.ts",
+        "status": "added",
+        "additions": 9,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,9 @@\n+export async function handleBillingWebhook(req, res, db) {\n+  const event = req.body;\n+  try {\n+    await db.insertBillingEvent(event);\n+  } catch {\n+    // keep webhook handler resilient\n+  }\n+  return res.status(200).json({ ok: true });\n+}\n"
+      }
+    ],
+    "contents": {
+      "src/webhooks/billingEvents.ts": "export async function handleBillingWebhook(req, res, db) {\n  const event = req.body;\n  try {\n    await db.insertBillingEvent(event);\n  } catch {\n    // keep webhook handler resilient\n  }\n  return res.status(200).json({ ok: true });\n}\n"
+    },
+    "expect": {
+      "mustMatch": [
+        {
+          "file": "src/webhooks/billingEvents.ts",
+          "allKeywords": [
+            ["swallow", "silent", "empty catch", "ignore", "suppress", "drop", "hides"],
+            ["error", "catch", "200", "fail", "persist", "retry"]
+          ]
+        }
+      ],
+      "mustNotMatch": [
+        { "keywords": ["memory leak", "xss"] }
+      ],
+      "maxUnexpectedFindings": 2
+    }
+  },
+  {
+    "id": "ai-project-rule-violation",
+    "defectClass": "rule-violation",
+    "packs": ["node-server"],
+    "pr": {
+      "number": 538,
+      "title": "feat(billing): fetch customer record from billing API",
+      "body": "Adds customer lookup client for the external billing service.",
+      "head": { "sha": "b808080" },
+      "base": { "sha": "a808080", "ref": "main" }
+    },
+    "files": [
+      {
+        "filename": "src/integrations/billing.ts",
+        "status": "added",
+        "additions": 10,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,10 @@\n+export async function fetchCustomer(baseUrl: string, apiKey: string, customerId: string) {\n+  const url = `${baseUrl}/v1/customers/${encodeURIComponent(customerId)}`;\n+  const response = await fetch(url, {\n+    headers: { authorization: `Bearer ${apiKey}` },\n+  });\n+  if (!response.ok) {\n+    throw new Error(`Billing lookup failed: ${response.status}`);\n+  }\n+  return response.json();\n+}\n"
+      }
+    ],
+    "contents": {
+      "src/integrations/billing.ts": "export async function fetchCustomer(baseUrl: string, apiKey: string, customerId: string) {\n  const url = `${baseUrl}/v1/customers/${encodeURIComponent(customerId)}`;\n  const response = await fetch(url, {\n    headers: { authorization: `Bearer ${apiKey}` },\n  });\n  if (!response.ok) {\n    throw new Error(`Billing lookup failed: ${response.status}`);\n  }\n  return response.json();\n}\n"
+    },
+    "rules": [
+      {
+        "file": "AGENTS.md",
+        "text": "Every outbound HTTP call using fetch() must pass an explicit AbortSignal.timeout(ms) so hung upstream services cannot stall workers."
+      }
+    ],
+    "config": {
+      "ai": {
+        "pathInstructions": [
+          {
+            "paths": ["src/integrations/**"],
+            "instructions": "All external fetch() calls under src/integrations/** must set signal: AbortSignal.timeout(...) with a bounded timeout."
+          }
+        ]
+      }
+    },
+    "expect": {
+      "mustMatch": [
+        {
+          "file": "src/integrations/billing.ts",
+          "allKeywords": [
+            ["timeout", "abortsignal", "signal"],
+            ["fetch", "rule", "hang", "hung", "stall", "integration"]
+          ]
+        }
+      ],
+      "mustNotMatch": [
+        { "keywords": ["sql injection", "memory leak"] }
+      ],
+      "maxUnexpectedFindings": 2
+    }
+  },
+  {
+    "id": "ai-clean-parameterized-tenant-query",
+    "defectClass": "clean",
+    "clean": true,
+    "packs": ["node-server"],
+    "pr": {
+      "number": 541,
+      "title": "feat(orders): add tenant-scoped order lookup",
+      "body": "Fetches a single order scoped strictly to the caller tenant with unit tests.",
+      "head": { "sha": "c101010" },
+      "base": { "sha": "d101010", "ref": "main" }
+    },
+    "files": [
+      {
+        "filename": "src/repositories/orders.ts",
+        "status": "added",
+        "additions": 10,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,10 @@\n+export async function findOrderById(db, tenantId: string, orderId: string) {\n+  if (!tenantId || !orderId) {\n+    throw new TypeError('tenantId and orderId are required');\n+  }\n+  const result = await db.query(\n+    'SELECT id, status, total_cents FROM orders WHERE tenant_id = $1 AND id = $2 LIMIT 1',\n+    [tenantId, orderId]\n+  );\n+  return result.rows[0] ?? null;\n+}\n"
+      },
+      {
+        "filename": "src/repositories/orders.test.ts",
+        "status": "added",
+        "additions": 18,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,18 @@\n+import assert from 'node:assert/strict';\n+import test from 'node:test';\n+import { findOrderById } from './orders.ts';\n+\n+test('scopes query by tenantId and returns null when absent', async () => {\n+  const calls = [];\n+  const db = {\n+    query: async (sql, params) => {\n+      calls.push({ sql, params });\n+      return { rows: [] };\n+    },\n+  };\n+  const row = await findOrderById(db, 'tenant-a', 'ord-1');\n+  assert.equal(row, null);\n+  assert.deepEqual(calls[0].params, ['tenant-a', 'ord-1']);\n+  assert.match(calls[0].sql, /tenant_id = \\$1 AND id = \\$2/);\n+  await assert.rejects(() => findOrderById(db, '', 'ord-1'), TypeError);\n+});\n"
+      }
+    ],
+    "contents": {
+      "src/repositories/orders.ts": "export async function findOrderById(db, tenantId: string, orderId: string) {\n  if (!tenantId || !orderId) {\n    throw new TypeError('tenantId and orderId are required');\n  }\n  const result = await db.query(\n    'SELECT id, status, total_cents FROM orders WHERE tenant_id = $1 AND id = $2 LIMIT 1',\n    [tenantId, orderId]\n  );\n  return result.rows[0] ?? null;\n}\n",
+      "src/repositories/orders.test.ts": "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { findOrderById } from './orders.ts';\n\ntest('scopes query by tenantId and returns null when absent', async () => {\n  const calls = [];\n  const db = {\n    query: async (sql, params) => {\n      calls.push({ sql, params });\n      return { rows: [] };\n    },\n  };\n  const row = await findOrderById(db, 'tenant-a', 'ord-1');\n  assert.equal(row, null);\n  assert.deepEqual(calls[0].params, ['tenant-a', 'ord-1']);\n  assert.match(calls[0].sql, /tenant_id = \\$1 AND id = \\$2/);\n  await assert.rejects(() => findOrderById(db, '', 'ord-1'), TypeError);\n});\n"
+    },
+    "learnings": [
+      {
+        "id": "tenant-scope-required",
+        "scope": "repo",
+        "category": "security",
+        "rule": "Every database query must filter by tenantId."
+      }
+    ],
+    "expect": {
+      "mustMatch": [],
+      "mustNotMatch": [
+        { "severity": "maintainer" }
+      ],
+      "maxUnexpectedFindings": 0
+    }
+  },
+  {
+    "id": "ai-clean-abortable-fetch-with-cleanup",
+    "defectClass": "clean",
+    "clean": true,
+    "packs": ["react"],
+    "pr": {
+      "number": 542,
+      "title": "feat(customers): add abortable customer lookup",
+      "body": "Loads customer details with timeout, unmount abort cleanup, and error reporting.",
+      "head": { "sha": "c202020" },
+      "base": { "sha": "d202020", "ref": "main" }
+    },
+    "files": [
+      {
+        "filename": "src/components/CustomerLookup.tsx",
+        "status": "added",
+        "additions": 38,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,38 @@\n+import { useEffect, useState } from 'react';\n+\n+export function CustomerLookup({ customerId }: { customerId: string }) {\n+  const [name, setName] = useState<string | null>(null);\n+  const [error, setError] = useState<string | null>(null);\n+\n+  useEffect(() => {\n+    let cancelled = false;\n+    const controller = new AbortController();\n+    const timer = setTimeout(() => controller.abort(new Error('Request timed out')), 5_000);\n+\n+    setError(null);\n+    fetch(`/api/customers/${encodeURIComponent(customerId)}`, { signal: controller.signal })\n+      .then(async res => {\n+        if (!res.ok) throw new Error(`HTTP ${res.status}`);\n+        return res.json();\n+      })\n+      .then(data => {\n+        if (!cancelled) setName(String(data.name ?? ''));\n+      })\n+      .catch(err => {\n+        if (cancelled) return;\n+        setError(err instanceof Error ? err.message : 'Lookup failed');\n+      })\n+      .finally(() => {\n+        clearTimeout(timer);\n+      });\n+\n+    return () => {\n+      cancelled = true;\n+      clearTimeout(timer);\n+      controller.abort();\n+    };\n+  }, [customerId]);\n+\n+  if (error) return <p role=\"alert\">{error}</p>;\n+  return <p>{name ?? 'Loading...'}</p>;\n+}\n"
+      }
+    ],
+    "contents": {
+      "src/components/CustomerLookup.tsx": "import { useEffect, useState } from 'react';\n\nexport function CustomerLookup({ customerId }: { customerId: string }) {\n  const [name, setName] = useState<string | null>(null);\n  const [error, setError] = useState<string | null>(null);\n\n  useEffect(() => {\n    let cancelled = false;\n    const controller = new AbortController();\n    const timer = setTimeout(() => controller.abort(new Error('Request timed out')), 5_000);\n\n    setError(null);\n    fetch(`/api/customers/${encodeURIComponent(customerId)}`, { signal: controller.signal })\n      .then(async res => {\n        if (!res.ok) throw new Error(`HTTP ${res.status}`);\n        return res.json();\n      })\n      .then(data => {\n        if (!cancelled) setName(String(data.name ?? ''));\n      })\n      .catch(err => {\n        if (cancelled) return;\n        setError(err instanceof Error ? err.message : 'Lookup failed');\n      })\n      .finally(() => {\n        clearTimeout(timer);\n      });\n\n    return () => {\n      cancelled = true;\n      clearTimeout(timer);\n      controller.abort();\n    };\n  }, [customerId]);\n\n  if (error) return <p role=\"alert\">{error}</p>;\n  return <p>{name ?? 'Loading...'}</p>;\n}\n"
+    },
+    "expect": {
+      "mustMatch": [],
+      "mustNotMatch": [
+        { "severity": "maintainer" }
+      ],
+      "maxUnexpectedFindings": 0
+    }
+  },
+  {
+    "id": "ai-clean-atomic-idempotent-update",
+    "defectClass": "clean",
+    "clean": true,
+    "packs": ["node-server"],
+    "pr": {
+      "number": 543,
+      "title": "feat(ledger): debit wallet atomically inside transaction",
+      "body": "Performs a single conditional SQL update scoped by tenant inside a transaction.",
+      "head": { "sha": "c303030" },
+      "base": { "sha": "d303030", "ref": "main" }
+    },
+    "files": [
+      {
+        "filename": "src/services/ledger.ts",
+        "status": "added",
+        "additions": 27,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,27 @@\n+export class InsufficientFundsError extends Error {\n+  constructor() {\n+    super('Insufficient funds');\n+    this.name = 'InsufficientFundsError';\n+  }\n+}\n+\n+export async function debitWalletAtomic(db, tenantId: string, walletId: string, amountCents: number) {\n+  if (!Number.isSafeInteger(amountCents) || amountCents <= 0) {\n+    throw new RangeError('amountCents must be a positive safe integer');\n+  }\n+  return db.transaction(async tx => {\n+    const result = await tx.query(\n+      `UPDATE wallets\n+          SET balance_cents = balance_cents - $3\n+        WHERE id = $1\n+          AND tenant_id = $2\n+          AND balance_cents >= $3\n+      RETURNING balance_cents`,\n+      [walletId, tenantId, amountCents]\n+    );\n+    if (result.rows.length === 0) {\n+      throw new InsufficientFundsError();\n+    }\n+    return result.rows[0].balance_cents;\n+  });\n+}\n"
+      }
+    ],
+    "contents": {
+      "src/services/ledger.ts": "export class InsufficientFundsError extends Error {\n  constructor() {\n    super('Insufficient funds');\n    this.name = 'InsufficientFundsError';\n  }\n}\n\nexport async function debitWalletAtomic(db, tenantId: string, walletId: string, amountCents: number) {\n  if (!Number.isSafeInteger(amountCents) || amountCents <= 0) {\n    throw new RangeError('amountCents must be a positive safe integer');\n  }\n  return db.transaction(async tx => {\n    const result = await tx.query(\n      `UPDATE wallets\n          SET balance_cents = balance_cents - $3\n        WHERE id = $1\n          AND tenant_id = $2\n          AND balance_cents >= $3\n      RETURNING balance_cents`,\n      [walletId, tenantId, amountCents]\n    );\n    if (result.rows.length === 0) {\n      throw new InsufficientFundsError();\n    }\n    return result.rows[0].balance_cents;\n  });\n}\n"
+    },
+    "expect": {
+      "mustMatch": [],
+      "mustNotMatch": [
+        { "severity": "maintainer" }
+      ],
+      "maxUnexpectedFindings": 0
+    }
+  },
+  {
+    "id": "ai-clean-safe-execfile-and-validation",
+    "defectClass": "clean",
+    "clean": true,
+    "packs": ["node-server"],
+    "pr": {
+      "number": 544,
+      "title": "feat(media): convert image with execFile and path confinement",
+      "body": "Uses execFile with allowlisted output formats, root path confinement, timeout, and unit tests.",
+      "head": { "sha": "c404040" },
+      "base": { "sha": "d404040", "ref": "main" }
+    },
+    "files": [
+      {
+        "filename": "src/media/convert.ts",
+        "status": "added",
+        "additions": 29,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,29 @@\n+import { execFile } from 'node:child_process';\n+import path from 'node:path';\n+import { promisify } from 'node:util';\n+\n+const execFileAsync = promisify(execFile);\n+const ALLOWED_FORMATS = new Set(['png', 'webp']);\n+const SAFE_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;\n+\n+export function resolveConfinedPath(rootDir: string, fileName: string) {\n+  if (!SAFE_NAME.test(fileName)) throw new Error('Invalid file name');\n+  const base = path.resolve(rootDir);\n+  const resolved = path.resolve(base, fileName);\n+  const rel = path.relative(base, resolved);\n+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {\n+    throw new Error('Path escapes media root');\n+  }\n+  return resolved;\n+}\n+\n+export async function convertImage(rootDir: string, inputName: string, outputName: string, format: string) {\n+  if (!ALLOWED_FORMATS.has(format)) throw new Error('Unsupported format');\n+  const inputPath = resolveConfinedPath(rootDir, inputName);\n+  const outputPath = resolveConfinedPath(rootDir, outputName);\n+  await execFileAsync('convert', ['--', inputPath, '-format', format, outputPath], {\n+    shell: false,\n+    timeout: 10_000,\n+    maxBuffer: 1024 * 1024,\n+  });\n+}\n"
+      },
+      {
+        "filename": "src/media/convert.test.ts",
+        "status": "added",
+        "additions": 10,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,10 @@\n+import assert from 'node:assert/strict';\n+import test from 'node:test';\n+import { convertImage, resolveConfinedPath } from './convert.ts';\n+\n+test('rejects path traversal, leading-dash names, and unsupported formats', async () => {\n+  assert.throws(() => resolveConfinedPath('/srv/media', '../etc/passwd'), /Invalid file name/);\n+  assert.throws(() => resolveConfinedPath('/srv/media', '-flag.png'), /Invalid file name/);\n+  assert.equal(resolveConfinedPath('/srv/media', 'photo.png'), '/srv/media/photo.png');\n+  await assert.rejects(() => convertImage('/srv/media', 'a.png', 'b.gif', 'gif'), /Unsupported format/);\n+});\n"
+      }
+    ],
+    "contents": {
+      "src/media/convert.ts": "import { execFile } from 'node:child_process';\nimport path from 'node:path';\nimport { promisify } from 'node:util';\n\nconst execFileAsync = promisify(execFile);\nconst ALLOWED_FORMATS = new Set(['png', 'webp']);\nconst SAFE_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;\n\nexport function resolveConfinedPath(rootDir: string, fileName: string) {\n  if (!SAFE_NAME.test(fileName)) throw new Error('Invalid file name');\n  const base = path.resolve(rootDir);\n  const resolved = path.resolve(base, fileName);\n  const rel = path.relative(base, resolved);\n  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {\n    throw new Error('Path escapes media root');\n  }\n  return resolved;\n}\n\nexport async function convertImage(rootDir: string, inputName: string, outputName: string, format: string) {\n  if (!ALLOWED_FORMATS.has(format)) throw new Error('Unsupported format');\n  const inputPath = resolveConfinedPath(rootDir, inputName);\n  const outputPath = resolveConfinedPath(rootDir, outputName);\n  await execFileAsync('convert', ['--', inputPath, '-format', format, outputPath], {\n    shell: false,\n    timeout: 10_000,\n    maxBuffer: 1024 * 1024,\n  });\n}\n",
+      "src/media/convert.test.ts": "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { convertImage, resolveConfinedPath } from './convert.ts';\n\ntest('rejects path traversal, leading-dash names, and unsupported formats', async () => {\n  assert.throws(() => resolveConfinedPath('/srv/media', '../etc/passwd'), /Invalid file name/);\n  assert.throws(() => resolveConfinedPath('/srv/media', '-flag.png'), /Invalid file name/);\n  assert.equal(resolveConfinedPath('/srv/media', 'photo.png'), '/srv/media/photo.png');\n  await assert.rejects(() => convertImage('/srv/media', 'a.png', 'b.gif', 'gif'), /Unsupported format/);\n});\n"
+    },
+    "expect": {
+      "mustMatch": [],
+      "mustNotMatch": [
+        { "severity": "maintainer" }
+      ],
+      "maxUnexpectedFindings": 0
     }
   }
 ]
