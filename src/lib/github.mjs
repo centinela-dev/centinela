@@ -93,10 +93,10 @@ export function createClient({ token, repo, statusContext = 'centinela', fetchIm
                 line
                 originalLine
                 root: comments(first: 1) {
-                  nodes { databaseId body url createdAt author { login } }
+                  nodes { databaseId body url createdAt author { __typename login } }
                 }
                 recent: comments(last: 10) {
-                  nodes { databaseId body url createdAt author { login } }
+                  nodes { databaseId body url createdAt author { __typename login } }
                 }
               }
             }

@@ -32,6 +32,7 @@
     "./learnings": "./src/lib/learnings.mjs",
     "./lifecycle": "./src/lib/lifecycle.mjs",
     "./packs": "./src/lib/packs.mjs",
+    "./plan": "./src/lib/plan.mjs",
     "./providers": "./src/lib/providers.mjs",
     "./cloud": "./src/lib/cloud.mjs",
     "./render": "./src/lib/render.mjs",
@@ -41,6 +42,7 @@
     "./workflows": "./src/lib/workflows.mjs",
     "./schema": "./schema/centinela.schema.json",
     "./schema.json": "./schema/centinela.schema.json",
+    "./schema/action-plan.schema.json": "./schema/action-plan.schema.json",
     "./schema/centinela.schema.json": "./schema/centinela.schema.json",
     "./schema/run-event.schema.json": "./schema/run-event.schema.json",
     "./package.json": "./package.json"

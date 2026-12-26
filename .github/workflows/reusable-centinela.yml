@@ -23,6 +23,16 @@ on:
         required: false
         type: string
         default: ''
+      split-jobs:
+        description: Run read-only AI analysis and write publishing in separate jobs for privilege separation.
+        required: false
+        type: boolean
+        default: false
+      bot-login:
+        description: Expected Centinela bot login ending in [bot] when using a GitHub App with split-jobs; empty falls back to vars.CENTINELA_BOT_LOGIN.
+        required: false
+        type: string
+        default: ''
     secrets:
       CENTINELA_APP_PRIVATE_KEY:
         description: Private key of the Centinela GitHub App, to post with its name.
@@ -43,7 +53,8 @@ jobs:
   review:
     name: Centinela
     if: >-
-      (github.event_name == 'issue_comment' &&
+      (!inputs.split-jobs) &&
+      ((github.event_name == 'issue_comment' &&
       github.event.comment.user.type != 'Bot' &&
       (startsWith(github.event.comment.body, '/centinela') ||
       contains(github.event.comment.body, '@centinela'))) ||
@@ -59,7 +70,7 @@ jobs:
       ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
       contains(fromJSON('["triage", "triage: approved", "bug"]'), github.event.label.name) ||
       (github.event.action == 'labeled' &&
-      contains(fromJSON('["centinela: ai-review", "centinela: triage", "centinela: learn"]'), github.event.label.name))))
+      contains(fromJSON('["centinela: ai-review", "centinela: triage", "centinela: learn"]'), github.event.label.name)))))
     concurrency:
       group: centinela-${{ github.event.pull_request.number || github.event.issue.number }}
       cancel-in-progress: "${{ github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment' && !contains(fromJSON('[\"centinela: ai-review\", \"centinela: triage\", \"centinela: learn\"]'), github.event.label.name) }}"
@@ -103,9 +114,115 @@ jobs:
           overwrite: true
           include-hidden-files: true
 
+  review-analyze:
+    name: Centinela analyze
+    if: >-
+      inputs.split-jobs &&
+      ((github.event_name == 'issue_comment' &&
+      github.event.comment.user.type != 'Bot' &&
+      (startsWith(github.event.comment.body, '/centinela') ||
+      contains(github.event.comment.body, '@centinela'))) ||
+      (github.event_name == 'pull_request_review_comment' &&
+      github.event.comment.user.type != 'Bot') ||
+      (github.event_name == 'pull_request_review' &&
+      github.event.review.state == 'approved' &&
+      github.event.review.user.type != 'Bot') ||
+      (((github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository) ||
+      github.event_name == 'pull_request_target' ||
+      github.event_name == 'issues') &&
+      ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
+      contains(fromJSON('["triage", "triage: approved", "bug"]'), github.event.label.name) ||
+      (github.event.action == 'labeled' &&
+      contains(fromJSON('["centinela: ai-review", "centinela: triage", "centinela: learn"]'), github.event.label.name)))))
+    concurrency:
+      group: centinela-analyze-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: "${{ github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment' && !contains(fromJSON('[\"centinela: ai-review\", \"centinela: triage\", \"centinela: learn\"]'), github.event.label.name) }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: read
+      checks: read
+      id-token: write
+    steps:
+      - uses: centinela-dev/centinela@v1
+        with:
+          mode: emit
+          plan-file: ${{ runner.temp }}/centinela-plan.json
+          bot-login: ${{ inputs.bot-login || vars.CENTINELA_BOT_LOGIN }}
+          typos: ${{ inputs.typos }}
+          ast-grep: ${{ inputs.ast-grep }}
+          shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
+          app-client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}
+          ai-provider: ${{ vars.CENTINELA_AI_PROVIDER }}
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          openai-base-url: ${{ vars.OPENAI_BASE_URL }}
+          gemini-api-key: ${{ secrets.GEMINI_API_KEY }}
+          github-models-token: ${{ secrets.GITHUB_MODELS_TOKEN }}
+          anthropic-federation-rule-id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          anthropic-organization-id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          anthropic-service-account-id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          anthropic-workspace-id: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+      - name: Upload action plan
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: centinela-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/centinela-plan.json
+          if-no-files-found: error
+          retention-days: 1
+
+  review-apply:
+    name: Centinela publish
+    needs: review-analyze
+    if: inputs.split-jobs && needs.review-analyze.result == 'success'
+    concurrency:
+      group: centinela-apply-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+      statuses: write
+      checks: read
+      id-token: write
+    steps:
+      - name: Download action plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: centinela-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/centinela-plan
+      - uses: centinela-dev/centinela@v1
+        with:
+          mode: apply
+          plan-file: ${{ runner.temp }}/centinela-plan/centinela-plan.json
+          bot-login: ${{ inputs.bot-login || vars.CENTINELA_BOT_LOGIN }}
+          run-events-file: ${{ inputs.run-events-file }}
+          cloud-url: ${{ inputs.cloud-url || vars.CENTINELA_CLOUD_URL }}
+          shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
+          allow-learning-prs: "${{ (github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/centinela learn')) || (github.event.action == 'labeled' && github.event.label.name == 'centinela: learn') }}"
+          app-client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}
+          app-private-key: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
+      - name: Upload run events
+        if: ${{ !cancelled() && inputs.run-events-file != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: centinela-run-events
+          path: ${{ inputs.run-events-file }}
+          if-no-files-found: ignore
+          overwrite: true
+          include-hidden-files: true
+
   lifecycle:
     name: Centinela lifecycle
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: (!inputs.split-jobs) && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     concurrency:
       group: centinela-lifecycle
     runs-on: ubuntu-latest
@@ -125,7 +242,7 @@ jobs:
           run-events-file: ${{ inputs.run-events-file }}
           cloud-url: ${{ inputs.cloud-url || vars.CENTINELA_CLOUD_URL }}
           shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
-          allow-learning-prs: 'true'
+          allow-learning-prs: "${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (!github.event.inputs.mode || github.event.inputs.mode == 'lifecycle' || github.event.inputs.mode == 'learn')) }}"
           app-client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}
           app-private-key: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
           ai-provider: ${{ vars.CENTINELA_AI_PROVIDER }}
@@ -138,6 +255,93 @@ jobs:
           anthropic-organization-id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
           anthropic-service-account-id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
           anthropic-workspace-id: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+      - name: Upload run events
+        if: ${{ !cancelled() && inputs.run-events-file != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: centinela-run-events
+          path: ${{ inputs.run-events-file }}
+          if-no-files-found: ignore
+          overwrite: true
+          include-hidden-files: true
+
+  lifecycle-analyze:
+    name: Centinela lifecycle analyze
+    if: inputs.split-jobs && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    concurrency:
+      group: centinela-lifecycle-analyze
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: read
+      checks: read
+      id-token: write
+    steps:
+      - uses: centinela-dev/centinela@v1
+        with:
+          mode: emit
+          plan-file: ${{ runner.temp }}/centinela-plan.json
+          bot-login: ${{ inputs.bot-login || vars.CENTINELA_BOT_LOGIN }}
+          typos: ${{ inputs.typos }}
+          ast-grep: ${{ inputs.ast-grep }}
+          shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
+          app-client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}
+          ai-provider: ${{ vars.CENTINELA_AI_PROVIDER }}
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          openai-base-url: ${{ vars.OPENAI_BASE_URL }}
+          gemini-api-key: ${{ secrets.GEMINI_API_KEY }}
+          github-models-token: ${{ secrets.GITHUB_MODELS_TOKEN }}
+          anthropic-federation-rule-id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          anthropic-organization-id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          anthropic-service-account-id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          anthropic-workspace-id: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+      - name: Upload action plan
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: centinela-lifecycle-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/centinela-plan.json
+          if-no-files-found: error
+          retention-days: 1
+
+  lifecycle-apply:
+    name: Centinela lifecycle publish
+    needs: lifecycle-analyze
+    if: inputs.split-jobs && needs.lifecycle-analyze.result == 'success'
+    concurrency:
+      group: centinela-lifecycle-apply
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      statuses: write
+      checks: read
+      id-token: write
+    steps:
+      - name: Download action plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: centinela-lifecycle-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/centinela-plan
+      - uses: centinela-dev/centinela@v1
+        with:
+          mode: apply
+          plan-file: ${{ runner.temp }}/centinela-plan/centinela-plan.json
+          bot-login: ${{ inputs.bot-login || vars.CENTINELA_BOT_LOGIN }}
+          run-events-file: ${{ inputs.run-events-file }}
+          cloud-url: ${{ inputs.cloud-url || vars.CENTINELA_CLOUD_URL }}
+          shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
+          allow-learning-prs: "${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (!github.event.inputs.mode || github.event.inputs.mode == 'lifecycle' || github.event.inputs.mode == 'learn')) }}"
+          app-client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}
+          app-private-key: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
       - name: Upload run events
         if: ${{ !cancelled() && inputs.run-events-file != '' }}
         continue-on-error: true

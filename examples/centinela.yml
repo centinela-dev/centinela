@@ -1,8 +1,9 @@
 name: Centinela
 
 # Copy to .github/workflows/centinela.yml. pull_request_target runs this file
-# from the base branch with a write token: never add a checkout of PR code here.
-# Public repositories also need an Actions policy that allows it:
+# from the base branch: never add a checkout of PR code here.
+# Read-only AI analysis runs in *-analyze jobs; write tokens stay in *-apply jobs.
+# Public repositories also need an Actions policy that allows pull_request_target:
 # https://github.com/centinela-dev/centinela#public-repositories-allow-pull_request_target
 on:
   pull_request_target:
@@ -36,8 +37,8 @@ on:
 permissions: {}
 
 jobs:
-  review:
-    name: Centinela
+  review-analyze:
+    name: Centinela analyze
     # Keep in sync with optInLabel, overrideLabel, issues.bugLabel and request labels.
     if: >-
       (github.event_name == 'issue_comment' &&
@@ -57,7 +58,7 @@ jobs:
       github.event.label.name == 'centinela: triage' ||
       github.event.label.name == 'centinela: learn'))))
     concurrency:
-      group: centinela-${{ github.event.pull_request.number || github.event.issue.number }}
+      group: centinela-analyze-${{ github.event.pull_request.number || github.event.issue.number }}
       # A command, thread reply or request label waits for a running review instead of cancelling it.
       cancel-in-progress: "${{ github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment' && github.event.label.name != 'centinela: ai-review' && github.event.label.name != 'centinela: triage' && github.event.label.name != 'centinela: learn' }}"
     runs-on: ubuntu-latest
@@ -65,30 +66,110 @@ jobs:
     permissions:
       contents: read
       checks: read
-      issues: write
-      pull-requests: write
-      statuses: write
-      # Lets the job prove its identity to the Claude API (WIF) and to Centinela Cloud.
+      issues: read
+      pull-requests: read
+      statuses: read
+      # Lets the analyze job prove its identity to the Claude API (WIF).
       id-token: write
     steps:
       - uses: centinela-dev/centinela@v1
         with:
-          cloud-url: ${{ vars.CENTINELA_CLOUD_URL }}
+          mode: emit
+          plan-file: ${{ runner.temp }}/centinela-plan.json
+          bot-login: ${{ vars.CENTINELA_BOT_LOGIN }}
           shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
           app-client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}
-          app-private-key: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
           anthropic-federation-rule-id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
           anthropic-organization-id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
           anthropic-service-account-id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
           anthropic-workspace-id: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+      - name: Upload action plan
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: centinela-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/centinela-plan.json
+          if-no-files-found: error
+          retention-days: 1
 
-  lifecycle:
-    name: Centinela lifecycle
+  review-apply:
+    name: Centinela publish
+    needs: review-analyze
+    if: needs.review-analyze.result == 'success'
+    concurrency:
+      group: centinela-apply-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: read
+      issues: write
+      pull-requests: write
+      statuses: write
+      # Lets the publish job prove its identity to Centinela Cloud.
+      id-token: write
+    steps:
+      - name: Download action plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: centinela-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/centinela-plan
+      - uses: centinela-dev/centinela@v1
+        with:
+          mode: apply
+          plan-file: ${{ runner.temp }}/centinela-plan/centinela-plan.json
+          bot-login: ${{ vars.CENTINELA_BOT_LOGIN }}
+          cloud-url: ${{ vars.CENTINELA_CLOUD_URL }}
+          shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
+          allow-learning-prs: "${{ (github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/centinela learn')) || (github.event.action == 'labeled' && github.event.label.name == 'centinela: learn') }}"
+          app-client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}
+          app-private-key: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
+
+  lifecycle-analyze:
+    name: Centinela lifecycle analyze
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     concurrency:
-      group: centinela-lifecycle
+      group: centinela-lifecycle-analyze
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      checks: read
+      issues: read
+      pull-requests: read
+      statuses: read
+      id-token: write
+    steps:
+      - uses: centinela-dev/centinela@v1
+        with:
+          mode: emit
+          plan-file: ${{ runner.temp }}/centinela-plan.json
+          bot-login: ${{ vars.CENTINELA_BOT_LOGIN }}
+          shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
+          app-client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}
+          anthropic-federation-rule-id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          anthropic-organization-id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          anthropic-service-account-id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          anthropic-workspace-id: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+      - name: Upload action plan
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: centinela-lifecycle-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/centinela-plan.json
+          if-no-files-found: error
+          retention-days: 1
+
+  lifecycle-apply:
+    name: Centinela lifecycle publish
+    needs: lifecycle-analyze
+    if: needs.lifecycle-analyze.result == 'success'
+    concurrency:
+      group: centinela-lifecycle-apply
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: write
       checks: read
@@ -97,14 +178,18 @@ jobs:
       statuses: write
       id-token: write
     steps:
+      - name: Download action plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: centinela-lifecycle-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/centinela-plan
       - uses: centinela-dev/centinela@v1
         with:
+          mode: apply
+          plan-file: ${{ runner.temp }}/centinela-plan/centinela-plan.json
+          bot-login: ${{ vars.CENTINELA_BOT_LOGIN }}
           cloud-url: ${{ vars.CENTINELA_CLOUD_URL }}
           shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
-          allow-learning-prs: 'true'
+          allow-learning-prs: "${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (!github.event.inputs.mode || github.event.inputs.mode == 'lifecycle' || github.event.inputs.mode == 'learn')) }}"
           app-client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}
           app-private-key: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
-          anthropic-federation-rule-id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
-          anthropic-organization-id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
-          anthropic-service-account-id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
-          anthropic-workspace-id: ${{ vars.ANTHROPIC_WORKSPACE_ID }}

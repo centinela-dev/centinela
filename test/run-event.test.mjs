@@ -609,7 +609,7 @@ test('action.yml preserves workflow-level CENTINELA_RUN_EVENTS_FILE when input i
   assert.match(yml, /if \[ -n "\$CENTINELA_RUN_EVENTS_FILE_INPUT" \]; then export CENTINELA_RUN_EVENTS_FILE="\$CENTINELA_RUN_EVENTS_FILE_INPUT"; fi/);
 });
 
-test('the reusable workflow passes run-events-file to every Centinela step and uploads it', () => {
+test('the reusable workflow passes run-events-file to publishing jobs and isolates emit jobs', () => {
   const yml = readFileSync(
     new URL('../.github/workflows/reusable-centinela.yml', import.meta.url),
     'utf8'
@@ -620,7 +620,7 @@ test('the reusable workflow passes run-events-file to every Centinela step and u
   );
   const jobsSection = yml.split(/^jobs:\n/m)[1] ?? '';
   const jobBlocks = jobsSection.split(/(?=^ {2}[a-z0-9_-]+:\n)/m).filter(Boolean);
-  assert.ok(jobBlocks.length >= 2);
+  assert.ok(jobBlocks.length >= 6);
   for (const job of jobBlocks) {
     const steps = job.split(/^ {6}- /m).slice(1);
     const centinelaIdx = steps.findIndex(step =>
@@ -631,15 +631,22 @@ test('the reusable workflow passes run-events-file to every Centinela step and u
     );
     assert.ok(centinelaIdx >= 0, 'each job runs centinela-dev/centinela');
     assert.ok(uploadIdx > centinelaIdx, 'upload step runs after the Centinela step in the same job');
-    assert.match(steps[centinelaIdx], /run-events-file: \$\{\{ inputs\.run-events-file \}\}/);
-    const upload = steps[uploadIdx];
-    assert.match(upload, /if: \$\{\{ !cancelled\(\) && inputs\.run-events-file != '' \}\}/);
-    assert.match(upload, /continue-on-error: true/);
-    assert.match(upload, /name: centinela-run-events/);
-    assert.match(upload, /path: \$\{\{ inputs\.run-events-file \}\}/);
-    assert.match(upload, /if-no-files-found: ignore/);
-    assert.match(upload, /overwrite: true/);
-    assert.match(upload, /include-hidden-files: true/);
+    const isEmit = /mode:\s*emit\b/.test(steps[centinelaIdx]);
+    if (isEmit) {
+      assert.doesNotMatch(steps[centinelaIdx], /run-events-file:/);
+      assert.doesNotMatch(steps[centinelaIdx], /app-private-key:/);
+      assert.match(steps[uploadIdx], /path: \$\{\{ runner\.temp \}\}\/centinela-plan\.json/);
+    } else {
+      assert.match(steps[centinelaIdx], /run-events-file: \$\{\{ inputs\.run-events-file \}\}/);
+      const upload = steps[uploadIdx];
+      assert.match(upload, /if: \$\{\{ !cancelled\(\) && inputs\.run-events-file != '' \}\}/);
+      assert.match(upload, /continue-on-error: true/);
+      assert.match(upload, /name: centinela-run-events/);
+      assert.match(upload, /path: \$\{\{ inputs\.run-events-file \}\}/);
+      assert.match(upload, /if-no-files-found: ignore/);
+      assert.match(upload, /overwrite: true/);
+      assert.match(upload, /include-hidden-files: true/);
+    }
   }
 });
 

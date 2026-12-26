@@ -120,7 +120,7 @@ export function renderThreadReply({ result, parentFp }) {
   return `${clean}\n\n${FEEDBACK_MARKER} ${meta} -->`;
 }
 
-function normalizeLogin(login) {
+export function normalizeLogin(login) {
   return String(login ?? '')
     .replace(/\[bot\]$/i, '')
     .toLowerCase();

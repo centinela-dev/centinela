@@ -1685,32 +1685,25 @@ export function renderLearningPrBody(plan, { repo, language = 'en', formality = 
   return lines.join('\n').trim();
 }
 
-/** Concise PR/issue reply posted when a maintainer runs `/centinela learn`. */
-export function renderLearnCommandReply(
-  plan,
-  { repo, language = 'en', formality = 'usted', localPrUrl = null, sharedPrUrl = null } = {}
-) {
+export const MAX_LEARN_PROPOSALS_BODY_CHARS = 62_000;
+export const MAX_LEARN_REPLY_CHARS = 65_000;
+
+function capText(text, max) {
+  if (typeof text !== 'string' || text.length <= max) return text;
+  return max <= 1 ? text.slice(0, max) : `${text.slice(0, max - 1).trimEnd()}…`;
+}
+
+/** Shared formatter for `/centinela learn` replies across single and emit+apply modes. */
+export function formatLearnCommandReply({
+  summary,
+  language = 'en',
+  formality = 'usted',
+  localPrUrl = null,
+  sharedPrUrl = null,
+  proposalsBody = null,
+} = {}) {
   const es = language === 'es';
   const tu = es && formality === 'tu';
-  const localCount = plan.addedLocal?.length ?? 0;
-  const sharedCount = plan.addedShared?.length ?? 0;
-  const retiredCount = plan.retirements?.length ?? 0;
-  const regCount = plan.regressions?.length ?? 0;
-  const astCount = plan.astGrepProposals?.length ?? 0;
-  const pathCount = plan.pathInstructionProposals?.length ?? 0;
-
-  const hasAnything =
-    localCount || sharedCount || retiredCount || regCount || astCount || pathCount;
-  if (!hasAnything) {
-    return es
-      ? 'No se encontraron nuevos aprendizajes ni regresiones post-merge en la ventana reciente.'
-      : 'No new learnings or post-merge regressions were found in the recent window.';
-  }
-
-  const summary = es
-    ? `**Aprendizaje de Centinela**: +${localCount} locales, +${sharedCount} compartidas, -${retiredCount} retiradas, ${regCount} ${regCount === 1 ? 'regresión' : 'regresiones'} post-merge (${astCount} \`rules.astGrep\`, ${pathCount} \`ai.pathInstructions\`).`
-    : `**Centinela learn**: +${localCount} local, +${sharedCount} shared, -${retiredCount} retired, ${regCount} post-merge ${regCount === 1 ? 'regression' : 'regressions'} (${astCount} \`rules.astGrep\`, ${pathCount} \`ai.pathInstructions\`).`;
-
   const lines = [summary];
   if (localPrUrl) {
     lines.push(
@@ -1726,23 +1719,77 @@ export function renderLearnCommandReply(
       es ? `- PR del hub compartido actualizada: ${sharedPrUrl}` : `- Shared hub PR updated: ${sharedPrUrl}`
     );
   }
-  if (!localPrUrl && (regCount || astCount || pathCount)) {
-    lines.push(
-      '',
-      renderLearningPrBody(
-        {
-          addedLocal: [],
-          addedShared: [],
-          retirements: [],
-          promotions: [],
-          regressions: plan.regressions ?? [],
-          astGrepProposals: plan.astGrepProposals ?? [],
-          pathInstructionProposals: plan.pathInstructionProposals ?? [],
-          postMergeFixes: [],
-        },
-        { repo, language, formality }
-      )
-    );
+  if (!localPrUrl && proposalsBody) {
+    lines.push('', proposalsBody);
   }
-  return lines.join('\n').trim();
+  return capText(lines.join('\n').trim(), MAX_LEARN_REPLY_CHARS);
+}
+
+/** Computes the static summary line and optional inline proposals fallback for `/centinela learn`. */
+export function buildLearnCommandReplyParts(
+  plan,
+  { repo, language = 'en', formality = 'usted' } = {}
+) {
+  const es = language === 'es';
+  const localCount = plan.addedLocal?.length ?? 0;
+  const sharedCount = plan.addedShared?.length ?? 0;
+  const retiredCount = plan.retirements?.length ?? 0;
+  const regCount = plan.regressions?.length ?? 0;
+  const astCount = plan.astGrepProposals?.length ?? 0;
+  const pathCount = plan.pathInstructionProposals?.length ?? 0;
+
+  const hasAnything =
+    localCount || sharedCount || retiredCount || regCount || astCount || pathCount;
+  if (!hasAnything) {
+    return {
+      hasAnything: false,
+      summary: es
+        ? 'No se encontraron nuevos aprendizajes ni regresiones post-merge en la ventana reciente.'
+        : 'No new learnings or post-merge regressions were found in the recent window.',
+      proposalsBody: null,
+    };
+  }
+
+  const summary = es
+    ? `**Aprendizaje de Centinela**: +${localCount} locales, +${sharedCount} compartidas, -${retiredCount} retiradas, ${regCount} ${regCount === 1 ? 'regresión' : 'regresiones'} post-merge (${astCount} \`rules.astGrep\`, ${pathCount} \`ai.pathInstructions\`).`
+    : `**Centinela learn**: +${localCount} local, +${sharedCount} shared, -${retiredCount} retired, ${regCount} post-merge ${regCount === 1 ? 'regression' : 'regressions'} (${astCount} \`rules.astGrep\`, ${pathCount} \`ai.pathInstructions\`).`;
+
+  const proposalsBody =
+    regCount || astCount || pathCount
+      ? capText(
+          renderLearningPrBody(
+            {
+              addedLocal: [],
+              addedShared: [],
+              retirements: [],
+              promotions: [],
+              regressions: plan.regressions ?? [],
+              astGrepProposals: plan.astGrepProposals ?? [],
+              pathInstructionProposals: plan.pathInstructionProposals ?? [],
+              postMergeFixes: [],
+            },
+            { repo, language, formality }
+          ),
+          MAX_LEARN_PROPOSALS_BODY_CHARS
+        )
+      : null;
+
+  return { hasAnything: true, summary, proposalsBody };
+}
+
+/** Concise PR/issue reply posted when a maintainer runs `/centinela learn`. */
+export function renderLearnCommandReply(
+  plan,
+  { repo, language = 'en', formality = 'usted', localPrUrl = null, sharedPrUrl = null } = {}
+) {
+  const parts = buildLearnCommandReplyParts(plan, { repo, language, formality });
+  if (!parts.hasAnything) return parts.summary;
+  return formatLearnCommandReply({
+    summary: parts.summary,
+    language,
+    formality,
+    localPrUrl,
+    sharedPrUrl,
+    proposalsBody: parts.proposalsBody,
+  });
 }

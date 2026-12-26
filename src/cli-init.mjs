@@ -21,7 +21,7 @@ export const SCHEMA_URL =
 const INIT_USAGE = `Usage:
   centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|github-models|wif|none]
                  [--formality usted|tu] [--output auto|en|es] [--maintainer <login>]
-                 [--shared <owner/repo@ref>] [--extends <owner/repo/path.json@ref>] [--schedule] [--write]`;
+                 [--shared <owner/repo@ref>] [--extends <owner/repo/path.json@ref>] [--schedule] [--single-job] [--write]`;
 
 const INIT_CLI_OPTIONS = {
   dir: { type: 'string' },
@@ -33,6 +33,7 @@ const INIT_CLI_OPTIONS = {
   shared: { type: 'string' },
   extends: { type: 'string' },
   schedule: { type: 'boolean', default: false },
+  'single-job': { type: 'boolean', default: false },
   write: { type: 'boolean', default: false },
   help: { type: 'boolean', short: 'h', default: false },
 };
@@ -107,7 +108,7 @@ export function suggestCustomRulesFromMarkdown(markdownText = '') {
 }
 
 // Mirrors the review job filter and concurrency of reusable-centinela.yml.
-function buildWorkflow({ mode = 'external', provider = 'auto', schedule = false } = {}) {
+function buildWorkflow({ mode = 'external', provider = 'auto', schedule = false, singleJob = false } = {}) {
   const prEvent = mode === 'team' ? 'pull_request' : 'pull_request_target';
   const scheduleBlock = schedule
     ? `  schedule:\n    - cron: '23 9 * * *'\n`
@@ -138,12 +139,7 @@ permissions: {}`;
       mode === 'team'
         ? `(github.event_name == 'pull_request' &&\n      github.event.pull_request.head.repo.full_name == github.repository)`
         : `github.event_name == 'pull_request_target'`;
-    return `${triggerBlock}
-
-jobs:
-  centinela:
-    if: >-
-      github.event_name == 'schedule' ||
+    const eventFilter = `      github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'issue_comment' &&
       github.event.comment.user.type != 'Bot' &&
@@ -159,10 +155,18 @@ jobs:
       ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
       contains(fromJSON('["triage", "triage: approved", "bug"]'), github.event.label.name) ||
       (github.event.action == 'labeled' &&
-      contains(fromJSON('["centinela: ai-review", "centinela: triage", "centinela: learn"]'), github.event.label.name))))
+      contains(fromJSON('["centinela: ai-review", "centinela: triage", "centinela: learn"]'), github.event.label.name))))`;
+    const cancelExpr = `"\${{ github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment' && !contains(fromJSON('[\\"centinela: ai-review\\", \\"centinela: triage\\", \\"centinela: learn\\"]'), github.event.label.name) }}"`;
+    if (singleJob) {
+      return `${triggerBlock}
+
+jobs:
+  centinela:
+    if: >-
+${eventFilter}
     concurrency:
       group: centinela-\${{ github.event.pull_request.number || github.event.issue.number }}
-      cancel-in-progress: "\${{ github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment' && !contains(fromJSON('[\\"centinela: ai-review\\", \\"centinela: triage\\", \\"centinela: learn\\"]'), github.event.label.name) }}"
+      cancel-in-progress: ${cancelExpr}
     runs-on: ubuntu-latest
     timeout-minutes: 12
     permissions:
@@ -180,9 +184,75 @@ jobs:
           ai-provider: github-models
           github-models-token: \${{ secrets.GITHUB_TOKEN }}
 `;
+    }
+    return `${triggerBlock}
+
+jobs:
+  analyze:
+    name: Centinela analyze
+    if: >-
+${eventFilter}
+    concurrency:
+      group: centinela-analyze-\${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: ${cancelExpr}
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: read
+      checks: read
+      models: read
+    steps:
+      - uses: centinela-dev/centinela@v1
+        with:
+          mode: emit
+          plan-file: \${{ runner.temp }}/centinela-plan.json
+          ai-provider: github-models
+          github-models-token: \${{ secrets.GITHUB_TOKEN }}
+      - name: Upload action plan
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: centinela-plan-\${{ github.run_id }}-\${{ github.run_attempt }}
+          path: \${{ runner.temp }}/centinela-plan.json
+          if-no-files-found: error
+          retention-days: 1
+
+  apply:
+    name: Centinela publish
+    needs: analyze
+    if: needs.analyze.result == 'success'
+    concurrency:
+      group: centinela-apply-\${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      statuses: write
+      checks: read
+      id-token: write
+    steps:
+      - name: Download action plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: centinela-plan-\${{ github.run_id }}-\${{ github.run_attempt }}
+          path: \${{ runner.temp }}/centinela-plan
+      - uses: centinela-dev/centinela@v1
+        with:
+          mode: apply
+          plan-file: \${{ runner.temp }}/centinela-plan/centinela-plan.json
+          cloud-url: \${{ vars.CENTINELA_CLOUD_URL }}
+          allow-learning-prs: "\${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (!github.event.inputs.mode || github.event.inputs.mode == 'lifecycle' || github.event.inputs.mode == 'learn')) || (github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/centinela learn')) || (github.event.action == 'labeled' && github.event.label.name == 'centinela: learn') }}"
+`;
   }
 
   // Keep id-token: write aligned with reusable-centinela.yml job permissions so Actions accepts callers.
+  const withBlock = singleJob ? '' : `\n    with:\n      split-jobs: true`;
   return `${triggerBlock}
 
 jobs:
@@ -194,7 +264,7 @@ jobs:
       statuses: write
       checks: read
       id-token: write
-    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1
+    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1${withBlock}
     secrets:
       CENTINELA_APP_PRIVATE_KEY: \${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
       ANTHROPIC_API_KEY: \${{ secrets.ANTHROPIC_API_KEY }}
@@ -214,6 +284,7 @@ export function scaffoldForRepo({
   shared = null,
   extendsRef = null,
   schedule = false,
+  singleJob = false,
 }) {
   if (!VALID_MODES.has(mode)) {
     throw new Error(`centinela init: invalid --mode "${mode}" (expected external, team, or all)`);
@@ -295,7 +366,7 @@ export function scaffoldForRepo({
   } catch (error) {
     throw new Error(`centinela init: ${error.message.replace(/^centinela: /, '')}`);
   }
-  const workflow = buildWorkflow({ mode, provider, schedule });
+  const workflow = buildWorkflow({ mode, provider, schedule, singleJob });
   return { packs, config, workflow };
 }
 
@@ -317,6 +388,7 @@ export function runInitCli(argv = process.argv.slice(2), log = console.log) {
   }
   const dir = path.resolve(values.dir || '.');
   const write = Boolean(values.write);
+  const singleJob = Boolean(values['single-job']);
   const plan = scaffoldForRepo({
     dir,
     mode: values.mode || 'external',
@@ -327,13 +399,28 @@ export function runInitCli(argv = process.argv.slice(2), log = console.log) {
     shared: values.shared ?? null,
     extendsRef: values.extends ?? null,
     schedule: Boolean(values.schedule),
+    singleJob,
   });
   const policyWarning = /^\s+pull_request_target:/m.test(plan.workflow) ? `\n${EVENT_POLICY_WARNING}` : null;
+  const splitNotes = [];
+  if (!singleJob) {
+    splitNotes.push(
+      'Split jobs (read-only analyze + write publish):',
+      '- If publishing via a GitHub App, set the bot login variable: `gh variable set CENTINELA_BOT_LOGIN --body "<app-slug>[bot]"`',
+      '- Organization repos with non-OWNER maintainers should list maintainer logins under `maintainers` in `.github/centinela.json`.'
+    );
+    if (values.extends || values.shared) {
+      splitNotes.push(
+        '- Note: private `extends` or `shared-memory-repo` targets cannot be read by the read-only `analyze` token; use `--single-job` (`split-jobs: false`) if those repos are private.'
+      );
+    }
+  }
   if (!write) {
     log(`Detected stack packs: ${plan.packs.join(', ') || 'none'}`);
     log('\n--- .github/centinela.json ---\n' + JSON.stringify(plan.config, null, 2));
     log('\n--- .github/workflows/centinela.yml ---\n' + plan.workflow);
     if (policyWarning) log(policyWarning);
+    if (splitNotes.length) log(`\n${splitNotes.join('\n')}`);
     log('Pass --write to write these files.');
   } else {
     mkdirSync(path.join(dir, '.github/workflows'), { recursive: true });
@@ -344,6 +431,7 @@ export function runInitCli(argv = process.argv.slice(2), log = console.log) {
     writeFileSync(path.join(dir, '.github/workflows/centinela.yml'), plan.workflow);
     log(`Wrote .github/centinela.json and .github/workflows/centinela.yml (${plan.packs.join(', ') || 'generic'})`);
     if (policyWarning) log(policyWarning);
+    if (splitNotes.length) log(`\n${splitNotes.join('\n')}`);
   }
   return plan;
 }

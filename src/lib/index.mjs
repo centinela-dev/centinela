@@ -16,6 +16,7 @@ export * from './issues.mjs';
 export * from './learnings.mjs';
 export * from './lifecycle.mjs';
 export * from './packs.mjs';
+export * from './plan.mjs';
 export * from './providers.mjs';
 export * from './render.mjs';
 export * from './run-event.mjs';

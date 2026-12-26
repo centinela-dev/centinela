@@ -85,6 +85,18 @@ inputs:
     description: Optional GitHub token with models:read permission for GitHub Models inference.
     required: false
     default: ''
+  mode:
+    description: Execution mode (single, emit, or apply). Use emit + apply in separate jobs to isolate AI analysis from write tokens.
+    required: false
+    default: 'single'
+  plan-file:
+    description: Path to the action plan JSON file written by mode=emit or consumed by mode=apply.
+    required: false
+    default: ''
+  bot-login:
+    description: Expected Centinela bot login ending in [bot] (required in mode=emit when app-client-id is set).
+    required: false
+    default: ''
 
 runs:
   using: composite
@@ -101,14 +113,14 @@ runs:
         check-latest: true
 
     - name: Install the Claude SDK
-      if: ${{ inputs.anthropic-federation-rule-id != '' }}
+      if: ${{ inputs.mode != 'apply' && inputs.anthropic-federation-rule-id != '' }}
       shell: bash
       working-directory: ${{ github.action_path }}
       run: npm ci --ignore-scripts --omit=dev --no-audit --no-fund
 
     - name: Install typos
       id: typos
-      if: ${{ inputs.typos == 'true' }}
+      if: ${{ inputs.mode != 'apply' && inputs.typos == 'true' }}
       shell: bash
       env:
         TYPOS_VERSION: v1.51.1
@@ -152,7 +164,7 @@ runs:
 
     - name: Install ast-grep
       id: ast_grep
-      if: ${{ inputs.ast-grep == 'true' }}
+      if: ${{ inputs.mode != 'apply' && inputs.ast-grep == 'true' }}
       shell: bash
       env:
         AST_GREP_VERSION: 0.51.3
@@ -203,7 +215,7 @@ runs:
 
     - name: Mint Centinela app token
       id: app
-      if: ${{ inputs.app-client-id != '' }}
+      if: ${{ inputs.mode != 'emit' && inputs.app-client-id != '' }}
       uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
       with:
         client-id: ${{ inputs.app-client-id }}
@@ -220,25 +232,88 @@ runs:
       shell: bash
       env:
         GITHUB_TOKEN: ${{ steps.app.outputs.token || inputs.github-token }}
-        CENTINELA_BOT_LOGIN: ${{ steps.app.outputs.app-slug && format('{0}[bot]', steps.app.outputs.app-slug) || 'github-actions[bot]' }}
+        CENTINELA_MODE: ${{ inputs.mode }}
+        CENTINELA_PLAN_FILE: ${{ inputs.plan-file }}
+        CENTINELA_BOT_LOGIN_INPUT: ${{ inputs.bot-login }}
+        CENTINELA_APP_CLIENT_ID: ${{ inputs.app-client-id }}
+        CENTINELA_APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        CENTINELA_ALLOW_LEARNING_PRS: ${{ inputs.allow-learning-prs }}
         CENTINELA_REQUIRE_TYPOS: ${{ steps.typos.outputs.installed == 'true' && '1' || '0' }}
         CENTINELA_AST_GREP_INSTALLED_BIN: ${{ steps.ast_grep.outputs.bin }}
         CENTINELA_REQUIRE_AST_GREP: ${{ steps.ast_grep.outputs.installed == 'true' && '1' || '0' }}
         CENTINELA_AI_PROVIDER: ${{ inputs.ai-provider }}
         CENTINELA_RUN_EVENTS_FILE_INPUT: ${{ inputs.run-events-file }}
         CENTINELA_CLOUD_URL_INPUT: ${{ inputs.cloud-url }}
-        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
-        OPENAI_API_KEY: ${{ inputs.openai-api-key }}
-        OPENAI_BASE_URL: ${{ inputs.openai-base-url }}
-        GEMINI_API_KEY: ${{ inputs.gemini-api-key }}
-        GITHUB_MODELS_TOKEN: ${{ inputs.github-models-token }}
-        ANTHROPIC_FEDERATION_RULE_ID: ${{ inputs.anthropic-federation-rule-id }}
-        ANTHROPIC_ORGANIZATION_ID: ${{ inputs.anthropic-organization-id }}
-        ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ inputs.anthropic-service-account-id }}
-        ANTHROPIC_WORKSPACE_ID: ${{ inputs.anthropic-workspace-id }}
+        ANTHROPIC_API_KEY: ${{ inputs.mode != 'apply' && inputs.anthropic-api-key || '' }}
+        OPENAI_API_KEY: ${{ inputs.mode != 'apply' && inputs.openai-api-key || '' }}
+        OPENAI_BASE_URL: ${{ inputs.mode != 'apply' && inputs.openai-base-url || '' }}
+        GEMINI_API_KEY: ${{ inputs.mode != 'apply' && inputs.gemini-api-key || '' }}
+        GITHUB_MODELS_TOKEN: ${{ inputs.mode != 'apply' && inputs.github-models-token || '' }}
+        ANTHROPIC_FEDERATION_RULE_ID: ${{ inputs.mode != 'apply' && inputs.anthropic-federation-rule-id || '' }}
+        ANTHROPIC_ORGANIZATION_ID: ${{ inputs.mode != 'apply' && inputs.anthropic-organization-id || '' }}
+        ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ inputs.mode != 'apply' && inputs.anthropic-service-account-id || '' }}
+        ANTHROPIC_WORKSPACE_ID: ${{ inputs.mode != 'apply' && inputs.anthropic-workspace-id || '' }}
       run: |
         # Only an installed binary overrides AST_GREP_BIN, so a caller-set path still reaches the review.
         if [ -n "$CENTINELA_AST_GREP_INSTALLED_BIN" ]; then export AST_GREP_BIN="$CENTINELA_AST_GREP_INSTALLED_BIN"; fi
         if [ -n "$CENTINELA_RUN_EVENTS_FILE_INPUT" ]; then export CENTINELA_RUN_EVENTS_FILE="$CENTINELA_RUN_EVENTS_FILE_INPUT"; fi
         if [ -n "$CENTINELA_CLOUD_URL_INPUT" ]; then export CENTINELA_CLOUD_URL="$CENTINELA_CLOUD_URL_INPUT"; fi
-        node "$GITHUB_ACTION_PATH/src/centinela.mjs"
+        lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+        mode="${CENTINELA_MODE:-single}"
+        args=()
+        case "$mode" in
+          single)
+            if [ -n "$CENTINELA_APP_SLUG" ]; then
+              export CENTINELA_BOT_LOGIN="${CENTINELA_APP_SLUG}[bot]"
+            else
+              export CENTINELA_BOT_LOGIN="github-actions[bot]"
+            fi
+            ;;
+          emit)
+            if [ -z "$CENTINELA_PLAN_FILE" ]; then
+              echo "::error::inputs.plan-file is required when inputs.mode is emit"
+              exit 1
+            fi
+            if [ -n "$CENTINELA_APP_CLIENT_ID" ]; then
+              if [ -z "$CENTINELA_BOT_LOGIN_INPUT" ] || [[ "$CENTINELA_BOT_LOGIN_INPUT" != *"[bot]" ]]; then
+                echo "::error::inputs.bot-login (or vars.CENTINELA_BOT_LOGIN) ending in [bot] is required in emit mode when app-client-id is set"
+                exit 1
+              fi
+              export CENTINELA_BOT_LOGIN="$CENTINELA_BOT_LOGIN_INPUT"
+            elif [ -n "$CENTINELA_BOT_LOGIN_INPUT" ]; then
+              if [[ "$CENTINELA_BOT_LOGIN_INPUT" != *"[bot]" ]]; then
+                echo "::error::inputs.bot-login must end in [bot]"
+                exit 1
+              fi
+              export CENTINELA_BOT_LOGIN="$CENTINELA_BOT_LOGIN_INPUT"
+            else
+              export CENTINELA_BOT_LOGIN="github-actions[bot]"
+            fi
+            args=(--emit "$CENTINELA_PLAN_FILE")
+            ;;
+          apply)
+            if [ -z "$CENTINELA_PLAN_FILE" ]; then
+              echo "::error::inputs.plan-file is required when inputs.mode is apply"
+              exit 1
+            fi
+            if [ -n "$CENTINELA_APP_SLUG" ]; then
+              minted="${CENTINELA_APP_SLUG}[bot]"
+            else
+              minted="github-actions[bot]"
+            fi
+            if [ -n "$CENTINELA_BOT_LOGIN_INPUT" ] && [ "$(lower "$CENTINELA_BOT_LOGIN_INPUT")" != "$(lower "$minted")" ]; then
+              echo "::error::inputs.bot-login ($CENTINELA_BOT_LOGIN_INPUT) does not match minted bot identity ($minted)"
+              exit 1
+            fi
+            export CENTINELA_BOT_LOGIN="$minted"
+            args=(--apply "$CENTINELA_PLAN_FILE")
+            if [ "$CENTINELA_ALLOW_LEARNING_PRS" = "true" ]; then
+              args+=(--allow-repo-writes)
+            fi
+            ;;
+          *)
+            echo "::error::invalid inputs.mode '$mode' (expected single, emit, or apply)"
+            exit 1
+            ;;
+        esac
+        node "$GITHUB_ACTION_PATH/src/centinela.mjs" "${args[@]}"
