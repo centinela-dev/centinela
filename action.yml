@@ -139,7 +139,8 @@ runs:
             ;;
         esac
         archive="$RUNNER_TEMP/typos.tar.gz"
-        curl -fsSL -o "$archive" "https://github.com/crate-ci/typos/releases/download/${TYPOS_VERSION}/typos-${TYPOS_VERSION}-${target}.tar.gz"
+        curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-delay 2 --retry-all-errors \
+          -o "$archive" "https://github.com/crate-ci/typos/releases/download/${TYPOS_VERSION}/typos-${TYPOS_VERSION}-${target}.tar.gz"
         if command -v sha256sum >/dev/null 2>&1; then
           echo "${expected}  $archive" | sha256sum --check --strict
         else
@@ -147,6 +148,7 @@ runs:
         fi
         mkdir -p "$RUNNER_TEMP/typos"
         tar -xzf "$archive" -C "$RUNNER_TEMP/typos" ./typos
+        rm -f "$archive"
         echo "TYPOS_BIN=$RUNNER_TEMP/typos/typos" >> "$GITHUB_ENV"
         echo "installed=true" >> "$GITHUB_OUTPUT"
 
@@ -182,9 +184,10 @@ runs:
             ;;
         esac
         archive="$RUNNER_TEMP/ast-grep.zip"
-        curl -fsSL -o "$archive" "https://github.com/ast-grep/ast-grep/releases/download/${AST_GREP_VERSION}/app-${target}.zip"
+        curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-delay 2 --retry-all-errors \
+          -o "$archive" "https://github.com/ast-grep/ast-grep/releases/download/${AST_GREP_VERSION}/app-${target}.zip"
         if command -v sha256sum >/dev/null 2>&1; then
-          echo "${expected}  $archive" | sha256sum -c
+          echo "${expected}  $archive" | sha256sum --check --strict
         else
           echo "${expected}  $archive" | shasum -a 256 -c
         fi
@@ -198,12 +201,13 @@ runs:
 
     - name: Repository name
       id: repo
+      if: ${{ inputs.app-client-id != '' && inputs.app-private-key != '' }}
       shell: bash
       run: echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
 
     - name: Mint Centinela app token
       id: app
-      if: ${{ inputs.app-client-id != '' }}
+      if: ${{ inputs.app-client-id != '' && inputs.app-private-key != '' }}
       uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
       with:
         client-id: ${{ inputs.app-client-id }}
