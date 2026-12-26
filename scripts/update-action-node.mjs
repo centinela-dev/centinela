@@ -3,9 +3,11 @@ import { parseArgs } from 'node:util';
 
 export const REQUIRED_NODE_FILES = ['linux-x64', 'linux-arm64', 'osx-arm64-tar', 'osx-x64-tar'];
 export const NODE_INDEX_URL = 'https://nodejs.org/dist/index.json';
+export const MAX_INDEX_BYTES = 10 * 1024 * 1024;
 
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)$/;
 const INDEX_VERSION_RE = /^v(\d+)\.(\d+)\.(\d+)$/;
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const SETUP_NODE_STEP_RE = /^(\s*)-\s+name:\s*['"]?Setup Node\.js['"]?\s*(?:#.*)?$/;
 
 function assertNoNewlines(label, value) {
@@ -141,7 +143,7 @@ export function selectLatestForLine(index, major, current) {
     const missingFiles = REQUIRED_NODE_FILES.filter(file => !files.includes(file));
     const parsed = {
       version,
-      date: typeof entry.date === 'string' ? entry.date : '',
+      date: typeof entry.date === 'string' && ISO_DATE_RE.test(entry.date) ? entry.date : '',
       security: entry.security === true,
       complete: missingFiles.length === 0,
       missingFiles,
@@ -208,15 +210,66 @@ export async function fetchNodeReleaseIndex({
   url = NODE_INDEX_URL,
   fetchImpl = fetch,
   timeoutMs = 15_000,
+  maxBytes = MAX_INDEX_BYTES,
 } = {}) {
+  if (!Number.isInteger(maxBytes) || maxBytes <= 0) {
+    throw new Error(`maxBytes must be a positive integer, got: ${maxBytes}`);
+  }
   const response = await fetchImpl(url, {
     signal: AbortSignal.timeout(timeoutMs),
+    redirect: 'error',
     headers: { accept: 'application/json' },
   });
   if (!response.ok) {
+    await response.body?.cancel?.().catch(() => {});
     throw new Error(`Failed to fetch Node.js release index (${url}): HTTP ${response.status}`);
   }
-  const data = await response.json();
+
+  const contentLengthHeader = response.headers?.get?.('content-length');
+  if (contentLengthHeader !== null && contentLengthHeader !== undefined && contentLengthHeader !== '') {
+    const contentLength = Number(contentLengthHeader);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      await response.body?.cancel?.().catch(() => {});
+      throw new Error(
+        `Node.js release index (${url}) Content-Length ${contentLength} exceeds ${maxBytes} bytes limit`
+      );
+    }
+  }
+
+  let rawText;
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = value instanceof Uint8Array ? value : Buffer.from(value);
+        totalBytes += chunk.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel('Response exceeded maximum byte limit').catch(() => {});
+          throw new Error(
+            `Node.js release index (${url}) exceeded maximum size of ${maxBytes} bytes`
+          );
+        }
+        chunks.push(chunk);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    rawText = Buffer.concat(chunks, totalBytes).toString('utf8');
+  } else {
+    const buf = Buffer.from(await response.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new Error(
+        `Node.js release index (${url}) exceeded maximum size of ${maxBytes} bytes`
+      );
+    }
+    rawText = buf.toString('utf8');
+  }
+
+  const data = JSON.parse(rawText);
   if (!Array.isArray(data) || data.length === 0) {
     throw new Error(`Node.js release index (${url}) returned empty or non-array JSON`);
   }
@@ -233,9 +286,21 @@ export function formatPrMetadata({
   if (!SEMVER_RE.test(String(current ?? '')) || !SEMVER_RE.test(String(latest ?? ''))) {
     throw new Error(`formatPrMetadata requires exact X.Y.Z versions, got ${current} -> ${latest}`);
   }
-  assertNoNewlines('releaseDate', String(releaseDate));
+  const normalizedDate = String(releaseDate ?? '');
+  if (normalizedDate !== '' && !ISO_DATE_RE.test(normalizedDate)) {
+    throw new Error(
+      `formatPrMetadata requires empty or YYYY-MM-DD releaseDate, got: ${normalizedDate}`
+    );
+  }
+  if (!Array.isArray(securityReleases)) {
+    throw new Error('formatPrMetadata requires securityReleases to be an array');
+  }
   for (const version of securityReleases) {
-    assertNoNewlines('securityReleases entry', String(version));
+    if (!SEMVER_RE.test(String(version ?? ''))) {
+      throw new Error(
+        `formatPrMetadata requires exact X.Y.Z securityReleases entries, got: ${version}`
+      );
+    }
   }
 
   const commitMessage = isSecurity
@@ -256,7 +321,7 @@ export function formatPrMetadata({
     );
   }
 
-  const dateSuffix = releaseDate ? ` (released ${releaseDate})` : '';
+  const dateSuffix = normalizedDate ? ` (released ${normalizedDate})` : '';
   lines.push(
     `Updates the pinned Node.js runtime in \`action.yml\` (\`Setup Node.js\`) from \`${current}\` to \`${latest}\`${dateSuffix}.`,
     '',

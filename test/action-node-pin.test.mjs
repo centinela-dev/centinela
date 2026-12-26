@@ -152,12 +152,24 @@ if (bodyIdx >= 0 && args[bodyIdx + 1]) {
 appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ args, bodyContent }) + '\\n');
 
 if (args[0] === 'pr' && args[1] === 'list') {
+  const jsonIdx = args.indexOf('--json');
+  const jsonFields = jsonIdx >= 0 && args[jsonIdx + 1] ? args[jsonIdx + 1].split(',') : [];
   const jqIdx = args.indexOf('--jq');
   const jq = jqIdx >= 0 ? args[jqIdx + 1] : '';
-  if (jq === 'length') {
-    process.stdout.write(String(state.openPrs.length) + '\\n');
+  const projected = state.openPrs.map(pr => {
+    const row = {};
+    for (const field of jsonFields) {
+      if (field === 'isCrossRepository') row.isCrossRepository = Boolean(pr.isCrossRepository);
+      else if (field in pr) row[field] = pr[field];
+    }
+    return row;
+  });
+  if (!jq) {
+    process.stdout.write(JSON.stringify(projected) + '\\n');
+  } else if (jq === 'length') {
+    process.stdout.write(String(projected.length) + '\\n');
   } else {
-    const first = state.openPrs[0]?.number ?? '';
+    const first = projected[0]?.number ?? '';
     process.stdout.write(String(first) + '\\n');
   }
   process.exit(0);
@@ -239,7 +251,7 @@ process.exit(0);
       .filter(Boolean)
       .map(line => JSON.parse(line));
 
-  return { bareDir, workDir, env, remoteBranchSha, readGhCalls };
+  return { bareDir, seedDir, workDir, env, remoteBranchSha, readGhCalls };
 }
 
 // ---------------------------------------------------------------------------
@@ -464,6 +476,41 @@ test('update-action-node.mjs selectLatestForLine handles semver, security, and i
   assert.deepEqual(superseded.skippedIncomplete, []);
   assert.equal(superseded.hasSkippedSecurity, false);
 
+  // Malformed entry.date values are dropped to '' instead of throwing or leaking into PR metadata
+  const malformedDates = mod.selectLatestForLine(
+    [
+      {
+        version: 'v26.15.2',
+        date: '2026-12-20 ![](https://example.test/x) @org',
+        security: true,
+        files: ALL_PLATFORMS,
+      },
+      ...index,
+    ],
+    26,
+    '26.15.1'
+  );
+  assert.equal(malformedDates.latest, '26.15.2');
+  assert.equal(malformedDates.isSecurity, true);
+  assert.equal(malformedDates.releaseDate, '');
+
+  const newlineDate = mod.selectLatestForLine(
+    [
+      {
+        version: 'v26.15.2',
+        date: '2026-12-20\nfoo',
+        security: true,
+        files: ALL_PLATFORMS,
+      },
+      ...index,
+    ],
+    26,
+    '26.15.1'
+  );
+  assert.equal(newlineDate.latest, '26.15.2');
+  assert.equal(newlineDate.isSecurity, true);
+  assert.equal(newlineDate.releaseDate, '');
+
   // Major mismatch, downgrade, and empty major line all throw
   assert.throws(() => mod.selectLatestForLine(index, 24, '26.15.1'), /major/i);
   assert.throws(() => mod.selectLatestForLine(index, 26, '26.99.0'), /ahead|downgrade/i);
@@ -478,20 +525,75 @@ test('update-action-node.mjs selectLatestForLine handles semver, security, and i
   );
 });
 
-test('update-action-node.mjs fetchNodeReleaseIndex validates HTTP, JSON, and passes AbortSignal', async () => {
+test('update-action-node.mjs fetchNodeReleaseIndex validates HTTP, JSON, redirects, byte cap, and AbortSignal', async () => {
   const mod = await import(UPDATE_SCRIPT);
 
-  let seenSignal = null;
+  let seenInit = null;
   const okData = [{ version: 'v26.15.1', files: ALL_PLATFORMS }];
   const fetched = await mod.fetchNodeReleaseIndex({
     url: 'https://example.test/index.json',
     fetchImpl: async (_url, init) => {
-      seenSignal = init?.signal;
+      seenInit = init;
       return Response.json(okData);
     },
   });
   assert.deepEqual(fetched, okData);
-  assert.ok(seenSignal instanceof AbortSignal);
+  assert.ok(seenInit?.signal instanceof AbortSignal);
+  assert.equal(seenInit?.redirect, 'error');
+
+  // Real HTTP 302 redirect is rejected without following the redirect target
+  let followedRedirect = false;
+  await withIndexServer(
+    (req, res) => {
+      if (req.url === '/other.json') {
+        followedRedirect = true;
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(okData));
+        return;
+      }
+      res.writeHead(302, { location: '/other.json' }).end();
+    },
+    async url => {
+      await assert.rejects(mod.fetchNodeReleaseIndex({ url }));
+      assert.equal(followedRedirect, false, 'must not follow 302 redirect');
+    }
+  );
+
+  // Content-Length above byte cap rejects upfront
+  await assert.rejects(
+    mod.fetchNodeReleaseIndex({
+      url: 'https://example.test/index.json',
+      maxBytes: 64,
+      fetchImpl: async () =>
+        new Response(JSON.stringify(okData), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'content-length': '1024' },
+        }),
+    }),
+    /exceed/i
+  );
+
+  // Streaming body exceeding byte cap cancels reader without pulling unbounded chunks
+  let pulledChunks = 0;
+  let cancelled = false;
+  const hugeStream = new ReadableStream({
+    pull(controller) {
+      pulledChunks += 1;
+      controller.enqueue(new Uint8Array(64).fill(0x61));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  await assert.rejects(
+    mod.fetchNodeReleaseIndex({
+      url: 'https://example.test/index.json',
+      maxBytes: 128,
+      fetchImpl: async () => new Response(hugeStream, { status: 200 }),
+    }),
+    /exceed/i
+  );
+  assert.equal(cancelled, true, 'stream must be cancelled on byte cap overflow');
+  assert.ok(pulledChunks <= 4, `expected bounded pulls, got ${pulledChunks}`);
 
   await assert.rejects(
     mod.fetchNodeReleaseIndex({
@@ -553,14 +655,37 @@ test('update-action-node.mjs formatPrMetadata formats normal and security PRs wi
   assert.match(sec.body, /`v1`/);
   assert.match(sec.body, /Approve workflows to run/);
 
-  assert.throws(() =>
-    mod.formatPrMetadata({
-      current: '26.14.0',
-      latest: '26.15.1',
-      releaseDate: '2026-12-17\ninjected=1',
-      isSecurity: false,
-    })
-  );
+  for (const badDate of [
+    '2026-12-17\ninjected=1',
+    '2026-12-20 ![](https://example.test/x) @org',
+    'Dec 20, 2026',
+  ]) {
+    assert.throws(() =>
+      mod.formatPrMetadata({
+        current: '26.14.0',
+        latest: '26.15.1',
+        releaseDate: badDate,
+        isSecurity: false,
+      })
+    );
+  }
+
+  for (const badSecurity of [
+    ['26.15.0\ninjected=1'],
+    ['26.15.0 ![](https://example.test/x) @org'],
+    ['v26.15.0'],
+    ['not-a-semver'],
+  ]) {
+    assert.throws(() =>
+      mod.formatPrMetadata({
+        current: '26.14.0',
+        latest: '26.15.1',
+        releaseDate: '2026-12-17',
+        isSecurity: true,
+        securityReleases: badSecurity,
+      })
+    );
+  }
 });
 
 test('update-action-node.mjs CLI handles updates, security releases, warnings, and errors', async () => {
@@ -622,6 +747,32 @@ test('update-action-node.mjs CLI handles updates, security releases, warnings, a
             JSON.stringify([
               { version: 'v26.16.0', date: '2026-12-26', security: false, files: ['linux-x64'] },
               { version: 'v26.15.1', date: '2026-12-17', security: false, files: ALL_PLATFORMS },
+            ])
+          );
+          return;
+        }
+        if (mode === 'malformed-date-markdown') {
+          res.writeHead(200, { 'content-type': 'application/json' }).end(
+            JSON.stringify([
+              {
+                version: 'v26.15.1',
+                date: '2026-12-20 ![](https://example.test/x) @org',
+                security: true,
+                files: ALL_PLATFORMS,
+              },
+            ])
+          );
+          return;
+        }
+        if (mode === 'malformed-date-newline') {
+          res.writeHead(200, { 'content-type': 'application/json' }).end(
+            JSON.stringify([
+              {
+                version: 'v26.15.1',
+                date: '2026-12-20\nfoo',
+                security: true,
+                files: ALL_PLATFORMS,
+              },
             ])
           );
           return;
@@ -703,6 +854,35 @@ test('update-action-node.mjs CLI handles updates, security releases, warnings, a
           { env }
         );
         assert.match(warnRes.stdout, /::warning::.*26\.16\.0/);
+
+        // Malformed entry.date values never block security updates or leak into PR body / GITHUB_OUTPUT
+        for (const badMode of ['malformed-date-markdown', 'malformed-date-newline']) {
+          writeFixtures('26.14.0');
+          mode = badMode;
+          await execFile(
+            process.execPath,
+            [
+              UPDATE_SCRIPT,
+              '--action',
+              actionPath,
+              '--nvmrc',
+              nvmrcPath,
+              '--index-url',
+              url,
+              '--pr-body-file',
+              bodyPath,
+              '--github-output',
+              outPath,
+            ],
+            { env }
+          );
+          const body = readFileSync(bodyPath, 'utf8');
+          assert.doesNotMatch(body, /example\.test|@org|\(released|foo/);
+          const out = parseGithubOutput(outPath);
+          assert.equal(out.latest, '26.15.1');
+          assert.equal(out.is_security, 'true');
+          assert.equal(out.release_date, '');
+        }
 
         // --write + --pr-body-file + --github-output on update crossing a security release
         writeFixtures('26.14.0');
@@ -816,12 +996,22 @@ test('sync-action-node-pr.mjs --status reports already_open_current accurately a
       expected: 'false',
     },
     {
+      name: 'remote pin current AND only cross-repo fork PR exists',
+      remoteActionYml: makeActionFixture(
+        "    - name: Setup Node.js\n      with:\n        node-version: '26.15.1'"
+      ),
+      openPrs: [{ number: 55, isCrossRepository: true }],
+      expected: 'false',
+      expectedOpenPrCount: 0,
+    },
+    {
       name: 'remote pin current AND open PR exists',
       remoteActionYml: makeActionFixture(
         "    - name: Setup Node.js\n      with:\n        node-version: '26.15.1'"
       ),
       openPrs: [{ number: 42 }],
       expected: 'true',
+      expectedOpenPrCount: 1,
     },
   ];
 
@@ -830,15 +1020,94 @@ test('sync-action-node-pr.mjs --status reports already_open_current accurately a
       const { workDir, env } = await setupGitRepoWithStubGh(dir, sc);
       const outPath = join(dir, 'out.txt');
       writeFileSync(outPath, '', 'utf8');
-      await execFile(
+      const { stdout } = await execFile(
         process.execPath,
         [SYNC_SCRIPT, '--status', '--version', '26.15.1', '--github-output', outPath],
         { cwd: workDir, env }
       );
       const out = parseGithubOutput(outPath);
       assert.equal(out.already_open_current, sc.expected, sc.name);
+      if (sc.expectedOpenPrCount !== undefined) {
+        const parsed = JSON.parse(stdout.trim());
+        assert.equal(parsed.openPrCount, sc.expectedOpenPrCount, sc.name);
+        assert.equal(parsed.alreadyOpenCurrent, sc.expected === 'true', sc.name);
+      }
     });
   }
+});
+
+test('sync-action-node-pr.mjs ignores cross-repo fork PRs when syncing', async () => {
+  const currentRemote = makeActionFixture(
+    "    - name: Setup Node.js\n      with:\n        node-version: '26.15.1'"
+  );
+
+  // Fork-only open PR -> creates same-repo PR, never edits fork PR #55
+  await withTempDir(async dir => {
+    const { workDir, env, readGhCalls } = await setupGitRepoWithStubGh(dir, {
+      remoteActionYml: currentRemote,
+      openPrs: [{ number: 55, isCrossRepository: true }],
+    });
+    const bodyFile = join(dir, 'body.md');
+    writeFileSync(bodyFile, 'Body\n', 'utf8');
+    writeFileSync(join(workDir, 'action.yml'), currentRemote, 'utf8');
+
+    await execFile(
+      process.execPath,
+      [
+        SYNC_SCRIPT,
+        '--version',
+        '26.15.1',
+        '--title',
+        'chore(action): pin Node.js to 26.15.1',
+        '--commit-message',
+        'chore(action): pin Node.js to 26.15.1',
+        '--body-file',
+        bodyFile,
+      ],
+      { cwd: workDir, env }
+    );
+
+    const calls = readGhCalls();
+    assert.ok(calls.some(c => c.args[0] === 'pr' && c.args[1] === 'create'), 'expected gh pr create');
+    assert.ok(
+      !calls.some(c => c.args[0] === 'pr' && c.args[1] === 'edit' && c.args[2] === '55'),
+      'must never edit cross-repo fork PR #55'
+    );
+  });
+
+  // Mixed fork PR #55 + same-repo PR #77 -> edits #77, never #55
+  await withTempDir(async dir => {
+    const { workDir, env, readGhCalls } = await setupGitRepoWithStubGh(dir, {
+      remoteActionYml: currentRemote,
+      openPrs: [
+        { number: 55, isCrossRepository: true },
+        { number: 77, isCrossRepository: false },
+      ],
+    });
+    const bodyFile = join(dir, 'body.md');
+    writeFileSync(bodyFile, 'Body\n', 'utf8');
+    writeFileSync(join(workDir, 'action.yml'), currentRemote, 'utf8');
+
+    await execFile(
+      process.execPath,
+      [
+        SYNC_SCRIPT,
+        '--version',
+        '26.15.1',
+        '--title',
+        'chore(action): pin Node.js to 26.15.1',
+        '--commit-message',
+        'chore(action): pin Node.js to 26.15.1',
+        '--body-file',
+        bodyFile,
+      ],
+      { cwd: workDir, env }
+    );
+
+    const calls = readGhCalls();
+    assert.ok(calls.some(c => c.args[0] === 'pr' && c.args[1] === 'edit' && c.args[2] === '77'));
+    assert.ok(!calls.some(c => c.args[0] === 'pr' && c.args[1] === 'edit' && c.args[2] === '55'));
+  });
 });
 
 test('sync-action-node-pr.mjs creates branch and PR when absent, with best-effort security label', async () => {
@@ -994,15 +1263,37 @@ test('sync-action-node-pr.mjs skips push when remote pin matches, and creates or
     assert.ok(calls.some(c => c.args[0] === 'pr' && c.args[1] === 'edit' && c.args[2] === '88'));
   });
 
-  // Same pin + NO open PR -> skips push, creates PR
+  // Same pin + NO open PR (stale remote branch after main advanced) -> pushes fresh commit parented on main@HEAD before gh pr create
   await withTempDir(async dir => {
-    const { bareDir, workDir, env, remoteBranchSha, readGhCalls } = await setupGitRepoWithStubGh(
+    const { bareDir, seedDir, env, remoteBranchSha, readGhCalls } = await setupGitRepoWithStubGh(
       dir,
       { remoteActionYml: currentRemote, openPrs: [] }
     );
+    // Advance main (simulating new commits / reverted pin on main while origin/chore/action-node-pin stays stale)
+    await execFile('git', ['switch', 'main'], { cwd: seedDir, env });
+    writeFileSync(join(seedDir, 'README.md'), 'main advanced\n', 'utf8');
+    await execFile('git', ['add', 'README.md'], { cwd: seedDir, env });
+    await execFile('git', ['-c', 'commit.gpgsign=false', 'commit', '-m', 'advance main'], {
+      cwd: seedDir,
+      env,
+    });
+    const { stdout: mainHeadOut } = await execFile('git', ['rev-parse', 'HEAD'], {
+      cwd: seedDir,
+      env,
+    });
+    const mainHeadSha = mainHeadOut.trim();
+    await execFile('git', ['push', 'origin', 'main'], { cwd: seedDir, env });
+
+    const freshWorkDir = join(dir, 'fresh-work');
+    await execFile(
+      'git',
+      ['clone', '--depth', '1', '--single-branch', '--branch', 'main', bareDir, freshWorkDir],
+      { env }
+    );
+
     const bodyFile = join(dir, 'body.md');
     writeFileSync(bodyFile, 'Body for recreated PR\n', 'utf8');
-    writeFileSync(join(workDir, 'action.yml'), currentRemote, 'utf8');
+    writeFileSync(join(freshWorkDir, 'action.yml'), currentRemote, 'utf8');
 
     await execFile(
       process.execPath,
@@ -1017,7 +1308,7 @@ test('sync-action-node-pr.mjs skips push when remote pin matches, and creates or
         '--body-file',
         bodyFile,
       ],
-      { cwd: workDir, env }
+      { cwd: freshWorkDir, env }
     );
 
     const { stdout: afterSha } = await execFile(
@@ -1025,7 +1316,17 @@ test('sync-action-node-pr.mjs skips push when remote pin matches, and creates or
       ['--git-dir', bareDir, 'rev-parse', 'refs/heads/chore/action-node-pin'],
       { env }
     );
-    assert.equal(afterSha.trim(), remoteBranchSha, 'must skip push when remote pin already matches');
+    assert.notEqual(
+      afterSha.trim(),
+      remoteBranchSha,
+      'must push a fresh commit when creating a new PR over a stale remote branch'
+    );
+    const { stdout: parentSha } = await execFile(
+      'git',
+      ['--git-dir', bareDir, 'rev-parse', 'refs/heads/chore/action-node-pin^'],
+      { env }
+    );
+    assert.equal(parentSha.trim(), mainHeadSha, 'new commit must be parented on main@HEAD');
     const calls = readGhCalls();
     assert.ok(calls.some(c => c.args[0] === 'pr' && c.args[1] === 'create'));
   });

@@ -71,6 +71,34 @@ export async function inspectRemoteBranch({
   return { exists: Boolean(remoteSha), remoteSha, remotePin };
 }
 
+async function listSameRepoOpenPrs({ branch, base, cwd, env }) {
+  const prList = await run(
+    'gh',
+    [
+      'pr',
+      'list',
+      '--head',
+      branch,
+      '--base',
+      base,
+      '--state',
+      'open',
+      '--limit',
+      '100',
+      '--json',
+      'number,isCrossRepository',
+    ],
+    { cwd, env }
+  );
+  const parsed = JSON.parse(prList.stdout || '[]');
+  if (!Array.isArray(parsed)) {
+    throw new Error(`Unexpected gh pr list output: ${prList.stdout.trim()}`);
+  }
+  return parsed.filter(
+    pr => pr && pr.isCrossRepository === false && Number.isInteger(pr.number) && pr.number > 0
+  );
+}
+
 export async function checkSyncStatus({
   branch = DEFAULT_BRANCH,
   base = DEFAULT_BASE,
@@ -83,12 +111,8 @@ export async function checkSyncStatus({
     throw new Error(`--version must be exact X.Y.Z, got: ${version}`);
   }
   const remote = await inspectRemoteBranch({ branch, actionPath, cwd, env });
-  const prList = await run(
-    'gh',
-    ['pr', 'list', '--head', branch, '--base', base, '--state', 'open', '--json', 'number', '--jq', 'length'],
-    { cwd, env }
-  );
-  const openPrCount = Number(prList.stdout.trim() || '0');
+  const openPrs = await listSameRepoOpenPrs({ branch, base, cwd, env });
+  const openPrCount = openPrs.length;
   const alreadyOpenCurrent = remote.remotePin === version && openPrCount > 0;
   return { ...remote, openPrCount, alreadyOpenCurrent };
 }
@@ -121,9 +145,11 @@ export async function syncActionNodePr({
   }
 
   const remote = await inspectRemoteBranch({ branch, actionPath, cwd, env });
+  const openPrs = await listSameRepoOpenPrs({ branch, base, cwd, env });
+  const existingPr = openPrs[0] ? String(openPrs[0].number) : '';
   let pushed = false;
 
-  if (!remote.remoteSha || remote.remotePin !== version) {
+  if (!existingPr || !remote.remoteSha || remote.remotePin !== version) {
     await run('git', ['switch', '-C', branch], { cwd, env });
     await run('git', ['add', '--', actionPath], { cwd, env });
     await run(
@@ -154,25 +180,6 @@ export async function syncActionNodePr({
     pushed = true;
   }
 
-  const prList = await run(
-    'gh',
-    [
-      'pr',
-      'list',
-      '--head',
-      branch,
-      '--base',
-      base,
-      '--state',
-      'open',
-      '--json',
-      'number',
-      '--jq',
-      '.[0].number // ""',
-    ],
-    { cwd, env }
-  );
-  const existingPr = prList.stdout.trim();
   let prTarget = '';
   let prAction = '';
 
