@@ -4,10 +4,18 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const MAX_ASSET_BYTES = 100 * 1024 * 1024;
+export const MAX_ASSET_REDIRECTS = 5;
 const DAY_MS = 86_400_000;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)$/;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const ALLOWED_ASSET_HOSTS = new Set([
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+]);
+const UNSAFE_URL_RE = /(?:^|\/)\.\.?(?:\/|$)|%2e|%2f|%5c|[\\?#]/i;
 
 export const BINARIES = {
   typos: {
@@ -132,6 +140,106 @@ export function parseActionBinaries(actionYml) {
   return parsed;
 }
 
+export function parseExpectedDigest(digest) {
+  if (typeof digest !== 'string' || !DIGEST_RE.test(digest)) {
+    return null;
+  }
+  return digest.slice('sha256:'.length);
+}
+
+function validateInitialAssetUrl({ url, expectedPrefix, expectedAssetName }) {
+  if (
+    typeof url !== 'string' ||
+    typeof expectedPrefix !== 'string' ||
+    !expectedPrefix.startsWith('https://github.com/') ||
+    !expectedPrefix.endsWith('/') ||
+    UNSAFE_URL_RE.test(url)
+  ) {
+    throw new Error(`Unexpected download URL: ${String(url)}`);
+  }
+
+  if (expectedAssetName !== undefined) {
+    if (
+      typeof expectedAssetName !== 'string' ||
+      !expectedAssetName ||
+      expectedAssetName.includes('/') ||
+      UNSAFE_URL_RE.test(expectedAssetName) ||
+      url !== `${expectedPrefix}${expectedAssetName}`
+    ) {
+      throw new Error(`Unexpected download URL: ${url}`);
+    }
+  } else {
+    if (!url.startsWith(expectedPrefix)) {
+      throw new Error(`Unexpected download URL: ${url}`);
+    }
+    const tail = url.slice(expectedPrefix.length);
+    if (!tail || tail.includes('/')) {
+      throw new Error(`Unexpected download URL: ${url}`);
+    }
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(`Unexpected download URL: ${url}`);
+  }
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.hostname !== 'github.com' ||
+    parsed.port !== '' ||
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    parsed.search !== '' ||
+    parsed.hash !== '' ||
+    parsed.href !== url
+  ) {
+    throw new Error(`Unexpected download URL: ${url}`);
+  }
+}
+
+function validateAllowedAssetUrl(rawUrl, baseUrl) {
+  let parsed;
+  try {
+    parsed = baseUrl ? new URL(rawUrl, baseUrl) : new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid redirect URL: ${String(rawUrl)}`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`Refusing non-HTTPS redirect URL: ${parsed.origin}${parsed.pathname}`);
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new Error(`Refusing redirect URL with credentials: ${parsed.origin}${parsed.pathname}`);
+  }
+  if (parsed.port !== '') {
+    throw new Error(`Refusing redirect URL with non-default port: ${parsed.origin}${parsed.pathname}`);
+  }
+  if (!ALLOWED_ASSET_HOSTS.has(parsed.hostname)) {
+    throw new Error(`Refusing redirect to disallowed host "${parsed.hostname}": ${parsed.origin}${parsed.pathname}`);
+  }
+  return parsed.href;
+}
+
+function isAssetOldEnough(asset, { assetName, repo, tag, minAgeMs, now }) {
+  const hasUpdatedAt = asset.updated_at !== undefined && asset.updated_at !== null;
+  const hasCreatedAt = asset.created_at !== undefined && asset.created_at !== null;
+  if (!hasUpdatedAt && !hasCreatedAt) {
+    throw new Error(`Missing asset timestamps for "${assetName}" in ${repo}@${tag}`);
+  }
+  const timestamps = [];
+  if (hasUpdatedAt) timestamps.push(['updated_at', asset.updated_at]);
+  if (hasCreatedAt) timestamps.push(['created_at', asset.created_at]);
+  for (const [field, ts] of timestamps) {
+    if (typeof ts !== 'string' || !Number.isFinite(Date.parse(ts))) {
+      throw new Error(`Invalid asset ${field} timestamp for "${assetName}" in ${repo}@${tag}: ${String(ts)}`);
+    }
+    if (now - Date.parse(ts) < minAgeMs) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export async function fetchEligibleRelease({
   spec,
   currentVersion,
@@ -179,31 +287,61 @@ export async function fetchEligibleRelease({
   }
 
   const minAgeMs = minAgeDays * DAY_MS;
-  const chosen = newer.find(r => minAgeDays === 0 || now - Date.parse(r.published_at) >= minAgeMs);
+  let chosen = null;
+  let chosenAssets = null;
+  for (const candidate of newer) {
+    if (minAgeDays > 0 && now - Date.parse(candidate.published_at) < minAgeMs) {
+      continue;
+    }
+    if (!Array.isArray(candidate.assets)) {
+      throw new Error(`Release ${spec.repo}@${candidate.tag_name} has no assets list`);
+    }
+    const targetAssets = [];
+    let assetsOldEnough = true;
+    for (const target of spec.targets) {
+      const assetName = spec.assetName(candidate.tag_name, target);
+      const asset = candidate.assets.find(a => a && a.name === assetName);
+      if (!asset) {
+        throw new Error(`Missing asset "${assetName}" in ${spec.repo}@${candidate.tag_name}`);
+      }
+      if (
+        minAgeDays > 0 &&
+        !isAssetOldEnough(asset, { assetName, repo: spec.repo, tag: candidate.tag_name, minAgeMs, now })
+      ) {
+        assetsOldEnough = false;
+        break;
+      }
+      targetAssets.push({ target, assetName, asset });
+    }
+    if (!assetsOldEnough) {
+      continue;
+    }
+    chosen = candidate;
+    chosenAssets = targetAssets;
+    break;
+  }
+
   if (!chosen) {
     return { skipped: 'cooldown', version: newer[0].tag_name, publishedAt: newer[0].published_at };
   }
 
-  if (!Array.isArray(chosen.assets)) {
-    throw new Error(`Release ${spec.repo}@${chosen.tag_name} has no assets list`);
-  }
   const expectedPrefix = `https://github.com/${spec.repo}/releases/download/${chosen.tag_name}/`;
   const assets = {};
-  for (const target of spec.targets) {
-    const assetName = spec.assetName(chosen.tag_name, target);
-    const asset = chosen.assets.find(a => a && a.name === assetName);
-    if (!asset) {
-      throw new Error(`Missing asset "${assetName}" in ${spec.repo}@${chosen.tag_name}`);
-    }
-    if (typeof asset.browser_download_url !== 'string' || !asset.browser_download_url.startsWith(expectedPrefix)) {
+  for (const { target, assetName, asset } of chosenAssets) {
+    validateInitialAssetUrl({
+      url: asset.browser_download_url,
+      expectedPrefix,
+      expectedAssetName: assetName,
+    });
+    if (!parseExpectedDigest(asset.digest)) {
       throw new Error(
-        `Unexpected download URL for ${assetName} in ${spec.repo}@${chosen.tag_name}: ${asset.browser_download_url}`
+        `Missing or invalid SHA256 digest for asset "${assetName}" in ${spec.repo}@${chosen.tag_name}: ${String(asset.digest)}`
       );
     }
     assets[target] = {
       name: assetName,
       url: asset.browser_download_url,
-      digest: asset.digest ?? null,
+      digest: asset.digest,
     };
   }
 
@@ -211,7 +349,7 @@ export async function fetchEligibleRelease({
     skipped: null,
     version: chosen.tag_name,
     publishedAt: chosen.published_at,
-    htmlUrl: chosen.html_url || `https://github.com/${spec.repo}/releases/tag/${chosen.tag_name}`,
+    htmlUrl: `https://github.com/${spec.repo}/releases/tag/${chosen.tag_name}`,
     expectedPrefix,
     assets,
   };
@@ -219,27 +357,54 @@ export async function fetchEligibleRelease({
 
 export async function downloadAndVerifyAsset({
   url,
-  expectedDigest = null,
+  expectedDigest,
   expectedPrefix,
+  expectedAssetName,
   fetchImpl = fetch,
   maxBytes = MAX_ASSET_BYTES,
+  maxRedirects = MAX_ASSET_REDIRECTS,
 }) {
-  if (typeof url !== 'string' || !url.startsWith(expectedPrefix)) {
-    throw new Error(`Unexpected download URL: ${url}`);
-  }
-  if (expectedDigest != null && (typeof expectedDigest !== 'string' || !DIGEST_RE.test(expectedDigest))) {
-    throw new Error(`Malformed expected digest: ${String(expectedDigest)}`);
+  validateInitialAssetUrl({ url, expectedPrefix, expectedAssetName });
+  const expected = parseExpectedDigest(expectedDigest);
+  if (!expected) {
+    throw new Error(`Missing or malformed expected digest: ${String(expectedDigest)}`);
   }
 
-  const res = await fetchImpl(url, {
-    headers: { 'User-Agent': 'centinela-binary-updater' },
-    signal: AbortSignal.timeout(60_000),
-  });
+  let currentUrl = url;
+  let res = null;
+  for (let redirects = 0; ; redirects++) {
+    res = await fetchImpl(currentUrl, {
+      headers: { 'User-Agent': 'centinela-binary-updater' },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(60_000),
+    });
+
+    if (REDIRECT_STATUSES.has(res.status)) {
+      await Promise.resolve(res.body?.cancel?.()).catch(() => {});
+      if (redirects >= maxRedirects) {
+        throw new Error(`Too many redirects (>${maxRedirects}) while downloading ${url}`);
+      }
+      const location = res.headers?.get?.('location');
+      if (!location || typeof location !== 'string') {
+        throw new Error(`Redirect response (HTTP ${res.status}) missing Location header for ${currentUrl}`);
+      }
+      currentUrl = validateAllowedAssetUrl(location, currentUrl);
+      continue;
+    }
+    break;
+  }
+
   if (!res.ok) {
+    await Promise.resolve(res.body?.cancel?.()).catch(() => {});
     throw new Error(`Failed to download ${url}: HTTP ${res.status}`);
   }
-  if (res.url && !res.url.startsWith('https://')) {
-    throw new Error(`Refusing non-HTTPS redirect URL: ${res.url}`);
+  if (res.url) {
+    try {
+      validateAllowedAssetUrl(res.url);
+    } catch (err) {
+      await Promise.resolve(res.body?.cancel?.()).catch(() => {});
+      throw err;
+    }
   }
 
   const hash = createHash('sha256');
@@ -276,11 +441,8 @@ export async function downloadAndVerifyAsset({
   }
 
   const actual = hash.digest('hex');
-  if (expectedDigest != null) {
-    const expected = expectedDigest.slice('sha256:'.length);
-    if (actual !== expected) {
-      throw new Error(`SHA256 digest mismatch for ${url}: expected ${expected}, got ${actual}`);
-    }
+  if (actual !== expected) {
+    throw new Error(`SHA256 digest mismatch for ${url}: expected ${expected}, got ${actual}`);
   }
   return actual;
 }
@@ -360,10 +522,10 @@ function buildPrTitle(updates) {
 }
 
 function buildPrBody(updates) {
-  const rows = updates.map(
-    u =>
-      `| \`${u.tool}\` | \`${u.from}\` | \`${u.to}\` | ${u.publishedAt.slice(0, 10)} | [${u.repo}@${u.to}](${u.htmlUrl}) |`
-  );
+  const rows = updates.map(u => {
+    const publishedDate = new Date(Date.parse(u.publishedAt)).toISOString().slice(0, 10);
+    return `| \`${u.tool}\` | \`${u.from}\` | \`${u.to}\` | ${publishedDate} | [${u.repo}@${u.to}](${u.htmlUrl}) |`;
+  });
   return [
     'Automated update of SHA256-pinned binary downloads in `action.yml`.',
     '',
@@ -418,6 +580,7 @@ export async function planBinaryUpdates({
           url: asset.url,
           expectedDigest: asset.digest,
           expectedPrefix: release.expectedPrefix,
+          expectedAssetName: asset.name,
           fetchImpl,
         });
         return [target, sha256];

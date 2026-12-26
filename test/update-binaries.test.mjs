@@ -94,7 +94,23 @@ function cleanEnv(extra = {}) {
   return { ...env, ...extra };
 }
 
-function makeRelease(spec, tag, publishedAt, { draft = false, prerelease = false, omitTarget = null, includeDigest = true, badUrl = false, badDigest = null } = {}) {
+function makeRelease(
+  spec,
+  tag,
+  publishedAt,
+  {
+    draft = false,
+    prerelease = false,
+    omitTarget = null,
+    includeDigest = true,
+    badUrl = false,
+    customUrl = null,
+    badDigest = null,
+    htmlUrl = null,
+    assetCreatedAt = publishedAt,
+    assetUpdatedAt = publishedAt,
+  } = {}
+) {
   const assets = [];
   const payloads = new Map();
   for (const target of spec.targets) {
@@ -102,15 +118,20 @@ function makeRelease(spec, tag, publishedAt, { draft = false, prerelease = false
     const name = spec.assetName(tag, target);
     const bytes = Buffer.from(`archive:${spec.repo}:${tag}:${target}`);
     const digest = sha256Hex(bytes);
-    const url = badUrl
-      ? `https://evil.example.com/${name}`
-      : `https://github.com/${spec.repo}/releases/download/${tag}/${name}`;
+    const url = customUrl
+      ? customUrl(name)
+      : badUrl
+        ? `https://evil.example.com/${name}`
+        : `https://github.com/${spec.repo}/releases/download/${tag}/${name}`;
     payloads.set(url, { bytes, digest });
-    assets.push({
+    const asset = {
       name,
       browser_download_url: url,
       digest: badDigest !== null ? badDigest : includeDigest ? `sha256:${digest}` : null,
-    });
+    };
+    if (assetCreatedAt !== null) asset.created_at = assetCreatedAt;
+    if (assetUpdatedAt !== null) asset.updated_at = assetUpdatedAt;
+    assets.push(asset);
   }
   return {
     release: {
@@ -118,7 +139,7 @@ function makeRelease(spec, tag, publishedAt, { draft = false, prerelease = false
       draft,
       prerelease,
       published_at: publishedAt,
-      html_url: `https://github.com/${spec.repo}/releases/tag/${tag}`,
+      html_url: htmlUrl ?? `https://github.com/${spec.repo}/releases/tag/${tag}`,
       assets,
     },
     payloads,
@@ -273,9 +294,9 @@ test('planBinaryUpdates treats equal or lower semver releases as up-to-date with
   assert.equal(result.nextActionYml, FIXTURE_ACTION_YML);
 });
 
-test('planBinaryUpdates bypasses cooldown when minAgeDays is 0 and works without asset.digest', async () => {
+test('planBinaryUpdates bypasses cooldown when minAgeDays is 0 and fails closed when asset.digest is absent', async () => {
   const typosNew = makeRelease(BINARIES.typos, 'v1.53.0', new Date(NOW - 2 * DAY_MS).toISOString(), { includeDigest: true });
-  const astNew = makeRelease(BINARIES['ast-grep'], '0.51.4', new Date(NOW - 1 * DAY_MS).toISOString(), { includeDigest: false });
+  const astNew = makeRelease(BINARIES['ast-grep'], '0.51.4', new Date(NOW - 1 * DAY_MS).toISOString(), { includeDigest: true });
   const payloads = new Map([...typosNew.payloads, ...astNew.payloads]);
 
   const fetchImpl = createMockFetch({
@@ -316,6 +337,173 @@ test('planBinaryUpdates bypasses cooldown when minAgeDays is 0 and works without
     const url = `https://github.com/ast-grep/ast-grep/releases/download/0.51.4/app-${target}.zip`;
     assert.equal(reparsed['ast-grep'].checksums[target], payloads.get(url).digest);
   }
+
+  // Fail closed when asset.digest is null/missing
+  const astNoDigest = makeRelease(BINARIES['ast-grep'], '0.51.4', new Date(NOW - 20 * DAY_MS).toISOString(), {
+    includeDigest: false,
+  });
+  await assert.rejects(
+    planBinaryUpdates({
+      actionYml: FIXTURE_ACTION_YML,
+      fetchImpl: createMockFetch({
+        releasesByRepo: {
+          'crate-ci/typos': [],
+          'ast-grep/ast-grep': [astNoDigest.release],
+        },
+        payloads: astNoDigest.payloads,
+      }),
+      minAgeDays: 14,
+      now: NOW,
+    }),
+    /digest/i
+  );
+});
+
+test('fetchEligibleRelease enforces cooldown on mutable release asset timestamps', async () => {
+  // Old published_at (30d) but asset re-uploaded 1 minute ago -> cooldown
+  const mutated = makeRelease(BINARIES.typos, 'v1.53.0', new Date(NOW - 30 * DAY_MS).toISOString(), {
+    assetCreatedAt: new Date(NOW - 30 * DAY_MS).toISOString(),
+    assetUpdatedAt: new Date(NOW - 60_000).toISOString(),
+  });
+  const cooled = await fetchEligibleRelease({
+    spec: BINARIES.typos,
+    currentVersion: 'v1.51.1',
+    fetchImpl: createMockFetch({
+      releasesByRepo: { 'crate-ci/typos': [mutated.release] },
+      payloads: mutated.payloads,
+    }),
+    minAgeDays: 14,
+    now: NOW,
+  });
+  assert.equal(cooled.skipped, 'cooldown');
+  assert.equal(cooled.version, 'v1.53.0');
+
+  // Falls back to older release whose assets satisfy cooldown
+  const stableOlder = makeRelease(BINARIES.typos, 'v1.52.0', new Date(NOW - 40 * DAY_MS).toISOString());
+  const fallback = await fetchEligibleRelease({
+    spec: BINARIES.typos,
+    currentVersion: 'v1.51.1',
+    fetchImpl: createMockFetch({
+      releasesByRepo: { 'crate-ci/typos': [mutated.release, stableOlder.release] },
+      payloads: new Map([...mutated.payloads, ...stableOlder.payloads]),
+    }),
+    minAgeDays: 14,
+    now: NOW,
+  });
+  assert.equal(fallback.skipped, null);
+  assert.equal(fallback.version, 'v1.52.0');
+
+  // Missing updated_at falls back to created_at (too young -> cooldown, old enough -> eligible)
+  const youngCreated = makeRelease(BINARIES.typos, 'v1.53.0', new Date(NOW - 30 * DAY_MS).toISOString(), {
+    assetCreatedAt: new Date(NOW - 60_000).toISOString(),
+    assetUpdatedAt: null,
+  });
+  const youngCreatedRes = await fetchEligibleRelease({
+    spec: BINARIES.typos,
+    currentVersion: 'v1.51.1',
+    fetchImpl: createMockFetch({
+      releasesByRepo: { 'crate-ci/typos': [youngCreated.release] },
+      payloads: youngCreated.payloads,
+    }),
+    minAgeDays: 14,
+    now: NOW,
+  });
+  assert.equal(youngCreatedRes.skipped, 'cooldown');
+
+  const oldCreatedOnly = makeRelease(BINARIES.typos, 'v1.53.0', new Date(NOW - 30 * DAY_MS).toISOString(), {
+    assetCreatedAt: new Date(NOW - 20 * DAY_MS).toISOString(),
+    assetUpdatedAt: null,
+  });
+  const oldCreatedRes = await fetchEligibleRelease({
+    spec: BINARIES.typos,
+    currentVersion: 'v1.51.1',
+    fetchImpl: createMockFetch({
+      releasesByRepo: { 'crate-ci/typos': [oldCreatedOnly.release] },
+      payloads: oldCreatedOnly.payloads,
+    }),
+    minAgeDays: 14,
+    now: NOW,
+  });
+  assert.equal(oldCreatedRes.skipped, null);
+  assert.equal(oldCreatedRes.version, 'v1.53.0');
+
+  // Young created_at with older updated_at still triggers cooldown
+  const youngCreatedOldUpdated = makeRelease(BINARIES.typos, 'v1.53.0', new Date(NOW - 30 * DAY_MS).toISOString(), {
+    assetCreatedAt: new Date(NOW - 60_000).toISOString(),
+    assetUpdatedAt: new Date(NOW - 20 * DAY_MS).toISOString(),
+  });
+  const youngCreatedOldUpdatedRes = await fetchEligibleRelease({
+    spec: BINARIES.typos,
+    currentVersion: 'v1.51.1',
+    fetchImpl: createMockFetch({
+      releasesByRepo: { 'crate-ci/typos': [youngCreatedOldUpdated.release] },
+      payloads: youngCreatedOldUpdated.payloads,
+    }),
+    minAgeDays: 14,
+    now: NOW,
+  });
+  assert.equal(youngCreatedOldUpdatedRes.skipped, 'cooldown');
+
+  // Both created_at and updated_at missing -> fail closed
+  const noTimestamps = makeRelease(BINARIES.typos, 'v1.53.0', new Date(NOW - 30 * DAY_MS).toISOString(), {
+    assetCreatedAt: null,
+    assetUpdatedAt: null,
+  });
+  await assert.rejects(
+    fetchEligibleRelease({
+      spec: BINARIES.typos,
+      currentVersion: 'v1.51.1',
+      fetchImpl: createMockFetch({
+        releasesByRepo: { 'crate-ci/typos': [noTimestamps.release] },
+        payloads: noTimestamps.payloads,
+      }),
+      minAgeDays: 14,
+      now: NOW,
+    }),
+    /missing asset timestamps/i
+  );
+
+  // Invalid asset timestamp string -> fail closed
+  const badTimestamp = makeRelease(BINARIES.typos, 'v1.53.0', new Date(NOW - 30 * DAY_MS).toISOString(), {
+    assetCreatedAt: new Date(NOW - 30 * DAY_MS).toISOString(),
+    assetUpdatedAt: 'not-a-timestamp',
+  });
+  await assert.rejects(
+    fetchEligibleRelease({
+      spec: BINARIES.typos,
+      currentVersion: 'v1.51.1',
+      fetchImpl: createMockFetch({
+        releasesByRepo: { 'crate-ci/typos': [badTimestamp.release] },
+        payloads: badTimestamp.payloads,
+      }),
+      minAgeDays: 14,
+      now: NOW,
+    }),
+    /invalid asset updated_at timestamp/i
+  );
+});
+
+test('planBinaryUpdates ignores malicious html_url and constructs canonical GitHub release link', async () => {
+  const typosMalicious = makeRelease(BINARIES.typos, 'v1.53.0', new Date(NOW - 20 * DAY_MS).toISOString(), {
+    htmlUrl: 'https://evil.example/x)[injected](https://evil.example',
+  });
+  const result = await planBinaryUpdates({
+    actionYml: FIXTURE_ACTION_YML,
+    fetchImpl: createMockFetch({
+      releasesByRepo: {
+        'crate-ci/typos': [typosMalicious.release],
+        'ast-grep/ast-grep': [],
+      },
+      payloads: typosMalicious.payloads,
+    }),
+    minAgeDays: 14,
+    now: NOW,
+  });
+
+  assert.equal(result.changed, true);
+  assert.ok(result.body.includes('[crate-ci/typos@v1.53.0](https://github.com/crate-ci/typos/releases/tag/v1.53.0)'));
+  assert.ok(!result.body.includes('evil.example'));
+  assert.ok(!result.body.includes('injected'));
 });
 
 test('fetchEligibleRelease and downloadAndVerifyAsset reject unsafe releases, redirects, sizes, and digests', async () => {
@@ -368,13 +556,240 @@ test('fetchEligibleRelease and downloadAndVerifyAsset reject unsafe releases, re
   );
 
   const prefix = 'https://github.com/crate-ci/typos/releases/download/v1.53.0/';
-  const validUrl = `${prefix}typos-v1.53.0-x86_64-unknown-linux-musl.tar.gz`;
+  const validName = 'typos-v1.53.0-x86_64-unknown-linux-musl.tar.gz';
+  const validUrl = `${prefix}${validName}`;
+  const samplePayload = Buffer.from('archive-payload');
+  const sampleDigest = `sha256:${sha256Hex(samplePayload)}`;
 
-  // Non-HTTPS redirect rejected
+  // Path traversal via .. and %2e%2e rejected in fetchEligibleRelease and downloadAndVerifyAsset
+  const traversalRelease = makeRelease(BINARIES.typos, 'v1.53.0', new Date(NOW - 30 * DAY_MS).toISOString(), {
+    customUrl: name => `${prefix}../../../../../evil/repo/releases/download/v1.0.0/${name}`,
+  });
+  await assert.rejects(
+    fetchEligibleRelease({
+      spec: BINARIES.typos,
+      currentVersion: 'v1.51.1',
+      fetchImpl: createMockFetch({
+        releasesByRepo: { 'crate-ci/typos': [traversalRelease.release] },
+        payloads: new Map(),
+      }),
+      minAgeDays: 14,
+      now: NOW,
+    }),
+    /unexpected download url/i
+  );
+
+  await assert.rejects(
+    downloadAndVerifyAsset({
+      url: `${prefix}../../../../../evil/repo/releases/download/v1.0.0/${validName}`,
+      expectedPrefix: prefix,
+      expectedAssetName: validName,
+      expectedDigest: sampleDigest,
+      fetchImpl: async () => {
+        throw new Error('should not fetch traversal URL');
+      },
+    }),
+    /unexpected download url/i
+  );
+
+  await assert.rejects(
+    downloadAndVerifyAsset({
+      url: `${prefix}%2e%2e/${validName}`,
+      expectedPrefix: prefix,
+      expectedAssetName: validName,
+      expectedDigest: sampleDigest,
+      fetchImpl: async () => {
+        throw new Error('should not fetch encoded traversal URL');
+      },
+    }),
+    /unexpected download url/i
+  );
+
+  // Missing expectedDigest fails closed without fetching
   await assert.rejects(
     downloadAndVerifyAsset({
       url: validUrl,
       expectedPrefix: prefix,
+      expectedAssetName: validName,
+      expectedDigest: null,
+      fetchImpl: async () => {
+        throw new Error('should not fetch without digest');
+      },
+    }),
+    /missing or malformed expected digest/i
+  );
+
+  // Manual redirect allowlist: github.com -> 302 -> release-assets.githubusercontent.com succeeds and cancels redirect body
+  let redirectBodyCanceled = false;
+  const seenHops = [];
+  const verified = await downloadAndVerifyAsset({
+    url: validUrl,
+    expectedPrefix: prefix,
+    expectedAssetName: validName,
+    expectedDigest: sampleDigest,
+    fetchImpl: async (hopUrl, opts) => {
+      assert.equal(opts.redirect, 'manual', 'asset downloads must use redirect: manual');
+      assert.equal(opts.headers?.Authorization, undefined, 'asset downloads must never send Authorization');
+      assert.equal(opts.headers?.authorization, undefined, 'asset downloads must never send authorization');
+      seenHops.push(hopUrl);
+      if (seenHops.length === 1) {
+        return {
+          ok: false,
+          status: 302,
+          url: hopUrl,
+          headers: new Headers({
+            location: 'https://release-assets.githubusercontent.com/github-production-release-asset/123?sig=ok',
+          }),
+          body: {
+            cancel: async () => {
+              redirectBodyCanceled = true;
+            },
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        url: hopUrl,
+        headers: new Headers(),
+        body: null,
+        arrayBuffer: async () => samplePayload.buffer.slice(samplePayload.byteOffset, samplePayload.byteOffset + samplePayload.byteLength),
+      };
+    },
+  });
+  assert.equal(verified, sha256Hex(samplePayload));
+  assert.equal(seenHops.length, 2);
+  assert.equal(redirectBodyCanceled, true, 'redirect response body must be canceled before next hop');
+
+  // 301/303/307/308 redirects to objects.githubusercontent.com succeed
+  for (const status of [301, 303, 307, 308]) {
+    let hops = 0;
+    const sha = await downloadAndVerifyAsset({
+      url: validUrl,
+      expectedPrefix: prefix,
+      expectedAssetName: validName,
+      expectedDigest: sampleDigest,
+      fetchImpl: async hopUrl => {
+        hops++;
+        if (hops === 1) {
+          return {
+            ok: false,
+            status,
+            url: hopUrl,
+            headers: new Headers({ location: 'https://objects.githubusercontent.com/assets/file.tar.gz?token=abc' }),
+            body: { cancel: async () => {} },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          url: hopUrl,
+          headers: new Headers(),
+          body: null,
+          arrayBuffer: async () => samplePayload.buffer.slice(samplePayload.byteOffset, samplePayload.byteOffset + samplePayload.byteLength),
+        };
+      },
+    });
+    assert.equal(sha, sha256Hex(samplePayload), `status ${status} redirect succeeds`);
+  }
+
+  // 302 -> http:// downgrade rejected
+  await assert.rejects(
+    downloadAndVerifyAsset({
+      url: validUrl,
+      expectedPrefix: prefix,
+      expectedAssetName: validName,
+      expectedDigest: sampleDigest,
+      fetchImpl: async hopUrl => ({
+        ok: false,
+        status: 302,
+        url: hopUrl,
+        headers: new Headers({ location: 'http://release-assets.githubusercontent.com/archive.tar.gz' }),
+        body: { cancel: async () => {} },
+      }),
+    }),
+    /non-https/i
+  );
+
+  // 302 -> arbitrary HTTPS host rejected
+  await assert.rejects(
+    downloadAndVerifyAsset({
+      url: validUrl,
+      expectedPrefix: prefix,
+      expectedAssetName: validName,
+      expectedDigest: sampleDigest,
+      fetchImpl: async hopUrl => ({
+        ok: false,
+        status: 302,
+        url: hopUrl,
+        headers: new Headers({ location: 'https://attacker.example/archive.tar.gz' }),
+        body: { cancel: async () => {} },
+      }),
+    }),
+    /disallowed host/i
+  );
+
+  // 302 -> credentials in redirect URL rejected
+  await assert.rejects(
+    downloadAndVerifyAsset({
+      url: validUrl,
+      expectedPrefix: prefix,
+      expectedAssetName: validName,
+      expectedDigest: sampleDigest,
+      fetchImpl: async hopUrl => ({
+        ok: false,
+        status: 302,
+        url: hopUrl,
+        headers: new Headers({ location: 'https://user:secret@release-assets.githubusercontent.com/archive.tar.gz' }),
+        body: { cancel: async () => {} },
+      }),
+    }),
+    /credentials/i
+  );
+
+  // 302 -> port override in redirect URL rejected
+  await assert.rejects(
+    downloadAndVerifyAsset({
+      url: validUrl,
+      expectedPrefix: prefix,
+      expectedAssetName: validName,
+      expectedDigest: sampleDigest,
+      fetchImpl: async hopUrl => ({
+        ok: false,
+        status: 302,
+        url: hopUrl,
+        headers: new Headers({ location: 'https://release-assets.githubusercontent.com:8443/archive.tar.gz' }),
+        body: { cancel: async () => {} },
+      }),
+    }),
+    /port/i
+  );
+
+  // Redirect loop (> max hops) rejected
+  await assert.rejects(
+    downloadAndVerifyAsset({
+      url: validUrl,
+      expectedPrefix: prefix,
+      expectedAssetName: validName,
+      expectedDigest: sampleDigest,
+      fetchImpl: async hopUrl => ({
+        ok: false,
+        status: 302,
+        url: hopUrl,
+        headers: new Headers({ location: 'https://release-assets.githubusercontent.com/loop' }),
+        body: { cancel: async () => {} },
+      }),
+    }),
+    /too many redirects/i
+  );
+
+  // Non-HTTPS final res.url rejected (defense-in-depth)
+  await assert.rejects(
+    downloadAndVerifyAsset({
+      url: validUrl,
+      expectedPrefix: prefix,
+      expectedAssetName: validName,
+      expectedDigest: sampleDigest,
       fetchImpl: async () => ({
         ok: true,
         status: 200,
@@ -391,6 +806,8 @@ test('fetchEligibleRelease and downloadAndVerifyAsset reject unsafe releases, re
     downloadAndVerifyAsset({
       url: validUrl,
       expectedPrefix: prefix,
+      expectedAssetName: validName,
+      expectedDigest: sampleDigest,
       fetchImpl: async () => ({
         ok: true,
         status: 200,
@@ -407,6 +824,8 @@ test('fetchEligibleRelease and downloadAndVerifyAsset reject unsafe releases, re
     downloadAndVerifyAsset({
       url: validUrl,
       expectedPrefix: prefix,
+      expectedAssetName: validName,
+      expectedDigest: sampleDigest,
       maxBytes: 4,
       fetchImpl: async () => ({
         ok: true,
@@ -428,6 +847,7 @@ test('fetchEligibleRelease and downloadAndVerifyAsset reject unsafe releases, re
     downloadAndVerifyAsset({
       url: validUrl,
       expectedPrefix: prefix,
+      expectedAssetName: validName,
       expectedDigest: 'md5:deadbeef',
       fetchImpl: async () => ({
         ok: true,
@@ -445,6 +865,7 @@ test('fetchEligibleRelease and downloadAndVerifyAsset reject unsafe releases, re
     downloadAndVerifyAsset({
       url: validUrl,
       expectedPrefix: prefix,
+      expectedAssetName: validName,
       expectedDigest: `sha256:${'0'.repeat(64)}`,
       fetchImpl: async () => ({
         ok: true,
@@ -564,6 +985,21 @@ test('git CAS push and fetch workflow logic works on shallow clones and prevents
   assert.ok(
     workflowText.includes('isCrossRepository == false'),
     'workflow must filter out cross-repository fork PRs'
+  );
+  const maskIdx = workflowText.indexOf("::add-mask::");
+  const configValueIdx = workflowText.indexOf('GIT_CONFIG_VALUE_0=');
+  assert.ok(maskIdx !== -1, 'workflow must mask encoded git auth header with ::add-mask::');
+  assert.ok(workflowText.includes('GIT_CONFIG_COUNT=1'), 'workflow must pass git auth via GIT_CONFIG_COUNT');
+  assert.ok(
+    workflowText.includes('GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"'),
+    'workflow must pass git auth key via GIT_CONFIG_KEY_0'
+  );
+  assert.ok(configValueIdx !== -1, 'workflow must pass git auth value via GIT_CONFIG_VALUE_0');
+  assert.ok(maskIdx < configValueIdx, '::add-mask:: must occur before GIT_CONFIG_VALUE_0 uses the header');
+  assert.doesNotMatch(
+    workflowText,
+    /git\s+-c\b[^\n]*extraheader/,
+    'workflow must not pass auth header via git -c CLI argv'
   );
 
   const tmpDir = await mkdtemp(path.join(tmpdir(), 'centinela-git-cas-'));
