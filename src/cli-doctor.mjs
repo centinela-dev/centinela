@@ -18,6 +18,15 @@ export const DOCTOR_USAGE = `Usage:
 
 export const EVENT_POLICY_DOCS =
   'https://github.com/centinela-dev/centinela#public-repositories-allow-pull_request_target';
+export const REUSABLE_WORKFLOW_SECRETS = Object.freeze([
+  'CENTINELA_APP_PRIVATE_KEY',
+  'ANTHROPIC_API_KEY',
+  'OPENAI_API_KEY',
+  'GEMINI_API_KEY',
+]);
+const REUSABLE_SECRET_SET = new Set(REUSABLE_WORKFLOW_SECRETS);
+const REUSABLE_CENTINELA_USES = /(?:^|\/)reusable-centinela\.yml(?:@|$)/;
+const JOBS_KEY = /^['"]?jobs['"]?\s*:/;
 const GH_TIMEOUT_MS = 10000;
 
 const DOCTOR_CLI_OPTIONS = {
@@ -91,6 +100,291 @@ function stripYamlComments(text = '') {
     .join('\n');
 }
 
+function unquoteYamlScalar(raw = '') {
+  const s = String(raw).trim();
+  if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) {
+    return s.slice(1, -1).replace(/''/g, "'");
+  }
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    try {
+      return JSON.parse(s);
+    } catch {
+      return s.slice(1, -1).replace(/\\(["\\])/g, '$1');
+    }
+  }
+  return s;
+}
+
+function parseKeyValueLine(trimmed = '') {
+  if (!trimmed) return null;
+  if (trimmed[0] === '"') {
+    for (let i = 1; i < trimmed.length; i++) {
+      if (trimmed[i] === '\\') {
+        i++;
+        continue;
+      }
+      if (trimmed[i] === '"') {
+        const rest = trimmed.slice(i + 1).trimStart();
+        if (!rest.startsWith(':')) return null;
+        return { key: unquoteYamlScalar(trimmed.slice(0, i + 1)), rawValue: rest.slice(1).trim() };
+      }
+    }
+    return null;
+  }
+  if (trimmed[0] === "'") {
+    for (let i = 1; i < trimmed.length; i++) {
+      if (trimmed[i] === "'") {
+        if (trimmed[i + 1] === "'") {
+          i++;
+          continue;
+        }
+        const rest = trimmed.slice(i + 1).trimStart();
+        if (!rest.startsWith(':')) return null;
+        return { key: unquoteYamlScalar(trimmed.slice(0, i + 1)), rawValue: rest.slice(1).trim() };
+      }
+    }
+    return null;
+  }
+  if (trimmed[0] === '-' && (trimmed.length === 1 || /\s/.test(trimmed[1]))) return null;
+  if (trimmed[0] === '{' || trimmed[0] === '}' || trimmed[0] === '[' || trimmed[0] === ']') return null;
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx === -1) return null;
+  const key = trimmed.slice(0, colonIdx).trim();
+  if (!key || key.includes('\n')) return null;
+  const after = trimmed.slice(colonIdx + 1);
+  if (after.length > 0 && !/\s/.test(after[0]) && after[0] !== '{') return null;
+  return { key, rawValue: after.trim() };
+}
+
+function createFlowScanner() {
+  return {
+    chunks: [],
+    offset: 0,
+    stack: [],
+    inSingle: false,
+    inDouble: false,
+    doubleEscape: false,
+    inExpr: false,
+    inExprSingle: false,
+    splits: [0],
+    endIdx: -1,
+  };
+}
+
+function finalizeFlowScanner(state) {
+  const flowText = state.chunks.join('');
+  if (state.endIdx === -2 || flowText.slice(state.endIdx + 1).trim()) {
+    return { mode: 'invalid', value: flowText.trim() };
+  }
+  const splits = [...state.splits, state.endIdx];
+  const keys = [];
+  for (let i = 0; i < splits.length - 1; i++) {
+    const entry = flowText.slice(splits[i] + 1, splits[i + 1]).trim();
+    if (!entry) continue;
+    const kv = parseKeyValueLine(entry);
+    if (!kv || !kv.key) return { mode: 'invalid', value: flowText.trim() };
+    keys.push(kv.key);
+  }
+  return { mode: 'map', keys };
+}
+
+function feedFlowScanner(state, chunk) {
+  const base = state.offset;
+  state.chunks.push(chunk);
+  state.offset += chunk.length;
+  for (let i = 0; i < chunk.length; i++) {
+    const ch = chunk[i];
+    if (state.inExpr) {
+      if (state.inExprSingle) {
+        if (ch === "'" && chunk[i + 1] === "'") i++;
+        else if (ch === "'") state.inExprSingle = false;
+      } else if (ch === "'") {
+        state.inExprSingle = true;
+      } else if (ch === '}' && chunk[i + 1] === '}') {
+        state.inExpr = false;
+        i++;
+      }
+      continue;
+    }
+    if (state.inSingle) {
+      if (ch === "'" && chunk[i + 1] === "'") i++;
+      else if (ch === "'") state.inSingle = false;
+      continue;
+    }
+    if (state.inDouble) {
+      if (state.doubleEscape) {
+        state.doubleEscape = false;
+      } else if (ch === '\\') {
+        state.doubleEscape = true;
+      } else if (ch === '"') {
+        state.inDouble = false;
+      }
+      continue;
+    }
+    if (ch === '$' && chunk[i + 1] === '{' && chunk[i + 2] === '{') {
+      state.inExpr = true;
+      i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      state.inSingle = true;
+    } else if (ch === '"') {
+      state.inDouble = true;
+    } else if (ch === '{' || ch === '[') {
+      state.stack.push(ch === '{' ? '}' : ']');
+    } else if (ch === '}' || ch === ']') {
+      if (state.stack.length === 0 || state.stack[state.stack.length - 1] !== ch) {
+        state.endIdx = -2;
+        return finalizeFlowScanner(state);
+      }
+      state.stack.pop();
+      if (state.stack.length === 0) {
+        state.endIdx = base + i;
+        return finalizeFlowScanner(state);
+      }
+    } else if (ch === ',' && state.stack.length === 1) {
+      state.splits.push(base + i);
+    }
+  }
+  return null;
+}
+
+function formatSecretName(name) {
+  const s = String(name);
+  if (/^[A-Za-z0-9_.-]+$/.test(s)) return `\`${s}\``;
+  return JSON.stringify(s).replace(/[\u007f-\u009f]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
+/** Extracts jobs under `jobs:` that call `reusable-centinela.yml` along with their `secrets` configuration. */
+export function reusableCallerJobs(text = '') {
+  const lines = stripYamlComments(text).split(/\r?\n/);
+  const idx = lines.findIndex(line => JOBS_KEY.test(line));
+  if (idx === -1) return [];
+  if (lines[idx].replace(JOBS_KEY, '').trim()) return [];
+
+  const callers = [];
+  let jobIndent = null;
+  let current = null;
+  let inSecretsBlock = false;
+  let secretIndent = null;
+  let flowScanner = null;
+
+  const startFlow = raw => {
+    const scanner = createFlowScanner();
+    const parsed = feedFlowScanner(scanner, raw);
+    if (parsed) current.secrets = parsed;
+    else flowScanner = scanner;
+  };
+
+  const flush = () => {
+    if (!current) return;
+    if (flowScanner !== null) {
+      current.secrets = { mode: 'invalid', value: flowScanner.chunks.join('').trim() };
+      flowScanner = null;
+    }
+    if (current.isReusable) {
+      callers.push({ name: current.name, secrets: current.secrets });
+    }
+    current = null;
+    inSecretsBlock = false;
+    secretIndent = null;
+  };
+
+  for (const line of lines.slice(idx + 1)) {
+    if (!line.trim()) continue;
+    const lead = line.search(/\S/);
+    if (lead === 0) break;
+
+    if (flowScanner !== null) {
+      if (jobIndent !== null && lead <= jobIndent) {
+        current.secrets = { mode: 'invalid', value: flowScanner.chunks.join('').trim() };
+        flowScanner = null;
+      } else {
+        const parsed = feedFlowScanner(flowScanner, `\n${line}`);
+        if (parsed) {
+          current.secrets = parsed;
+          flowScanner = null;
+        }
+        continue;
+      }
+    }
+
+    jobIndent ??= lead;
+    if (lead < jobIndent) break;
+
+    if (lead === jobIndent) {
+      flush();
+      const kv = parseKeyValueLine(line.trim());
+      if (kv) {
+        current = { name: kv.key, isReusable: false, secrets: null, childIndent: null };
+      }
+      continue;
+    }
+
+    if (!current) continue;
+    current.childIndent ??= lead;
+
+    if (inSecretsBlock) {
+      if (lead > current.childIndent) {
+        const trimmed = line.trim();
+        if (secretIndent === null) {
+          if (unquoteYamlScalar(trimmed) === 'inherit') {
+            current.secrets = { mode: 'inherit' };
+            secretIndent = lead;
+            continue;
+          }
+          if (trimmed.startsWith('{')) {
+            inSecretsBlock = false;
+            startFlow(trimmed);
+            continue;
+          }
+          secretIndent = lead;
+        }
+        if (current.secrets.mode === 'inherit') {
+          current.secrets = { mode: 'invalid', value: `inherit ${trimmed}` };
+        } else if (lead === secretIndent) {
+          const kv = parseKeyValueLine(trimmed);
+          if (kv) {
+            if (current.secrets.mode === 'map') current.secrets.keys.push(kv.key);
+          } else {
+            current.secrets = { mode: 'invalid', value: trimmed };
+          }
+        }
+        continue;
+      }
+      inSecretsBlock = false;
+      secretIndent = null;
+    }
+
+    if (lead !== current.childIndent) continue;
+    const kv = parseKeyValueLine(line.trim());
+    if (!kv) continue;
+
+    if (kv.key === 'uses') {
+      if (REUSABLE_CENTINELA_USES.test(unquoteYamlScalar(kv.rawValue))) {
+        current.isReusable = true;
+      }
+    } else if (kv.key === 'secrets') {
+      const raw = kv.rawValue;
+      if (!raw) {
+        current.secrets = { mode: 'map', keys: [] };
+        inSecretsBlock = true;
+        secretIndent = null;
+      } else if (raw === 'null' || raw === '~') {
+        current.secrets = { mode: 'map', keys: [] };
+      } else if (unquoteYamlScalar(raw) === 'inherit') {
+        current.secrets = { mode: 'inherit' };
+      } else if (raw.startsWith('{')) {
+        startFlow(raw);
+      } else {
+        current.secrets = { mode: 'invalid', value: unquoteYamlScalar(raw) };
+      }
+    }
+  }
+  flush();
+  return callers;
+}
+
 function checkWorkflowFile({ root, config }) {
   const wfDir = path.join(root, '.github/workflows');
   const candidateNames = ['centinela.yml', 'centinela.yaml'];
@@ -131,6 +425,27 @@ function checkWorkflowFile({ root, config }) {
     /(?:^|[\s,{])id-token\s*:\s*write(?=[\s,}]|$)/m.test(text) || /(?:^|\s)permissions\s*:\s*write-all(?=\s|$)/m.test(text);
   if (usesReusable && !grantsIdToken) {
     errors.push('calls reusable-centinela.yml without `id-token: write` permission (Actions will reject startup)');
+  }
+  const callerJobs = reusableCallerJobs(text);
+  const supportedSecrets = REUSABLE_WORKFLOW_SECRETS.map(k => `\`${k}\``).join(', ');
+  for (const job of callerJobs) {
+    const prefix = callerJobs.length > 1 ? `job ${formatSecretName(job.name)} ` : '';
+    if (!job.secrets || (job.secrets.mode === 'map' && job.secrets.keys.length === 0)) {
+      warnings.push(
+        `${prefix}calls \`reusable-centinela.yml\` without passing \`secrets\` (no GitHub App identity and no AI review with API keys; harmless for deterministic checks only or workload identity federation)`
+      );
+    } else if (job.secrets.mode === 'invalid') {
+      warnings.push(
+        `${prefix}has invalid \`secrets\` value ${formatSecretName(job.secrets.value)} for \`reusable-centinela.yml\` (expected \`secrets: inherit\` or a map of ${supportedSecrets})`
+      );
+    } else if (job.secrets.mode === 'map') {
+      const unknown = [...new Set(job.secrets.keys.filter(k => !REUSABLE_SECRET_SET.has(k)))];
+      if (unknown.length > 0) {
+        warnings.push(
+          `${prefix}passes secret(s) not read by \`reusable-centinela.yml\`: ${unknown.map(formatSecretName).join(', ')} (supported: ${supportedSecrets})`
+        );
+      }
+    }
   }
   if (config?.mode === 'team' && /\bpull_request_target\b/.test(text)) {
     warnings.push('uses `pull_request_target` with `mode: "team"`; prefer standard `pull_request` for internal repos');

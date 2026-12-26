@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFi
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { EVENT_POLICY_DOCS } from './cli-doctor.mjs';
+import { EVENT_POLICY_DOCS, REUSABLE_WORKFLOW_SECRETS } from './cli-doctor.mjs';
 import { resolveConfig } from './lib/config.mjs';
 import { detectPacks } from './lib/packs.mjs';
 
@@ -183,6 +183,7 @@ jobs:
   }
 
   // Keep id-token: write aligned with reusable-centinela.yml job permissions so Actions accepts callers.
+  const secretLines = REUSABLE_WORKFLOW_SECRETS.map(name => `      ${name}: \${{ secrets.${name} }}`).join('\n');
   return `${triggerBlock}
 
 jobs:
@@ -196,10 +197,7 @@ jobs:
       id-token: write
     uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1
     secrets:
-      CENTINELA_APP_PRIVATE_KEY: \${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
-      ANTHROPIC_API_KEY: \${{ secrets.ANTHROPIC_API_KEY }}
-      OPENAI_API_KEY: \${{ secrets.OPENAI_API_KEY }}
-      GEMINI_API_KEY: \${{ secrets.GEMINI_API_KEY }}
+${secretLines}
 `;
 }
 
