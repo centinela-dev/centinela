@@ -2,11 +2,33 @@
 
 # Centinela
 
+[![CI](https://github.com/centinela-dev/centinela/actions/workflows/ci.yml/badge.svg)](https://github.com/centinela-dev/centinela/actions/workflows/ci.yml)
+[![Licencia: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
+
 **Idioma:** Español · [English](./README.md)
 
 Centinela le da una primera revisión amable a cada pull request e issue de un colaborador externo, para que llegue al mantenedor lista para revisar.
 Publica un solo comentario en el idioma del autor (inglés o español), lo mantiene actualizado, etiqueta la contribución y define un estado del commit que puede bloquear el merge.
 Un mantenedor revisa igualmente cada contribución.
+
+## Inicio rápido en 60 segundos
+
+```bash
+# Genera .github/centinela.json y .github/workflows/centinela.yml en su repositorio:
+npx github:centinela-dev/centinela init --dir . --mode external --provider anthropic --write
+npx github:centinela-dev/centinela doctor --dir .
+```
+
+O copie [examples/centinela-byok.yml](./examples/centinela-byok.yml) en `.github/workflows/centinela.yml` y agregue el secreto de un proveedor (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` o `GEMINI_API_KEY`) — o no agregue llaves para correr solo chequeos determinísticos a $0.
+
+```mermaid
+flowchart LR
+  PR["PR externa / interna"] --> API["API de GitHub (cero checkout)"]
+  API --> Base["Configuración y reglas desde la rama base"]
+  Base --> Det["Chequeos determinísticos ($0)"]
+  Det --> AI["LLM BYOK (directo desde el runner)"]
+  AI --> Out["Comentario único + comentarios en línea + estado"]
+```
 
 ## Por qué Centinela
 
@@ -45,36 +67,44 @@ El autor o un mantenedor pueden comentar en una pull request o un issue:
 - `/centinela resolve` resuelve los hilos de Centinela desactualizados o atendidos; `--all` resuelve todos los abiertos (solo mantenedores).
 - `/centinela triage` ejecuta triage con IA sobre el issue: duplicados, ya resuelto en `main` y guía de contribución (solo mantenedores).
 - `/centinela learn` cosecha revisiones recientes y regresiones post-merge (reverts y hotfixes) para proponer reglas aprendidas, `rules.astGrep` y `ai.pathInstructions` (solo mantenedores).
+- `/centinela draft-pr` y `/centinela fix-nits <sha>` activan el workflow opt-in de Nivel 2 ([examples/centinela-execute.yml](./examples/centinela-execute.yml)) para crear una PR en borrador desde un issue o aplicar arreglos mecánicos sobre un commit revisado (solo mantenedores con permiso de escritura).
 - `/centinela help` muestra los comandos.
 
 Responder a un hilo de Centinela o mencionar `@centinela` contesta dudas con base en las reglas del proyecto y registra descartes para el autoaprendizaje. Centinela reacciona con 👀 al empezar y con 👍 al terminar.
 
 ## Revisión con IA, Triage de Issues y Autoaprendizaje
 
-- **Revisión agéntica incremental en dos niveles (`ai.autoReview: "tiered"`):** corre una revisión rápida automática en pull requests externas listas y escala a revisión agéntica profunda con herramientas de solo lectura vía API de GitHub (`search_code`, `read_file`, `list_dir`, `list_open_prs`) + pasada verificadora liviana por hunks en PRs grandes, rutas críticas o bajo demanda. En pushes posteriores solo revisa archivos cuyo blob SHA cambió (inmune a `git merge main` y rebases), con topes por PR (`ai.maxAutoReviewsPerHour`, `ai.maxAutoReviewsPerPr`), límites opcionales en USD (`ai.maxCostUsdPerReview` como umbral que baja de `deep` a `fast` y luego omite la exploración, nunca corte duro: compara el peor caso, con hasta 64k tokens de salida en `deep` y 16k en `fast`, así que un tope menor que ese costo de salida siempre degrada; `ai.maxCostUsdPerMonth` sobre el costo registrado de las revisiones de PR en GitHub Actions, que también pausa las automáticas si no puede leer el historial o si un modelo configurado, o usado en el mes, no tiene precio en la lista, y excluye `verifyOpenThreads`, triage de issues, conversaciones, CLI local `--ai`, pequeñas carreras concurrentes y las revisiones que fallan o que un push o edición nueva cancela antes de terminar, que el proveedor puede cobrar igual; `/centinela review` sigue disponible; y `ai.showCost`; los costos se estiman con la tabla de precios de `src/lib/providers.mjs`, así que los topes son tan precisos como esos precios, y el umbral por revisión no se aplica a un modelo que no esté en ella) y soporte BYOK cero-SDK para Anthropic, OpenAI/OpenRouter, Gemini y GitHub Models.
+- **Revisión agéntica incremental en dos niveles (`ai.autoReview: "tiered"`):** corre una revisión rápida automática en pull requests externas listas y escala a revisión agéntica profunda con herramientas de solo lectura vía API de GitHub (`search_code`, `read_file`, `list_dir`, `list_open_prs`, `get_recent_commits`) + pasada verificadora liviana por hunks en PRs grandes, rutas críticas o bajo demanda. En pushes posteriores solo revisa archivos cuyo blob SHA cambió (inmune a `git merge main` y rebases), con topes por PR (`ai.maxAutoReviewsPerHour`, `ai.maxAutoReviewsPerPr`), límites opcionales en USD (`ai.maxCostUsdPerReview`, `ai.maxCostUsdPerMonth`, `ai.showCost`) y soporte BYOK cero-SDK para Anthropic, OpenAI/OpenRouter, Gemini y GitHub Models.
 - **Higiene de PR:** detecta conflictos de merge, ramas atrasadas, colisiones de migraciones SQL secuenciales, commits solapados entre PRs abiertas y fallos de CI, alternando entre `status: waiting-on-author` y `status: ready-for-maintainer`.
 - **Gestión inteligente de Issues (`issues.aiTriage: true`):** distingue reportes técnicos con `archivo:línea` sin bloquearlos con formularios de usuario final, aplica etiquetas automáticas, detecta duplicados o bugs ya resueltos en `main` y redacta una guía breve cuando alguien ofrece abrir una PR.
-- **Autoaprendizaje multiproyecto en 3 capas (`learnings`):** fusiona reglas globales compartidas (`<shared>/learnings/global.json`), reglas del stack activo (`<shared>/learnings/stacks/<stack>.json`) y reglas locales (`.github/centinela/learnings.json`). Cosecha comentarios de revisión, reacciones y regresiones post-merge recientes (PRs de revert y hotfix mediante `learnings.harvestRegressions` y `learnings.regressionLookbackDays`), clasifica cada hallazgo (`global`, `stack` o `repo`) con aislamiento de privacidad (`shareScope: "public-only"`), retira reglas ruidosas y propone reglas `rules.astGrep`, `ai.pathInstructions` y promociones a `rules.custom` sujetas a revisión de un mantenedor.
-- **Flota multiproyecto y ejecución opt-in:** use el workflow reusable ([reusable-centinela.yml](./.github/workflows/reusable-centinela.yml)), herencia con `"extends"`, `npm run init -- --maintainer <login> --shared <owner>/centinela-memory@main --write`, la plantilla aislada de Nivel 2 ([examples/centinela-execute.yml](./examples/centinela-execute.yml)) y `npm run eval` para medir precisión y recall.
+- **Autoaprendizaje multiproyecto en 3 capas (`learnings`):** fusiona reglas globales compartidas (`<shared>/learnings/global.json`), reglas del stack activo (`<shared>/learnings/stacks/<stack>.json`) y reglas locales (`.github/centinela/learnings.json`). Cosecha comentarios de revisión, reacciones y regresiones post-merge recientes (PRs de revert y hotfix mediante `learnings.harvestRegressions` y `learnings.regressionLookbackDays`), clasifica cada hallazgo (`global`, `stack` o `repo`) con aislamiento de privacidad (`shareScope: "public-only"`), retira reglas ruidosas y propone reglas `rules.astGrep`, `ai.pathInstructions` y promociones a `rules.custom` sujetas a revisión de un mantenedor. Vea [examples/centinela-memory/learnings/global.json](./examples/centinela-memory/learnings/global.json).
+- **Flota multiproyecto y ejecución opt-in:** use el workflow reusable ([reusable-centinela.yml](./.github/workflows/reusable-centinela.yml)), herencia con `"extends"`, `npx github:centinela-dev/centinela init --maintainer <login> --shared <owner>/centinela-memory@main --write`, la plantilla aislada de Nivel 2 ([examples/centinela-execute.yml](./examples/centinela-execute.yml)) y `npm run eval` para medir precisión y recall.
 
-Un mantenedor aplica la etiqueta `centinela: ai-review` a una pull request, o comenta `/centinela review`, para que Claude haga una revisión profunda: primero congelamientos, fugas de memoria y rendimiento; después errores y casos borde, seguridad, parches que esconden un problema, desvíos de sus reglas escritas, pruebas que faltan o no prueban nada, y duplicación. Lee el diff, la versión completa de los archivos modificados, los archivos sin cambios que estos importan (imports relativos y `@/`) y las reglas del proyecto. Los hallazgos que caen en una línea modificada se publican como comentarios sobre esa línea (con el `ai.profile: "chill"` por defecto, solo los que conviene que vea un mantenedor; las sugerencias quedan plegadas en el resumen), en una revisión que solo comenta y nunca pide cambios, con una sugerencia que se aplica con un clic cuando el arreglo es una edición pequeña de esas líneas; el resto, con un resumen, va en un comentario aparte en el idioma del autor. Cuando la pull request cierra un issue del mismo repositorio (`Closes #123`), ese comentario también indica si cada issue enlazado está cumplido, parcial o pendiente. Centinela quita la etiqueta al terminar, así que volver a aplicarla después de un commit nuevo pide otra revisión; con el comentario, `--again` revisa el mismo commit otra vez.
+Cuando la revisión con IA corre automáticamente (`ai.autoReview: "tiered"` por defecto, acotada por topes por hora/PR y límites opcionales en USD) o bajo demanda cuando un mantenedor aplica `centinela: ai-review` o comenta `/centinela review`, el modelo configurado revisa primero congelamientos, fugas de memoria y rendimiento; después errores y casos borde, seguridad, parches que esconden un problema, desvíos de sus reglas escritas, pruebas que faltan o no prueban nada, y duplicación. Lee el diff, la versión completa de los archivos modificados, los archivos sin cambios que estos importan (imports relativos y `@/`) y las reglas del proyecto. Los hallazgos que caen en una línea modificada se publican como comentarios sobre esa línea (con el `ai.profile: "chill"` por defecto, solo los que conviene que vea un mantenedor; las sugerencias quedan plegadas en el resumen), en una revisión que solo comenta y nunca pide cambios, con una sugerencia que se aplica con un clic cuando el arreglo es una edición pequeña de esas líneas; el resto, con un resumen, va en un comentario aparte en el idioma del autor. Cuando la pull request cierra un issue del mismo repositorio (`Closes #123`), ese comentario también indica si cada issue enlazado está cumplido, parcial o pendiente. Centinela quita la etiqueta al terminar, así que volver a aplicarla después de un commit nuevo pide otra revisión; con el comentario, `--again` revisa el mismo commit otra vez.
 
-- Solo los mantenedores pueden pedirla y corre una vez por commit, así que el gasto queda en sus manos.
-- El diff y la descripción se pasan como datos no confiables, el modelo no tiene herramientas y sus hallazgos nunca cambian el estado de Centinela.
+- Las revisiones automáticas quedan acotadas por `ai.autoReview`, cuotas por PR/hora y topes opcionales en USD (use `ai.autoReview: "off"` para revisiones solo bajo demanda de mantenedores).
+- El diff y la descripción se pasan como datos no confiables, el modelo no tiene herramientas de escritura ni shell (solo consultas de solo lectura a la API de GitHub cuando `ai.agentic` está activo) y sus hallazgos nunca cambian el estado de Centinela.
 - Lee los archivos de `ai.rules` (`AGENTS.md` y `CLAUDE.md` por defecto) de la rama base como reglas del proyecto.
 - Los archivos completos se agregan hasta `ai.maxFileTokens` (60.000 por defecto); un diff por encima de `ai.maxInputTokens` (180.000) no se envía. Revisar una pull request mediana cuesta algunos centavos de dólar.
 - Una revisión posterior nunca repite un comentario en línea que ya publicó.
 
-Soporta tanto llaves BYOK sin SDK (`anthropic-api-key`, `gemini-api-key`, `openai-api-key` + `openai-base-url` opcional, o `github-models-token` con `models: read`) como [federación de identidad](https://platform.claude.com/docs/en/manage-claude/wif-providers/github-actions) sin guardar ninguna API key; la configuración está en el [README en inglés](./README.md#ai-review-smart-issue-triage-and-self-learning).
+Soporta tanto llaves BYOK sin SDK (`anthropic-api-key`, `gemini-api-key`, `openai-api-key` + `openai-base-url` opcional, o `github-models-token` con `models: read`) como [federación de identidad de Anthropic](https://platform.claude.com/docs/en/manage-claude/wif-providers/github-actions) sin guardar ninguna API key. Para WIF, conecte un workload de GitHub Actions en la consola de Claude, configure los cuatro IDs como variables del repositorio y agregue `id-token: write` al job, como en [examples/centinela.yml](./examples/centinela.yml):
+
+```bash
+gh variable set ANTHROPIC_FEDERATION_RULE_ID --body fdrl_...
+gh variable set ANTHROPIC_ORGANIZATION_ID --body <organization-id>
+gh variable set ANTHROPIC_SERVICE_ACCOUNT_ID --body svac_...
+gh variable set ANTHROPIC_WORKSPACE_ID --body wrkspc_...
+```
 
 La regla de federación es lo que protege su cuenta: los cuatro IDs no son secretos y aparecen en logs públicos, y cualquier workflow que pueda pedir un token de identidad puede intentar usarlos. No basta con exigir el repositorio, la rama y el evento, porque otro workflow del mismo repositorio también cumple. Dé a la regla el scope `workspace:inference` y una condición que nombre el archivo del workflow:
 
 ```text
-claims.event_name in ["pull_request_target", "issue_comment", "issues", "pull_request_review_comment", "workflow_dispatch", "schedule"]
+claims.event_name in ["pull_request_target", "pull_request", "pull_request_review", "issue_comment", "issues", "pull_request_review_comment", "workflow_dispatch", "schedule"]
   && claims.workflow_ref == "<owner>/<repo>/.github/workflows/centinela.yml@refs/heads/main"
 ```
 
-Incluya solo los eventos que use su workflow. Si también usa la plantilla de Nivel 2, acepte además `centinela-execute.yml`. Si cambia el nombre del archivo o de la rama principal, Claude responde 401 hasta que actualice la regla.
+Incluya solo los eventos que use su workflow. Si también usa la plantilla de Nivel 2, acepte además `centinela-execute.yml`. Si cambia el nombre del archivo o de la rama principal, Claude responde 401 hasta que actualice la regla. Un workspace dedicado con límite mensual de gasto acota cuánto pueden costar las revisiones.
 
 Una vez al día también da una primera revisión a las contribuciones abiertas que nunca vio, como las abiertas antes de instalar Centinela, hasta diez por ejecución. Revisa lo que espera al autor (`status: waiting-on-author` o `needs-info`). Tras `lifecycle.remindAfterDays` sin actividad del autor (14 por defecto) publica un único recordatorio en su idioma. El cierre está apagado por defecto; con `lifecycle.closeAfterDays` cierra la contribución esos días después del recordatorio, con un mensaje que invita a retomarla. Nunca toca contribuciones aprobadas, que esperan a un mantenedor, borradores ni las de mantenedores.
 
@@ -145,13 +175,83 @@ La política es una lista de permitidos para ese archivo: debe incluir todos los
 
 `.github/centinela.json` se combina sobre [src/defaults.json](./src/defaults.json) y ofrece autocompletado con `"$schema": "https://raw.githubusercontent.com/centinela-dev/centinela/v1/schema/centinela.schema.json"`: los objetos se combinan clave por clave y las listas reemplazan la lista por defecto.
 La excepción es `paths.sensitive`, que siempre conserva la base incluida (workflows, lockfiles, `CODEOWNERS`, licencias, política de seguridad, `.npmrc`).
-También soporta `ai.pathInstructions` (instrucciones por glob), `ai.profile` (`chill` colapsa sugerencias menores y `assertive` comenta todo en línea), `ai.agentPrompt` (prompt estructurado para agentes en `mode: "team"`), `pullRequest.walkthrough` (recorrido colapsable por capas con esfuerzo `1–5` y diagrama Mermaid validado), verificación de issues enlazados (`Closes #123` del mismo repositorio), comandos `/centinela pause|resume|resolve`, aprendizaje desde regresiones post-merge (`learnings.harvestRegressions` y `learnings.regressionLookbackDays`), reglas estructurales `rules.astGrep` (active `ast-grep: 'true'` en el workflow para instalar `ast-grep` verificado con SHA256; marcan para un mantenedor los archivos que `ast-grep` no pudo revisar) y `language.output` / `language.formality` (`usted` o `tu`) / `language.reviewLanguage`.
-La tabla completa de claves está en el [README en inglés](./README.md#configuration).
 
-Las secciones obligatorias salen de su plantilla de pull request: una sección con un comentario que guía al autor es obligatoria, y las listas de verificación o secciones como Screenshots o Notes son opcionales. Se aceptan sinónimos (Verification o Checks llenan Testing) y títulos en español.
+| Clave                                                          | Propósito                                                                                                                    |
+| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `mode`                                                         | `"external"` (por defecto), `"team"` (solo PRs internas) o `"all"` (todas las PRs)                                           |
+| `maintainers`                                                  | Logins cuya identidad se protege y cuyas pull requests cuentan como contribuciones del equipo                                |
+| `license`                                                      | Su licencia, citada cuando se rechaza la licencia de una dependencia                                                         |
+| `pullRequest.conventionalTitle`, `relaxForTeam`, `walkthrough` | Exige títulos Conventional Commit; relaja bloqueos de plantilla/capturas para equipo; recorrido colapsable + esfuerzo (1–5) + Mermaid |
+| `pullRequest.sections`                                         | `"template"` las lee de su plantilla de pull request; o una lista con nombres por idioma                                     |
+| `paths.ui`, `source`, `tests`                                  | Globs que deciden cuándo se requieren capturas y pruebas                                                                     |
+| `paths.sensitive`                                              | Rutas adicionales que siempre requieren revisión de un mantenedor                                                            |
+| `size`                                                         | Archivos excluidos del tamaño y categoría a partir de la cual se sugiere dividir                                             |
+| `language.typos`, `typosExclude`                               | Revisión de errores tipográficos en líneas agregadas                                                                         |
+| `language.output`, `formality`, `reviewLanguage`               | Fija idioma de comentarios (`auto`/`en`/`es`), trato en español (`usted`/`tu`) e idioma de la revisión con IA                |
+| `language.spanishRegister`                                     | `{ "register": "usted" o "tu", "paths": [...] }` detecta voseo, y tú en textos en usted                                      |
+| `language.localeParity`                                        | `{ "dir": "src/locales", "languages": ["en", "es"] }` detecta claves faltantes en otro idioma                                |
+| `stack`                                                        | `"auto"` detecta los paquetes de stack abajo desde la rama base; una lista los fuerza                                        |
+| `rules.workflows`, `ui`, `comments`                            | Revisa workflows/actions modificados; reglas opcionales de barra lateral de acento en UI y referencias internas en comentarios |
+| `rules.custom`, `rules.astGrep`                                | Reglas regex y reglas estructurales `ast-grep` desde la rama base (pase `ast-grep: 'true'` en su workflow para instalar `ast-grep` verificado con SHA256; archivos que `ast-grep` no puede revisar se marcan para un mantenedor) |
+| `deps`                                                         | Antigüedad mínima en días y prefijos de licencias bloqueadas                                                                 |
+| `issues.productName`, `bugLabel`                               | Nombres usados en los chequeos de reportes de error                                                                          |
+| `ai.provider`, `model`, `effort`, `rules`, `inline`            | Proveedor (`auto`/`anthropic`/`openai`/`gemini`/`github-models`), modelo, reglas y comentarios en línea                      |
+| `ai.profile`, `ai.agentPrompt`                                 | Perfil de ruido (`"chill"` pliega sugerencias; `"assertive"` publica todo en línea) y prompt colapsable para agentes (`"auto"`/`"always"`/`"off"`) |
+| `ai.pathInstructions`                                          | Instrucciones por glob `{ paths, instructions }` inyectadas al editar archivos coincidentes                                  |
+| `ai.incremental`, `maxAutoReviewsPerHour`, `maxAutoReviewsPerPr` | Revisión incremental por `blobSha` y topes por hora y por PR                                                               |
+| `ai.maxCostUsdPerReview`, `maxCostUsdPerMonth`, `showCost`     | Umbral opcional por revisión que baja `deep` a `fast` y luego omite exploración (nunca aborta; compara el peor caso de 64k/16k tokens de salida), tope mensual sobre el costo registrado de revisiones de PR en GitHub Actions (pausa automáticas si no puede leer historial o falta un precio en `src/lib/providers.mjs`; excluye `verifyOpenThreads`, triage de issues, conversaciones, CLI local `--ai`, carreras concurrentes y corridas fallidas/canceladas; `/centinela review` sigue disponible), y costo en el pie (`false`) |
+| `ai.maxInputTokens`, `maxFileTokens`, `maxRelatedTokens`       | Límite de entrada y presupuesto para archivos cambiados e importados                                                         |
+| `learnings.harvestRegressions`, `regressionLookbackDays`       | Cosecha PRs recientes de revert/hotfix (`true`, `30` días por defecto, `1–180`) en propuestas revisables                     |
+| `lifecycle.remindAfterDays`, `closeAfterDays`                  | Días antes del recordatorio (`null` lo apaga) y antes de cerrar después (apagado por defecto)                                |
+| `links.security`, `rules`, `contributing`                      | Rutas del repositorio (una cadena o mapa por idioma) enlazadas desde el comentario                                           |
+| `labels`, `optInLabel`, `overrideLabel`, `statusContext`       | Nombres y colores que usa Centinela                                                                                          |
 
-Centinela detecta el stack desde la rama base (Electron, React, servidor Node, Swift, Rust), activa las reglas de cada paquete y lo nombra en el pie del comentario. Además revisa siempre los workflows y las actions (`action.yml`) modificados.
-Con `rules.custom` puede convertir las reglas de su `AGENTS.md` en chequeos; vea [Stack packs](./README.md#stack-packs) y [Project rules](./README.md#project-rules).
+## Secciones obligatorias
+
+Por defecto Centinela lee `.github/pull_request_template.md` desde la rama base. Un encabezado cuyo cuerpo guía al autor con un comentario HTML es obligatorio; las listas de verificación y encabezados como Screenshots, Notes o Linked issues son opcionales.
+Los sinónimos comunes cuentan: **Verification**, **Checks** o **Evidence** llenan **Testing**, **Summary** o **Description** llenan **What**, y encabezados en español como **Qué** o **Cómo probar** también funcionan.
+
+## Paquetes de stack
+
+Centinela lee el árbol y los manifiestos de la rama base, activa los paquetes que coinciden y los nombra en el pie del comentario.
+
+| Paquete       | Detectado por                                                       | Qué revisa                                                                                                                                                   |
+| ------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Electron      | dependencia `electron`                                              | Sandbox o aislamiento desactivado, módulos Node en preload, módulo remote, `sendSync`, `openExternal`, I/O síncrono en main                                  |
+| React         | dependencia `react`                                                 | `dangerouslySetInnerHTML`, funciones `async` pasadas a `useEffect`                                                                                           |
+| Servidor Node | `fastify`, `express`, `@trpc/server`, `koa`, `hono`, `@nestjs/core` | I/O síncrono en código de servidor, SQL construido con interpolación de plantillas                                                                           |
+| Swift         | `Package.swift`, proyecto Xcode o `project.yml`                     | `@unchecked Sendable` sin comentario, `nonisolated(unsafe)`, `DispatchQueue.main.sync`, `try!`, `Task {}` sin guardar, `try?` silencioso al guardar, sleeps, ediciones manuales de XcodeGen |
+| Go            | `go.mod`                                                            | `http.DefaultClient` / `http.Get`, SQL con `fmt.Sprintf`, errores de escritura/cierre ignorados, goroutines sin cancelación por contexto                     |
+| Rust          | `Cargo.toml`                                                        | Código `unsafe`, cambios en `build.rs`                                                                                                                       |
+| Shell         | `*.sh` en raíz (sin manifiestos JS/Go/Rust)                         | Ejecución dinámica con `eval`                                                                                                                                |
+
+Los workflows y actions (`action.yml`) modificados siempre se revisan: entrada no confiable en `run:`, jobs de `pull_request_target`, `workflow_run` e `issue_comment` que referencian el head de la PR, `permissions: write-all`, actions de terceros sin SHA fijo y jobs sin `timeout-minutes`.
+
+## Reglas del proyecto
+
+`rules.custom` convierte las invariantes de su `AGENTS.md` en chequeos determinísticos. Una regla con `pattern` dispara en cada línea agregada que coincide; una regla solo con `paths` dispara una vez por archivo modificado.
+
+```json
+{
+  "rules": {
+    "custom": [
+      {
+        "id": "tenant-scope",
+        "severity": "maintainer",
+        "paths": ["packages/server/src/trpc/routers/**"],
+        "pattern": "\\.from\\(",
+        "unless": "tenantId",
+        "message": {
+          "en": "Every query must scope by ctx.tenantId.",
+          "es": "Toda consulta debe filtrar por ctx.tenantId."
+        }
+      }
+    ]
+  }
+}
+```
+
+Un `pattern` no se ejecuta sobre líneas de más de 2.000 caracteres. Cada archivo con líneas omitidas recibe un hallazgo `pattern-line-too-long` con la severidad más alta entre las reglas omitidas; use `paths` o `exclude` para excluir archivos minificados. Centinela también advierte, sin fallar, cuando un `pattern` o `unless` podría atascarse en una línea diseñada.
 
 ## Probar un cambio
 
@@ -163,7 +263,7 @@ GITHUB_REPOSITORY=owner/repo GH_TOKEN=$(gh auth token) \
 ```
 
 `npm test` ejecuta las pruebas. Agregue `--review` para ver el tamaño del prompt de la revisión con IA; con `--dry-run` no llama a nada.
-Centinela usa módulos nativos de Node.js y el SDK oficial de Claude, que solo se instala cuando la revisión con IA está configurada.
+Centinela funciona con módulos nativos de Node.js (incluido `fetch` sin SDK para llaves BYOK); el SDK oficial de Claude solo se instala cuando se configura federación de identidad de Anthropic (`anthropic-federation-rule-id`).
 
 ## Eventos de ejecución
 

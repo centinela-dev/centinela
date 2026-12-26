@@ -2,11 +2,33 @@
 
 # Centinela
 
+[![CI](https://github.com/centinela-dev/centinela/actions/workflows/ci.yml/badge.svg)](https://github.com/centinela-dev/centinela/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
+
 **Language:** English · [Español](./README.es.md)
 
 Centinela gives every pull request and issue from an outside contributor a polite first review, so it reaches the maintainer ready to review.
 It posts one comment in the author's language (English or Spanish), keeps it updated, labels the item and sets a commit status that can block the merge.
 A maintainer still reviews every contribution.
+
+## 60-second quickstart
+
+```bash
+# Scaffold .github/centinela.json and .github/workflows/centinela.yml in your repo:
+npx github:centinela-dev/centinela init --dir . --mode external --provider anthropic --write
+npx github:centinela-dev/centinela doctor --dir .
+```
+
+Or copy [examples/centinela-byok.yml](./examples/centinela-byok.yml) to `.github/workflows/centinela.yml` and add one provider secret (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY`) — or skip all keys to run deterministic checks at $0.
+
+```mermaid
+flowchart LR
+  PR["External / Team PR"] --> API["GitHub API (zero checkout)"]
+  API --> Base["Base-branch config & rules"]
+  Base --> Det["Deterministic gates ($0)"]
+  Det --> AI["BYOK LLM (direct from runner)"]
+  AI --> Out["Sticky comment + inline findings + status"]
+```
 
 ## Why Centinela
 
@@ -45,27 +67,28 @@ The author or a maintainer can comment on a pull request or issue:
 - `/centinela resolve` resolves Centinela's outdated or addressed review threads; `--all` resolves every open one (maintainers only).
 - `/centinela triage` runs AI issue triage: duplicates, already-fixed checks and contribution direction (maintainers only).
 - `/centinela learn` harvests recent maintainer reviews and post-merge regressions (reverts/hotfixes) to propose learned rules, `rules.astGrep`, and `ai.pathInstructions` (maintainers only).
+- `/centinela draft-pr` and `/centinela fix-nits <sha>` trigger the opt-in Tier 2 workflow ([examples/centinela-execute.yml](./examples/centinela-execute.yml)) to draft a PR from an issue or apply mechanical fixes at a reviewed head SHA (maintainers with write access only).
 - `/centinela help` lists the commands.
 
 Replying to a Centinela review thread or mentioning `@centinela` answers questions grounded in your rules and records dismissals for self-learning. Centinela reacts with 👀 when it starts and 👍 when it finishes.
 
 ## AI review, Smart Issue Triage and Self-Learning
 
-- **Cost-tiered incremental AI review (`ai.autoReview: "tiered"`):** runs a fast review automatically on ready external pull requests, upgrades to deep agentic review (with read-only GitHub API exploration tools `search_code`, `read_file`, `list_dir`, `list_open_prs` + a slim hunk-based critic verifier) on large PRs, critical paths, or on demand via `centinela: ai-review` / `/centinela review`. Subsequent pushes review only files whose git blob SHA changed (immune to `git merge main` and rebases), with per-PR hourly/total caps (`ai.maxAutoReviewsPerHour`, `ai.maxAutoReviewsPerPr`), optional USD spending caps (`ai.maxCostUsdPerReview`, `ai.maxCostUsdPerMonth`, `ai.showCost`), and zero-SDK BYOK support for Anthropic, OpenAI/OpenRouter, Gemini, and GitHub Models.
+- **Cost-tiered incremental AI review (`ai.autoReview: "tiered"`):** runs a fast review automatically on ready external pull requests, upgrades to deep agentic review (with read-only GitHub API exploration tools `search_code`, `read_file`, `list_dir`, `list_open_prs`, `get_recent_commits` + a slim hunk-based critic verifier) on large PRs, critical paths, or on demand via `centinela: ai-review` / `/centinela review`. Subsequent pushes review only files whose git blob SHA changed (immune to `git merge main` and rebases), with per-PR hourly/total caps (`ai.maxAutoReviewsPerHour`, `ai.maxAutoReviewsPerPr`), optional USD spending caps (`ai.maxCostUsdPerReview`, `ai.maxCostUsdPerMonth`, `ai.showCost`), and zero-SDK BYOK support for Anthropic, OpenAI/OpenRouter, Gemini, and GitHub Models.
 - **PR hygiene:** detects merge conflicts, stale branches, sequential SQL migration collisions (e.g. `0102` vs `main` at `0108`), overlapping commits across open PRs, and failing CI checks, flipping between `status: waiting-on-author` and `status: ready-for-maintainer`.
 - **Smart Issue Manager (`issues.aiTriage: true`):** recognizes engineering code-level bug reports without blocking them on end-user forms, auto-labels issues, flags duplicates and bugs already fixed by a recent merged PR, and writes a contribution brief when someone offers a PR.
 - **3-tier multi-project self-learning (`learnings`):** merges shared global rules (`<shared>/learnings/global.json`), active stack rules (`<shared>/learnings/stacks/<stack>.json`), and local repo rules (`.github/centinela/learnings.json`). Harvests maintainer review comments, reactions, and recent post-merge regressions (reverts and hotfix PRs via `learnings.harvestRegressions` / `learnings.regressionLookbackDays`), routes candidates by scope (`global` / `stack` / `repo`) with strict privacy isolation (`shareScope: "public-only"`), retires noisy rules, and proposes review-gated `rules.astGrep`, `ai.pathInstructions`, and `rules.custom` promotions. See [examples/centinela-memory/learnings/global.json](./examples/centinela-memory/learnings/global.json).
-- **Fleet onboarding & Tier 2 execution:** use the reusable workflow ([reusable-centinela.yml](./.github/workflows/reusable-centinela.yml)), config `"extends"`, `npm run init -- --maintainer <login> --shared <owner>/centinela-memory@main --write`, and the isolated opt-in Tier 2 template ([examples/centinela-execute.yml](./examples/centinela-execute.yml)). Run `npm run eval` to verify precision and recall against historical fixtures.
+- **Fleet onboarding & Tier 2 execution:** use the reusable workflow ([reusable-centinela.yml](./.github/workflows/reusable-centinela.yml)), config `"extends"`, `npx github:centinela-dev/centinela init --maintainer <login> --shared <owner>/centinela-memory@main --write`, and the isolated opt-in Tier 2 template ([examples/centinela-execute.yml](./examples/centinela-execute.yml)). Run `npm run eval` to verify precision and recall against historical fixtures.
 
-A maintainer applies the `centinela: ai-review` label to a pull request, or comments `/centinela review`, to have Claude do a deep review: freezes, memory leaks and performance first, then bugs and edge cases, security, workarounds that hide a problem, departures from your written rules, missing or hollow tests, and duplication. It reads the diff, the full new version of the changed files, the unchanged files they import (relative and `@/` imports) and your project rules. Findings that sit on a changed line are posted as review comments on that line (with the default `ai.profile: "chill"`, only the ones worth a maintainer look; suggestions stay folded in the summary), in a review that only comments and never requests changes, with a one-click suggestion when the fix is a small edit of those lines; the rest, with a summary, go in a separate comment in the author's language. When the pull request closes a same-repo issue (`Closes #123`), that comment also says whether each linked issue is met, partial or unmet. Centinela removes the label when it finishes, so applying it again after a new commit asks for another review; with the comment, `--again` reviews the same commit once more.
+When AI review runs automatically (default `ai.autoReview: "tiered"`, bounded by hourly/per-PR and optional USD caps) or on demand when a maintainer applies `centinela: ai-review` or comments `/centinela review`, your configured model inspects freezes, memory leaks and performance first, then bugs and edge cases, security, workarounds that hide a problem, departures from your written rules, missing or hollow tests, and duplication. It reads the diff, the full new version of the changed files, the unchanged files they import (relative and `@/` imports) and your project rules. Findings that sit on a changed line are posted as review comments on that line (with the default `ai.profile: "chill"`, only the ones worth a maintainer look; suggestions stay folded in the summary), in a review that only comments and never requests changes, with a one-click suggestion when the fix is a small edit of those lines; the rest, with a summary, go in a separate comment in the author's language. When the pull request closes a same-repo issue (`Closes #123`), that comment also says whether each linked issue is met, partial or unmet. Centinela removes the label when it finishes, so applying it again after a new commit asks for another review; with the comment, `--again` reviews the same commit once more.
 
-- Only maintainers can ask for it, and it runs once per commit, so its cost stays in your hands.
-- The diff and description are passed as untrusted data, the model has no tools, and its findings never change the Centinela status.
+- Automatic reviews stay bounded by `ai.autoReview`, per-PR/hourly quotas, and optional USD caps (set `ai.autoReview: "off"` for maintainer-only on-demand reviews).
+- The diff and description are passed as untrusted data, the model has no write or shell/execution tools (only read-only GitHub API lookups when `ai.agentic` is enabled), and its findings never change the Centinela status.
 - It reads the files in `ai.rules` (`AGENTS.md` and `CLAUDE.md` by default) from the base branch as project rules.
 - Full files are added up to `ai.maxFileTokens` (60,000 by default); a diff above `ai.maxInputTokens` (180,000) is not sent. A review of a mid-sized pull request costs a few tens of cents.
 - A later review never repeats an inline comment it already posted.
 
-It supports both zero-SDK BYOK API keys (`anthropic-api-key`, `gemini-api-key`, `openai-api-key` + optional `openai-base-url`, or `github-models-token` with `models: read`) and secretless [Anthropic workload identity federation](https://platform.claude.com/docs/en/manage-claude/wif-providers/github-actions). For WIF, connect a GitHub Actions workload in the Claude Console whose rule matches `ref` `refs/heads/main`, the `Centinela` workflow and the `pull_request_target` and `issue_comment` events, then set the four IDs as repository variables and add `id-token: write` to the job, as in [examples/centinela.yml](./examples/centinela.yml):
+It supports both zero-SDK BYOK API keys (`anthropic-api-key`, `gemini-api-key`, `openai-api-key` + optional `openai-base-url`, or `github-models-token` with `models: read`) and secretless [Anthropic workload identity federation](https://platform.claude.com/docs/en/manage-claude/wif-providers/github-actions). For WIF, connect a GitHub Actions workload in the Claude Console whose rule matches `ref` `refs/heads/main`, the `Centinela` workflow and the exact events your workflow subscribes to, then set the four IDs as repository variables and add `id-token: write` to the job, as in [examples/centinela.yml](./examples/centinela.yml):
 
 ```bash
 gh variable set ANTHROPIC_FEDERATION_RULE_ID --body fdrl_...
@@ -77,7 +100,7 @@ gh variable set ANTHROPIC_WORKSPACE_ID --body wrkspc_...
 The rule is what protects your account: the four IDs are not secret and show up in public logs, and any workflow that can request an identity token can try them. Matching the repository, branch and event is not enough, because another workflow in the same repository also passes. Give the rule the `workspace:inference` scope and a condition that names the workflow file:
 
 ```text
-claims.event_name in ["pull_request_target", "issue_comment", "issues", "pull_request_review_comment", "workflow_dispatch", "schedule"]
+claims.event_name in ["pull_request_target", "pull_request", "pull_request_review", "issue_comment", "issues", "pull_request_review_comment", "workflow_dispatch", "schedule"]
   && claims.workflow_ref == "<owner>/<repo>/.github/workflows/centinela.yml@refs/heads/main"
 ```
 
@@ -170,7 +193,7 @@ The exception is `paths.sensitive`, which always keeps the built-in floor (workf
 | `language.spanishRegister`                               | `{ "register": "usted" or "tu", "paths": [...] }` flags voseo, and tú in usted copy         |
 | `language.localeParity`                                  | `{ "dir": "src/locales", "languages": ["en", "es"] }` flags keys missing in a language      |
 | `stack`                                                  | `"auto"` detects the stack packs below from the base branch; a list forces them             |
-| `rules.workflows`                                        | Check changed workflows for injection, privileged checkouts, pins and timeouts              |
+| `rules.workflows`, `ui`, `comments`                      | Check changed workflows/actions; optional UI left-accent-bar and internal ticket-comment rules |
 | `rules.custom`, `rules.astGrep`                          | Regex rules and optional structural `ast-grep` rules from the base branch (pass `ast-grep: 'true'` in your workflow to install SHA256-verified `ast-grep`; files `ast-grep` cannot check are flagged for a maintainer) |
 | `deps`                                                   | Minimum release age in days and blocked license prefixes                                    |
 | `issues.productName`, `bugLabel`                         | Names used in bug report checks                                                             |
@@ -196,13 +219,15 @@ A repository without a template only gets the title check.
 Centinela reads the base branch tree and its package manifests, turns on the packs that match, and names them in the comment footer.
 Each pack adds rules for added lines and paths that need screenshots, tests or a maintainer.
 
-| Pack        | Detected by                                         | Looks for                                                                                                                             |
-| ----------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| Electron    | an `electron` dependency                            | Disabled sandbox or isolation, Node modules in preload, remote module, `sendSync`, `openExternal`, sync I/O in main                   |
-| React       | a `react` dependency                                | `dangerouslySetInnerHTML`, async functions passed to `useEffect`                                                                      |
-| Node server | `fastify`, `express`, `@trpc/server`, `koa`, `hono` | Sync I/O in server code, SQL built with template interpolation                                                                        |
-| Swift       | `Package.swift`, an Xcode project or `project.yml`  | Uncommented `@unchecked Sendable`, `nonisolated(unsafe)`, `DispatchQueue.main.sync`, thread sleeps, hand edits to an XcodeGen project |
-| Rust        | `Cargo.toml`                                        | `unsafe` code, changes to `build.rs`                                                                                                  |
+| Pack        | Detected by                                                         | Looks for                                                                                                                                                     |
+| ----------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Electron    | an `electron` dependency                                            | Disabled sandbox or isolation, Node modules in preload, remote module, `sendSync`, `openExternal`, sync I/O in main                                           |
+| React       | a `react` dependency                                                | `dangerouslySetInnerHTML`, async functions passed to `useEffect`                                                                                              |
+| Node server | `fastify`, `express`, `@trpc/server`, `koa`, `hono`, `@nestjs/core` | Sync I/O in server code, SQL built with template interpolation                                                                                                |
+| Swift       | `Package.swift`, an Xcode project or `project.yml`                  | Uncommented `@unchecked Sendable`, `nonisolated(unsafe)`, `DispatchQueue.main.sync`, `try!`, untracked `Task {}`, silent `try?` writes, sleeps, XcodeGen edits |
+| Go          | `go.mod`                                                            | `http.DefaultClient` / `http.Get`, `fmt.Sprintf` SQL queries, ignored write/close errors, goroutines without context cancellation                             |
+| Rust        | `Cargo.toml`                                                        | `unsafe` code, changes to `build.rs`                                                                                                                          |
+| Shell       | root `*.sh` (without JS/Go/Rust manifests)                          | Dynamic `eval` execution                                                                                                                                      |
 
 Changed workflows and actions (`action.yml`) are always checked: untrusted text in `run:` scripts, `pull_request_target`, `workflow_run` and `issue_comment` jobs that reference the PR head, `permissions: write-all`, third-party actions without a SHA pin, and jobs without `timeout-minutes`.
 
@@ -244,7 +269,7 @@ GITHUB_REPOSITORY=owner/repo GH_TOKEN=$(gh auth token) \
 ```
 
 `npm test` runs the suite. Add `--review` to see the size of the AI review prompt; with `--dry-run` it calls nothing.
-Centinela uses Node.js built-ins plus the official Claude SDK, which is installed only when the AI review is configured.
+Centinela runs on Node.js built-ins (including zero-SDK `fetch` for BYOK API keys); the official Claude SDK is installed only when Anthropic workload identity federation (`anthropic-federation-rule-id`) is configured.
 
 ## Run events
 
