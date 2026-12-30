@@ -4548,7 +4548,7 @@ pub async fn run_learn(
         }
     }
     if let Some(skipped) = plan.get("skippedKnown").and_then(Value::as_u64) {
-        log(format!("learn: skipped {skipped} rule(s) the hub already holds"));
+        log(format!("learn: skipped {skipped} rule(s) the hub already holds or that repeat an id"));
     }
     let arr_len = |k: &str| plan.get(k).and_then(Value::as_array).map_or(0, Vec::len);
     let scanned_prs = signals
