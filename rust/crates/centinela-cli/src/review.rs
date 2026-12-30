@@ -506,7 +506,7 @@ pub fn review_local_repo_with_ai(
 
     if unverified > 0 {
         warn(format!(
-            "centinela review: license and release age were not checked for {unverified} changed dependencies (deps.blockedLicenses, deps.minAgeDays); run with CENTINELA_ENGINE=node to check them"
+            "centinela review: license and release age were not checked locally for {unverified} changed dependencies (deps.blockedLicenses, deps.minAgeDays)"
         ));
     }
 

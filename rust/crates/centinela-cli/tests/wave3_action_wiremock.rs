@@ -134,8 +134,7 @@ async fn native_review_ai_runs_against_wiremock_provider_and_verifier() {
                 "--dir",
                 dir.to_str().unwrap(),
             ])
-            .env("CENTINELA_ENGINE", "rust")
-            .env("CENTINELA_AI_PROVIDER", "openai")
+                .env("CENTINELA_AI_PROVIDER", "openai")
             .env("OPENAI_API_KEY", "test-oai-key")
             .env("OPENAI_BASE_URL", ai_url)
             .env_remove("ANTHROPIC_API_KEY")
@@ -324,7 +323,6 @@ async fn action_triage_pr_reads_base_config_posts_status_and_emits_run_event() {
 
     let out = Command::new(bin_path())
         .arg("action")
-        .env("CENTINELA_ENGINE", "rust")
         .env("GITHUB_TOKEN", "gh-tok")
         .env("GITHUB_REPOSITORY", "o/r")
         .env("GITHUB_API_URL", gh_srv.uri())
@@ -489,7 +487,6 @@ async fn action_issue_ai_triage_verifies_merged_pr_before_closing_and_blocks_non
 
     let out = Command::new(bin_path())
         .args(["action", "--issue", "12", "--triage"])
-        .env("CENTINELA_ENGINE", "rust")
         .env("GITHUB_TOKEN", "gh-tok")
         .env("GITHUB_REPOSITORY", "o/r")
         .env("GITHUB_API_URL", gh_srv.uri())
@@ -608,7 +605,6 @@ async fn action_issue_ai_triage_verifies_merged_pr_before_closing_and_blocks_non
 
     let conv_out = Command::new(bin_path())
         .arg("action")
-        .env("CENTINELA_ENGINE", "rust")
         .env("GITHUB_TOKEN", "gh-tok")
         .env("GITHUB_REPOSITORY", "o/r")
         .env("GITHUB_API_URL", conv_srv.uri())
@@ -699,7 +695,6 @@ async fn action_command_pause_and_lifecycle_reminder_work_over_wiremock() {
 
     let cmd_out = Command::new(bin_path())
         .arg("action")
-        .env("CENTINELA_ENGINE", "rust")
         .env("GITHUB_TOKEN", "gh-tok")
         .env("GITHUB_REPOSITORY", "o/r")
         .env("GITHUB_API_URL", cmd_srv.uri())
@@ -779,7 +774,6 @@ async fn action_command_pause_and_lifecycle_reminder_work_over_wiremock() {
 
     let life_out = Command::new(bin_path())
         .args(["action", "--lifecycle"])
-        .env("CENTINELA_ENGINE", "rust")
         .env("GITHUB_TOKEN", "gh-tok")
         .env("GITHUB_REPOSITORY", "o/r")
         .env("GITHUB_API_URL", life_srv.uri())

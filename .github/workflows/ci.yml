@@ -13,7 +13,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run Rust workspace tests (unit, integration, evals, supply-chain, license)
+        run: cargo test --manifest-path rust/Cargo.toml --locked
+      - name: Run Rust clippy
+        run: cargo clippy --manifest-path rust/Cargo.toml --locked --all-targets -- -D warnings
+      - name: Verify zero ambient I/O in centinela-core and centinela-context
+        run: "! grep -rnE 'std::(fs|env|process|net)' rust/crates/centinela-core/src/ rust/crates/centinela-context/src/"
+
+  contracts:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -22,29 +36,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version-file: .nvmrc
+          node-version: '26'
           check-latest: true
-      - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: npm test
-      - run: node --test packages/contracts/test/
-      - run: npm run eval
-      - name: Validate the default config
-        run: node -e "import('./src/lib/config.mjs').then(m => m.resolveConfig({}))"
-
-  rust:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .nvmrc
-          check-latest: true
-      - name: Run Rust workspace tests
-        run: cargo test --manifest-path rust/Cargo.toml --locked
-      - name: Run Rust clippy
-        run: cargo clippy --manifest-path rust/Cargo.toml --locked --all-targets -- -D warnings
-      - name: Run Node/Rust JSON parity bridge
-        run: npm run parity
+      - name: Test @centinela/contracts package
+        run: node --test packages/contracts/test/

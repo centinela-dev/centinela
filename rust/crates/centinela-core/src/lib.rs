@@ -2,7 +2,6 @@
 //!
 //! No ambient filesystem, network, process, or environment I/O is permitted in this crate.
 
-pub mod bridge;
 pub mod checks;
 pub mod commands;
 pub mod config;

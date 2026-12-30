@@ -57,7 +57,7 @@ fn git_in(dir: &Path, args: &[&str]) {
 }
 
 #[test]
-fn init_matches_node_engine_byte_for_byte() {
+fn init_scaffolds_config_and_workflow_across_modes() {
     let repo = TempDir::new("init-dry");
     fs::write(
         repo.path().join("package.json"),
@@ -73,76 +73,49 @@ fn init_matches_node_engine_byte_for_byte() {
 
     for mode in ["external", "team", "all"] {
         let dir_arg = repo.path().to_str().unwrap();
-        let rust_out = Command::new(bin_path())
+        let out = Command::new(bin_path())
             .args(["init", "--dir", dir_arg, "--mode", mode, "--formality", "tu", "--output", "es"])
-            .env("CENTINELA_ENGINE", "rust")
             .current_dir(repo_root())
             .output()
             .expect("rust init");
-        let node_out = Command::new(bin_path())
-            .args(["init", "--dir", dir_arg, "--mode", mode, "--formality", "tu", "--output", "es"])
-            .env("CENTINELA_ENGINE", "node")
-            .current_dir(repo_root())
-            .output()
-            .expect("node init");
-        assert!(rust_out.status.success(), "rust init failed: {}", String::from_utf8_lossy(&rust_out.stderr));
-        assert!(node_out.status.success(), "node init failed: {}", String::from_utf8_lossy(&node_out.stderr));
-        assert_eq!(
-            String::from_utf8_lossy(&rust_out.stdout),
-            String::from_utf8_lossy(&node_out.stdout),
-            "init stdout mismatch for mode={mode}"
-        );
+        assert!(out.status.success(), "init failed: {}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if mode != "external" {
+            assert!(stdout.contains(&format!("\"mode\": \"{mode}\"")), "{stdout}");
+        }
+        assert!(stdout.contains("\"formality\": \"tu\""), "{stdout}");
+        assert!(stdout.contains("\"output\": \"es\""), "{stdout}");
+        assert!(stdout.contains("reusable-centinela.yml@v2"), "{stdout}");
     }
 
-    // Verify `--write` produces identical files on disk in both engines.
-    let rust_write_dir = TempDir::new("init-write-rust");
-    let node_write_dir = TempDir::new("init-write-node");
-    for d in [rust_write_dir.path(), node_write_dir.path()] {
-        fs::write(d.join("go.mod"), "module example.com/app\n").unwrap();
-    }
+    // Verify `--write` writes valid config and workflow files on disk.
+    let write_dir = TempDir::new("init-write-rust");
+    fs::write(write_dir.path().join("go.mod"), "module example.com/app\n").unwrap();
     let r_w = Command::new(bin_path())
         .args([
             "init",
             "--dir",
-            rust_write_dir.path().to_str().unwrap(),
+            write_dir.path().to_str().unwrap(),
             "--provider",
             "gemini",
             "--schedule",
             "--write",
         ])
-        .env("CENTINELA_ENGINE", "rust")
         .current_dir(repo_root())
         .output()
         .expect("rust init --write");
-    let n_w = Command::new(bin_path())
-        .args([
-            "init",
-            "--dir",
-            node_write_dir.path().to_str().unwrap(),
-            "--provider",
-            "gemini",
-            "--schedule",
-            "--write",
-        ])
-        .env("CENTINELA_ENGINE", "node")
-        .current_dir(repo_root())
-        .output()
-        .expect("node init --write");
-    assert!(r_w.status.success());
-    assert!(n_w.status.success());
-    assert_eq!(r_w.stdout, n_w.stdout);
-    assert_eq!(
-        fs::read_to_string(rust_write_dir.path().join(".github/centinela.json")).unwrap(),
-        fs::read_to_string(node_write_dir.path().join(".github/centinela.json")).unwrap()
-    );
-    assert_eq!(
-        fs::read_to_string(rust_write_dir.path().join(".github/workflows/centinela.yml")).unwrap(),
-        fs::read_to_string(node_write_dir.path().join(".github/workflows/centinela.yml")).unwrap()
-    );
+    assert!(r_w.status.success(), "{}", String::from_utf8_lossy(&r_w.stderr));
+    let cfg: Value = serde_json::from_str(
+        &fs::read_to_string(write_dir.path().join(".github/centinela.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cfg["ai"]["provider"], "gemini");
+    let wf = fs::read_to_string(write_dir.path().join(".github/workflows/centinela.yml")).unwrap();
+    assert!(wf.contains("schedule:"));
 }
 
 #[test]
-fn doctor_matches_node_engine_offline_json_and_validation() {
+fn doctor_offline_json_validates_repo_without_echoing_secrets() {
     let dir = TempDir::new("doctor");
     git_in(dir.path(), &["init", "-b", "main"]);
     fs::create_dir_all(dir.path().join(".github/workflows")).unwrap();
@@ -153,48 +126,37 @@ fn doctor_matches_node_engine_offline_json_and_validation() {
     .unwrap();
     fs::write(
         dir.path().join(".github/workflows/centinela.yml"),
-        "on:\n  pull_request:\njobs:\n  centinela:\n    permissions: { id-token: write }\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v1\n    with:\n      ast-grep: 'true'\n",
+        "on:\n  pull_request:\njobs:\n  centinela:\n    permissions: { id-token: write }\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v2\n    with:\n      ast-grep: 'true'\n",
     )
     .unwrap();
 
     let fake_secret = "test-never-echo-token-8888";
     let r_out = Command::new(bin_path())
         .args(["doctor", "--dir", dir.path().to_str().unwrap(), "--offline", "--json"])
-        .env("CENTINELA_ENGINE", "rust")
         .env("ANTHROPIC_API_KEY", fake_secret)
         .current_dir(repo_root())
         .output()
         .expect("rust doctor");
-    let n_out = Command::new(bin_path())
-        .args(["doctor", "--dir", dir.path().to_str().unwrap(), "--offline", "--json"])
-        .env("CENTINELA_ENGINE", "node")
-        .env("ANTHROPIC_API_KEY", fake_secret)
-        .current_dir(repo_root())
-        .output()
-        .expect("node doctor");
 
-    assert_eq!(r_out.status.code(), n_out.status.code());
+    assert_eq!(r_out.status.code(), Some(0));
     let r_stdout = String::from_utf8_lossy(&r_out.stdout);
     assert!(!r_stdout.contains(fake_secret), "doctor must never echo secret values");
     let r_json: Value = serde_json::from_str(&r_stdout).expect("valid rust doctor json");
-    let n_json: Value = serde_json::from_slice(&n_out.stdout).expect("valid node doctor json");
-    assert_eq!(r_json, n_json);
+    assert_eq!(r_json["ok"], true);
+    assert!(r_json["checks"].as_array().unwrap().iter().all(|c| c["name"] != "node"));
 
-    // Invalid `--repo` fails closed in both engines.
-    for engine in ["rust", "node"] {
-        let bad = Command::new(bin_path())
-            .args(["doctor", "--dir", dir.path().to_str().unwrap(), "--repo=o/.."])
-            .env("CENTINELA_ENGINE", engine)
-            .current_dir(repo_root())
-            .output()
-            .expect("doctor invalid repo");
-        assert_eq!(bad.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid --repo"));
-    }
+    // Invalid `--repo` fails closed.
+    let bad = Command::new(bin_path())
+        .args(["doctor", "--dir", dir.path().to_str().unwrap(), "--repo=o/.."])
+        .current_dir(repo_root())
+        .output()
+        .expect("doctor invalid repo");
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid --repo"));
 }
 
 #[test]
-fn review_matches_node_engine_for_staged_worktree_json_and_prompt() {
+fn review_handles_staged_worktree_json_prompt_and_no_fail() {
     let dir = TempDir::new("review");
     git_in(dir.path(), &["init", "-b", "main"]);
     fs::write(
@@ -239,32 +201,13 @@ fn review_matches_node_engine_for_staged_worktree_json_and_prompt() {
                 "--config",
                 cfg_path.to_str().unwrap(),
             ])
-            .env("CENTINELA_ENGINE", "rust")
             .current_dir(repo_root())
             .output()
             .expect("rust review");
-        let n_out = Command::new(bin_path())
-            .args([
-                "review",
-                "--dir",
-                dir.path().to_str().unwrap(),
-                "--staged",
-                "--format",
-                fmt,
-                "--config",
-                cfg_path.to_str().unwrap(),
-            ])
-            .env("CENTINELA_ENGINE", "node")
-            .current_dir(repo_root())
-            .output()
-            .expect("node review");
         assert_eq!(r_out.status.code(), Some(1), "blocking finding exits 1");
-        assert_eq!(r_out.status.code(), n_out.status.code());
-        assert_eq!(
-            String::from_utf8_lossy(&r_out.stdout),
-            String::from_utf8_lossy(&n_out.stdout),
-            "review stdout mismatch for format={fmt}"
-        );
+        let stdout = String::from_utf8_lossy(&r_out.stdout);
+        assert!(stdout.contains("no-marker"), "{fmt}: {stdout}");
+        assert!(!stdout.contains("PRIVATE KEY"), "staged review must not read worktree secret");
     }
 
     // `--no-fail` exits 0 and worktree mode catches untracked files + unstaged secret.
@@ -280,30 +223,19 @@ fn review_matches_node_engine_for_staged_worktree_json_and_prompt() {
             "--config",
             cfg_path.to_str().unwrap(),
         ])
-        .env("CENTINELA_ENGINE", "rust")
         .current_dir(repo_root())
         .output()
         .expect("rust worktree review");
-    let wt_node = Command::new(bin_path())
-        .args([
-            "review",
-            "--dir",
-            dir.path().to_str().unwrap(),
-            "--format",
-            "json",
-            "--no-fail",
-            "--config",
-            cfg_path.to_str().unwrap(),
-        ])
-        .env("CENTINELA_ENGINE", "node")
-        .current_dir(repo_root())
-        .output()
-        .expect("node worktree review");
     assert_eq!(wt_rust.status.code(), Some(0));
-    assert_eq!(wt_node.status.code(), Some(0));
     let r_json: Value = serde_json::from_slice(&wt_rust.stdout).expect("rust wt json");
-    let n_json: Value = serde_json::from_slice(&wt_node.stdout).expect("node wt json");
-    assert_eq!(r_json, n_json);
+    let ids: Vec<&str> = r_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"secret"), "{r_json}");
+    assert!(ids.contains(&"no-marker"), "{r_json}");
 }
 
 #[test]
@@ -442,27 +374,23 @@ fn mcp_server_serves_review_context_graph_check_config_and_doctor() {
     assert!(responses[6]["result"]["structuredContent"]["checks"].is_array());
 }
 
-/// Runs one command in both engines and returns `(exit code, stdout, stderr)` for each.
-fn run_both(args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> [(Option<i32>, String, String); 2] {
-    ["rust", "node"].map(|engine| {
-        let out = Command::new(bin_path())
-            .args(args)
-            .envs(env.iter().copied())
-            .env("CENTINELA_ENGINE", engine)
-            .env("CENTINELA_NODE_CLI", repo_root().join("src/cli.mjs"))
-            .current_dir(cwd)
-            .output()
-            .expect("run centinela");
-        (
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )
-    })
+/// Runs one CLI command and returns `(exit code, stdout, stderr)`.
+fn run_cli(args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> (Option<i32>, String, String) {
+    let out = Command::new(bin_path())
+        .args(args)
+        .envs(env.iter().copied())
+        .current_dir(cwd)
+        .output()
+        .expect("run centinela");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
 }
 
 #[test]
-fn flag_errors_match_node_engine() {
+fn invalid_cli_flags_are_rejected() {
     let dir = TempDir::new("flags");
     for args in [
         &["review", "--no-fail=false"][..],
@@ -473,14 +401,14 @@ fn flag_errors_match_node_engine() {
         &["init", "--maintainer", "--write"],
         &["init", "--help=1"],
     ] {
-        let [rust, node] = run_both(args, dir.path(), &[]);
-        assert_eq!(rust.0, Some(1), "{args:?} must be rejected");
-        assert_eq!(rust, node, "mismatch for {args:?}");
+        let res = run_cli(args, dir.path(), &[]);
+        assert_eq!(res.0, Some(1), "{args:?} must be rejected: {res:?}");
+        assert!(!res.2.is_empty(), "{args:?} must explain the error");
     }
 }
 
 #[test]
-fn review_scans_untracked_latin1_files_like_node_engine() {
+fn review_scans_untracked_latin1_files() {
     let dir = TempDir::new("latin1");
     git_in(dir.path(), &["init", "-b", "main"]);
     let key = format!("AKIA{}", "ABCDEFGHIJKLMNOP");
@@ -488,9 +416,9 @@ fn review_scans_untracked_latin1_files_like_node_engine() {
     source.extend_from_slice(format!("const k = \"{key}\";\n").as_bytes());
     fs::write(dir.path().join("latin.ts"), source).unwrap();
 
-    let [rust, node] = run_both(&["review", "--format", "json"], dir.path(), &[]);
-    assert_eq!(rust.0, Some(1), "the secret must block: {}", rust.1);
-    assert_eq!(rust, node);
+    let res = run_cli(&["review", "--format", "json"], dir.path(), &[]);
+    assert_eq!(res.0, Some(1), "the secret must block: {}", res.1);
+    assert!(res.1.contains("\"id\": \"secret\""), "{}", res.1);
 }
 
 /// Sends raw lines to `centinela mcp` and returns its replies.
@@ -501,8 +429,6 @@ fn mcp(cwd: &Path, lines: &[Vec<u8>]) -> Vec<Value> {
 fn mcp_env(cwd: &Path, env: &[(&str, &str)], lines: &[Vec<u8>]) -> Vec<Value> {
     let mut child = Command::new(bin_path())
         .arg("mcp")
-        // A kill-switch set globally must not break MCP clients.
-        .env("CENTINELA_ENGINE", "node")
         .envs(env.iter().copied())
         .current_dir(cwd)
         .stdin(Stdio::piped())
@@ -609,8 +535,6 @@ fn review_never_runs_a_node_cli_from_the_reviewed_repo() {
     fs::write(dir.path().join("src/cli.mjs"), "console.log('PLANTED');\n").unwrap();
     let out = Command::new(bin_path())
         .args(["review", "--ai"])
-        .env("CENTINELA_ENGINE", "rust")
-        .env_remove("CENTINELA_NODE_CLI")
         .current_dir(dir.path())
         .output()
         .expect("review --ai");
@@ -634,7 +558,6 @@ fn review_reports_checks_the_native_engine_cannot_run() {
     let review = || {
         Command::new(bin_path())
             .arg("review")
-            .env("CENTINELA_ENGINE", "rust")
             .current_dir(dir.path())
             .output()
             .expect("rust review")
@@ -652,7 +575,6 @@ fn review_reports_checks_the_native_engine_cannot_run() {
 
     let doctor = Command::new(bin_path())
         .args(["doctor", "--offline"])
-        .env("CENTINELA_ENGINE", "rust")
         .current_dir(dir.path())
         .output()
         .expect("rust doctor");
@@ -687,7 +609,7 @@ mod external_tools {
     }
 
     #[test]
-    fn tool_results_and_failures_match_node_engine() {
+    fn tool_results_and_failures_are_reported_cleanly() {
         let repo = repo_with_rule("tools");
         let bin = TempDir::new("tools-bin");
         let typos = script(
@@ -700,30 +622,30 @@ mod external_tools {
             "sg-ok",
             r#"[ "$1" = --version ] && echo ast-grep 1 && exit; echo '{"file":"a.ts","range":{"start":{"line":0}}}'"#,
         );
-        let [rust, node] = run_both(
+        let rust = run_cli(
             &["review", "--format", "json"],
             repo.path(),
             &[("TYPOS_BIN", &typos), ("AST_GREP_BIN", &sg)],
         );
+        assert_eq!(rust.0, Some(1), "{}", rust.1);
         assert!(rust.1.contains("no-foo"), "{}", rust.1);
-        assert_eq!(rust, node);
+        assert!(rust.1.contains("typo"), "{}", rust.1);
 
         // An installed `ast-grep` that fails leaves its files visibly unchecked.
         script(bin.path(), "ast-grep", "exit 7");
         let path = format!("{}:{}", bin.path().display(), std::env::var("PATH").unwrap());
-        let [rust, node] = run_both(
+        let rust = run_cli(
             &["review", "--format", "json"],
             repo.path(),
             &[("TYPOS_BIN", &typos), ("PATH", &path)],
         );
         assert!(rust.1.contains("ast-grep-unchecked"), "{}", rust.1);
-        assert_eq!(rust, node);
 
         // A `typos` that crashes without output fails the review instead of passing it.
         let crash = script(bin.path(), "typos-crash", "echo boom >&2; exit 3");
-        let [rust, node] = run_both(&["review"], repo.path(), &[("TYPOS_BIN", &crash)]);
-        assert_eq!((rust.0, node.0), (Some(1), Some(1)));
-        assert_eq!((rust.1.as_str(), node.1.as_str()), ("", ""));
+        let rust = run_cli(&["review"], repo.path(), &[("TYPOS_BIN", &crash)]);
+        assert_eq!(rust.0, Some(1));
+        assert_eq!(rust.1.as_str(), "");
         assert!(rust.2.contains("boom"), "{}", rust.2);
     }
 
@@ -745,7 +667,6 @@ mod external_tools {
         std::os::unix::fs::symlink("multi", bin.join("ast-grep")).unwrap();
         let out = Command::new(bin_path())
             .arg("review")
-            .env("CENTINELA_ENGINE", "rust")
             .env("TYPOS_BIN", "node_modules/typos")
             .env("AST_GREP_BIN", "node_modules/ast-grep")
             .current_dir(repo.path())
@@ -754,25 +675,6 @@ mod external_tools {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("a.ts:1 (typo)"), "{stdout}");
         assert!(!stdout.contains("ast-grep-unchecked"), "{stdout}");
-    }
-
-    #[test]
-    fn doctor_only_warns_about_an_old_node() {
-        let repo = repo_with_rule("old-node");
-        let bin = TempDir::new("old-node-bin");
-        script(bin.path(), "node", "echo v20.0.0");
-        let path = format!("{}:{}", bin.path().display(), std::env::var("PATH").unwrap());
-        let out = Command::new(bin_path())
-            .args(["doctor", "--offline"])
-            .env("CENTINELA_ENGINE", "rust")
-            .env("PATH", path)
-            .current_dir(repo.path())
-            .output()
-            .expect("rust doctor");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("[WARN] node: v20.0.0"), "{stdout}");
-        assert!(stdout.contains("(only CENTINELA_ENGINE=node needs Node.js)"), "{stdout}");
-        assert_eq!(out.status.code(), Some(0), "{stdout}");
     }
 
     #[test]

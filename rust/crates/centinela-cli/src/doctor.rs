@@ -26,7 +26,6 @@ pub const EVENT_POLICY_DOCS: &str =
 const DOCTOR_USAGE: &str =
     "Usage:\n  centinela doctor [--dir .] [--config <path>] [--repo owner/name] [--offline] [--json]";
 
-const NODE_FLOOR: &str = ">=26.13.1";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const GH_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -49,23 +48,6 @@ fn check(name: &str, status: &str, detail: impl Into<String>) -> DoctorCheck {
         name: name.into(),
         status: status.into(),
         detail: detail.into(),
-    }
-}
-
-fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?").unwrap());
-    let caps = re.captures(raw)?;
-    let maj = caps[1].parse().ok()?;
-    let min = caps.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-    let pat = caps.get(3).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-    Some((maj, min, pat))
-}
-
-fn semver_gte(current: &str, minimum: &str) -> bool {
-    match (parse_semver(current), parse_semver(minimum)) {
-        (Some(a), Some(b)) => a >= b,
-        _ => false,
     }
 }
 
@@ -519,31 +501,7 @@ pub fn diagnose_repo(
     let version = env!("CARGO_PKG_VERSION").to_owned();
     let mut checks = Vec::new();
 
-    // 1. Node.js check (reports parity with Node CLI when present, passes natively when absent).
-    let node_probe = probe_binary("node", &["--version"], None, env);
-    if node_probe.ok && !node_probe.output.is_empty() {
-        let stripped = node_probe.output.trim_start_matches('v');
-        let ok = semver_gte(stripped, NODE_FLOOR);
-        checks.push(check(
-            "node",
-            if ok { "ok" } else { "warn" },
-            if ok {
-                format!("v{stripped} satisfies {NODE_FLOOR}")
-            } else {
-                format!(
-                    "v{stripped} does not satisfy {NODE_FLOOR} (only CENTINELA_ENGINE=node needs Node.js)"
-                )
-            },
-        ));
-    } else {
-        checks.push(check(
-            "node",
-            "ok",
-            "native Rust CLI (Node.js not required)",
-        ));
-    }
-
-    // 2. Target directory validation.
+    // 1. Target directory validation.
     let target_dir = PathBuf::from(dir);
     let resolved_dir = match fs::metadata(&target_dir) {
         Ok(m) if m.is_dir() => fs::canonicalize(&target_dir).unwrap_or(target_dir),

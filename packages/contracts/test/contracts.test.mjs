@@ -10,10 +10,6 @@ import {
   summarizeUsage,
   validateRunEvent,
 } from '../src/index.mjs';
-import {
-  buildRunEvent as coreBuildRunEvent,
-  summarizeUsage as coreSummarizeUsage,
-} from '../../../src/lib/run-event.mjs';
 
 test('packaged schemas stay byte-identical to root schema/ directory', () => {
   for (const name of ['centinela.schema.json', 'run-event.schema.json']) {
@@ -25,7 +21,7 @@ test('packaged schemas stay byte-identical to root schema/ directory', () => {
   assert.equal(typeof centinelaSchema.$schema, 'string');
 });
 
-test('buildRunEvent matches core src/lib/run-event.mjs output exactly', () => {
+test('buildRunEvent produces a schema-valid metadata-only payload', () => {
   const input = {
     phase: 'ai-review',
     kind: 'pr',
@@ -33,7 +29,7 @@ test('buildRunEvent matches core src/lib/run-event.mjs output exactly', () => {
     headSha: 'abcdef1234567890',
     repository: { id: 1001, ownerId: 55 },
     defaultBranch: true,
-    engine: { version: '1.16.3', rules: 'abc12345' },
+    engine: { version: '2.0.2', rules: 'abc12345' },
     author: { association: 'FIRST_TIME_CONTRIBUTOR', login: 'alice', maintainer: false },
     language: 'es',
     mode: 'review',
@@ -61,12 +57,15 @@ test('buildRunEvent matches core src/lib/run-event.mjs output exactly', () => {
   };
 
   const pkgEvent = buildRunEvent(input);
-  const coreEvent = coreBuildRunEvent(input);
-  assert.deepEqual(pkgEvent, coreEvent);
+  assert.equal(pkgEvent.schema, RUN_EVENT_SCHEMA);
+  assert.equal(pkgEvent.author.firstTime, true);
+  assert.equal('login' in pkgEvent.author, false);
+  assert.deepEqual(pkgEvent.status, ['waiting-on-author']);
+  assert.equal(pkgEvent.findings.length, 2);
   assert.deepEqual(validateRunEvent(pkgEvent), { valid: true, errors: [] });
 });
 
-test('summarizeUsage honors scheduled gemini-3.8-flash rate change and matches core', () => {
+test('summarizeUsage honors scheduled gemini-3.8-flash rate change', () => {
   const calls = [
     {
       model: 'gemini-3.8-flash',
@@ -77,8 +76,6 @@ test('summarizeUsage honors scheduled gemini-3.8-flash rate change and matches c
   const before = Date.UTC(2026, 11, 31, 23, 59, 59);
   const after = Date.UTC(2027, 0, 1, 0, 0, 0);
 
-  assert.deepEqual(summarizeUsage(calls, { now: before }), coreSummarizeUsage(calls, { now: before }));
-  assert.deepEqual(summarizeUsage(calls, { now: after }), coreSummarizeUsage(calls, { now: after }));
   assert.equal(summarizeUsage(calls, { now: before }).usd, 1.125);
   assert.equal(summarizeUsage(calls, { now: after }).usd, 2.25);
   assert.equal(estimateCostUsd({ model: 'gemini-4-helium', usage: { input: 1_000_000 } }).usd, 1.5);
@@ -144,16 +141,6 @@ test('validateRunEvent enforces nested additionalProperties, types, lengths, and
   const withoutDefaultBranch = { ...valid };
   delete withoutDefaultBranch.defaultBranch;
   assert.deepEqual(validateRunEvent(withoutDefaultBranch), { valid: true, errors: [] });
-});
-
-test('the packaged price table is the core one, row for row', () => {
-  const priceRows = path => {
-    const source = readFileSync(new URL(path, import.meta.url), 'utf8');
-    const table = source.match(/^const MODEL_PRICING = \[\n([\s\S]*?)^\];/m)?.[1];
-    assert.ok(table, `${path} has no MODEL_PRICING table`);
-    return table.split('\n').filter(line => !line.trim().startsWith('//'));
-  };
-  assert.deepEqual(priceRows('../src/pricing.mjs'), priceRows('../../../src/lib/providers.mjs'));
 });
 
 test('estimateCostUsd charges the long-context rate only above the threshold', () => {
