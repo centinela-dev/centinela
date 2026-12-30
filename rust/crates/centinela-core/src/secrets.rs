@@ -1,4 +1,4 @@
-//! Credential detector matching `src/lib/secrets.mjs` with linear-time, lookaround-free regexes.
+//! Credential detector with linear-time, lookaround-free regexes.
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};

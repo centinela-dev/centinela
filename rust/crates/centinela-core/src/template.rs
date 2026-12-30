@@ -1,4 +1,4 @@
-//! Pull request template section extraction matching `src/lib/template.mjs`.
+//! Pull request template section extraction.
 
 use crate::core::{heading_of, normalize_heading};
 use regex::Regex;

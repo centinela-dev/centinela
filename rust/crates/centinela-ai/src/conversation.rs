@@ -1,4 +1,4 @@
-//! Conversational review-thread replies and batched open-thread verification matching `src/lib/conversation.mjs`.
+//! Conversational review-thread replies and batched open-thread verification.
 
 use crate::providers::{AiError, ModelClient, ModelRequest, TokenUsage, resolve_model_for_provider};
 use crate::review::{PrContext, RuleDoc, resolve_review_language};

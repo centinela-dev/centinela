@@ -1,4 +1,4 @@
-//! Bilingual (EN / ES `usted` / ES `tu`) PR and issue comment renderer matching `src/lib/render.mjs`.
+//! Bilingual (EN / ES `usted` / ES `tu`) PR and issue comment renderer.
 
 use crate::config::link_for;
 use crate::core::{Finding, marker_for};

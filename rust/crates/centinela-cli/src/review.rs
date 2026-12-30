@@ -1,4 +1,4 @@
-//! Native local pre-PR deterministic and AI-assisted review CLI matching `src/cli-review.mjs`.
+//! Native local pre-PR deterministic and AI-assisted review CLI.
 
 use crate::args::parse_args;
 use crate::external_tools::{find_ast_grep_findings, find_typos};
@@ -506,7 +506,7 @@ pub fn review_local_repo_with_ai(
 
     if unverified > 0 {
         warn(format!(
-            "centinela review: license and release age were not checked for {unverified} changed dependencies (deps.blockedLicenses, deps.minAgeDays); run with CENTINELA_ENGINE=node to check them"
+            "centinela review: license and release age were not checked locally for {unverified} changed dependencies (deps.blockedLicenses, deps.minAgeDays)"
         ));
     }
 

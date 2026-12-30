@@ -1,4 +1,4 @@
-//! Native `centinela init` onboarding CLI matching `src/cli-init.mjs`.
+//! Native `centinela init` onboarding CLI.
 
 use centinela_core::config::{RETIRED_AI_PROVIDER, retired_provider_message};
 use crate::args::parse_args;
@@ -13,7 +13,7 @@ use std::process::ExitCode;
 use std::sync::OnceLock;
 
 pub const SCHEMA_URL: &str =
-    "https://raw.githubusercontent.com/centinela-dev/centinela/v1/schema/centinela.schema.json";
+    "https://raw.githubusercontent.com/centinela-dev/centinela/v2/schema/centinela.schema.json";
 
 const INIT_USAGE: &str = "Usage:\n  centinela init [--dir .] [--mode external|team|all] [--provider auto|anthropic|openai|gemini|wif|none]\n                 [--formality usted|tu] [--output auto|en|es] [--maintainer <login>]\n                 [--shared <owner/repo@ref>] [--extends <owner/repo/path.json@ref>] [--schedule] [--write]";
 

@@ -154,11 +154,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .nvmrc
-          check-latest: true
-
       - name: Resolve release version
         id: meta
         shell: bash
@@ -206,20 +201,19 @@ jobs:
             LC_ALL=C sha256sum centinela-* | LC_ALL=C sort -k2 > SHA256SUMS.txt
           )
           cat dist/release/SHA256SUMS.txt
-          node scripts/pin-action-checksums.mjs \
+          scripts/pin-release.sh \
             --checksums dist/release/SHA256SUMS.txt \
             --version "$VERSION" \
             --homebrew-template packaging/homebrew/centinela.rb.tmpl \
             --homebrew-out dist/release/centinela.rb
 
-      # v1 runs on Node and has no digests to pin.
       - name: Check the digests pinned in the Action
-        if: ${{ (github.event_name == 'push' || inputs.publish == true) && !startsWith(steps.meta.outputs.version, 'v1.') }}
+        if: ${{ github.event_name == 'push' || inputs.publish == true }}
         shell: bash
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          node scripts/pin-action-checksums.mjs \
+          scripts/pin-release.sh \
             --checksums dist/release/SHA256SUMS.txt \
             --version "$VERSION" \
             --action action.yml \

@@ -1,4 +1,4 @@
-//! GitHub Actions workflow and composite action security checks matching `src/lib/workflows.mjs`.
+//! GitHub Actions workflow and composite action security checks.
 
 use crate::core::{Finding, added_lines};
 use crate::glob::GlobMatcher;

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Centinela Strangler Fig front-door CLI"
+description = "Centinela CLI and GitHub Action runner"
 
 [[bin]]
 name = "centinela"

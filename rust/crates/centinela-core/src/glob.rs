@@ -1,4 +1,4 @@
-//! Linear-time NFA glob matcher matching `src/lib/core.mjs:globToRegExp`.
+//! Linear-time NFA glob matcher.
 //!
 //! Supports `*`, `**`, `?`, `{a,b}` (including nested alternation), and `\` escapes.
 //! Brackets `[` / `]` stay literal, wildcards span newlines, and matching never backtracks.

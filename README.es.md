@@ -55,7 +55,7 @@ Responder a un hilo de Centinela o mencionar `@centinela` contesta dudas con bas
 - **Higiene de PR:** detecta conflictos de merge, ramas atrasadas, colisiones de migraciones SQL secuenciales, commits solapados entre PRs abiertas y fallos de CI, alternando entre `status: waiting-on-author` y `status: ready-for-maintainer`.
 - **Gestión inteligente de Issues (`issues.aiTriage: true`):** distingue reportes técnicos con `archivo:línea` sin bloquearlos con formularios de usuario final, aplica etiquetas automáticas, detecta duplicados o bugs ya resueltos en `main` y redacta una guía breve cuando alguien ofrece abrir una PR.
 - **Autoaprendizaje multiproyecto en 3 capas (`learnings`):** fusiona reglas globales compartidas (`<shared>/learnings/global.json`), reglas del stack activo (`<shared>/learnings/stacks/<stack>.json`) y reglas locales (`.github/centinela/learnings.json`). Cosecha comentarios de revisión, reacciones y regresiones post-merge recientes (PRs de revert y hotfix mediante `learnings.harvestRegressions` y `learnings.regressionLookbackDays`), clasifica cada hallazgo (`global`, `stack` o `repo`) con aislamiento de privacidad (`shareScope: "public-only"`), retira reglas ruidosas y propone reglas `rules.astGrep`, `ai.pathInstructions` y promociones a `rules.custom` sujetas a revisión de un mantenedor.
-- **Flota multiproyecto y ejecución opt-in:** use el workflow reusable ([reusable-centinela.yml](./.github/workflows/reusable-centinela.yml)), herencia con `"extends"`, `npm run init -- --maintainer <login> --shared <owner>/centinela-memory@main --write`, la plantilla aislada de Nivel 2 ([examples/centinela-execute.yml](./examples/centinela-execute.yml)) y `npm run eval` para medir precisión y recall.
+- **Flota multiproyecto y ejecución opt-in:** use el workflow reusable ([reusable-centinela.yml](./.github/workflows/reusable-centinela.yml)), herencia con `"extends"`, `centinela init --maintainer <login> --shared <owner>/centinela-memory@main --write`, la plantilla aislada de Nivel 2 ([examples/centinela-execute.yml](./examples/centinela-execute.yml)) y `cargo test --manifest-path rust/Cargo.toml -p centinela-core --test eval_fixtures` para medir precisión y recall.
 
 Un mantenedor aplica la etiqueta `centinela: ai-review` a una pull request, o comenta `/centinela review`, para que Claude haga una revisión profunda: primero congelamientos, fugas de memoria y rendimiento; después errores y casos borde, seguridad, parches que esconden un problema, desvíos de sus reglas escritas, pruebas que faltan o no prueban nada, y duplicación. Lee el diff, la versión completa de los archivos modificados, los archivos sin cambios que estos importan (imports relativos y `@/`) y las reglas del proyecto. Los hallazgos que caen en una línea modificada se publican como comentarios sobre esa línea (con el `ai.profile: "chill"` por defecto, solo los que conviene que vea un mantenedor; las sugerencias quedan plegadas en el resumen), en una revisión que solo comenta y nunca pide cambios, con una sugerencia que se aplica con un clic cuando el arreglo es una edición pequeña de esas líneas; el resto, con un resumen, va en un comentario aparte en el idioma del autor. Cuando la pull request cierra un issue del mismo repositorio (`Closes #123`), ese comentario también indica si cada issue enlazado está cumplido, parcial o pendiente. Centinela quita la etiqueta al terminar, así que volver a aplicarla después de un commit nuevo pide otra revisión; con el comentario, `--again` revisa el mismo commit otra vez.
 
@@ -87,18 +87,22 @@ Una vez al día también da una primera revisión a las contribuciones abiertas 
 
 ## Instalación
 
-Para agregar Centinela a otro repositorio en un solo paso con el CLI:
+Descargue el CLI para su plataforma desde la [última versión](https://github.com/centinela-dev/centinela/releases/latest), o compílelo con Cargo:
 
 ```bash
-npx github:centinela-dev/centinela init --dir ../<repo> --mode all --provider anthropic --formality tu --write
-npx github:centinela-dev/centinela check-config ../<repo>/.github/centinela.json
-npx github:centinela-dev/centinela doctor --dir ../<repo>
-npx github:centinela-dev/centinela review --staged --format prompt
+cargo install --locked --git https://github.com/centinela-dev/centinela centinela-cli
 ```
 
-También puede instalarlo globalmente (`npm i -g github:centinela-dev/centinela`) para ejecutar `centinela init`, `centinela doctor` y `centinela review` directamente.
+Para agregar Centinela a otro repositorio en un solo paso:
 
-Ejecute `centinela doctor` para diagnosticar versión de Node, configuración, credenciales BYOK locales, binarios `typos`/`ast-grep`, alineación del workflow y, en repositorios públicos, la [política de eventos](#repositorios-públicos-permitir-pull_request_target) (solo lectura con `gh`; `--offline` la omite). Ejecute `centinela review` localmente antes de abrir un PR (`--staged` lee solo el índice de git, `--base main` compara contra una rama, `--ai` activa revisión con IA BYOK y `--format prompt` genera un prompt estructurado para agentes como Claude Code, Cursor o Antigravity).
+```bash
+centinela init --dir ../<repo> --mode all --provider anthropic --formality tu --write
+centinela check-config ../<repo>/.github/centinela.json
+centinela doctor --dir ../<repo>
+centinela review --staged --format prompt
+```
+
+Ejecute `centinela doctor` para diagnosticar configuración, credenciales BYOK locales, binarios `typos`/`ast-grep`, alineación del workflow y, en repositorios públicos, la [política de eventos](#repositorios-públicos-permitir-pull_request_target) (solo lectura con `gh`; `--offline` la omite). Ejecute `centinela review` localmente antes de abrir un PR (`--staged` lee solo el índice de git, `--base main` compara contra una rama, `--ai` activa revisión con IA BYOK y `--format prompt` genera un prompt estructurado para agentes como Claude Code, Cursor o Antigravity).
 
 Use `--mode team` para repositorios privados o internos (genera un workflow más seguro con `pull_request`), `--mode external` para contribuciones externas o `--mode all` para ambos. Agregue `--schedule` si desea recordatorios diarios. Con `pull_request`, el workflow se lee de la rama de la pull request, así que `team` confía en que ningún autor del mismo repositorio lo edite.
 
@@ -143,7 +147,7 @@ La política es una lista de permitidos para ese archivo: debe incluir todos los
 
 ## Configuración
 
-`.github/centinela.json` se combina sobre [src/defaults.json](./src/defaults.json) y ofrece autocompletado con `"$schema": "https://raw.githubusercontent.com/centinela-dev/centinela/v1/schema/centinela.schema.json"`: los objetos se combinan clave por clave y las listas reemplazan la lista por defecto.
+`.github/centinela.json` se combina sobre [defaults.json](./rust/crates/centinela-core/defaults.json) y ofrece autocompletado con `"$schema": "https://raw.githubusercontent.com/centinela-dev/centinela/v2/schema/centinela.schema.json"`: los objetos se combinan clave por clave y las listas reemplazan la lista por defecto.
 La excepción es `paths.sensitive`, que siempre conserva la base incluida (workflows, lockfiles, `CODEOWNERS`, licencias, política de seguridad, `.npmrc`).
 También soporta `ai.pathInstructions` (instrucciones por glob), `ai.profile` (`chill` colapsa sugerencias menores y `assertive` comenta todo en línea), `ai.agentPrompt` (prompt estructurado para agentes en `mode: "team"`), `pullRequest.walkthrough` (recorrido colapsable por capas con esfuerzo `1–5` y diagrama Mermaid validado), verificación de issues enlazados (`Closes #123` del mismo repositorio), comandos `/centinela pause|resume|resolve`, aprendizaje desde regresiones post-merge (`learnings.harvestRegressions` y `learnings.regressionLookbackDays`), reglas estructurales `rules.astGrep` (active `ast-grep: 'true'` en el workflow para instalar `ast-grep` verificado con SHA256; marcan para un mantenedor los archivos que `ast-grep` no pudo revisar) y `language.output` / `language.formality` (`usted` o `tu`) / `language.reviewLanguage`.
 La tabla completa de claves está en el [README en inglés](./README.md#configuration).
@@ -159,11 +163,10 @@ Ejecútelo contra una pull request real sin publicar nada:
 
 ```bash
 GITHUB_REPOSITORY=owner/repo GH_TOKEN=$(gh auth token) \
-  node src/centinela.mjs --dry-run --force --pr 123 --config ruta/a/centinela.json
+  centinela action --dry-run --force --pr 123 --config ruta/a/centinela.json
 ```
 
-`npm test` ejecuta las pruebas. Agregue `--review` para ver el tamaño del prompt de la revisión con IA; con `--dry-run` no llama a nada.
-Centinela usa módulos nativos de Node.js y el SDK oficial de Claude, que solo se instala cuando la revisión con IA está configurada.
+Agregue `--review` para ver el tamaño del prompt de la revisión con IA; con `--dry-run` no llama a nada.
 
 ## Eventos de ejecución
 

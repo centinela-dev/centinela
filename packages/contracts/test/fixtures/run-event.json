@@ -1,0 +1,135 @@
+{
+  "input": {
+    "phase": "ai-review",
+    "kind": "pr",
+    "number": 42,
+    "headSha": "abcdef1234567890",
+    "repository": {
+      "id": 1001,
+      "ownerId": 55
+    },
+    "defaultBranch": true,
+    "engine": {
+      "version": "2.0.2",
+      "rules": "abc12345"
+    },
+    "author": {
+      "association": "FIRST_TIME_CONTRIBUTOR",
+      "login": "alice",
+      "maintainer": false
+    },
+    "language": "es",
+    "mode": "review",
+    "profile": "default",
+    "state": "failure",
+    "outcome": "ok",
+    "approved": false,
+    "status": [
+      "waiting-on-author",
+      "ignored-status"
+    ],
+    "findings": [
+      {
+        "id": "secret-token",
+        "severity": "blocking",
+        "isNew": true
+      },
+      {
+        "id": "ai-bug",
+        "severity": "maintainer",
+        "fingerprint": "deadbeef0123",
+        "isNew": false
+      },
+      {
+        "id": "note",
+        "severity": "info"
+      }
+    ],
+    "resolved": 2,
+    "size": {
+      "label": "M",
+      "lines": 180
+    },
+    "usage": [
+      {
+        "model": "gemini-3.8-flash",
+        "provider": "gemini",
+        "usage": {
+          "input": 100000,
+          "output": 10000,
+          "cacheRead": 50000
+        }
+      }
+    ],
+    "startedAt": 1796083200000,
+    "endedAt": 1796083204250
+  },
+  "event": {
+    "schema": 1,
+    "phase": "ai-review",
+    "kind": "pr",
+    "at": "2026-12-01T00:00:04.250Z",
+    "durationMs": 4250,
+    "repository": {
+      "id": 1001,
+      "ownerId": 55
+    },
+    "number": 42,
+    "headSha": "abcdef1234567890",
+    "defaultBranch": true,
+    "engine": {
+      "version": "2.0.2",
+      "rules": "abc12345"
+    },
+    "author": {
+      "firstTime": true,
+      "bot": false,
+      "maintainer": false
+    },
+    "language": "es",
+    "mode": "review",
+    "profile": "default",
+    "state": "failure",
+    "outcome": "ok",
+    "approved": false,
+    "status": [
+      "waiting-on-author"
+    ],
+    "counts": {
+      "blocking": 1,
+      "maintainer": 1,
+      "suggestion": 0,
+      "new": 1,
+      "resolved": 2
+    },
+    "findings": [
+      {
+        "id": "secret-token",
+        "severity": "blocking",
+        "fingerprint": "48a877c759c0",
+        "new": true
+      },
+      {
+        "id": "ai-bug",
+        "severity": "maintainer",
+        "fingerprint": "28b81fb4597b",
+        "new": false
+      }
+    ],
+    "size": {
+      "label": "M",
+      "lines": 180
+    },
+    "usage": {
+      "input": 100000,
+      "output": 10000,
+      "cacheRead": 50000,
+      "cacheWrite": 0,
+      "usd": 0.11625,
+      "models": [
+        "gemini-3.8-flash"
+      ],
+      "provider": "gemini"
+    }
+  }
+}

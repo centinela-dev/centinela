@@ -1,4 +1,4 @@
-//! Deterministic pull request and issue checks matching `src/lib/checks.mjs`.
+//! Deterministic pull request and issue checks.
 
 use crate::config::compile_js_regex;
 use crate::core::{
@@ -1070,8 +1070,8 @@ pub fn check_patterns_with_warn(
             let id = &rule.id;
             let mut params = Map::new();
             params.insert("message".into(), json!({
-                "en": format!("Project rule `{id}` did not run: its pattern uses syntax the Rust engine does not support. Check by hand or run with CENTINELA_ENGINE=node."),
-                "es": format!("La regla del proyecto `{id}` no se ejecutó: su patrón usa sintaxis que el motor Rust no admite. Revise a mano o ejecute con CENTINELA_ENGINE=node.")
+                "en": format!("Project rule `{id}` did not run: its pattern uses regex syntax the Rust engine does not support (such as lookarounds or backreferences). Check by hand or simplify the pattern."),
+                "es": format!("La regla del proyecto `{id}` no se ejecutó: su patrón usa sintaxis regex que el motor Rust no admite (como lookarounds o backreferences). Revise a mano o simplifique el patrón.")
             }));
             results.push(Finding::new("pattern-unsupported", "maintainer").with_params(params));
         }

@@ -1,4 +1,4 @@
-//! Lookaround-free Unicode language detection and whole-word matching matching `src/lib/core.mjs`.
+//! Lookaround-free Unicode language detection and whole-word matching.
 
 const SPANISH_WORDS: &[&str] = &[
     "el", "la", "los", "las", "que", "para", "con", "por", "una", "del", "cuando", "pero", "como",

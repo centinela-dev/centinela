@@ -1,4 +1,4 @@
-//! Pure PR hygiene detectors matching `src/lib/hygiene.mjs`.
+//! Pure PR hygiene detectors.
 
 use crate::checks::{PrCommit, PrFile};
 use crate::core::{Finding, slice_utf16, utf16_len};

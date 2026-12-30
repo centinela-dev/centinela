@@ -10,10 +10,6 @@ import {
   summarizeUsage,
   validateRunEvent,
 } from '../src/index.mjs';
-import {
-  buildRunEvent as coreBuildRunEvent,
-  summarizeUsage as coreSummarizeUsage,
-} from '../../../src/lib/run-event.mjs';
 
 test('packaged schemas stay byte-identical to root schema/ directory', () => {
   for (const name of ['centinela.schema.json', 'run-event.schema.json']) {
@@ -25,48 +21,18 @@ test('packaged schemas stay byte-identical to root schema/ directory', () => {
   assert.equal(typeof centinelaSchema.$schema, 'string');
 });
 
-test('buildRunEvent matches core src/lib/run-event.mjs output exactly', () => {
-  const input = {
-    phase: 'ai-review',
-    kind: 'pr',
-    number: 42,
-    headSha: 'abcdef1234567890',
-    repository: { id: 1001, ownerId: 55 },
-    defaultBranch: true,
-    engine: { version: '1.16.3', rules: 'abc12345' },
-    author: { association: 'FIRST_TIME_CONTRIBUTOR', login: 'alice', maintainer: false },
-    language: 'es',
-    mode: 'review',
-    profile: 'default',
-    state: 'failure',
-    outcome: 'ok',
-    approved: false,
-    status: ['waiting-on-author', 'ignored-status'],
-    findings: [
-      { id: 'secret-token', severity: 'blocking', isNew: true },
-      { id: 'ai-bug', severity: 'maintainer', fingerprint: 'deadbeef0123', isNew: false },
-      { id: 'note', severity: 'info' },
-    ],
-    resolved: 2,
-    size: { label: 'M', lines: 180 },
-    usage: [
-      {
-        model: 'gemini-3.8-flash',
-        provider: 'gemini',
-        usage: { input: 100_000, output: 10_000, cacheRead: 50_000 },
-      },
-    ],
-    startedAt: Date.UTC(2026, 11, 1, 0, 0, 0),
-    endedAt: Date.UTC(2026, 11, 1, 0, 0, 4, 250),
-  };
-
-  const pkgEvent = buildRunEvent(input);
-  const coreEvent = coreBuildRunEvent(input);
-  assert.deepEqual(pkgEvent, coreEvent);
-  assert.deepEqual(validateRunEvent(pkgEvent), { valid: true, errors: [] });
+test('buildRunEvent matches the event the Rust core emits, without the login', () => {
+  // rust/crates/centinela-core/tests/run_event_contract.rs asserts the same fixture.
+  const { input, event } = JSON.parse(
+    readFileSync(new URL('./fixtures/run-event.json', import.meta.url), 'utf8')
+  );
+  assert.deepEqual(buildRunEvent(input), event);
+  assert.equal(input.author.login, 'alice');
+  assert.equal(JSON.stringify(event).includes('alice'), false);
+  assert.deepEqual(validateRunEvent(event), { valid: true, errors: [] });
 });
 
-test('summarizeUsage honors scheduled gemini-3.8-flash rate change and matches core', () => {
+test('summarizeUsage honors scheduled gemini-3.8-flash rate change', () => {
   const calls = [
     {
       model: 'gemini-3.8-flash',
@@ -77,8 +43,6 @@ test('summarizeUsage honors scheduled gemini-3.8-flash rate change and matches c
   const before = Date.UTC(2026, 11, 31, 23, 59, 59);
   const after = Date.UTC(2027, 0, 1, 0, 0, 0);
 
-  assert.deepEqual(summarizeUsage(calls, { now: before }), coreSummarizeUsage(calls, { now: before }));
-  assert.deepEqual(summarizeUsage(calls, { now: after }), coreSummarizeUsage(calls, { now: after }));
   assert.equal(summarizeUsage(calls, { now: before }).usd, 1.125);
   assert.equal(summarizeUsage(calls, { now: after }).usd, 2.25);
   assert.equal(estimateCostUsd({ model: 'gemini-4-helium', usage: { input: 1_000_000 } }).usd, 1.5);
@@ -146,14 +110,28 @@ test('validateRunEvent enforces nested additionalProperties, types, lengths, and
   assert.deepEqual(validateRunEvent(withoutDefaultBranch), { valid: true, errors: [] });
 });
 
-test('the packaged price table is the core one, row for row', () => {
-  const priceRows = path => {
+test('the packaged price table is the Rust core one, row for row', () => {
+  // Scheduled rates are written differently in each language; the dated-rate test covers them.
+  const priceRows = (path, row) => {
     const source = readFileSync(new URL(path, import.meta.url), 'utf8');
-    const table = source.match(/^const MODEL_PRICING = \[\n([\s\S]*?)^\];/m)?.[1];
-    assert.ok(table, `${path} has no MODEL_PRICING table`);
-    return table.split('\n').filter(line => !line.trim().startsWith('//'));
+    const rows = [...source.matchAll(row)].map(([, model, rates]) => [
+      model,
+      ...rates
+        .replace(/schedule: .*/, '')
+        .replaceAll('_', '')
+        .match(/\d+(?:\.\d+)?/g)
+        .map(Number),
+    ]);
+    assert.ok(rows.length > 20, `${path} has no price table`);
+    return rows;
   };
-  assert.deepEqual(priceRows('../src/pricing.mjs'), priceRows('../../../src/lib/providers.mjs'));
+  assert.deepEqual(
+    priceRows('../src/pricing.mjs', /\[\s*\/(.+)\/i,\s*\{([\s\S]*?)\},?\s*\],\n/g),
+    priceRows(
+      '../../../rust/crates/centinela-core/src/pricing.rs',
+      /r"\(\?i\)(.+)",\s*RateSpec \{([\s\S]*?)\},?\s*\),\n/g
+    )
+  );
 });
 
 test('estimateCostUsd charges the long-context rate only above the threshold', () => {

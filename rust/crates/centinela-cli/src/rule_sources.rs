@@ -3,7 +3,7 @@
 use centinela_core::hash::rules_version;
 use serde_json::Value;
 
-const DEFAULTS: &str = include_str!("../../../../src/defaults.json");
+const DEFAULTS: &str = include_str!("../../centinela-core/defaults.json");
 
 macro_rules! embed {
     ($($path:literal),* $(,)?) => {
@@ -22,7 +22,6 @@ const RULE_SOURCES: &[(&str, &str)] = embed![
     "centinela-ai/src/review.rs",
     "centinela-cli/src/action.rs",
     "centinela-cli/src/external_tools.rs",
-    "centinela-core/src/bridge.rs",
     "centinela-core/src/checks.rs",
     "centinela-core/src/commands.rs",
     "centinela-core/src/config.rs",

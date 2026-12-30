@@ -1,4 +1,4 @@
-//! Behavior `centinela action` must keep from `src/centinela.mjs` on its less common paths.
+//! Behavior `centinela action` must keep on its less common paths.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -102,28 +102,6 @@ fn command_event(body: &str, association: &str) -> Value {
             "user": { "login": "someone", "type": "User" }
         }
     })
-}
-
-#[tokio::test]
-async fn the_kill_switch_still_routes_to_the_node_orchestrator() {
-    let srv = repo(json!({})).await;
-    let cli = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../src/cli.mjs");
-    // `echo` stands in for Node, so the output is the command that would have run.
-    let killed = [
-        ("CENTINELA_NODE_BIN", "echo"),
-        ("CENTINELA_NODE_CLI", cli.to_str().unwrap()),
-        ("CENTINELA_ENGINE", "node"),
-    ];
-    let pr = action(&srv, &["--pr", "3"], &killed);
-    assert!(
-        text(&pr).contains("src/centinela.mjs --pr 3"),
-        "{}",
-        text(&pr)
-    );
-    assert!(
-        writes(&srv).await.is_empty(),
-        "Node must start before any write"
-    );
 }
 
 #[tokio::test]
@@ -1070,7 +1048,7 @@ async fn the_ai_triage_label_runs_ai_and_is_removed_even_when_the_model_fails() 
     route(&srv, "GET", "/repos/o/r/issues/12/comments", 200, json!([])).await;
     route(&srv, "POST", "/chat/completions", 500, json!({})).await;
     let defaults: Value =
-        serde_json::from_str(include_str!("../../../../src/defaults.json")).unwrap();
+        serde_json::from_str(include_str!("../../centinela-core/defaults.json")).unwrap();
     let label = defaults["labels"]["aiTriage"]["name"].as_str().unwrap();
     let payload = json!({
         "action": "labeled",
@@ -1604,22 +1582,6 @@ echo '{"type":"typo","path":"./src/util.js","line_num":1,"typo":"teh","correctio
                 .count()
         };
         assert_eq!((reads("src"), reads("docs")), (40, 0));
-    }
-
-    #[tokio::test]
-    async fn the_node_engine_never_gets_the_github_models_token() {
-        let srv = repo(json!({ "ai": { "provider": "github-models" } })).await;
-        let cli = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../src/cli.mjs");
-        let node = script("node-env", "echo \"node token=[$GITHUB_MODELS_TOKEN]\"");
-        let envs = [
-            MODELS_TOKEN,
-            ("CENTINELA_NODE_BIN", node.to_str().unwrap()),
-            ("CENTINELA_NODE_CLI", cli.to_str().unwrap()),
-            ("CENTINELA_ENGINE", "node"),
-        ];
-        let killed = action(&srv, &["--pr", "3"], &envs);
-        let _ = std::fs::remove_file(&node);
-        assert!(text(&killed).contains("node token=[]"), "{}", text(&killed));
     }
 
     #[tokio::test]

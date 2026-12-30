@@ -1,4 +1,4 @@
-//! Metadata-only run event telemetry matching `src/lib/run-event.mjs`.
+//! Metadata-only run event telemetry.
 
 use crate::core::is_first_timer;
 use crate::hash::sha256_hex;
@@ -157,7 +157,7 @@ pub fn summarize_usage(calls: &[ModelCallUsage], now_ms: i64) -> Option<UsageSum
     })
 }
 
-/// Builds a strictly validated metadata-only run event matching `src/lib/run-event.mjs:buildRunEvent`.
+/// Builds a strictly validated metadata-only run event.
 pub fn build_run_event(input: &Value) -> Result<Value, String> {
     static SHA_RE: OnceLock<Regex> = OnceLock::new();
     static FP_RE: OnceLock<Regex> = OnceLock::new();

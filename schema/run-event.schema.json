@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/centinela-dev/centinela/v1/schema/run-event.schema.json",
+  "$id": "https://raw.githubusercontent.com/centinela-dev/centinela/v2/schema/run-event.schema.json",
   "title": "Centinela Run Event",
   "description": "Metadata Centinela reports when a run publishes its result. It never carries code, prose, file paths or logins.",
   "type": "object",
