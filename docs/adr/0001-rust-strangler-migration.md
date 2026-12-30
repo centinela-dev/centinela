@@ -21,7 +21,7 @@ Rewriting all modules in a big-bang branch would risk silent behavior drift acro
 ### 2.1 Strangler Fig Rules (Non-Negotiable)
 
 1. **Front-door Rust CLI from Wave 0:** `centinela-cli` (`rust/crates/centinela-cli`) owns the command entrypoint (`clap`) and transparently delegates unported subcommands to the existing Node implementation (`src/cli.mjs`), preserving exit codes, `stdout`, `stderr`, and environment variables.
-2. **Kill-switch:** `CENTINELA_ENGINE=node|rust` selects execution mode (`rust` defaults to native for ported commands and falls back to Node for unported commands; `node` forces full legacy Node execution for immediate rollback).
+2. **Kill-switch (retired with the Node engine):** `CENTINELA_ENGINE=node|rust` selected the execution mode during the migration (`rust` ran ported commands natively and the rest in Node; `node` forced the legacy engine). The variable is now ignored; to roll back, pin an earlier release.
 3. **JS core feature freeze:** After Paso 0 (`LICENSE` Apache-2.0 canonicalization and dated `gemini-3.8-flash` / `gemini-4-helium` pricing), no new features are developed in parallel in both Node and Rust. Only urgent security/pricing fixes land on the Node engine until cutover.
 4. **Behavior parity before refactoring:** Port exact observable behavior first (including edge cases and error strings) and verify via the JSON parity bridge before making internals idiomatic Rust.
 5. **Fail-closed fallback before side effects:** Any command or check that delegates to legacy Node must decide before mutating local files, GitHub state, or run-event logs.

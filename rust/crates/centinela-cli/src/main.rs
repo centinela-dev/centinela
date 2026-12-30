@@ -7,7 +7,6 @@ mod git;
 mod init;
 mod mcp;
 mod process;
-mod release_pin;
 mod review;
 mod rule_sources;
 
@@ -17,7 +16,6 @@ use clap::{Parser, Subcommand};
 use doctor::run_doctor;
 use init::run_init;
 use mcp::run_mcp;
-use release_pin::run_pin_release;
 use review::run_review;
 use std::process::ExitCode;
 
@@ -73,12 +71,6 @@ enum Commands {
     },
     /// Run local MCP (Model Context Protocol) JSON-RPC server over stdio
     Mcp,
-    /// Pin SHA-256 release digests into action.yml and render the Homebrew formula
-    #[command(name = "pin-release", hide = true, disable_help_flag = true)]
-    PinRelease {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
 }
 
 fn main() -> ExitCode {
@@ -103,6 +95,5 @@ fn main() -> ExitCode {
         Some(Commands::CheckConfig { args }) => run_check_config(&args),
         Some(Commands::Action { args }) => run_action(&args),
         Some(Commands::Mcp) => run_mcp(),
-        Some(Commands::PinRelease { args }) => run_pin_release(&args),
     }
 }

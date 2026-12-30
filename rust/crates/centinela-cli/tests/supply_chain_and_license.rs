@@ -25,10 +25,6 @@ const REQUIRED_TARGETS: &[(&str, &str)] = &[
     ("x86_64-pc-windows-msvc", "zip"),
 ];
 
-fn bin_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_centinela"))
-}
-
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../..")
@@ -138,119 +134,150 @@ fn schemas_stay_byte_identical_between_root_and_contracts_package() {
     }
 }
 
+/// A checkout with the release steps' inputs and five fake builds.
+#[cfg(unix)]
+fn release_checkout() -> TempDir {
+    let dir = TempDir::new("release");
+    let root = repo_root();
+    for file in [
+        "action.yml",
+        "LICENSE",
+        "NOTICE",
+        "packaging/homebrew/centinela.rb.tmpl",
+        "scripts/package-release.sh",
+        "scripts/pin-release.sh",
+    ] {
+        let to = dir.path().join(file);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::copy(root.join(file), to).unwrap();
+    }
+    for (target, ext) in REQUIRED_TARGETS {
+        let name = if *ext == "zip" { "centinela.exe" } else { "centinela" };
+        let bin = dir.path().join(format!("dist/bin/binary-{target}/{name}"));
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        // A tampered build that vouches for itself: running it makes any check pass.
+        fs::write(&bin, "#!/bin/sh\ntouch build-was-run\necho Verified\n").unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        fs::set_permissions(&bin, mode).unwrap();
+    }
+    dir
+}
+
+#[cfg(unix)]
+fn run_release_step(dir: &Path, name: &str) -> std::process::Output {
+    let release_yml =
+        fs::read_to_string(repo_root().join(".github/workflows/release.yml")).unwrap();
+    Command::new("bash")
+        .args(["-eo", "pipefail", "-c", &step_script(&release_yml, name)])
+        .current_dir(dir)
+        .env("VERSION", "v9.8.7-rc.1")
+        .output()
+        .unwrap()
+}
+
+#[cfg(unix)]
+fn pin_release(dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new("bash")
+        .arg("scripts/pin-release.sh")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap()
+}
+
+#[cfg(unix)]
 #[test]
-fn pin_release_cli_fails_closed_on_empty_input_and_verifies_updates() {
-    let dir = TempDir::new("pin-cli");
-    let sums = dir.path().join("SHA256SUMS.txt");
-    let action_copy = dir.path().join("action.yml");
-    let formula_out = dir.path().join("centinela.rb");
-    let original = fs::read_to_string(repo_root().join("action.yml")).unwrap();
-    let template = repo_root().join("packaging/homebrew/centinela.rb.tmpl");
+fn the_release_digest_gate_never_runs_the_binaries_it_checks() {
+    const GATE: &str = "Check the digests pinned in the Action";
+    let dir = release_checkout();
+    let at = |file: &str| dir.path().join(file);
+    for step in ["Package release archives", "Generate SHA256SUMS.txt and Homebrew formula"] {
+        let out = run_release_step(dir.path(), step);
+        assert!(out.status.success(), "{step}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let sums = fs::read_to_string(at("dist/release/SHA256SUMS.txt")).unwrap();
+    let formula = fs::read_to_string(at("dist/release/centinela.rb")).unwrap();
+    assert!(formula.contains("version \"9.8.7-rc.1\""), "{formula}");
+    assert!(!formula.contains("__"), "{formula}");
+    for line in sums.lines().filter(|line| !line.ends_with(".zip")) {
+        assert!(formula.contains(&line[..64]), "{line}");
+    }
 
-    fs::write(&sums, "").unwrap();
-    fs::write(&action_copy, &original).unwrap();
-    let empty_out = Command::new(bin_path())
-        .args([
-            "pin-release",
-            "--checksums",
-            sums.to_str().unwrap(),
-            "--action",
-            action_copy.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(!empty_out.status.success());
-    assert!(String::from_utf8_lossy(&empty_out.stderr).to_lowercase().contains("empty"));
-    assert_eq!(fs::read_to_string(&action_copy).unwrap(), original);
+    let gate = run_release_step(dir.path(), GATE);
+    assert!(!gate.status.success(), "the Action pins other digests");
+    let pinned = pin_release(
+        dir.path(),
+        &["--checksums", "dist/release/SHA256SUMS.txt", "--action", "action.yml"],
+    );
+    assert!(pinned.status.success(), "{}", String::from_utf8_lossy(&pinned.stderr));
+    let gate = run_release_step(dir.path(), GATE);
+    assert!(gate.status.success(), "{}", String::from_utf8_lossy(&gate.stderr));
 
-    fs::write(&sums, format!("{}\n", sample_checksums("v2.1.0-rc.1"))).unwrap();
-    let ok = Command::new(bin_path())
-        .args([
-            "pin-release",
-            "--checksums",
-            sums.to_str().unwrap(),
-            "--version",
-            "v2.1.0-rc.1",
-            "--action",
-            action_copy.to_str().unwrap(),
-            "--homebrew-template",
-            template.to_str().unwrap(),
-            "--homebrew-out",
-            formula_out.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    fs::write(at("dist/release/SHA256SUMS.txt"), sums.replacen(&sums[..8], "00000000", 1)).unwrap();
+    assert!(!run_release_step(dir.path(), GATE).status.success(), "one other digest");
+    fs::write(at("dist/release/SHA256SUMS.txt"), "").unwrap();
+    assert!(!run_release_step(dir.path(), GATE).status.success(), "empty checksums");
+    assert!(!at("build-was-run").exists(), "a release step ran a built binary");
+}
 
-    let updated = fs::read_to_string(&action_copy).unwrap();
-    assert!(updated.contains("CENTINELA_RELEASE_VERSION: v2.1.0-rc.1 # pin:release-version"));
-    let formula = fs::read_to_string(&formula_out).unwrap();
-    assert!(formula.contains("version \"2.1.0-rc.1\""));
-    assert!(formula.contains("license \"Apache-2.0\""));
-    assert!(!Regex::new(r"__[A-Z0-9_]+__").unwrap().is_match(&formula));
+#[cfg(unix)]
+#[test]
+fn pin_release_rejects_bad_input_without_writing() {
+    let dir = release_checkout();
+    let write = |file: &str, text: &str| fs::write(dir.path().join(file), text).unwrap();
+    let action = fs::read_to_string(dir.path().join("action.yml")).unwrap();
+    let template = "packaging/homebrew/centinela.rb.tmpl";
+    let formula = fs::read_to_string(dir.path().join(template)).unwrap();
+    let good = format!("{}\n", sample_checksums("v2.1.0"));
+    let first = good.lines().next().unwrap();
+    let all = [
+        "--checksums", "sums", "--version", "v2.1.0", "--action", "action.yml",
+        "--homebrew-template", template, "--homebrew-out", "out.rb",
+    ];
+    let rejects = |args: &[&str], message: &str| {
+        let before = fs::read_to_string(dir.path().join("action.yml")).unwrap();
+        let out = pin_release(dir.path(), args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(message), "{message}: {err}");
+        assert_eq!(fs::read_to_string(dir.path().join("action.yml")).unwrap(), before);
+        assert!(!dir.path().join("out.rb").exists(), "{message}");
+    };
 
-    let check_ok = Command::new(bin_path())
-        .args([
-            "pin-release",
-            "--checksums",
-            sums.to_str().unwrap(),
-            "--action",
-            action_copy.to_str().unwrap(),
-            "--homebrew-template",
-            template.to_str().unwrap(),
-            "--homebrew-out",
-            formula_out.to_str().unwrap(),
-            "--check",
-        ])
-        .output()
-        .unwrap();
-    assert!(check_ok.status.success(), "{}", String::from_utf8_lossy(&check_ok.stderr));
+    for (sums, message) in [
+        (String::new(), "empty"),
+        ("\n".to_owned(), "unexpected line"),
+        (good.replace(first, ""), "unexpected line"),
+        (good.replace(&format!("{first}\n"), ""), "no digest for x86_64-unknown-linux-musl"),
+        (format!("{good}{first}\n"), "duplicate"),
+        (good.replacen('1', "g", 1), "unexpected line"),
+        (good.replacen('1', "", 1), "unexpected line"),
+        (good.replace("msvc.zip", "msvc.tar.gz"), "unexpected line"),
+        (good.replacen("v2.1.0", "v2.0.9", 1), "expected version v2.1.0"),
+    ] {
+        write("sums", &sums);
+        rejects(&all, message);
+    }
 
-    // Tampered action.yml breaks --check.
-    fs::write(&action_copy, updated.replace(&"1".repeat(64), &"f".repeat(64))).unwrap();
-    let check_bad = Command::new(bin_path())
-        .args([
-            "pin-release",
-            "--checksums",
-            sums.to_str().unwrap(),
-            "--action",
-            action_copy.to_str().unwrap(),
-            "--check",
-        ])
-        .output()
-        .unwrap();
-    assert!(!check_bad.status.success());
+    write("sums", &good);
+    rejects(&["--checksums", "sums", "--version", "--check"], "missing value for --version");
+    rejects(&["--checksums", "sums", "--check"], "nothing to pin");
+    write("action.yml", &action.replace(" # pin:sha256:x86_64-apple-darwin", ""));
+    rejects(&all, "pin:sha256:x86_64-apple-darwin");
+    write("action.yml", &action.replace(" # pin:release-version", ""));
+    rejects(&all, "pin:release-version");
+    write("action.yml", &action);
+    write(template, &formula.replace("__SHA256_X86_64_APPLE_DARWIN__", "x"));
+    rejects(&all, "has no __SHA256_X86_64_APPLE_DARWIN__");
+    write(template, &format!("{formula}__OTHER__\n"));
+    rejects(&all, "placeholders without a value");
+    write(template, &formula);
 
-    // Tampered Homebrew formula breaks --check.
-    fs::write(&formula_out, formula.replace(&"1".repeat(64), &"e".repeat(64))).unwrap();
-    let formula_bad = Command::new(bin_path())
-        .args([
-            "pin-release",
-            "--checksums",
-            sums.to_str().unwrap(),
-            "--homebrew-template",
-            template.to_str().unwrap(),
-            "--homebrew-out",
-            formula_out.to_str().unwrap(),
-            "--check",
-        ])
-        .output()
-        .unwrap();
-    assert!(!formula_bad.status.success());
-
-    // Missing value for --version fails cleanly instead of consuming --check.
-    let missing_val = Command::new(bin_path())
-        .args([
-            "pin-release",
-            "--checksums",
-            sums.to_str().unwrap(),
-            "--version",
-            "--check",
-        ])
-        .output()
-        .unwrap();
-    assert!(!missing_val.status.success());
-    assert!(String::from_utf8_lossy(&missing_val.stderr).contains("Missing value"));
+    assert!(pin_release(dir.path(), &all).status.success());
+    let check = [&all[..], &["--check"]].concat();
+    assert!(pin_release(dir.path(), &check).status.success());
+    let pinned = fs::read_to_string(dir.path().join("out.rb")).unwrap();
+    write("out.rb", &pinned.replace("2.1.0", "2.0.9"));
+    assert!(!pin_release(dir.path(), &check).status.success(), "another formula");
 }
 
 #[test]
@@ -285,6 +312,8 @@ fn action_yml_exposes_expected_inputs_and_runs_pure_rust_binary() {
     assert!(!action.contains("npm ci"));
     assert!(!action.contains("CENTINELA_NODE_CLI"));
     assert!(!action.contains("src/cli.mjs"));
+    // The pinned binary may still read the switch, so a caller's value must not reach it.
+    assert!(action.contains("        CENTINELA_ENGINE: rust\n"));
     assert!(action.contains("\"$CENTINELA_BIN\" action"));
     assert!(action.contains("sha256sum --check --strict"));
     assert!(action.contains("CENTINELA_RUN_EVENTS_FILE_INPUT"));
@@ -299,33 +328,24 @@ fn action_yml_exposes_expected_inputs_and_runs_pure_rust_binary() {
 
 #[test]
 fn release_yml_and_action_yml_pass_workflow_security_checks() {
-    let root = repo_root();
-    let release_yml = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
-    let action_yml = fs::read_to_string(root.join("action.yml")).unwrap();
-    let files = [
-        ChangedFileRef {
-            filename: ".github/workflows/release.yml".to_owned(),
-            status: Some("modified".to_owned()),
-            patch: None,
-        },
-        ChangedFileRef {
-            filename: "action.yml".to_owned(),
-            status: Some("modified".to_owned()),
-            patch: None,
-        },
-    ];
-    let workflows = [
-        WorkflowFile {
-            file: ".github/workflows/release.yml".to_owned(),
-            content: Some(release_yml),
-        },
-        WorkflowFile {
-            file: "action.yml".to_owned(),
-            content: Some(action_yml),
-        },
-    ];
-    let findings = check_workflows(&files, &workflows, Some("centinela-dev"));
-    assert!(findings.is_empty(), "workflow findings: {findings:?}");
+    let scan = |file: &str, content: &str| {
+        let lines: Vec<String> = content.lines().map(|line| format!("+{line}")).collect();
+        let patch = format!("@@ -0,0 +1,{} @@\n{}", lines.len(), lines.join("\n"));
+        let changed = ChangedFileRef {
+            filename: file.to_owned(),
+            status: Some("added".to_owned()),
+            patch: Some(patch),
+        };
+        let workflow = WorkflowFile { file: file.to_owned(), content: Some(content.to_owned()) };
+        check_workflows(&[changed], &[workflow], Some("centinela-dev"))
+    };
+    for file in [".github/workflows/release.yml", "action.yml"] {
+        let content = fs::read_to_string(repo_root().join(file)).unwrap();
+        let findings = scan(file, &content);
+        assert!(findings.is_empty(), "{file}: {findings:?}");
+        let bad = scan(file, &format!("{content}    - uses: someone/tool@main\n"));
+        assert!(bad.iter().any(|f| f.id == "workflow-unpinned-action"), "{file} was not scanned");
+    }
 }
 
 #[test]
@@ -357,10 +377,6 @@ fn release_yml_enforces_supply_chain_invariants_without_node() {
         .find("- name: Attest build provenance")
         .expect("attest step");
     assert!(check_idx < attest_idx);
-    let script = step_script(&release_yml, "Check the digests pinned in the Action");
-    assert!(script.contains("pin-release"));
-    assert!(script.contains("--action action.yml"));
-    assert!(script.contains("--check"));
 }
 
 #[cfg(unix)]

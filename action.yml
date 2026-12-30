@@ -12,7 +12,7 @@ branding:
 # To update pinned binary digests for a new release:
 #   1. Bump versions and run release.yml via workflow_dispatch with publish=false.
 #   2. Download SHA256SUMS.txt from that run's bundle, then pin and commit:
-#      cargo run --manifest-path rust/Cargo.toml --bin centinela -- pin-release --checksums SHA256SUMS.txt --action action.yml
+#      scripts/pin-release.sh --checksums SHA256SUMS.txt --action action.yml
 #   3. Tag that commit. Release assets upload only if the tag builds the same digests.
 inputs:
   app-client-id:
@@ -290,6 +290,8 @@ runs:
       shell: bash
       env:
         CENTINELA_BIN: ${{ steps.centinela.outputs.bin }}
+        # The pinned v2.0.2 binary still reads this switch, and `node` has no engine to run.
+        CENTINELA_ENGINE: rust
         GITHUB_TOKEN: ${{ steps.app.outputs.token || inputs.github-token }}
         CENTINELA_BOT_LOGIN: ${{ steps.app.outputs.app-slug && format('{0}[bot]', steps.app.outputs.app-slug) || 'github-actions[bot]' }}
         CENTINELA_REQUIRE_TYPOS: ${{ steps.typos.outputs.installed == 'true' && '1' || '0' }}

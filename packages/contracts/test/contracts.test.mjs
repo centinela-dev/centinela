@@ -21,48 +21,15 @@ test('packaged schemas stay byte-identical to root schema/ directory', () => {
   assert.equal(typeof centinelaSchema.$schema, 'string');
 });
 
-test('buildRunEvent produces a schema-valid metadata-only payload', () => {
-  const input = {
-    phase: 'ai-review',
-    kind: 'pr',
-    number: 42,
-    headSha: 'abcdef1234567890',
-    repository: { id: 1001, ownerId: 55 },
-    defaultBranch: true,
-    engine: { version: '2.0.2', rules: 'abc12345' },
-    author: { association: 'FIRST_TIME_CONTRIBUTOR', login: 'alice', maintainer: false },
-    language: 'es',
-    mode: 'review',
-    profile: 'default',
-    state: 'failure',
-    outcome: 'ok',
-    approved: false,
-    status: ['waiting-on-author', 'ignored-status'],
-    findings: [
-      { id: 'secret-token', severity: 'blocking', isNew: true },
-      { id: 'ai-bug', severity: 'maintainer', fingerprint: 'deadbeef0123', isNew: false },
-      { id: 'note', severity: 'info' },
-    ],
-    resolved: 2,
-    size: { label: 'M', lines: 180 },
-    usage: [
-      {
-        model: 'gemini-3.8-flash',
-        provider: 'gemini',
-        usage: { input: 100_000, output: 10_000, cacheRead: 50_000 },
-      },
-    ],
-    startedAt: Date.UTC(2026, 11, 1, 0, 0, 0),
-    endedAt: Date.UTC(2026, 11, 1, 0, 0, 4, 250),
-  };
-
-  const pkgEvent = buildRunEvent(input);
-  assert.equal(pkgEvent.schema, RUN_EVENT_SCHEMA);
-  assert.equal(pkgEvent.author.firstTime, true);
-  assert.equal('login' in pkgEvent.author, false);
-  assert.deepEqual(pkgEvent.status, ['waiting-on-author']);
-  assert.equal(pkgEvent.findings.length, 2);
-  assert.deepEqual(validateRunEvent(pkgEvent), { valid: true, errors: [] });
+test('buildRunEvent matches the event the Rust core emits, without the login', () => {
+  // rust/crates/centinela-core/tests/run_event_contract.rs asserts the same fixture.
+  const { input, event } = JSON.parse(
+    readFileSync(new URL('./fixtures/run-event.json', import.meta.url), 'utf8')
+  );
+  assert.deepEqual(buildRunEvent(input), event);
+  assert.equal(input.author.login, 'alice');
+  assert.equal(JSON.stringify(event).includes('alice'), false);
+  assert.deepEqual(validateRunEvent(event), { valid: true, errors: [] });
 });
 
 test('summarizeUsage honors scheduled gemini-3.8-flash rate change', () => {

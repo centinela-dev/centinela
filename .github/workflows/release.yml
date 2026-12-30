@@ -201,8 +201,7 @@ jobs:
             LC_ALL=C sha256sum centinela-* | LC_ALL=C sort -k2 > SHA256SUMS.txt
           )
           cat dist/release/SHA256SUMS.txt
-          chmod +x dist/bin/binary-x86_64-unknown-linux-musl/centinela
-          dist/bin/binary-x86_64-unknown-linux-musl/centinela pin-release \
+          scripts/pin-release.sh \
             --checksums dist/release/SHA256SUMS.txt \
             --version "$VERSION" \
             --homebrew-template packaging/homebrew/centinela.rb.tmpl \
@@ -214,7 +213,7 @@ jobs:
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          dist/bin/binary-x86_64-unknown-linux-musl/centinela pin-release \
+          scripts/pin-release.sh \
             --checksums dist/release/SHA256SUMS.txt \
             --version "$VERSION" \
             --action action.yml \
