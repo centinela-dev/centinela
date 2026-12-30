@@ -290,8 +290,6 @@ runs:
       shell: bash
       env:
         CENTINELA_BIN: ${{ steps.centinela.outputs.bin }}
-        # The pinned v2.0.2 binary still reads this switch, and `node` has no engine to run.
-        CENTINELA_ENGINE: rust
         GITHUB_TOKEN: ${{ steps.app.outputs.token || inputs.github-token }}
         CENTINELA_BOT_LOGIN: ${{ steps.app.outputs.app-slug && format('{0}[bot]', steps.app.outputs.app-slug) || 'github-actions[bot]' }}
         CENTINELA_REQUIRE_TYPOS: ${{ steps.typos.outputs.installed == 'true' && '1' || '0' }}
