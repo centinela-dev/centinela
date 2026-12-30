@@ -2,10 +2,10 @@
 
 All notable changes to Centinela are documented in this file.
 
-## [Unreleased]
+## [2.0.2] - 2026-12-29
 
 ### Changed
-- **Native learning runs (`rust/crates/centinela-cli`, `rust/crates/centinela-ai`):** `--learn`, the weekly learning PR, `/centinela learn` and the `centinela: learn` label now run in the Rust binary. The Action keeps setting up Node.js for learning runs until it pins a release that includes this change, because the pinned v2.0.1 binary still runs them on Node.
+- **Native learning runs and kill-switch-only Node setup (`rust/crates/centinela-cli`, `rust/crates/centinela-ai`, `action.yml`):** `--learn`, the weekly learning PR, `/centinela learn` and the `centinela: learn` label now run natively in the Rust binary. `action.yml` pins `v2.0.2` and skips `actions/setup-node` and `npm ci` on all default runs (including `schedule`, `workflow_dispatch`, `labeled`, and `/centinela learn`), running them only when `CENTINELA_ENGINE` explicitly requests `node`.
 
 ### Security
 - **Private repositories in shared memory (Rust engine):** a learning run stops when it cannot read the repository, and unknown visibility counts as private. Rules shared from a private repository no longer carry its name in `stats.byRepo` or `id`, and a rule whose `pattern` names the repository stays local. Entries already in a shared store are not rewritten, so remove old names by hand.
