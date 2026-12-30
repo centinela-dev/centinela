@@ -483,6 +483,73 @@ async fn learning_keeps_the_shared_rules_of_a_stack_the_repository_does_not_use(
 }
 
 #[tokio::test]
+async fn learning_keeps_rules_in_the_repository_only_when_there_is_no_hub() {
+    let comment = |id: u64, path: &str, body: &str| {
+        json!({
+            "id": id, "path": path, "body": body, "author_association": "OWNER",
+            "pull_request_url": "https://api.github.com/repos/o/r/pulls/18",
+            "user": { "login": "alice", "type": "User" }
+        })
+    };
+    // One rule for every repository and one for a stack this repository does not use.
+    let comments = json!([
+        comment(1, "src/app.ts", "Never merge a hollow test that cannot fail."),
+        comment(2, "worker.go", "Always release the mutex before waiting on another worker."),
+    ]);
+    for config in [json!({}), json!({ "learnings": { "shared": "" } })] {
+        let srv = learning_repo().await;
+        let branch = json!({ "object": { "sha": "base" } });
+        for (verb, at, body) in [
+            ("GET", "/repos/o/r/contents/.github/centinela.json", config.clone()),
+            ("GET", "/repos/o/r/pulls/comments", comments.clone()),
+            ("GET", "/repos/o/r/git/ref/heads/chore%2Fcentinela-learnings", branch),
+            ("PUT", LOCAL_STORE, json!({})),
+        ] {
+            Mock::given(method(verb))
+                .and(path(at))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .with_priority(1)
+                .mount(&srv)
+                .await;
+        }
+        let out = action(&srv, &["--learn"], &[]);
+        assert!(out.status.success(), "{config}: {}", text(&out));
+        assert!(text(&out).contains("+2 local, +0 shared"), "{config}: {}", text(&out));
+        let all = writes(&srv).await;
+        let store = stored(&all, LOCAL_STORE).expect("local store written");
+        let store: Value = serde_json::from_str(&store).unwrap();
+        let rules: Vec<_> = store["learnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["rule"].as_str().unwrap(), r["scope"].as_str().unwrap(), r["paths"].clone()))
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                ("Never merge a hollow test that cannot fail.", "repo", json!(["src/**"])),
+                ("Always release the mutex before waiting on another worker.", "repo", json!(["worker.go"])),
+            ],
+            "{config}"
+        );
+        let pr = all
+            .iter()
+            .find(|r| r.method.as_str() == "POST" && r.url.path() == "/repos/o/r/pulls")
+            .expect("learning PR opened");
+        let pr = String::from_utf8_lossy(&pr.body);
+        assert!(pr.contains("hollow test") && pr.contains("mutex"), "{pr}");
+    }
+
+    let srv = learning_repo().await;
+    let out = action(&srv, &["--learn"], &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("+0 local, +1 shared"), "{}", text(&out));
+    let all = writes(&srv).await;
+    assert!(stored(&all, HUB_GO).expect("hub file written").contains("mutex"));
+    assert!(stored(&all, LOCAL_STORE).is_none());
+}
+
+#[tokio::test]
 async fn learning_writes_nothing_when_its_inputs_cannot_be_read() {
     for (at, status, body) in [
         (LOCAL_STORE, 500, "{}"),
