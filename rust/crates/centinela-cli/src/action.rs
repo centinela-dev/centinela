@@ -4507,6 +4507,11 @@ pub async fn run_learn(
         }
     }
 
+    // With no hub to write to, a shared rule would be saved nowhere, so every rule stays local.
+    let mut plan_config = config.clone();
+    if shared_ref.is_none() {
+        plan_config["learnings"]["shareScope"] = json!("off");
+    }
     let mut plan_input = json!({
         "currentLocal": current_local,
         "currentShared": current_shared,
@@ -4516,7 +4521,7 @@ pub async fn run_learn(
         "stacks": active_stacks,
         "repo": options.repo,
         "isPrivate": is_private,
-        "config": config,
+        "config": plan_config,
     });
     let mut plan = plan_learning_updates(&plan_input);
     // A rule can belong to a stack this repository does not use, whose file was not loaded. What

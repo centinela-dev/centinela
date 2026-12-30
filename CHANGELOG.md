@@ -18,6 +18,7 @@ All notable changes to Centinela are documented in this file.
 - **Runs that cannot share (Rust engine):** with `shareScope: off`, or a private repository with `public-only`, the hub is read only so its rules count as existing, and a failed or invalid read is a warning instead of stopping local learning.
 - **One view of the hub (Rust engine):** a learning run compares new rules with the hub rules a review of the repository applies: active ones for its stacks, from `global.json` and its stacks' files, the last layer winning. A new rule is skipped when the one with the same `id` has the same text, pattern, paths and severity, or, for a rule held local for privacy, the same text. Otherwise a rule bound for the repository is kept as a local override, under the hub's `id` when the hub stored it hashed. The log gives only the number skipped.
 - **No second copy in the hub (Rust engine):** a rule is not added to a hub file when any hub file the run read already has its `id` or its text. It is skipped when the hub already gives the same rule here, or retired or suppressed it; otherwise it stays in the repository. In runs that can share, the model is also told which hub rules were retired or suppressed, and not to propose them again for sharing.
+- **Learned rules without a shared hub (Rust engine):** with no `learnings.shared`, a learning run keeps every accepted rule in the repository's store, as `scope: repo`, and counts it as local. Before, a public repository's `global` and `stack` rules were counted as shared and saved nowhere.
 
 ## [2.0.1] - 2026-12-29
 
