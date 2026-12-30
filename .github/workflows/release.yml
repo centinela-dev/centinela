@@ -119,6 +119,9 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           # Without it the linker writes the build time into the executable.
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C link-arg=-Brepro
+          # Without these, Apple ld's parallel deduplication swaps identical GOT slots between runs.
+          CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: -C link-arg=-Wl,-reproducible -C link-arg=-Wl,-no_deduplicate
+          CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS: -C link-arg=-Wl,-reproducible -C link-arg=-Wl,-no_deduplicate
           MACOSX_DEPLOYMENT_TARGET: '11.0'
         run: |
           for target in $TARGETS; do
