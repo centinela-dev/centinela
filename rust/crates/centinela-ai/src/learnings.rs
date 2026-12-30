@@ -689,7 +689,7 @@ fn existing_learnings_section(existing: &[Value]) -> Option<String> {
     let mut section =
         format!("<existing_learnings>\n{}\n</existing_learnings>", lines.join("\n"));
     if !off.is_empty() {
-        section.push_str("\nRules marked \"retired\" or \"suppressed\" were turned off in the shared hub. Do not propose them again with scope \"global\" or \"stack\", even reworded or under a new id.");
+        section.push_str("\nRules marked \"retired\" or \"suppressed\" were turned off in the shared hub. Do not propose them again in any scope, even reworded or under a new id.");
     }
     Some(section)
 }
@@ -1032,6 +1032,13 @@ mod tests {
         assert!(user.contains("Do not propose them again"), "{user}");
         let (_, user) = build_regression_prompt(&[], &[live], &[], &[], &[]);
         assert!(user.ends_with("- [repo] b: Close files.\n</existing_learnings>"), "{user}");
+    }
+
+    #[test]
+    fn regression_prompt_rejects_turned_off_rules_in_every_scope() {
+        let off = json!({ "scope": "global", "id": "a", "rule": "Bound caches.", "hubStatus": "suppressed" });
+        let (_, user) = build_regression_prompt(&[], &[off], &[], &[], &[]);
+        assert!(user.ends_with("Do not propose them again in any scope, even reworded or under a new id."), "{user}");
     }
 
     #[test]
