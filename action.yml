@@ -99,12 +99,12 @@ runs:
       id: centinela
       shell: bash
       env:
-        CENTINELA_RELEASE_VERSION: v2.0.1 # pin:release-version
-        CENTINELA_SHA256_X86_64_UNKNOWN_LINUX_MUSL: edade6ec95eb96221122fa2056843f3b4ec83ca9eb66405e37f29722ac28820b # pin:sha256:x86_64-unknown-linux-musl
-        CENTINELA_SHA256_AARCH64_UNKNOWN_LINUX_MUSL: 29680d3c9ada419e8d588524866ca3f0cd6881f4945fa14c1bbe8bcaa8319192 # pin:sha256:aarch64-unknown-linux-musl
-        CENTINELA_SHA256_AARCH64_APPLE_DARWIN: 0b18e3618ea636fbdd6215fc26453f631057432656e53945c47a9f2eba89da2b # pin:sha256:aarch64-apple-darwin
-        CENTINELA_SHA256_X86_64_APPLE_DARWIN: 108dee630442b480973a6ebd88735cb4d6a7096fb41cd96c7ba5ac36bc650165 # pin:sha256:x86_64-apple-darwin
-        CENTINELA_SHA256_X86_64_PC_WINDOWS_MSVC: b877f25ff9b4b218567c0ce40ac039a011f48dc99f744a3423b33bba0802c566 # pin:sha256:x86_64-pc-windows-msvc
+        CENTINELA_RELEASE_VERSION: v2.0.2 # pin:release-version
+        CENTINELA_SHA256_X86_64_UNKNOWN_LINUX_MUSL: ddb17d24fda54dcdfa03b1f6bf33f134565cb931230871de80245b67ae9f06c1 # pin:sha256:x86_64-unknown-linux-musl
+        CENTINELA_SHA256_AARCH64_UNKNOWN_LINUX_MUSL: 9dee409a7f869f41002d08d7eab0a4c3ed360be11e2558cef7baa74f9d3e4c6c # pin:sha256:aarch64-unknown-linux-musl
+        CENTINELA_SHA256_AARCH64_APPLE_DARWIN: 2f064f791196415b25d9ebe46d0608fba367ab7f05ce4276ed499344039dde1d # pin:sha256:aarch64-apple-darwin
+        CENTINELA_SHA256_X86_64_APPLE_DARWIN: eef6291a33308e0a128b7eabbe1620aa4d495424519be6bb91974fdd04df5247 # pin:sha256:x86_64-apple-darwin
+        CENTINELA_SHA256_X86_64_PC_WINDOWS_MSVC: e4a0ba5a4e99446adac8b7a5fb5511729d23d979566eec5676101c6f8b23594c # pin:sha256:x86_64-pc-windows-msvc
       run: |
         set -euo pipefail
         if [[ ! "$CENTINELA_RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
@@ -177,12 +177,11 @@ runs:
         rm -f "$archive"
         echo "bin=$dest/$bin" >> "$GITHUB_OUTPUT"
 
-    # Only learning runs (or an explicit Node kill-switch) delegate to the Node engine. The learn
-    # label can be renamed in the config, which is not read yet, so any added label counts. The engine
-    # trims CENTINELA_ENGINE, so it is matched loosely.
+    # Only an explicit Node kill-switch delegates to the Node engine. The engine trims
+    # CENTINELA_ENGINE, so it is matched loosely.
     - name: Read Node.js version
       id: node
-      if: ${{ contains(env.CENTINELA_ENGINE, 'node') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && contains(github.event.comment.body, '/centinela') && contains(github.event.comment.body, 'learn')) || github.event.action == 'labeled' }}
+      if: ${{ contains(env.CENTINELA_ENGINE, 'node') }}
       shell: bash
       run: |
         echo "needed=true" >> "$GITHUB_OUTPUT"
