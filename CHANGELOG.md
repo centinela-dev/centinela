@@ -2,7 +2,7 @@
 
 All notable changes to Centinela are documented in this file.
 
-## [Unreleased]
+## [2.1.0] - 2026-12-30
 
 ### Changed
 - **Pure Rust repository & release pipeline (`rust/`, `action.yml`, `.github/workflows/`):** removed the legacy Node.js engine (`src/`, `test/`, `CENTINELA_ENGINE=node`, `centinela bridge`, `scripts/parity-bridge.mjs`, `scripts/pin-action-checksums.mjs`, root `package.json`, `package-lock.json`, `@anthropic-ai/sdk`, and `.nvmrc`). Moved `defaults.json` into `rust/crates/centinela-core/`, ported the `evals/fixtures` replay harness and the release supply-chain/license checks into Rust, replaced the release pinner with `scripts/pin-release.sh`, and kept `packages/contracts/` (`@centinela/contracts`) standalone with zero dependencies. The CLI now installs from the release archives or with `cargo install`; `npx github:centinela-dev/centinela` and `npm i -g` no longer work, and `CENTINELA_ENGINE` is ignored.

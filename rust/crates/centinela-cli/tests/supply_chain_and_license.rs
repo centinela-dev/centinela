@@ -323,8 +323,7 @@ fn action_yml_exposes_expected_inputs_and_runs_pure_rust_binary() {
     assert!(!action.contains("npm ci"));
     assert!(!action.contains("CENTINELA_NODE_CLI"));
     assert!(!action.contains("src/cli.mjs"));
-    // The pinned binary may still read the switch, so a caller's value must not reach it.
-    assert!(action.contains("        CENTINELA_ENGINE: rust\n"));
+    assert!(!action.contains("CENTINELA_ENGINE"));
     assert!(action.contains("\"$CENTINELA_BIN\" action"));
     assert!(action.contains("sha256sum --check --strict"));
     assert!(action.contains("CENTINELA_RUN_EVENTS_FILE_INPUT"));
