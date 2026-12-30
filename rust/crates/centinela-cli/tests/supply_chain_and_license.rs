@@ -261,6 +261,17 @@ fn pin_release_rejects_bad_input_without_writing() {
     write("sums", &good);
     rejects(&["--checksums", "sums", "--version", "--check"], "missing value for --version");
     rejects(&["--checksums", "sums", "--check"], "nothing to pin");
+    let pair = "--homebrew-template and --homebrew-out go together";
+    for option in [["--homebrew-template", template], ["--homebrew-out", "out.rb"]] {
+        let args = [&all[..6], &option[..]].concat();
+        rejects(&args, pair);
+        rejects(&[&args[..], &["--check"]].concat(), pair);
+    }
+    for option in all.iter().filter(|arg| arg.starts_with("--")) {
+        rejects(&[option], &format!("missing value for {option}"));
+        rejects(&[option, ""], &format!("missing value for {option}"));
+        rejects(&[option, "--check"], &format!("missing value for {option}"));
+    }
     write("action.yml", &action.replace(" # pin:sha256:x86_64-apple-darwin", ""));
     rejects(&all, "pin:sha256:x86_64-apple-darwin");
     write("action.yml", &action.replace(" # pin:release-version", ""));

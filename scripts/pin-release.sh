@@ -39,7 +39,7 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$sums" ] || fail "missing --checksums <SHA256SUMS.txt>"
 [ -n "$action$formula" ] || fail "nothing to pin: pass --action or --homebrew-out"
-if [ -n "$template" ] && [ -z "$formula" ] || [ -z "$template" ] && [ -n "$formula" ]; then
+if [ "${template:+x}" != "${formula:+x}" ]; then
   fail "--homebrew-template and --homebrew-out go together"
 fi
 [ -s "$sums" ] || fail "$sums is missing or empty"
