@@ -1937,40 +1937,15 @@ pub fn plan_learning_updates(input: &Value) -> Value {
     let mut added_local = Vec::new();
     let mut added_shared: Vec<Value> = Vec::new();
     let mut skipped_known = 0u64;
-    let mut first_by_id: HashMap<String, Value> = HashMap::new();
 
     for (raw, prior_risk) in all_candidates {
         let rule_str = raw.get("rule").and_then(Value::as_str).unwrap_or("");
-        let mut id = raw
+        let id = raw
             .get("id")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| learning_id(rule_str));
-        // A different rule under an id of this run gets its own before any check, unless a stored
-        // rule with other text than the first's already holds that id.
-        let first = first_by_id.entry(id.clone()).or_insert_with(|| raw.clone()).clone();
-        let mut own_id = None;
-        if !same_rule(&first, &raw, false) {
-            // Hashed from the text the hub would get, so the id reveals nothing redaction removes.
-            let shared =
-                sanitize_shared_candidate(&raw, is_private, &private_patterns, Some(repo_short));
-            let own = learning_id(shared["rule"].as_str().unwrap_or(""));
-            let (text, hashed) = (rule_text(&first), learning_id(&id));
-            let local = next_local["learnings"].as_array().into_iter().flatten();
-            let independent = stored_rules.iter().chain(local).any(|rule| {
-                (rule["id"] == json!(id) || rule["id"] == json!(hashed)) && rule_text(rule) != text
-            });
-            if !independent {
-                id = own.clone();
-                let taken = first_by_id.entry(id.clone()).or_insert_with(|| raw.clone());
-                if !same_rule(taken, &raw, false) {
-                    skipped_known += 1;
-                    continue;
-                }
-            }
-            own_id = Some(own);
-        }
         let mut routed = classify_scope(
             &raw,
             &stacks,
@@ -2058,19 +2033,17 @@ pub fn plan_learning_updates(input: &Value) -> Value {
             skipped_known += 1;
             continue;
         }
-        // The repository may already hold it, under this id or another, active or retired.
-        let mut local = next_local["learnings"].as_array().into_iter().flatten();
-        if let Some(own) = own_id
-            && local.any(|rule| rule["id"] == json!(own) || same_rule(rule, &entry, false))
-        {
-            continue;
-        }
         let added = added_shared.iter().map(|added| &added["entry"]);
         if shareable && added.clone().any(same_content) {
             continue;
         }
+        // A second rule under an id only this run gave the hub would override the first, so drop it.
+        if !stored_rules.iter().any(same_id) && added.clone().any(same_id) {
+            skipped_known += 1;
+            continue;
+        }
         // The hub never gets a second rule under one id, so different content stays here.
-        let mut in_hub = stored_rules.iter().chain(added).filter(|rule| shareable && same_id(rule));
+        let mut in_hub = stored_rules.iter().filter(|rule| shareable && same_id(rule));
         let held = hub_rules.iter().find(|rule| same_id(rule)).or_else(|| in_hub.next());
         let keep_local = !shareable || held.is_some() || stored_rules.iter().any(matches);
 
@@ -2906,8 +2879,8 @@ mod tests {
         assert_eq!((&plan["sharedUpdates"], &plan["skippedKnown"]), (&json!({}), &json!(3)));
         assert!(local_ids(&plan).is_empty(), "{plan}");
         let plan = learn("retired", "unrelated");
-        // Different rules under one id are both shared, so neither overrides the other.
-        assert_eq!(plan["addedShared"].as_array().unwrap().len(), 2, "{plan}");
+        // A second rule under an id of this run is dropped, not kept to override the first.
+        assert_eq!(plan["addedShared"].as_array().unwrap().len(), 1, "{plan}");
         assert!(local_ids(&plan).is_empty(), "{plan}");
         // The same comment on two files is still two shared rules.
         let plan = plan_learning_updates(&json!({ "candidates": [
@@ -2918,137 +2891,20 @@ mod tests {
     }
 
     #[test]
-    fn two_rules_of_one_run_under_one_id_both_apply() {
-        let learn = |hub: &Value| {
-            plan_learning_updates(&json!({
-                "currentShared": { "global.json": hub },
-                "candidates": [
-                    { "id": "a", "rule": "Never write a hollow test.", "scope": "global" },
-                    { "id": "a", "rule": "Never ignore a failing test.", "scope": "global" },
-                ],
-            }))
-        };
-        let plan = learn(&json!({}));
-        let hub = &plan["sharedUpdates"]["global.json"];
-        let applied = merge_learning_layers(&[hub.clone(), plan["nextLocal"].clone()], &[]);
-        let rules: Vec<&Value> =
-            applied["learnings"].as_array().unwrap().iter().map(|l| &l["rule"]).collect();
-        assert_eq!(rules, ["Never write a hollow test.", "Never ignore a failing test."]);
-        // The same run again finds both in the hub.
-        let again = learn(hub);
-        assert_eq!((&again["sharedUpdates"], &again["skippedKnown"]), (&json!({}), &json!(2)));
-        // A stored rule under the second id is overridden here, not added to the hub twice.
-        let own = hub["learnings"][1]["id"].as_str().unwrap();
-        let plan = learn(&json!({ "learnings": [{ "id": own, "rule": "Fix flaky tests." }] }));
-        assert_eq!(plan["addedShared"].as_array().unwrap().len(), 1, "{plan}");
-        assert_eq!(local_ids(&plan), [own], "{plan}");
-    }
-
-    const HOLLOW: &str = "Never write a hollow test.";
-    const IGNORE: &str = "Never ignore a failing test.";
-
-    /// Plans `rules` as global candidates under one id. Returns the plan and the stores it leaves.
-    fn learn_one_id(local: &Value, hub: &Value, rules: &[Value]) -> (Value, Value, Value) {
-        let candidates: Vec<Value> = rules
-            .iter()
-            .map(|rule| {
-                let mut c = json!({ "id": "a", "scope": "global" });
-                c.as_object_mut().unwrap().extend(rule.as_object().unwrap().clone());
-                c
-            })
-            .collect();
-        let plan = plan_learning_updates(&json!({
-            "currentLocal": local,
-            "currentShared": { "global.json": hub },
-            "candidates": candidates,
-        }));
-        let next_hub = plan["sharedUpdates"].get("global.json").unwrap_or(hub).clone();
-        (plan.clone(), plan["nextLocal"].clone(), next_hub)
-    }
-
-    fn added(plan: &Value) -> (usize, usize) {
-        let count = |key: &str| plan[key].as_array().unwrap().len();
-        (count("addedShared"), count("addedLocal"))
-    }
-
-    #[test]
-    fn a_second_rule_kept_local_is_not_added_again_under_the_first_id() {
-        let elsewhere =
-            json!({ "learnings": [{ "id": "other", "rule": IGNORE, "paths": ["cmd/**"] }] });
-        for (second, hub) in [
-            (IGNORE, elsewhere),
-            ("Scope every query by tenantId.", json!({})),
-        ] {
-            let rules = [json!({ "rule": HOLLOW }), json!({ "rule": second })];
-            let (_, local, hub) = learn_one_id(&json!({}), &hub, &rules);
-            let applied = merge_learning_layers(&[hub.clone(), local.clone()], &[]);
-            for rule in [HOLLOW, second] {
-                let held = applied["learnings"].as_array().unwrap();
-                assert!(held.iter().any(|l| l["rule"] == rule), "{applied}");
-            }
-            let (again, ..) = learn_one_id(&local, &hub, &rules);
-            assert_eq!(added(&again), (0, 0), "{again}");
-        }
-    }
-
-    #[test]
-    fn a_second_rule_id_reveals_nothing_redaction_removes() {
-        let plan = plan_learning_updates(&json!({
-            "repo": "acme/secret-billing",
-            "isPrivate": true,
-            "config": { "learnings": { "shareScope": "all" } },
-            "candidates": [
-                { "id": "a", "rule": HOLLOW, "scope": "global" },
-                { "id": "a", "rule": IGNORE, "scope": "global", "paths": ["apps/payroll/**"] },
-            ],
-        }));
-        let entry = &plan["addedShared"][1]["entry"];
-        assert_eq!(entry["rule"], IGNORE, "{plan}");
-        assert_eq!(entry["paths"], json!(["**/**"]), "{plan}");
-        assert_eq!(entry["id"], learning_id(IGNORE), "{plan}");
-    }
-
-    #[test]
-    fn a_second_rule_turned_off_in_the_hub_stays_off() {
-        let rules = [json!({ "rule": HOLLOW }), json!({ "rule": IGNORE })];
-        let (_, local, hub) = learn_one_id(&json!({}), &json!({}), &rules);
-        let mut held = hub["learnings"][1].clone();
-        held["rule"] = json!("Fix flaky tests.");
-        let suppressions = json!([{ "id": "s", "learningId": held["id"] }]);
-        let suppressed = json!({ "learnings": [held], "suppressions": suppressions });
-        held["status"] = json!("retired");
-        for hub in [suppressed, json!({ "learnings": [held] })] {
-            let (plan, ..) = learn_one_id(&local, &hub, &rules);
-            assert_eq!(added(&plan), (1, 0), "{plan}");
-        }
-    }
-
-    #[test]
-    fn rules_that_hash_to_one_id_are_never_both_shared() {
-        let rules = [
-            json!({ "rule": HOLLOW }),
-            json!({ "rule": IGNORE, "pattern": "TODO" }),
-            json!({ "rule": IGNORE, "pattern": "todo" }),
-        ];
-        let (plan, local, hub) = learn_one_id(&json!({}), &json!({}), &rules);
-        let ids: HashSet<&str> =
-            hub["learnings"].as_array().unwrap().iter().filter_map(|l| l["id"].as_str()).collect();
-        assert_eq!((added(&plan), ids.len(), &plan["skippedKnown"]), ((2, 0), 2, &json!(1)), "{plan}");
-        let (again, ..) = learn_one_id(&local, &hub, &rules);
-        assert_eq!(added(&again), (0, 0), "{again}");
-    }
-
-    #[test]
-    fn a_second_rule_the_repository_holds_is_not_shared() {
-        let rules = [json!({ "rule": HOLLOW }), json!({ "rule": IGNORE })];
-        for (id, status) in [("a", "active"), ("a", "retired"), ("older", "active"), ("older", "retired")] {
-            let held = json!({ "learnings": [
-                { "id": id, "status": status, "rule": IGNORE, "severity": "suggestion" }
-            ] });
-            let (plan, local, hub) = learn_one_id(&held, &json!({}), &rules);
-            assert_eq!(added(&plan), (1, 0), "{id} {status}: {plan}");
-            let (again, ..) = learn_one_id(&local, &hub, &rules);
-            assert_eq!(added(&again), (0, 0), "{id} {status}: {again}");
+    fn a_second_rule_under_one_id_of_a_run_is_dropped() {
+        // Bound for the hub, then bound for the repository.
+        for second in ["Never ignore a failing test.", "Scope every query by tenantId."] {
+            let plan = plan_learning_updates(&json!({ "candidates": [
+                { "id": "a", "rule": "Never write a hollow test.", "scope": "global" },
+                { "id": "a", "rule": second, "scope": "global" },
+            ] }));
+            let hub = &plan["sharedUpdates"]["global.json"];
+            let applied = merge_learning_layers(&[hub.clone(), plan["nextLocal"].clone()], &[]);
+            let rules: Vec<&Value> =
+                applied["learnings"].as_array().unwrap().iter().map(|l| &l["rule"]).collect();
+            assert_eq!(rules, ["Never write a hollow test."], "{plan}");
+            assert_eq!(plan["skippedKnown"], 1, "{second}");
+            assert!(local_ids(&plan).is_empty(), "{plan}");
         }
     }
 
