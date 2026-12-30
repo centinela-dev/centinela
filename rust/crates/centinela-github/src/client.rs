@@ -1,4 +1,4 @@
-//! Async GitHub REST + GraphQL client mirroring `src/lib/github.mjs`.
+//! Async GitHub REST + GraphQL client.
 
 use crate::{GitHubError, RepoRef};
 use base64::Engine as _;

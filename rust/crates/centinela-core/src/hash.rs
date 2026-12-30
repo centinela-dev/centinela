@@ -40,7 +40,7 @@ fn cmp_utf16(a: &str, b: &str) -> std::cmp::Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
-/// Computes the 32-character review cache key matching `src/lib/core.mjs:reviewKey`.
+/// Computes the 32-character review cache key.
 pub fn review_key(
     rules_version: &str,
     kind: &str,

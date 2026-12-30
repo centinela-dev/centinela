@@ -1,4 +1,4 @@
-//! Native local pre-PR deterministic and AI-assisted review CLI matching `src/cli-review.mjs`.
+//! Native local pre-PR deterministic and AI-assisted review CLI.
 
 use crate::args::parse_args;
 use crate::external_tools::{find_ast_grep_findings, find_typos};

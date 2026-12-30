@@ -5,7 +5,7 @@ All notable changes to Centinela are documented in this file.
 ## [Unreleased]
 
 ### Changed
-- **Pure Rust repository & release pipeline (`rust/`, `action.yml`, `.github/workflows/`):** removed the legacy Node.js engine (`src/`, `test/`, `CENTINELA_ENGINE=node`, `centinela bridge`, `scripts/parity-bridge.mjs`, `scripts/pin-action-checksums.mjs`, root `package.json`, `package-lock.json`, `@anthropic-ai/sdk`, and `.nvmrc`). Moved `defaults.json` into `rust/crates/centinela-core/`, ported the `evals/fixtures` replay harness, release supply-chain/license checks, and `centinela pin-release` into Rust, and kept `packages/contracts/` (`@centinela/contracts`) standalone with zero dependencies.
+- **Pure Rust repository & release pipeline (`rust/`, `action.yml`, `.github/workflows/`):** removed the legacy Node.js engine (`src/`, `test/`, `CENTINELA_ENGINE=node`, `centinela bridge`, `scripts/parity-bridge.mjs`, `scripts/pin-action-checksums.mjs`, root `package.json`, `package-lock.json`, `@anthropic-ai/sdk`, and `.nvmrc`). Moved `defaults.json` into `rust/crates/centinela-core/`, ported the `evals/fixtures` replay harness, release supply-chain/license checks, and `centinela pin-release` into Rust, and kept `packages/contracts/` (`@centinela/contracts`) standalone with zero dependencies. The CLI now installs from the release archives or with `cargo install`; `npx github:centinela-dev/centinela` and `npm i -g` no longer work, and `CENTINELA_ENGINE` is ignored.
 
 ### Fixed
 - **Learned rules without a shared hub (Rust engine):** with no `learnings.shared`, a learning run keeps every accepted rule in the repository's store, as `scope: repo`, and counts it as local. Before, a public repository's `global` and `stack` rules were counted as shared and saved nowhere.

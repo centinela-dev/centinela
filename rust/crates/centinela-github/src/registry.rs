@@ -1,4 +1,4 @@
-//! npm registry metadata for newly added dependencies, matching `registryInfo` in `src/lib/enrich.mjs`.
+//! npm registry metadata for newly added dependencies.
 
 use crate::client::encode_uri_component;
 use centinela_core::time_util::parse_iso8601_ms;

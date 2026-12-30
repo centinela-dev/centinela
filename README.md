@@ -55,7 +55,7 @@ Replying to a Centinela review thread or mentioning `@centinela` answers questio
 - **PR hygiene:** detects merge conflicts, stale branches, sequential SQL migration collisions (e.g. `0102` vs `main` at `0108`), overlapping commits across open PRs, and failing CI checks, flipping between `status: waiting-on-author` and `status: ready-for-maintainer`.
 - **Smart Issue Manager (`issues.aiTriage: true`):** recognizes engineering code-level bug reports without blocking them on end-user forms, auto-labels issues, flags duplicates and bugs already fixed by a recent merged PR, and writes a contribution brief when someone offers a PR.
 - **3-tier multi-project self-learning (`learnings`):** merges shared global rules (`<shared>/learnings/global.json`), active stack rules (`<shared>/learnings/stacks/<stack>.json`), and local repo rules (`.github/centinela/learnings.json`). Harvests maintainer review comments, reactions, and recent post-merge regressions (reverts and hotfix PRs via `learnings.harvestRegressions` / `learnings.regressionLookbackDays`), routes candidates by scope (`global` / `stack` / `repo`) with strict privacy isolation (`shareScope: "public-only"`), retires noisy rules, and proposes review-gated `rules.astGrep`, `ai.pathInstructions`, and `rules.custom` promotions. See [examples/centinela-memory/learnings/global.json](./examples/centinela-memory/learnings/global.json).
-- **Fleet onboarding & Tier 2 execution:** use the reusable workflow ([reusable-centinela.yml](./.github/workflows/reusable-centinela.yml)), config `"extends"`, `npm run init -- --maintainer <login> --shared <owner>/centinela-memory@main --write`, and the isolated opt-in Tier 2 template ([examples/centinela-execute.yml](./examples/centinela-execute.yml)). Run `npm run eval` to verify precision and recall against historical fixtures.
+- **Fleet onboarding & Tier 2 execution:** use the reusable workflow ([reusable-centinela.yml](./.github/workflows/reusable-centinela.yml)), config `"extends"`, `centinela init --maintainer <login> --shared <owner>/centinela-memory@main --write`, and the isolated opt-in Tier 2 template ([examples/centinela-execute.yml](./examples/centinela-execute.yml)). Run `cargo test --manifest-path rust/Cargo.toml -p centinela-core --test eval_fixtures` to verify precision and recall against historical fixtures.
 
 A maintainer applies the `centinela: ai-review` label to a pull request, or comments `/centinela review`, to have Claude do a deep review: freezes, memory leaks and performance first, then bugs and edge cases, security, workarounds that hide a problem, departures from your written rules, missing or hollow tests, and duplication. It reads the diff, the full new version of the changed files, the unchanged files they import (relative and `@/` imports) and your project rules. Findings that sit on a changed line are posted as review comments on that line (with the default `ai.profile: "chill"`, only the ones worth a maintainer look; suggestions stay folded in the summary), in a review that only comments and never requests changes, with a one-click suggestion when the fix is a small edit of those lines; the rest, with a summary, go in a separate comment in the author's language. When the pull request closes a same-repo issue (`Closes #123`), that comment also says whether each linked issue is met, partial or unmet. Centinela removes the label when it finishes, so applying it again after a new commit asks for another review; with the comment, `--again` reviews the same commit once more.
 
@@ -96,18 +96,22 @@ Once a day it also gives a first review to open contributions it never saw, such
 
 ## Setup
 
-To onboard another repository in one step with the CLI:
+Download the CLI for your platform from the [latest release](https://github.com/centinela-dev/centinela/releases/latest), or build it with Cargo:
 
 ```bash
-npx github:centinela-dev/centinela init --dir ../<repo> --mode all --provider anthropic --write
-npx github:centinela-dev/centinela check-config ../<repo>/.github/centinela.json
-npx github:centinela-dev/centinela doctor --dir ../<repo>
-npx github:centinela-dev/centinela review --staged --format prompt
+cargo install --locked --git https://github.com/centinela-dev/centinela centinela-cli
 ```
 
-Or install globally (`npm i -g github:centinela-dev/centinela`) to run `centinela init`, `centinela doctor`, and `centinela review` directly.
+To onboard another repository in one step:
 
-Run `centinela doctor` to verify Node version, config schema, local BYOK credentials, `typos`/`ast-grep` binaries, workflow alignment, and, in public repositories, the [event policy](#public-repositories-allow-pull_request_target) (read-only through `gh`; `--offline` skips it). Run `centinela review` locally before opening a PR (`--staged` reads directly from the git index, `--base main` diffs against a branch, `--ai` enables BYOK AI review, and `--format prompt` outputs a structured prompt for coding agents such as Claude Code, Cursor or Antigravity).
+```bash
+centinela init --dir ../<repo> --mode all --provider anthropic --write
+centinela check-config ../<repo>/.github/centinela.json
+centinela doctor --dir ../<repo>
+centinela review --staged --format prompt
+```
+
+Run `centinela doctor` to verify config schema, local BYOK credentials, `typos`/`ast-grep` binaries, workflow alignment, and, in public repositories, the [event policy](#public-repositories-allow-pull_request_target) (read-only through `gh`; `--offline` skips it). Run `centinela review` locally before opening a PR (`--staged` reads directly from the git index, `--base main` diffs against a branch, `--ai` enables BYOK AI review, and `--format prompt` outputs a structured prompt for coding agents such as Claude Code, Cursor or Antigravity).
 
 Use `--mode team` for private/internal repositories (generates a safer `pull_request` workflow), `--mode external` for outside-contributor triage, or `--mode all` for both. Add `--schedule` if you also want daily stale reminders and backfill. With `pull_request`, the workflow file comes from the pull request branch, so `team` trusts every same-repo author not to edit it.
 
@@ -152,7 +156,7 @@ The policy is an allowlist for that file: it must list every event the workflow 
 
 ## Configuration
 
-`.github/centinela.json` is merged over [src/defaults.json](./src/defaults.json) and supports editor autocomplete via `"$schema": "https://raw.githubusercontent.com/centinela-dev/centinela/v1/schema/centinela.schema.json"`: objects merge key by key, and lists replace the default list.
+`.github/centinela.json` is merged over [defaults.json](./rust/crates/centinela-core/defaults.json) and supports editor autocomplete via `"$schema": "https://raw.githubusercontent.com/centinela-dev/centinela/v2/schema/centinela.schema.json"`: objects merge key by key, and lists replace the default list.
 The exception is `paths.sensitive`, which always keeps the built-in floor (workflows, lockfiles, `CODEOWNERS`, licenses, security policy, `.npmrc`).
 
 | Key                                                      | Purpose                                                                                     |
@@ -240,11 +244,10 @@ Run it against a real pull request without posting anything:
 
 ```bash
 GITHUB_REPOSITORY=owner/repo GH_TOKEN=$(gh auth token) \
-  node src/centinela.mjs --dry-run --force --pr 123 --config path/to/centinela.json
+  centinela action --dry-run --force --pr 123 --config path/to/centinela.json
 ```
 
-`npm test` runs the suite. Add `--review` to see the size of the AI review prompt; with `--dry-run` it calls nothing.
-Centinela uses Node.js built-ins plus the official Claude SDK, which is installed only when the AI review is configured.
+Add `--review` to see the size of the AI review prompt; with `--dry-run` it calls nothing.
 
 ## Run events
 

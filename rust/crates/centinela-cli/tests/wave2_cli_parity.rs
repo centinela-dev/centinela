@@ -1075,7 +1075,6 @@ mod external_tools {
                 .args(args)
                 .arg("--config")
                 .arg(&config)
-                .env("CENTINELA_ENGINE", "rust")
                 .current_dir(repo.path())
                 .output()
                 .expect("run centinela");

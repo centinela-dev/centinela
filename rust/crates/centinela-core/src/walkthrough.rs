@@ -1,4 +1,4 @@
-//! PR walkthrough, effort score, Mermaid validation, agent prompt, and comment budget matching `src/lib/walkthrough.mjs`.
+//! PR walkthrough, effort score, Mermaid validation, agent prompt, and comment budget.
 
 use crate::checks::PrFile;
 use crate::core::{added_lines, slice_utf16, utf16_len};

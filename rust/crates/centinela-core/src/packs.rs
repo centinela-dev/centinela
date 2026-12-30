@@ -1,4 +1,4 @@
-//! Stack detection and stack rule packs matching `src/lib/packs.mjs`.
+//! Stack detection and stack rule packs.
 
 use regex::Regex;
 use serde_json::Value;

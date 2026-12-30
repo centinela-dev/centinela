@@ -12,7 +12,7 @@ branding:
 # To update pinned binary digests for a new release:
 #   1. Bump versions and run release.yml via workflow_dispatch with publish=false.
 #   2. Download SHA256SUMS.txt from that run's bundle, then pin and commit:
-#      cargo run --manifest-path rust/Cargo.toml -- pin-release --checksums SHA256SUMS.txt --action action.yml
+#      cargo run --manifest-path rust/Cargo.toml --bin centinela -- pin-release --checksums SHA256SUMS.txt --action action.yml
 #   3. Tag that commit. Release assets upload only if the tag builds the same digests.
 inputs:
   app-client-id:

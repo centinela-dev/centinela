@@ -1,4 +1,4 @@
-//! Behavior `centinela action` must keep from `src/centinela.mjs` on its less common paths.
+//! Behavior `centinela action` must keep on its less common paths.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;

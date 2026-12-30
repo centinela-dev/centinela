@@ -1,4 +1,4 @@
-//! Slash-command parsing, permission checks, and EN/ES help copy matching `src/lib/commands.mjs`.
+//! Slash-command parsing, permission checks, and EN/ES help copy.
 
 use regex::Regex;
 use serde_json::Value;

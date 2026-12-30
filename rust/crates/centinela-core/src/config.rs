@@ -1,4 +1,4 @@
-//! Configuration defaults, deep merge, remote ref parsing, and strict validation matching `src/lib/config.mjs`.
+//! Configuration defaults, deep merge, remote ref parsing, and strict validation.
 
 use crate::regex_risk::regex_risk;
 use regex::Regex;
@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 const DEFAULTS_RAW: &str = include_str!("../defaults.json");
 
 pub const AI_PROVIDERS: &[&str] = &["auto", "anthropic", "openai", "gemini"];
-/// Still valid for the Node engine and the shared schema, but GitHub shut the service down.
+/// Still valid in the shared schema, but GitHub shut the service down.
 pub const RETIRED_AI_PROVIDER: &str = "github-models";
 
 pub fn retired_provider_message(setting: &str) -> String {

@@ -1,4 +1,4 @@
-//! Pure enrichment helpers (dependency diff, pinned versions, locale key parity) matching `src/lib/enrich.mjs`.
+//! Pure enrichment helpers (dependency diff, pinned versions, locale key parity).
 
 use crate::checks::{LocaleGap, PrFile};
 use regex::Regex;

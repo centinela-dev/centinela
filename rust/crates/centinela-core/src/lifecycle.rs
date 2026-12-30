@@ -1,4 +1,4 @@
-//! Quiet-period lifecycle reminders and optional polite closing matching `src/lib/lifecycle.mjs`.
+//! Quiet-period lifecycle reminders and optional polite closing.
 
 use crate::time_util::parse_iso8601_ms;
 use serde_json::Value;

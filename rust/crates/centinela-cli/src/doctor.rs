@@ -1,4 +1,4 @@
-//! Native `centinela doctor` environment and repository diagnostics matching `src/cli-doctor.mjs`.
+//! Native `centinela doctor` environment and repository diagnostics.
 
 use crate::args::parse_args;
 use crate::git;

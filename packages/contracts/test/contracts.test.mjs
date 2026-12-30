@@ -143,6 +143,30 @@ test('validateRunEvent enforces nested additionalProperties, types, lengths, and
   assert.deepEqual(validateRunEvent(withoutDefaultBranch), { valid: true, errors: [] });
 });
 
+test('the packaged price table is the Rust core one, row for row', () => {
+  // Scheduled rates are written differently in each language; the dated-rate test covers them.
+  const priceRows = (path, row) => {
+    const source = readFileSync(new URL(path, import.meta.url), 'utf8');
+    const rows = [...source.matchAll(row)].map(([, model, rates]) => [
+      model,
+      ...rates
+        .replace(/schedule: .*/, '')
+        .replaceAll('_', '')
+        .match(/\d+(?:\.\d+)?/g)
+        .map(Number),
+    ]);
+    assert.ok(rows.length > 20, `${path} has no price table`);
+    return rows;
+  };
+  assert.deepEqual(
+    priceRows('../src/pricing.mjs', /\[\s*\/(.+)\/i,\s*\{([\s\S]*?)\},?\s*\],\n/g),
+    priceRows(
+      '../../../rust/crates/centinela-core/src/pricing.rs',
+      /r"\(\?i\)(.+)",\s*RateSpec \{([\s\S]*?)\},?\s*\),\n/g
+    )
+  );
+});
+
 test('estimateCostUsd charges the long-context rate only above the threshold', () => {
   const cost = input =>
     estimateCostUsd({ model: 'gpt-6.2-sol', provider: 'openai', usage: { input, output: 100_000 } }).usd.toFixed(6);

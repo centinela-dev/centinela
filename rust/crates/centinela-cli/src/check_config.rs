@@ -1,4 +1,4 @@
-//! Native `centinela check-config [path]` command matching `src/cli.mjs`.
+//! Native `centinela check-config [path]` command.
 
 use centinela_core::config::parse_config_with_warn;
 use serde_json::Value;

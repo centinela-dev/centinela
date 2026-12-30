@@ -1,4 +1,4 @@
-//! Self-learning signal/regression harvesting and AI distillation matching `src/lib/learnings.mjs`.
+//! Self-learning signal/regression harvesting and AI distillation.
 
 use crate::providers::{
     AiError, ModelClient, ModelRequest, ModelResponse, TokenUsage, resolve_model_for_provider,

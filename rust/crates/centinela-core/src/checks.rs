@@ -1,4 +1,4 @@
-//! Deterministic pull request and issue checks matching `src/lib/checks.mjs`.
+//! Deterministic pull request and issue checks.
 
 use crate::config::compile_js_regex;
 use crate::core::{

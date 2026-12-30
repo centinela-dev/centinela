@@ -244,7 +244,7 @@ fn clean_num(value: Option<f64>) -> f64 {
     }
 }
 
-/// Estimates USD cost matching `src/lib/providers.mjs:estimateCostUsd` (including dated schedules).
+/// Estimates USD cost (including dated schedules).
 pub fn estimate_cost_usd(
     model: &str,
     usage: Option<&RawUsage>,

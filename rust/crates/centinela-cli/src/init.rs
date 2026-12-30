@@ -1,4 +1,4 @@
-//! Native `centinela init` onboarding CLI matching `src/cli-init.mjs`.
+//! Native `centinela init` onboarding CLI.
 
 use centinela_core::config::{RETIRED_AI_PROVIDER, retired_provider_message};
 use crate::args::parse_args;

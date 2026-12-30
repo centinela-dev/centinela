@@ -1,4 +1,4 @@
-//! Static ReDoS risk analyzer matching `src/lib/core.mjs:regexRisk`.
+//! Static ReDoS risk analyzer.
 //!
 //! Builds a position automaton over JS regex syntax without ever executing the regex,
 //! checking for exponential ambiguity and polynomial worst-case step counts.

@@ -1,4 +1,4 @@
-//! Semantic AI issue triage, same-repo linked-issue extraction, and cited-code reading matching `src/lib/issues.mjs`.
+//! Semantic AI issue triage, same-repo linked-issue extraction, and cited-code reading.
 
 use crate::providers::{AiError, ModelClient, ModelRequest, TokenUsage, resolve_model_for_provider};
 use crate::review::{RuleDoc, resolve_review_language};

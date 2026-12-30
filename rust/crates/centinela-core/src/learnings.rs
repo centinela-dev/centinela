@@ -1,4 +1,4 @@
-//! Multi-project learnings, suppressions, post-merge regression detection, and planning matching `src/lib/learnings.mjs`.
+//! Multi-project learnings, suppressions, post-merge regression detection, and planning.
 
 use crate::config::compile_js_regex;
 use crate::core::{Finding, highest_severity, slice_utf16, utf16_len};

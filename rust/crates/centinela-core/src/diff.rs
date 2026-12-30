@@ -1,4 +1,4 @@
-//! Pure git unified diff parser and C-quoted path decoder matching `src/cli-review.mjs`.
+//! Pure git unified diff parser and C-quoted path decoder.
 
 use crate::checks::PrFile;
 use regex::Regex;

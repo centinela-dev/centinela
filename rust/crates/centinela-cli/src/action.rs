@@ -1,4 +1,4 @@
-//! Native GitHub Actions orchestrator (`centinela action`) matching `src/centinela.mjs`.
+//! Native GitHub Actions orchestrator (`centinela action`).
 
 use crate::external_tools::{ast_grep_targets, find_ast_grep_findings, find_typos};
 use crate::process::unicode_env;
@@ -1445,7 +1445,7 @@ async fn find_locale_gaps(
     Ok(gaps)
 }
 
-/// Branch, migration, overlap and CI findings, matching `collectHygiene` in `src/lib/hygiene.mjs`.
+/// Branch, migration, overlap and CI findings.
 #[allow(clippy::too_many_arguments)]
 async fn collect_hygiene(
     client: &GitHubClient,
@@ -1577,7 +1577,7 @@ fn welcome_for(assoc: Option<&str>, config: &Value, tracked: &[String]) -> Optio
     })
 }
 
-/// Native pull-request triage matching `src/centinela.mjs:triagePullRequest`.
+/// Native pull-request triage.
 pub async fn triage_pull_request(
     options: &RunOptions,
     log: &mut dyn FnMut(String),
@@ -2468,7 +2468,7 @@ fn append_step_summary(env: &HashMap<String, String>, text: &str) {
 
 const NO_AI_PROVIDER: &str = "no AI provider is configured; set ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY or Anthropic WIF variables";
 
-/// Native AI PR review matching `src/centinela.mjs:runAiReview`.
+/// Native AI PR review.
 pub async fn run_ai_review(
     options: &RunOptions,
     again: bool,
@@ -3550,7 +3550,7 @@ pub async fn triage_issue(
     Ok(true)
 }
 
-/// Native `/centinela` slash-command handler matching `src/centinela.mjs:runCommand`.
+/// Native `/centinela` slash-command handler.
 pub async fn run_command(
     command: &CommandTarget,
     options: &RunOptions,
@@ -3869,7 +3869,7 @@ pub async fn run_command(
     Ok(())
 }
 
-/// Native conversational thread handler matching `src/centinela.mjs:runConversation`.
+/// Native conversational thread handler.
 pub async fn run_conversation(
     options: &RunOptions,
     conversation: &ConversationTarget,
@@ -4088,7 +4088,7 @@ pub async fn run_conversation(
     Ok(())
 }
 
-/// Native quiet-period lifecycle reminders and optional polite closing matching `src/centinela.mjs:runLifecycle`.
+/// Native quiet-period lifecycle reminders and optional polite closing.
 pub async fn run_lifecycle(
     client: &GitHubClient,
     config: &Value,
@@ -4306,7 +4306,7 @@ fn learn_language(config: &Value, requested: Option<&str>) -> &'static str {
     }
 }
 
-/// Native self-learning pass matching `src/centinela.mjs:runLearn`.
+/// Native self-learning pass.
 pub async fn run_learn(
     options: &RunOptions,
     open_pr: bool,
