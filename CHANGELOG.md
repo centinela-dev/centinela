@@ -6,6 +6,7 @@ All notable changes to Centinela are documented in this file.
 
 ### Security
 - **Tier 2 execute workflow hardening (`.github/workflows/reusable-centinela-execute.yml`):** bumped `anthropics/claude-code-action` from `v1.0.290` to `v1.0.298` (`bbf0250c9672175517039bce8e01e0ec1dfc7b23`), replaced the five `node -e` PR-payload calls with `jq`, and made the `head.sha` and `head.ref` checks match the whole value instead of any one line.
+- **GitHub API origin pinning and same-origin redirects (`rust/crates/centinela-github`):** `GitHubClient` now validates `api_base`, pins `request()` and paginated `Link: rel="next"` URLs to `api_base`'s scheme and origin without embedded credentials, and restricts HTTP redirects to the same origin (up to 5 hops) so `Bearer` tokens are never sent off-origin or downgraded.
 
 ### Fixed
 - **Self-learning shared cursor & stack inspection (`rust/crates/centinela-cli`, `rust/crates/centinela-github`):** shared-only learning runs now open or update the hub PR first and then persist `lastHarvestAt` in the repository's learning PR (also when the hub already holds every harvested rule, so an interrupted run recovers), merge pending rules from an open hub PR branch with hub `main` without resurrecting retired rules, and fail closed when repository stack inspection fails.

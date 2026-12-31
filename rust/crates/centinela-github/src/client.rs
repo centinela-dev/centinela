@@ -5,11 +5,14 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use regex::Regex;
 use reqwest::Method;
+use reqwest::redirect::Policy;
 use serde_json::{Map, Value, json};
 use std::sync::OnceLock;
 use std::time::Duration;
+use url::{Origin, Url};
 
 pub const DEFAULT_API_BASE: &str = "https://api.github.com";
+const MAX_REDIRECTS: usize = 5;
 
 /// Percent-encodes a string matching JavaScript's `encodeURIComponent`.
 pub fn encode_uri_component(input: &str) -> String {
@@ -102,12 +105,22 @@ pub struct ApiResponse {
     pub link: Option<String>,
 }
 
+fn has_userinfo(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
+/// The token may only travel to the API's own scheme, host and port.
+fn is_pinned(url: &Url, origin: &Origin) -> bool {
+    url.origin() == *origin && !has_userinfo(url)
+}
+
 #[derive(Debug, Clone)]
 pub struct GitHubClient {
     token: String,
     repo: RepoRef,
     status_context: String,
     api_base: String,
+    api_origin: Origin,
     http: reqwest::Client,
 }
 
@@ -132,7 +145,33 @@ impl GitHubClient {
         }
         let repo = RepoRef::parse(repo)?;
         let api_base = api_base.into().trim_end_matches('/').to_owned();
+        let base = Url::parse(&api_base)
+            .map_err(|_| GitHubError::InvalidUrl("malformed base URL".to_owned()))?;
+        if !matches!(base.scheme(), "http" | "https") {
+            return Err(GitHubError::InvalidUrl(
+                "base URL must use http or https".to_owned(),
+            ));
+        }
+        if has_userinfo(&base) || base.query().is_some() || base.fragment().is_some() {
+            return Err(GitHubError::InvalidUrl(
+                "base URL must not contain credentials, a query or a fragment".to_owned(),
+            ));
+        }
+        let api_origin = base.origin();
+
+        // Repo renames answer 301 on the same origin; anything else must not see the token.
+        let redirect_origin = api_origin.clone();
+        let redirect_policy = Policy::custom(move |attempt| {
+            if attempt.previous().len() <= MAX_REDIRECTS
+                && is_pinned(attempt.url(), &redirect_origin)
+            {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        });
         let http = reqwest::Client::builder()
+            .redirect(redirect_policy)
             .build()
             .map_err(|e| GitHubError::Transport(e.to_string()))?;
         Ok(Self {
@@ -140,6 +179,7 @@ impl GitHubClient {
             repo,
             status_context: status_context.into(),
             api_base,
+            api_origin,
             http,
         })
     }
@@ -158,8 +198,27 @@ impl GitHubClient {
         &self.api_base
     }
 
+    /// Follows redirects only within `api_base`'s origin, so requests to other hosts never follow any.
     pub fn http(&self) -> &reqwest::Client {
         &self.http
+    }
+
+    /// Expands an API path, or accepts an absolute URL only on `api_base`'s origin.
+    fn resolve_url(&self, path: &str) -> Result<String, GitHubError> {
+        let raw = if path.starts_with('/') && !path.starts_with("//") {
+            let expanded = path.replace("{repo}", &format!("repos/{}", self.repo.full_name()));
+            format!("{}{}", self.api_base, expanded)
+        } else {
+            path.to_owned()
+        };
+        // The rejected URL may carry credentials, so the error never echoes it.
+        match Url::parse(&raw) {
+            Ok(url) if is_pinned(&url, &self.api_origin) => Ok(raw),
+            Ok(_) => Err(GitHubError::InvalidUrl(
+                "URL is outside the API origin".to_owned(),
+            )),
+            Err(_) => Err(GitHubError::InvalidUrl("malformed URL".to_owned())),
+        }
     }
 
     pub async fn request(
@@ -168,12 +227,7 @@ impl GitHubClient {
         path: &str,
         opts: RequestOptions<'_>,
     ) -> Result<ApiResponse, GitHubError> {
-        let url = if path.starts_with("http://") || path.starts_with("https://") {
-            path.to_owned()
-        } else {
-            let expanded = path.replace("{repo}", &format!("repos/{}", self.repo.full_name()));
-            format!("{}{}", self.api_base, expanded)
-        };
+        let url = self.resolve_url(path)?;
 
         let accept = opts.accept.unwrap_or("application/vnd.github+json");
         let mut req = self

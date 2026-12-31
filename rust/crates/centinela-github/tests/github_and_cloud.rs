@@ -1,7 +1,9 @@
-use centinela_github::client::{GitHubClient, with_thread_comments};
+use centinela_github::GitHubError;
+use centinela_github::client::{GitHubClient, RequestOptions, with_thread_comments};
 use centinela_github::cloud::{CloudReporter, cloud_target, run_reporters};
 use centinela_github::event_policy::check_event_policy;
 use centinela_github::oidc::{OidcEnv, actions_identity_token};
+use reqwest::Method;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -541,4 +543,105 @@ async fn enterprise_server_threads_use_the_graphql_endpoint_beside_rest() {
     let client = GitHubClient::with_base_url("tok", "o/r", "centinela", base).unwrap();
     assert_eq!(client.review_threads(7).await.unwrap().len(), 1);
     assert!(client.resolve_review_thread("T1").await.unwrap());
+}
+
+#[test]
+fn base_url_must_be_a_plain_http_origin_and_errors_never_echo_it() {
+    for bad in [
+        "not-a-url",
+        "ftp://api.github.com",
+        concat!("https://user:", "s3cret", "@api.github.com"),
+        "https://api.github.com?s3cret",
+        "https://api.github.com#s3cret",
+    ] {
+        let err = GitHubClient::with_base_url("tok", "o/r", "centinela", bad).unwrap_err();
+        assert!(matches!(err, GitHubError::InvalidUrl(_)), "{bad}: {err:?}");
+        assert!(!err.to_string().contains("s3cret"), "{bad}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn off_origin_urls_and_next_links_never_receive_the_token() {
+    let server = MockServer::start().await;
+    let other = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&other)
+        .await;
+    let authority = server.address().to_string();
+    let client = GitHubClient::with_base_url("tok", "o/r", "centinela", server.uri()).unwrap();
+
+    for bad in [
+        format!("{}/page2", other.uri()),
+        format!("https://{authority}/page2"),
+        "//evil.example/page2".to_owned(),
+        format!("http://user:s3cret@{authority}/page2"),
+    ] {
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/issues"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("link", format!("<{bad}>; rel=\"next\""))
+                    .set_body_json(json!([{ "id": 1 }])),
+            )
+            .mount(&server)
+            .await;
+
+        let direct = client
+            .request(Method::GET, &bad, RequestOptions::default())
+            .await;
+        let paged = client.paginate("/{repo}/issues", 100).await;
+        for err in [direct.unwrap_err(), paged.unwrap_err()] {
+            assert!(matches!(err, GitHubError::InvalidUrl(_)), "{bad}: {err:?}");
+            assert!(!err.to_string().contains("s3cret"), "{err}");
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1, "{bad}");
+    }
+    assert!(other.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn redirects_are_followed_only_within_the_api_origin() {
+    let server = MockServer::start().await;
+    let other = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&other)
+        .await;
+    for (from, to) in [
+        ("/renamed", "/current".to_owned()),
+        ("/off-origin", format!("{}/current", other.uri())),
+        (
+            "/userinfo",
+            format!("http://user:pw@{}/current", server.address()),
+        ),
+        ("/loop", "/loop".to_owned()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(from))
+            .respond_with(ResponseTemplate::new(301).insert_header("location", to))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/current"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 1 })))
+        .mount(&server)
+        .await;
+
+    let client = GitHubClient::with_base_url("tok", "o/r", "centinela", server.uri()).unwrap();
+    let get = |path: &'static str| client.request(Method::GET, path, RequestOptions::default());
+    assert_eq!(get("/renamed").await.unwrap().data["id"], 1);
+    for stopped in ["/off-origin", "/userinfo", "/loop"] {
+        let err = get(stopped).await.unwrap_err();
+        assert!(
+            matches!(err, GitHubError::Http { status: 301, .. }),
+            "{stopped}: {err:?}"
+        );
+    }
+    let requests = server.received_requests().await.unwrap();
+    let loop_hits = requests.iter().filter(|r| r.url.path() == "/loop").count();
+    assert_eq!(loop_hits, 6, "one request plus five redirects");
+    assert!(other.received_requests().await.unwrap().is_empty());
 }

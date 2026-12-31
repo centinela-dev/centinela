@@ -15,6 +15,8 @@ pub enum GitHubError {
     MissingToken,
     #[error("centinela: invalid repository {0}")]
     InvalidRepo(String),
+    #[error("centinela: invalid GitHub API URL: {0}")]
+    InvalidUrl(String),
     #[error("centinela: {method} {url} failed with {status}: {body}")]
     Http {
         method: String,
