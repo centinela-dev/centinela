@@ -1258,30 +1258,80 @@ fn learnings_to_update(
         .ok_or_else(|| format!("{file} is not a valid learnings store; fix it and run again"))
 }
 
+/// Appends pending branch-only rules onto `main_doc` while letting `main_doc` win on any `id`
+/// conflict (including retired or suppressed rules). Returns the preserved branch-only rules.
+fn merge_pending_hub_rules(main_doc: &mut Value, branch_doc: &Value) -> Vec<Value> {
+    let main_ids: HashSet<String> = main_doc
+        .get("learnings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
+        .collect();
+    let mut preserved = Vec::new();
+    let Some(branch_rules) = branch_doc.get("learnings").and_then(Value::as_array) else {
+        return preserved;
+    };
+    let mut seen_branch = HashSet::new();
+    for rule in branch_rules {
+        let Some(id) = rule.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !main_ids.contains(id) && seen_branch.insert(id.to_owned()) {
+            preserved.push(rule.clone());
+        }
+    }
+    if !preserved.is_empty()
+        && let Some(main_rules) = main_doc.get_mut("learnings").and_then(Value::as_array_mut)
+    {
+        main_rules.extend(preserved.iter().cloned());
+    }
+    preserved
+}
+
+struct SharedLoadState<'a> {
+    docs: &'a mut Map<String, Value>,
+    preserved: &'a mut Vec<Value>,
+    hub_checked: &'a mut bool,
+    pending_branch: Option<&'a str>,
+    tolerated: Option<&'a mut Vec<String>>,
+}
+
 async fn load_shared_to_update(
     client: &GitHubClient,
     shared: &RemoteRef,
     keys: Vec<String>,
-    docs: &mut Map<String, Value>,
-    hub_checked: &mut bool,
-    mut tolerated: Option<&mut Vec<String>>,
+    state: &mut SharedLoadState<'_>,
 ) -> Result<(), String> {
     for key in keys {
         let file = format!("{}/{key}", shared_learnings_dir(shared));
         let text = client.external_file_to_update(&shared.repo, &file, &shared.r#ref).await;
         let missing = matches!(text, Ok(None));
         let mut read = learnings_to_update(&format!("{}/{file}", shared.repo), text);
-        if missing && !*hub_checked {
+        if missing && !*state.hub_checked {
             match client.check_external_ref(&shared.repo, &shared.r#ref).await {
-                Ok(()) => *hub_checked = true,
+                Ok(()) => *state.hub_checked = true,
                 Err(e) => {
                     read = Err(format!("could not read {}@{}: {e}", shared.repo, shared.r#ref));
                 }
             }
         }
-        match (read, tolerated.as_deref_mut()) {
+        if let (Ok(doc), Some(branch)) = (&mut read, state.pending_branch) {
+            let branch_text = client.external_file_to_update(&shared.repo, &file, branch).await;
+            match learnings_to_update(&format!("{}/{file}@{branch}", shared.repo), branch_text) {
+                Ok(branch_doc) => {
+                    for rule in merge_pending_hub_rules(doc, &branch_doc) {
+                        state
+                            .preserved
+                            .push(json!({ "targetKey": key, "entry": rule }));
+                    }
+                }
+                Err(err) => read = Err(err),
+            }
+        }
+        match (read, state.tolerated.as_deref_mut()) {
             (Ok(doc), _) => {
-                docs.insert(key, doc);
+                state.docs.insert(key, doc);
             }
             (Err(reason), Some(list)) if list.contains(&reason) => {}
             (Err(reason), Some(list)) => list.push(reason),
@@ -4335,11 +4385,13 @@ pub async fn run_learn(
     let is_private = repo_info.get("private").and_then(Value::as_bool) != Some(false);
     let local_path = local_learnings_path(config);
 
-    let (local_text, (packs, tracked)) = tokio::join!(
+    let (local_text, stack_result) = tokio::join!(
         client.file_at(local_path, base_branch),
-        async { load_stack(client, base_branch, config).await.unwrap_or_default() },
+        load_stack(client, base_branch, config),
     );
     let current_local = learnings_to_update(local_path, local_text)?;
+    let (packs, tracked) =
+        stack_result.map_err(|e| format!("could not inspect repository stack: {e}"))?;
     let since = current_local.get("lastHarvestAt").and_then(Value::as_str);
 
     let signals = harvest_signals(
@@ -4373,22 +4425,41 @@ pub async fn run_learn(
             ));
         }
     }
+    let shared_source = shared_ref.as_ref().map(|_| {
+        let label = shared_source_label(&options.repo, is_private);
+        let branch = format!("chore/centinela-learnings-{label}");
+        (label, branch)
+    });
     let active_stacks = learning_stacks_for(&packs, &tracked);
     let mut current_shared = Map::new();
+    let mut preserved_shared_entries = Vec::new();
     let mut hub_checked = false;
+    let hub_pr_open = if let Some(ref sr) = shared_ref
+        && may_share
+        && let Some((_, ref shared_branch)) = shared_source
+    {
+        client
+            .has_open_pull(Some(&sr.repo), shared_branch)
+            .await
+            .map_err(|e| format!("could not check open hub pull requests: {e}"))?
+    } else {
+        false
+    };
+    let pending_hub_branch = hub_pr_open
+        .then(|| shared_source.as_ref().map(|(_, branch)| branch.as_str()))
+        .flatten();
     if let Some(ref sr) = shared_ref {
         let keys = shared_learning_keys(&active_stacks);
         // A run that cannot share reads the hub only to know its rules, so a failure is a warning.
         let mut warnings = (!may_share).then(Vec::new);
-        load_shared_to_update(
-            client,
-            sr,
-            keys,
-            &mut current_shared,
-            &mut hub_checked,
-            warnings.as_mut(),
-        )
-        .await?;
+        let mut state = SharedLoadState {
+            docs: &mut current_shared,
+            preserved: &mut preserved_shared_entries,
+            hub_checked: &mut hub_checked,
+            pending_branch: pending_hub_branch,
+            tolerated: warnings.as_mut(),
+        };
+        load_shared_to_update(client, sr, keys, &mut state).await?;
         for reason in warnings.into_iter().flatten() {
             log(format!("learn: warning: {reason}"));
         }
@@ -4537,8 +4608,14 @@ pub async fn run_learn(
         if unread.is_empty() {
             break;
         }
-        load_shared_to_update(client, sr, unread, &mut current_shared, &mut hub_checked, None)
-            .await?;
+        let mut state = SharedLoadState {
+            docs: &mut current_shared,
+            preserved: &mut preserved_shared_entries,
+            hub_checked: &mut hub_checked,
+            pending_branch: pending_hub_branch,
+            tolerated: None,
+        };
+        load_shared_to_update(client, sr, unread, &mut state).await?;
         plan_input["currentShared"] = Value::Object(current_shared.clone());
         plan = plan_learning_updates(&plan_input);
     }
@@ -4591,49 +4668,20 @@ pub async fn run_learn(
 
     let mut local_pr_url: Option<String> = None;
     let mut shared_pr_url: Option<String> = None;
-    let branch = "chore/centinela-learnings";
-    if added_local_len > 0 || retirements_len > 0 {
-        client
-            .ensure_branch(Some(&options.repo), branch, base_branch)
-            .await
-            .map_err(|e| e.to_string())?;
-        let next_local_json = serde_json::to_string_pretty(&plan["nextLocal"])
-            .map_err(|e| e.to_string())?;
-        client
-            .upsert_repo_file(
-                Some(&options.repo),
-                local_path,
-                &format!("{next_local_json}\n"),
-                branch,
-                "chore(centinela): update local learned rules",
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        let pr = client
-            .open_or_update_pull(
-                Some(&options.repo),
-                branch,
-                base_branch,
-                "chore(centinela): update learned rules",
-                &body,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        local_pr_url = pr
-            .get("html_url")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-    }
+    let mut shared_pr_opened = false;
 
+    // Open the hub PR before touching the local store so `lastHarvestAt` never advances past
+    // shared rules that failed to reach the hub.
     if let Some(ref sr) = shared_ref
         && let Some(shared_updates) = plan.get("sharedUpdates").and_then(Value::as_object)
         && !shared_updates.is_empty()
     {
-        let source_label = shared_source_label(&options.repo, is_private);
-        let shared_branch = format!("chore/centinela-learnings-{source_label}");
+        let (source_label, shared_branch) = shared_source
+            .as_ref()
+            .expect("shared_source is always computed when shared_ref is present");
         let dir = shared_learnings_dir(sr);
         client
-            .ensure_branch(Some(&sr.repo), &shared_branch, &sr.r#ref)
+            .ensure_branch(Some(&sr.repo), shared_branch, &sr.r#ref)
             .await
             .map_err(|e| e.to_string())?;
         for (key, doc) in shared_updates {
@@ -4643,16 +4691,28 @@ pub async fn run_learn(
                     Some(&sr.repo),
                     &format!("{dir}/{key}"),
                     &format!("{doc_json}\n"),
-                    &shared_branch,
+                    shared_branch,
                     &format!("chore(centinela): update {key} from {source_label}"),
                 )
                 .await
                 .map_err(|e| e.to_string())?;
         }
+        let mut shared_pr_entries: Vec<Value> = preserved_shared_entries
+            .iter()
+            .filter(|item| {
+                item.get("targetKey")
+                    .and_then(Value::as_str)
+                    .is_some_and(|key| shared_updates.contains_key(key))
+            })
+            .cloned()
+            .collect();
+        if let Some(added_shared) = plan.get("addedShared").and_then(Value::as_array) {
+            shared_pr_entries.extend(added_shared.iter().cloned());
+        }
         let shared_body = render_learning_pr_body(
             &json!({
                 "addedLocal": [],
-                "addedShared": plan.get("addedShared").cloned().unwrap_or_else(|| json!([])),
+                "addedShared": shared_pr_entries,
                 "retirements": [],
                 "promotions": [],
                 "regressions": [],
@@ -4671,14 +4731,62 @@ pub async fn run_learn(
         let shared_pr = client
             .open_or_update_pull(
                 Some(&sr.repo),
-                &shared_branch,
+                shared_branch,
                 &sr.r#ref,
                 &format!("chore(centinela): fleet learnings from {source_label}"),
                 &shared_body,
             )
             .await
             .map_err(|e| e.to_string())?;
+        shared_pr_opened = true;
         shared_pr_url = shared_pr
+            .get("html_url")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+    }
+
+    let skipped_known = plan
+        .get("skippedKnown")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let branch = "chore/centinela-learnings";
+    if added_local_len > 0
+        || retirements_len > 0
+        || shared_pr_opened
+        || (hub_pr_open && skipped_known > 0)
+    {
+        client
+            .ensure_branch(Some(&options.repo), branch, base_branch)
+            .await
+            .map_err(|e| e.to_string())?;
+        let next_local_json = serde_json::to_string_pretty(&plan["nextLocal"])
+            .map_err(|e| e.to_string())?;
+        let commit_message = if added_local_len == 0 && retirements_len == 0 {
+            "chore(centinela): advance learnings harvest cursor"
+        } else {
+            "chore(centinela): update local learned rules"
+        };
+        client
+            .upsert_repo_file(
+                Some(&options.repo),
+                local_path,
+                &format!("{next_local_json}\n"),
+                branch,
+                commit_message,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let pr = client
+            .open_or_update_pull(
+                Some(&options.repo),
+                branch,
+                base_branch,
+                "chore(centinela): update learned rules",
+                &body,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        local_pr_url = pr
             .get("html_url")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);

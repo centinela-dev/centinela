@@ -1000,14 +1000,11 @@ impl GitHubClient {
             .data)
     }
 
-    pub async fn open_or_update_pull(
+    async fn open_pull_number(
         &self,
         target_repo: Option<&str>,
         head: &str,
-        base: &str,
-        title: &str,
-        body: &str,
-    ) -> Result<Value, GitHubError> {
+    ) -> Result<Option<u64>, GitHubError> {
         let parsed = match target_repo {
             Some(r) => RepoRef::parse(r)?,
             None => self.repo.clone(),
@@ -1024,13 +1021,36 @@ impl GitHubClient {
                 RequestOptions::default(),
             )
             .await?;
-        if let Some(open_num) = existing
+        Ok(existing
             .data
             .as_array()
             .and_then(|arr| arr.first())
             .and_then(|p| p.get("number"))
-            .and_then(Value::as_u64)
-        {
+            .and_then(Value::as_u64))
+    }
+
+    pub async fn has_open_pull(
+        &self,
+        target_repo: Option<&str>,
+        head: &str,
+    ) -> Result<bool, GitHubError> {
+        Ok(self.open_pull_number(target_repo, head).await?.is_some())
+    }
+
+    pub async fn open_or_update_pull(
+        &self,
+        target_repo: Option<&str>,
+        head: &str,
+        base: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<Value, GitHubError> {
+        let parsed = match target_repo {
+            Some(r) => RepoRef::parse(r)?,
+            None => self.repo.clone(),
+        };
+        let target = parsed.full_name();
+        if let Some(open_num) = self.open_pull_number(target_repo, head).await? {
             return Ok(self
                 .request(
                     Method::PATCH,
