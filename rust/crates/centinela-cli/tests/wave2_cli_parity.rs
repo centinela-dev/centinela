@@ -112,6 +112,116 @@ fn init_scaffolds_config_and_workflow_across_modes() {
     assert_eq!(cfg["ai"]["provider"], "gemini");
     let wf = fs::read_to_string(write_dir.path().join(".github/workflows/centinela.yml")).unwrap();
     assert!(wf.contains("schedule:"));
+    assert!(
+        wf.contains("pull_request_review:\n    types: [submitted, dismissed]"),
+        "init workflow must include dismissed trigger:\n{wf}"
+    );
+    for rel in [".github/workflows/centinela.yml", "examples/centinela.yml"] {
+        let shipped = fs::read_to_string(repo_root().join(rel)).unwrap();
+        assert!(
+            shipped.contains("pull_request_review:\n    types: [submitted, dismissed]"),
+            "{rel} must include dismissed trigger"
+        );
+    }
+}
+
+#[test]
+fn doctor_warns_on_stale_review_revocation_triggers_and_filters() {
+    let run_doctor = |label: &str, workflow: &str| -> (String, String, String) {
+        let dir = TempDir::new(label);
+        git_in(dir.path(), &["init", "-b", "main"]);
+        fs::create_dir_all(dir.path().join(".github/workflows")).unwrap();
+        fs::write(dir.path().join(".github/centinela.json"), "{}\n").unwrap();
+        fs::write(dir.path().join(".github/workflows/centinela.yml"), workflow).unwrap();
+
+        let text_out = Command::new(bin_path())
+            .args(["doctor", "--dir", dir.path().to_str().unwrap(), "--offline"])
+            .current_dir(repo_root())
+            .output()
+            .expect("doctor text");
+        let json_out = Command::new(bin_path())
+            .args(["doctor", "--dir", dir.path().to_str().unwrap(), "--offline", "--json"])
+            .current_dir(repo_root())
+            .output()
+            .expect("doctor json");
+        let parsed: Value = serde_json::from_slice(&json_out.stdout).expect("doctor json");
+        let wf = parsed["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "workflow")
+            .expect("workflow check");
+        (
+            String::from_utf8_lossy(&text_out.stdout).into_owned(),
+            wf["status"].as_str().unwrap().to_owned(),
+            wf["detail"].as_str().unwrap().to_owned(),
+        )
+    };
+
+    // 1. Reusable workflow omitting `dismissed` warns.
+    let (stdout, status, detail) = run_doctor(
+        "doc-wf-submitted-only",
+        "on:\n  pull_request_target:\n    types: [opened]\n  pull_request_review:\n    types: [submitted]\njobs:\n  centinela:\n    permissions: { id-token: write }\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v2\n",
+    );
+    assert!(stdout.contains("[WARN] workflow:"), "{stdout}");
+    assert_eq!(status, "warn");
+    assert!(detail.contains("`pull_request_review` trigger omits `dismissed`"), "{detail}");
+
+    // 2. Standalone workflow with `dismissed` trigger but stale `review.state == 'approved'` warns.
+    let (stdout, status, detail) = run_doctor(
+        "doc-wf-stale-if",
+        "on:\n  pull_request_review:\n    types: [submitted, dismissed]\njobs:\n  review:\n    if: >-\n      (github.event_name == 'pull_request_review' &&\n      github.event.review.state == 'approved' &&\n      github.event.review.user.type != 'Bot')\n    runs-on: ubuntu-latest\n    steps:\n      - uses: centinela-dev/centinela@v2\n",
+    );
+    assert!(stdout.contains("[WARN] workflow:"), "{stdout}");
+    assert_eq!(status, "warn");
+    assert!(!detail.contains("trigger omits `dismissed`"), "{detail}");
+    assert!(
+        detail.contains("filters `github.event.review.state` to `approved` without `changes_requested`/`dismissed`"),
+        "{detail}"
+    );
+
+    // 3. Standalone workflow with `contains(...)` omitting `changes_requested` also warns.
+    let (_, status, detail) = run_doctor(
+        "doc-wf-partial-contains",
+        "on:\n  pull_request_review:\n    types: [submitted, dismissed]\njobs:\n  review:\n    if: contains(fromJSON('[\"approved\", \"dismissed\"]'), github.event.review.state)\n    runs-on: ubuntu-latest\n    steps:\n      - uses: centinela-dev/centinela@v2\n",
+    );
+    assert_eq!(status, "warn");
+    assert!(
+        detail.contains("filters `github.event.review.state` to `approved` without `changes_requested`/`dismissed`"),
+        "{detail}"
+    );
+
+    // 4. Reusable workflow with `[submitted, dismissed]` passes.
+    let (stdout, status, detail) = run_doctor(
+        "doc-wf-reusable-ok",
+        "on:\n  pull_request_review:\n    types: [submitted, dismissed]\njobs:\n  centinela:\n    permissions: { id-token: write }\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v2\n",
+    );
+    assert!(stdout.contains("[OK  ] workflow:"), "{stdout}");
+    assert_eq!(status, "ok", "{detail}");
+
+    // 5. Omitting `types:` listens to all review activity types, so no warning.
+    let (stdout, status, detail) = run_doctor(
+        "doc-wf-omitted-types-ok",
+        "on:\n  pull_request_review:\n  issues:\n    types: [opened]\njobs:\n  centinela:\n    permissions: { id-token: write }\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v2\n",
+    );
+    assert!(stdout.contains("[OK  ] workflow:"), "{stdout}");
+    assert_eq!(status, "ok", "{detail}");
+
+    // 6. Standalone workflow with `[submitted, dismissed]` and all three review states passes.
+    let (stdout, status, detail) = run_doctor(
+        "doc-wf-standalone-ok",
+        "on:\n  pull_request_review:\n    types: [submitted, dismissed]\njobs:\n  review:\n    if: >-\n      (github.event_name == 'pull_request_review' &&\n      contains(fromJSON('[\"approved\", \"changes_requested\", \"dismissed\"]'), github.event.review.state) &&\n      github.event.review.user.type != 'Bot')\n    runs-on: ubuntu-latest\n    steps:\n      - uses: centinela-dev/centinela@v2\n",
+    );
+    assert!(stdout.contains("[OK  ] workflow:"), "{stdout}");
+    assert_eq!(status, "ok", "{detail}");
+
+    // 7. Workflow without `pull_request_review` does not warn.
+    let (stdout, status, detail) = run_doctor(
+        "doc-wf-no-review-ok",
+        "on:\n  pull_request_target:\n    types: [opened]\njobs:\n  centinela:\n    permissions: { id-token: write }\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v2\n",
+    );
+    assert!(stdout.contains("[OK  ] workflow:"), "{stdout}");
+    assert_eq!(status, "ok", "{detail}");
 }
 
 #[test]

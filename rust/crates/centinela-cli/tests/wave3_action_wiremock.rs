@@ -797,3 +797,251 @@ async fn action_command_pause_and_lifecycle_reminder_work_over_wiremock() {
             .contains("<!-- centinela-reminder -->")
     );
 }
+
+async fn assert_review_revocation_reverts_status(
+    label: &str,
+    event_action: &str,
+    review_state: &str,
+    reviews: Value,
+) {
+    let gh_srv = MockServer::start().await;
+    let base_sha = "1111111111111111111111111111111111111111";
+    let head_sha = "abcdef1234567890abcdef1234567890abcdef12";
+    let tree_sha = "2222222222222222222222222222222222222222";
+    let event_json_path = std::env::temp_dir().join(format!(
+        "centinela-w3-revoke-{label}-{}.json",
+        std::process::id()
+    ));
+    std::fs::write(
+        &event_json_path,
+        serde_json::to_string(&json!({
+            "action": event_action,
+            "repository": { "id": 1001, "default_branch": "main", "owner": { "id": 2002 } },
+            "review": {
+                "state": review_state,
+                "user": { "login": "maint", "type": "User" }
+            },
+            "pull_request": {
+                "number": 8,
+                "base": { "sha": base_sha, "ref": "main" },
+                "head": { "sha": head_sha }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/contents/.github/centinela.json"))
+        .and(query_param("ref", base_sha))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"mode":"external"}"#))
+        .mount(&gh_srv)
+        .await;
+    // Blocking defects (non-conventional title and empty body) previously bypassed via approval.
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/pulls/8"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "number": 8,
+            "state": "open",
+            "draft": false,
+            "title": "quick change",
+            "body": "",
+            "author_association": "CONTRIBUTOR",
+            "user": { "login": "alice", "type": "User" },
+            "labels": [],
+            "changed_files": 1,
+            "commits": 1,
+            "base": { "sha": base_sha, "ref": "main", "repo": { "id": 1001, "full_name": "o/r", "owner": { "id": 2002 } } },
+            "head": { "sha": head_sha, "repo": { "full_name": "alice/r" } }
+        })))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/collaborators/alice/permission"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "permission": "read" })))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/issues/8/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "id": 501,
+            "user": { "login": "github-actions[bot]", "type": "Bot" },
+            "body": format!("<!-- centinela key=0000000000000001 approved={head_sha} tree={tree_sha} seen= -->\nApproved by a maintainer.")
+        }])))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/pulls/8/reviews"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(reviews))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/pulls/8/files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "filename": "src/util.js",
+            "status": "modified",
+            "additions": 1,
+            "deletions": 0,
+            "sha": "1111222233334444",
+            "patch": "@@ -1,1 +1,2 @@\n export const x = 1;\n+export const y = 2;"
+        }])))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/pulls/8/commits"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "sha": head_sha,
+            "author": { "login": "alice" },
+            "committer": { "login": "alice" },
+            "commit": { "message": "quick change", "verification": { "verified": true } }
+        }])))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/o/r/git/trees/{base_sha}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tree": [{ "type": "blob", "path": "src/util.js" }]
+        })))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/contents/.github/centinela/learnings.json"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/o/r/compare/{base_sha}...{head_sha}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "behind_by": 0 })))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/pulls"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/o/r/commits/{head_sha}/check-runs")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "check_runs": [] })))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "repository": { "pullRequest": { "reviewThreads": { "nodes": [] } } } }
+        })))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/o/r/labels"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/o/r/issues/8/labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/repos/o/r/issues/comments/501"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 501 })))
+        .mount(&gh_srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/repos/o/r/statuses/{head_sha}")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "state": "failure" })))
+        .mount(&gh_srv)
+        .await;
+
+    let out = Command::new(bin_path())
+        .arg("action")
+        .env("GITHUB_TOKEN", "gh-tok")
+        .env("GITHUB_REPOSITORY", "o/r")
+        .env("GITHUB_API_URL", gh_srv.uri())
+        .env("GITHUB_EVENT_NAME", "pull_request_review")
+        .env("GITHUB_EVENT_PATH", &event_json_path)
+        .env("GITHUB_ACTIONS", "true")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("GITHUB_MODELS_TOKEN")
+        .output()
+        .expect("run centinela action");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{label}: stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("#8 reviewed: failure"), "{label}: stdout={stdout}");
+
+    let reqs = gh_srv.received_requests().await.unwrap();
+    let patch_req = reqs
+        .iter()
+        .find(|r| {
+            r.method == wiremock::http::Method::PATCH
+                && r.url.path() == "/repos/o/r/issues/comments/501"
+        })
+        .unwrap_or_else(|| panic!("{label}: existing bot comment must be updated"));
+    let patch_body: Value = serde_json::from_slice(&patch_req.body).unwrap();
+    let marker_line = patch_body["body"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap();
+    assert!(marker_line.starts_with("<!-- centinela key="), "{label}: {marker_line}");
+    assert!(
+        !marker_line.contains("approved="),
+        "{label}: approval must be cleared from marker: {marker_line}"
+    );
+
+    let status_req = reqs
+        .iter()
+        .find(|r| {
+            r.method == wiremock::http::Method::POST
+                && r.url.path() == format!("/repos/o/r/statuses/{head_sha}")
+        })
+        .unwrap_or_else(|| panic!("{label}: commit status must be posted"));
+    let status_body: Value = serde_json::from_slice(&status_req.body).unwrap();
+    assert_eq!(status_body["state"], "failure", "{label}: {status_body}");
+
+    let _ = std::fs::remove_file(&event_json_path);
+}
+
+#[tokio::test]
+async fn action_review_revocation_clears_approval_and_sets_failure_status() {
+    let head_sha = "abcdef1234567890abcdef1234567890abcdef12";
+    assert_review_revocation_reverts_status(
+        "changes-requested",
+        "submitted",
+        "changes_requested",
+        json!([
+            {
+                "user": { "login": "maint", "type": "User" },
+                "author_association": "OWNER",
+                "state": "APPROVED",
+                "commit_id": head_sha
+            },
+            {
+                "user": { "login": "maint", "type": "User" },
+                "author_association": "OWNER",
+                "state": "CHANGES_REQUESTED",
+                "commit_id": head_sha
+            }
+        ]),
+    )
+    .await;
+
+    assert_review_revocation_reverts_status(
+        "dismissed",
+        "dismissed",
+        "dismissed",
+        json!([
+            {
+                "user": { "login": "maint", "type": "User" },
+                "author_association": "OWNER",
+                "state": "DISMISSED",
+                "commit_id": head_sha
+            }
+        ]),
+    )
+    .await;
+}

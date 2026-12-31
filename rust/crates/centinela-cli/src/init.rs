@@ -127,7 +127,7 @@ fn build_workflow(mode: &str, schedule: bool) -> String {
         String::new()
     };
     let trigger_block = format!(
-        "name: Centinela\n{policy_comment}\non:\n  {pr_event}:\n    types: [opened, reopened, synchronize, edited, ready_for_review, labeled, unlabeled]\n  issues:\n    types: [opened, reopened, edited, labeled, unlabeled]\n  issue_comment:\n    types: [created]\n  pull_request_review_comment:\n    types: [created]\n  pull_request_review:\n    types: [submitted]\n{schedule_block}  workflow_dispatch:\n\npermissions: {{}}"
+        "name: Centinela\n{policy_comment}\non:\n  {pr_event}:\n    types: [opened, reopened, synchronize, edited, ready_for_review, labeled, unlabeled]\n  issues:\n    types: [opened, reopened, edited, labeled, unlabeled]\n  issue_comment:\n    types: [created]\n  pull_request_review_comment:\n    types: [created]\n  pull_request_review:\n    types: [submitted, dismissed]\n{schedule_block}  workflow_dispatch:\n\npermissions: {{}}"
     );
 
     format!(

@@ -100,6 +100,229 @@ pub fn workflow_events(text: &str) -> Vec<String> {
     events
 }
 
+fn split_top_level(input: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in input.char_indices() {
+        if in_double && escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_double {
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if !in_single && !in_double {
+            if matches!(ch, '[' | '{') {
+                depth += 1;
+            } else if matches!(ch, ']' | '}') {
+                depth = depth.saturating_sub(1);
+            } else if ch == sep && depth == 0 {
+                parts.push(&input[start..idx]);
+                start = idx + ch.len_utf8();
+            }
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+fn split_yaml_key_value(line: &str) -> Option<(String, &str)> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double && escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_double {
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == ':' && !in_single && !in_double {
+            let after = &line[idx + 1..];
+            if after.is_empty()
+                || after.starts_with(char::is_whitespace)
+                || after.starts_with(['[', '{'])
+            {
+                return Some((unquote(&line[..idx]), after.trim()));
+            }
+        }
+    }
+    None
+}
+
+fn collect_flow(first: &str, rest: &[&str], open: char, close: char) -> String {
+    let mut buf = first.trim().to_owned();
+    if buf.starts_with(open) && !buf.ends_with(close) {
+        for line in rest {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            buf.push(' ');
+            buf.push_str(trimmed);
+            if trimmed.ends_with(close) {
+                break;
+            }
+        }
+    }
+    buf
+}
+
+fn extract_flow_map_value<'a>(flow: &'a str, key: &str) -> Option<&'a str> {
+    let inner = flow.trim().strip_prefix('{')?.strip_suffix('}')?.trim();
+    for entry in split_top_level(inner, ',') {
+        if let Some((k, v)) = split_yaml_key_value(entry.trim())
+            && k == key
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn parse_types_inline(raw: &str) -> Option<Vec<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || matches!(trimmed, "null" | "~") {
+        return None;
+    }
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let items = split_top_level(inner, ',')
+            .into_iter()
+            .map(unquote)
+            .filter(|s| !s.is_empty())
+            .collect();
+        return Some(items);
+    }
+    Some(vec![unquote(trimmed)])
+}
+
+/// Returns the explicit `types:` list for `event` under `on:`, or `None` when absent or omitted.
+pub fn workflow_event_types(text: &str, event: &str) -> Option<Vec<String>> {
+    static ON_KEY: OnceLock<Regex> = OnceLock::new();
+    let on_key = ON_KEY.get_or_init(|| Regex::new(r#"^['"]?on['"]?\s*:"#).unwrap());
+
+    let stripped = strip_yaml_comments(text);
+    let lines: Vec<&str> = stripped.split('\n').collect();
+    let idx = lines.iter().position(|l| on_key.is_match(l))?;
+    let inline = on_key.replace(lines[idx], "");
+    let inline_trimmed = inline.trim();
+    if !inline_trimmed.is_empty() {
+        if inline_trimmed.starts_with('{') {
+            let flow = collect_flow(inline_trimmed, &lines[idx + 1..], '{', '}');
+            let ev_val = extract_flow_map_value(&flow, event)?;
+            let types_val = extract_flow_map_value(ev_val, "types")?;
+            return parse_types_inline(types_val);
+        }
+        return None;
+    }
+
+    let mut top_indent: Option<usize> = None;
+    let mut i = idx + 1;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        let lead = line.chars().take_while(|c| c.is_whitespace()).count();
+        if lead == 0 && !trimmed.starts_with('-') {
+            break;
+        }
+        if trimmed.starts_with('-') && top_indent.is_none() {
+            return None;
+        }
+        let event_indent = *top_indent.get_or_insert(lead);
+        if lead < event_indent {
+            break;
+        }
+        if lead == event_indent
+            && let Some((key, rest)) = split_yaml_key_value(trimmed)
+            && key == event
+        {
+            if !rest.is_empty() {
+                if rest.starts_with('{') {
+                    let flow = collect_flow(rest, &lines[i + 1..], '{', '}');
+                    let types_val = extract_flow_map_value(&flow, "types")?;
+                    return parse_types_inline(types_val);
+                }
+                return None;
+            }
+            let mut child_indent: Option<usize> = None;
+            let mut j = i + 1;
+            while j < lines.len() {
+                let sub = lines[j];
+                let sub_trimmed = sub.trim();
+                if sub_trimmed.is_empty() {
+                    j += 1;
+                    continue;
+                }
+                let sub_lead = sub.chars().take_while(|c| c.is_whitespace()).count();
+                if sub_lead <= event_indent {
+                    break;
+                }
+                let target_child = *child_indent.get_or_insert(sub_lead);
+                if sub_lead != target_child {
+                    j += 1;
+                    continue;
+                }
+                if let Some((sub_key, sub_rest)) = split_yaml_key_value(sub_trimmed)
+                    && sub_key == "types"
+                {
+                    if !sub_rest.is_empty() {
+                        let val = collect_flow(sub_rest, &lines[j + 1..], '[', ']');
+                        return parse_types_inline(&val);
+                    }
+                    let mut items = Vec::new();
+                    for item_line in &lines[j + 1..] {
+                        let item_trimmed = item_line.trim();
+                        if item_trimmed.is_empty() {
+                            continue;
+                        }
+                        let item_lead = item_line.chars().take_while(|c| c.is_whitespace()).count();
+                        if item_lead < target_child
+                            || (item_lead == target_child && !item_trimmed.starts_with('-'))
+                        {
+                            break;
+                        }
+                        if let Some(after_dash) = item_trimmed.strip_prefix('-')
+                            && (after_dash.is_empty()
+                                || after_dash.starts_with(char::is_whitespace))
+                        {
+                            let val = unquote(after_dash);
+                            if !val.is_empty() {
+                                items.push(val);
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    return (!items.is_empty()).then_some(items);
+                }
+                j += 1;
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 enum PosixToken {
     Lit(char),
@@ -381,6 +604,89 @@ mod tests {
         assert_eq!(
             workflow_events("on:\n  schedule:\n  - cron: '0 9 * * *'\n  issues:\n"),
             vec!["schedule", "issues"]
+        );
+    }
+
+    #[test]
+    fn workflow_event_types_parses_flow_block_scalar_comments_and_boundaries() {
+        assert_eq!(
+            workflow_event_types(
+                "on:\n  pull_request_review:\n    types: [submitted]\n",
+                "pull_request_review"
+            ),
+            Some(vec!["submitted".into()])
+        );
+        assert_eq!(
+            workflow_event_types(
+                "on:\n  pull_request_review:\n    types: ['submitted', \"dismissed\"]\n",
+                "pull_request_review"
+            ),
+            Some(vec!["submitted".into(), "dismissed".into()])
+        );
+        assert_eq!(
+            workflow_event_types(
+                "on:\n  pull_request_review:\n    types:\n      - submitted\n      # - dismissed\n",
+                "pull_request_review"
+            ),
+            Some(vec!["submitted".into()])
+        );
+        assert_eq!(
+            workflow_event_types(
+                "on:\n  pull_request_review:\n    types:\n    - 'submitted'\n    - \"dismissed\"\n",
+                "pull_request_review"
+            ),
+            Some(vec!["submitted".into(), "dismissed".into()])
+        );
+        assert_eq!(
+            workflow_event_types(
+                "on:\n  pull_request_review: { types: [submitted] }\n",
+                "pull_request_review"
+            ),
+            Some(vec!["submitted".into()])
+        );
+        assert_eq!(
+            workflow_event_types(
+                "on: { pull_request_review: { types: ['submitted', \"dismissed\"] } }\n",
+                "pull_request_review"
+            ),
+            Some(vec!["submitted".into(), "dismissed".into()])
+        );
+        assert_eq!(
+            workflow_event_types(
+                "on:\n  pull_request_review:\n    types: submitted # dismissed\n",
+                "pull_request_review"
+            ),
+            Some(vec!["submitted".into()])
+        );
+        assert_eq!(
+            workflow_event_types("on:\n  pull_request_review:\n", "pull_request_review"),
+            None
+        );
+        assert_eq!(
+            workflow_event_types("on:\n  pull_request_review: {}\n", "pull_request_review"),
+            None
+        );
+        assert_eq!(
+            workflow_event_types(
+                "on:\n  pull_request_review_comment:\n    types: [created]\n",
+                "pull_request_review"
+            ),
+            None
+        );
+        // Indentation boundary: sibling event's `types:` must never bleed into `pull_request_review`.
+        assert_eq!(
+            workflow_event_types(
+                "on:\n  pull_request_review:\n  issues:\n    types: [opened]\n",
+                "pull_request_review"
+            ),
+            None
+        );
+        assert_eq!(
+            workflow_event_types(
+                "on:\n  pull_request_review:\n    issues:\n      types: [opened]\n",
+                "pull_request_review"
+            ),
+            None
         );
     }
 
