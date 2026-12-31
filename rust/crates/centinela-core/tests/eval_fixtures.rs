@@ -206,6 +206,14 @@ fn evaluate_case(entry: &Value) -> CaseOutcome {
         let agent = build_agent_prompt(&[finding], 1);
         let item = agent.split("\n<review_findings>\n").nth(1).unwrap_or("");
         add_found(format!("agent-prompt:{}", item.trim_end_matches("\n</review_findings>")));
+        let severity = AgentPromptFinding { severity: Some(text.to_owned()), ..Default::default() };
+        let detail = AgentPromptFinding { detail: Some(text.to_owned()), ..Default::default() };
+        for (field, finding) in [("severity", severity), ("detail", detail)] {
+            let agent = build_agent_prompt(&[finding], 1);
+            let item = agent.split("\n<review_findings>\n").nth(1).unwrap_or("");
+            let item = item.trim_end_matches("\n</review_findings>");
+            add_found(format!("agent-{field}:{item}"));
+        }
         let paths = str_vec_field(entry, "paths");
         add_found(format!("answer:{}", restore_shown_paths(text, &paths)));
         let replaces = entry.get("replaces").and_then(Value::as_str).unwrap_or("");

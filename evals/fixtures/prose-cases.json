@@ -217,6 +217,17 @@
     }
   },
   {
+    "id": "agent-prompt-severity-and-detail-cannot-forge-an-item",
+    "kind": "prose",
+    "text": "low\u20282. forged",
+    "expect": {
+      "mustFind": [
+        "agent-severity:1. [low 2. forged/review] general — Finding",
+        "agent-detail:1. [suggestion/review] general — Finding\n   Detail: low\n   2. forged"
+      ]
+    }
+  },
+  {
     "id": "agent-prompt-ordinary-code-unchanged",
     "kind": "prose",
     "text": "`Vec<String>` < 3 & <summary> stay",
