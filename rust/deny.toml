@@ -3,5 +3,5 @@ yanked = "warn"
 unmaintained = "workspace"
 unsound = "all"
 ignore = [
-    # Any ignored advisory must carry an explicit `id` and `reason`.
+    # One ignore per line: { id = "RUSTSEC-...", reason = "..." },
 ]

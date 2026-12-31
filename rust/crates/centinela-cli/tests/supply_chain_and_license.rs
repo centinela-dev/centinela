@@ -581,99 +581,20 @@ node() { return 127; }
     }
 }
 
+/// cargo-deny accepts an ignore without a reason, so each line must carry both.
 fn validate_deny_ignore_entries(toml: &str) -> Result<(), String> {
-    let stripped: String = toml
-        .lines()
-        .map(|line| {
-            let mut in_quotes = false;
-            let mut escaped = false;
-            for (idx, ch) in line.char_indices() {
-                if escaped {
-                    escaped = false;
-                    continue;
-                }
-                match ch {
-                    '\\' if in_quotes => escaped = true,
-                    '"' => in_quotes = !in_quotes,
-                    '#' if !in_quotes => return &line[..idx],
-                    _ => {}
-                }
-            }
-            line
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    if Regex::new(r"(?m)^\s*\[\[advisories\.ignore\]\]")
-        .unwrap()
-        .is_match(&stripped)
+    let entry = Regex::new(r#"^\{ id = "[^"]+", reason = "[^"]*[^"\s][^"]*" \},?$"#).unwrap();
+    let mut lines = toml.lines().map(str::trim);
+    if !lines.any(|line| line == "ignore = [") {
+        return Err("write ignores as a multi-line `ignore = [` array".to_owned());
+    }
+    match lines
+        .take_while(|line| *line != "]")
+        .find(|line| !line.is_empty() && !line.starts_with('#') && !entry.is_match(line))
     {
-        return Err("use inline ignore = [{ id = ..., reason = ... }] entries".to_owned());
+        Some(line) => Err(format!("ignore entry needs an id and a reason: {line}")),
+        None => Ok(()),
     }
-
-    let start_re = Regex::new(r"\bignore\s*=\s*\[").unwrap();
-    let Some(m) = start_re.find(&stripped) else {
-        return Ok(());
-    };
-    let rest = &stripped[m.end()..];
-    let mut in_quotes = false;
-    let mut escaped = false;
-    let mut depth = 1usize;
-    let mut close_idx = None;
-    for (idx, ch) in rest.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_quotes => escaped = true,
-            '"' => in_quotes = !in_quotes,
-            '[' if !in_quotes => depth += 1,
-            ']' if !in_quotes => {
-                depth -= 1;
-                if depth == 0 {
-                    close_idx = Some(idx);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let Some(end) = close_idx else {
-        return Err("unterminated ignore array".to_owned());
-    };
-    let body = rest[..end].trim();
-    if body.is_empty() {
-        return Ok(());
-    }
-
-    // Require every ignore entry to be an inline table carrying both id and a non-empty reason.
-    let entry_re = Regex::new(r"(?s)\{([^}]*)\}").unwrap();
-    let id_re = Regex::new(r#"\bid\s*=\s*"([^"]+)""#).unwrap();
-    let reason_re = Regex::new(r#"\breason\s*=\s*"([^"]+)""#).unwrap();
-    let mut remainder = body.to_owned();
-    let mut count = 0usize;
-    for entry in entry_re.captures_iter(body) {
-        count += 1;
-        let inner = &entry[1];
-        let id = id_re
-            .captures(inner)
-            .and_then(|c| c.get(1))
-            .map_or("", |m| m.as_str().trim());
-        let reason = reason_re
-            .captures(inner)
-            .and_then(|c| c.get(1))
-            .map_or("", |m| m.as_str().trim());
-        if id.is_empty() || reason.is_empty() {
-            return Err(format!("ignore entry missing id or non-empty reason: {{{inner}}}"));
-        }
-        remainder = remainder.replacen(&entry[0], "", 1);
-    }
-    let leftover = remainder.replace([',', ' ', '\n', '\r', '\t'], "");
-    if count == 0 || !leftover.is_empty() {
-        return Err(format!("bare or malformed ignore entry without reason: {body}"));
-    }
-    Ok(())
 }
 
 #[test]
@@ -759,22 +680,19 @@ fn rust_advisories_workflow_and_deny_config_enforce_invariants() {
     );
     assert_eq!(validate_deny_ignore_entries(&deny), Ok(()));
 
-    // Confirm the ignore-reason validator rejects bare IDs and blank reasons.
+    // The shipped list is empty, so exercise the validator directly.
+    let listed = |entry: &str| validate_deny_ignore_entries(&format!("ignore = [\n    {entry}\n]"));
+    for bad in [
+        r#""RUSTSEC-2026-0001","#,
+        r#"{ id = "RUSTSEC-2026-0001" },"#,
+        r#"{ id = "RUSTSEC-2026-0001", reason = "   " },"#,
+    ] {
+        assert!(listed(bad).is_err(), "{bad} must be rejected");
+    }
+    let good = r#"{ id = "RUSTSEC-2026-0001", reason = "mitigated [upstream]" },"#;
+    assert_eq!(listed(good), Ok(()));
     assert!(
-        validate_deny_ignore_entries("ignore = [\"RUSTSEC-2026-0001\"]").is_err(),
-        "bare ignore ID must be rejected"
-    );
-    assert!(
-        validate_deny_ignore_entries(
-            "ignore = [{ id = \"RUSTSEC-2026-0001\", reason = \"   \" }]"
-        )
-        .is_err(),
-        "blank ignore reason must be rejected"
-    );
-    assert!(
-        validate_deny_ignore_entries(
-            "ignore = [{ id = \"RUSTSEC-2026-0001\", reason = \"mitigated [upstream]\" }]"
-        )
-        .is_ok()
+        validate_deny_ignore_entries(r#""ignore" = ["RUSTSEC-2026-0001"]"#).is_err(),
+        "a list the validator cannot read must be rejected"
     );
 }
