@@ -5,7 +5,7 @@ All notable changes to Centinela are documented in this file.
 ## [Unreleased]
 
 ### Security
-- **Tier 2 execute workflow hardening (`.github/workflows/reusable-centinela-execute.yml`):** bumped `anthropics/claude-code-action` from `v1.0.290` to `v1.0.298` (`bbf0250c9672175517039bce8e01e0ec1dfc7b23`), replaced the five `node -e` PR-payload calls with a single `jq` extraction that fails closed on missing `jq` or invalid/non-object JSON, and rejected embedded CR/LF characters in `head.sha` and `head.ref` before safety validation.
+- **Tier 2 execute workflow hardening (`.github/workflows/reusable-centinela-execute.yml`):** bumped `anthropics/claude-code-action` from `v1.0.290` to `v1.0.298` (`bbf0250c9672175517039bce8e01e0ec1dfc7b23`), replaced the five `node -e` PR-payload calls with `jq`, and made the `head.sha` and `head.ref` checks match the whole value instead of any one line.
 
 ### Fixed
 - **Repeatable Intel macOS builds (`.github/workflows/release.yml`):** the `x86_64-apple-darwin` binary is now linked with the LLD of the pinned Rust toolchain. Apple's linker gave one of two digests at random, so a release could stop at the check of the digests pinned in `action.yml`.

@@ -136,26 +136,11 @@ jobs:
           PR_NUMBER: ${{ github.event.issue.number }}
           COMMENT_BODY: ${{ github.event.comment.body }}
         run: |
-          if ! command -v jq >/dev/null 2>&1; then
-            echo "::error::jq is required to parse the pull request payload."
-            exit 1
-          fi
           pr_json=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
-          tmp_fields=$(mktemp)
-          trap 'rm -f "$tmp_fields"' EXIT
-          printf '%s' "$pr_json" | jq -j '
-            if type != "object" then error("expected PR JSON object") else . end
-            | (.state // "" | tostring), "\u0000",
-              (if ((.head.repo.id // 0) | type == "number" and . > 0) and (.head.repo.id == .base.repo.id) then "true" else "false" end), "\u0000",
-              (.head.sha // "" | tostring), "\u0000",
-              (.head.ref // "" | tostring), "\u0000"
-          ' > "$tmp_fields"
-          {
-            IFS= read -r -d '' state
-            IFS= read -r -d '' same_repo
-            IFS= read -r -d '' head_sha
-            IFS= read -r -d '' head_ref
-          } < "$tmp_fields"
+          state=$(jq -r '.state // ""' <<< "$pr_json")
+          same_repo=$(jq -r '.head.repo.id != null and .head.repo.id == .base.repo.id' <<< "$pr_json")
+          head_sha=$(jq -r '.head.sha // ""' <<< "$pr_json")
+          head_ref=$(jq -r '.head.ref // ""' <<< "$pr_json")
           if [ "$state" != "open" ]; then
             echo "allowed=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -165,14 +150,8 @@ jobs:
             echo "allowed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          case "${head_sha}${head_ref}" in
-            *$'\n'*|*$'\r'*)
-              gh pr comment "$PR_NUMBER" --body "Centinela Tier 2 (\`/centinela fix-nits\`) aborted: PR branch name or SHA failed safety validation."
-              echo "allowed=false" >> "$GITHUB_OUTPUT"
-              exit 0
-              ;;
-          esac
-          if ! printf '%s' "$head_sha" | grep -Eq '^[0-9a-f]{40}$' || ! printf '%s' "$head_ref" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]*$' || printf '%s' "$head_ref" | grep -Eq '\.\.|//|/$|\.lock$'; then
+          # [[ =~ ]] anchors the whole value; grep would accept any single line of it.
+          if ! [[ $head_sha =~ ^[0-9a-f]{40}$ && $head_ref =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || printf '%s' "$head_ref" | grep -Eq '\.\.|//|/$|\.lock$'; then
             gh pr comment "$PR_NUMBER" --body "Centinela Tier 2 (\`/centinela fix-nits\`) aborted: PR branch name or SHA failed safety validation."
             echo "allowed=false" >> "$GITHUB_OUTPUT"
             exit 0
