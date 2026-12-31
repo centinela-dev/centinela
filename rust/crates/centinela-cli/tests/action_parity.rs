@@ -1898,3 +1898,106 @@ async fn revoking_a_maintainer_review_withdraws_its_approval() {
         assert_eq!(body["state"], expected, "{state}: {body}");
     }
 }
+
+/// Runs a `pull_request_review` event on PR #7, whose diff only an approval makes pass. Returns
+/// the status it set and how many times it asked for each reviewer's permission.
+async fn status_after_reviews(
+    test: &str,
+    config: Value,
+    reviews: Value,
+    permissions: &[(&str, u16, &str)],
+) -> (String, Vec<usize>) {
+    let mut config = config;
+    config["rules"] = json!({ "custom": [{
+        "id": "no-export", "pattern": "export", "message": "No exports.", "severity": "blocking"
+    }] });
+    let srv = repo(config).await;
+    route(&srv, "GET", "/repos/o/r/pulls/7/reviews", 200, reviews).await;
+    let commit = json!({ "tree": { "sha": "tree1" } });
+    route(&srv, "GET", "/repos/o/r/git/commits/head1", 200, commit).await;
+    let lookup = |login: &str| format!("/repos/o/r/collaborators/{login}/permission");
+    for (login, status, permission) in permissions {
+        let body = json!({ "permission": permission });
+        route(&srv, "GET", &lookup(login), *status, body).await;
+    }
+    let files = json!([changed("src/util.js", "export const y = 2;")]);
+    mount_pr(&srv, files, json!([])).await;
+    let payload = json!({
+        "action": "submitted",
+        "review": { "state": "approved", "user": { "login": "rev", "type": "User" } },
+        "pull_request": {
+            "number": 7,
+            "base": { "sha": "base1", "ref": "trunk" },
+            "head": { "sha": "head1" }
+        }
+    });
+    let out = event(&srv, test, "pull_request_review", payload, &[]);
+    let all = srv.received_requests().await.unwrap();
+    let status = all
+        .iter()
+        .find(|r| r.url.path() == "/repos/o/r/statuses/head1")
+        .unwrap_or_else(|| panic!("no status: {}", text(&out)));
+    let state = status.body_json::<Value>().unwrap()["state"].as_str().unwrap().to_owned();
+    let asked = permissions
+        .iter()
+        .map(|(login, ..)| all.iter().filter(|r| r.url.path() == lookup(login)).count())
+        .collect();
+    (state, asked)
+}
+
+fn head_review(login: &str, association: &str, state: &str) -> Value {
+    json!({
+        "user": { "login": login, "type": "User" },
+        "author_association": association,
+        "state": state,
+        "commit_id": "head1"
+    })
+}
+
+#[tokio::test]
+async fn an_approval_counts_only_with_a_verified_permission() {
+    for (association, status, permission, expected) in [
+        ("MEMBER", 200, "read", "failure"),
+        ("COLLABORATOR", 200, "read", "failure"),
+        ("MEMBER", 200, "none", "failure"),
+        ("COLLABORATOR", 403, "write", "failure"),
+        ("COLLABORATOR", 500, "write", "failure"),
+        ("COLLABORATOR", 200, "write", "success"),
+        ("MEMBER", 200, "admin", "success"),
+    ] {
+        let twice = json!([
+            head_review("rev", association, "APPROVED"),
+            head_review("rev", association, "APPROVED"),
+        ]);
+        let permissions = [("rev", status, permission)];
+        let (state, asked) =
+            status_after_reviews("verified", json!({}), twice, &permissions).await;
+        assert_eq!(state, expected, "{association} {status} {permission}");
+        assert_eq!(asked, [1], "{association} {status} {permission}");
+    }
+}
+
+#[tokio::test]
+async fn a_reviewer_is_looked_up_only_when_it_can_change_the_result() {
+    let approved = |login: &str| head_review(login, "MEMBER", "APPROVED");
+    let changes = head_review("other", "MEMBER", "CHANGES_REQUESTED");
+    let old = json!({
+        "user": { "login": "rev", "type": "User" }, "author_association": "MEMBER",
+        "state": "APPROVED", "commit_id": "older"
+    });
+    let listed = json!({ "maintainers": ["Zoe"] });
+    for (config, reviews, expected, lookups) in [
+        (json!({}), json!([approved("rev"), changes]), "failure", [0, 0]),
+        (json!({}), json!([head_review("rev", "MEMBER", "DISMISSED")]), "failure", [0, 0]),
+        (json!({}), json!([old]), "failure", [0, 0]),
+        (json!({}), json!([head_review("rev", "NONE", "APPROVED")]), "failure", [0, 0]),
+        (listed, json!([approved("rev"), head_review("zoe", "NONE", "APPROVED")]), "success", [0, 0]),
+        (json!({}), json!([approved("rev"), head_review("zoe", "OWNER", "APPROVED")]), "success", [0, 0]),
+        (json!({}), json!([approved("rev"), approved("zoe")]), "success", [1, 1]),
+    ] {
+        let permissions = [("rev", 200, "read"), ("zoe", 200, "write")];
+        let (state, asked) =
+            status_after_reviews("lookups", config, reviews.clone(), &permissions).await;
+        assert_eq!((state.as_str(), asked), (expected, lookups.to_vec()), "{reviews}");
+    }
+}
