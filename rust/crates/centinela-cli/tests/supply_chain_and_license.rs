@@ -491,3 +491,247 @@ fn release_workflow_steps_publish_only_from_matching_tag_and_flag_prereleases() 
     let upload_pos = rc_existing.iter().position(|s| s == "upload").unwrap();
     assert!(edit_pos < upload_pos);
 }
+
+#[test]
+fn reusable_execute_workflow_is_pinned_and_uses_jq_without_node() {
+    let file = ".github/workflows/reusable-centinela-execute.yml";
+    let content = fs::read_to_string(repo_root().join(file)).unwrap();
+
+    let scan = |text: &str| {
+        let lines: Vec<String> = text.lines().map(|line| format!("+{line}")).collect();
+        let patch = format!("@@ -0,0 +1,{} @@\n{}", lines.len(), lines.join("\n"));
+        let changed = ChangedFileRef {
+            filename: file.to_owned(),
+            status: Some("added".to_owned()),
+            patch: Some(patch),
+        };
+        let workflow = WorkflowFile {
+            file: file.to_owned(),
+            content: Some(text.to_owned()),
+        };
+        check_workflows(&[changed], &[workflow], Some("centinela-dev"))
+    };
+
+    let findings = scan(&content);
+    assert!(
+        !findings.iter().any(|f| f.severity == "blocking"),
+        "unexpected blocking findings: {findings:?}"
+    );
+    for forbidden in [
+        "workflow-unpinned-action",
+        "workflow-injection",
+        "workflow-write-all",
+        "workflow-timeout",
+    ] {
+        assert!(
+            !findings.iter().any(|f| f.id == forbidden),
+            "unexpected {forbidden} finding: {findings:?}"
+        );
+    }
+
+    let checkout_ref_line = content
+        .lines()
+        .position(|line| line.trim() == "ref: ${{ steps.guard.outputs.head_sha }}")
+        .expect("guarded checkout ref line")
+        + 1;
+    assert_eq!(findings.len(), 1, "expected only the guarded computed-ref finding: {findings:?}");
+    assert_eq!(findings[0].id, "workflow-pr-target-checkout");
+    assert_eq!(findings[0].severity, "maintainer");
+    assert_eq!(
+        findings[0].params.get("via").and_then(|v| v.as_str()),
+        Some("computed")
+    );
+    assert_eq!(findings[0].line, Some(checkout_ref_line));
+
+    let bad = scan(&format!("{content}    - uses: someone/tool@main\n"));
+    assert!(
+        bad.iter().any(|f| f.id == "workflow-unpinned-action"),
+        "{file} was not scanned"
+    );
+
+    let pinned =
+        "anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298";
+    assert_eq!(
+        content.matches(pinned).count(),
+        2,
+        "expected both jobs to pin claude-code-action v1.0.298"
+    );
+    assert!(!content.contains("node -e"), "workflow must not depend on node -e");
+    assert!(
+        !content.contains("actions/setup-node"),
+        "workflow must not use actions/setup-node"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reusable_execute_guard_step_validates_pr_payload_with_jq() {
+    let workflow = fs::read_to_string(
+        repo_root().join(".github/workflows/reusable-centinela-execute.yml"),
+    )
+    .unwrap();
+    let script = step_script(&workflow, "Verify same-repo PR and the reviewed head SHA");
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let other_sha = "fedcba9876543210fedcba9876543210fedcba98";
+
+    let run_guard = |pr_json: &str, comment_body: &str| {
+        let dir = TempDir::new("exec-guard");
+        let payload_path = dir.path().join("pr.json");
+        let output_path = dir.path().join("github_output");
+        let comments_path = dir.path().join("comments.log");
+        fs::write(&payload_path, pr_json).unwrap();
+        fs::write(&output_path, "").unwrap();
+        fs::write(&comments_path, "").unwrap();
+
+        let stub = r#"
+gh() {
+  if [ "$1" = "api" ]; then
+    cat "$FAKE_PR_JSON_FILE"
+    return 0
+  fi
+  if [ "$1" = "pr" ] && [ "$2" = "comment" ]; then
+    printf '%s\n' "$*" >> "$FAKE_COMMENTS_FILE"
+    return 0
+  fi
+  return 1
+}
+"#;
+        let out = Command::new("bash")
+            .args(["-e", "-c", &(stub.to_owned() + &script)])
+            .current_dir(dir.path())
+            .env("GITHUB_REPOSITORY", "centinela-dev/centinela")
+            .env("GITHUB_OUTPUT", &output_path)
+            .env("PR_NUMBER", "42")
+            .env("COMMENT_BODY", comment_body)
+            .env("FAKE_PR_JSON_FILE", &payload_path)
+            .env("FAKE_COMMENTS_FILE", &comments_path)
+            .output()
+            .unwrap();
+        let github_output = fs::read_to_string(&output_path).unwrap();
+        let comments = fs::read_to_string(&comments_path).unwrap();
+        (out.status.success(), github_output, comments, String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+
+    let pr = |state: &str, head_repo: serde_json::Value, head_sha: &str, head_ref: &str| {
+        serde_json::json!({
+            "state": state,
+            "head": { "repo": head_repo, "sha": head_sha, "ref": head_ref },
+            "base": { "repo": { "id": 100 } }
+        })
+        .to_string()
+    };
+
+    // Valid open same-repo PR with matching SHA succeeds and emits exact outputs.
+    let (ok, output, comments, stderr) = run_guard(
+        &pr("open", serde_json::json!({ "id": 100 }), sha, "fix/nits-check"),
+        &format!("/centinela fix-nits {}", sha.to_uppercase()),
+    );
+    assert!(ok, "stderr: {stderr}");
+    assert_eq!(
+        output,
+        format!("allowed=true\nhead_sha={sha}\nhead_ref=fix/nits-check\n")
+    );
+    assert!(comments.is_empty(), "unexpected comments: {comments}");
+
+    // Closed PR and empty JSON object are denied cleanly without shifting NUL-delimited fields.
+    for payload in [
+        pr("closed", serde_json::json!({ "id": 100 }), sha, "fix/nits-check"),
+        "{}".to_owned(),
+    ] {
+        let (ok, output, _, stderr) = run_guard(&payload, &format!("/centinela fix-nits {sha}"));
+        assert!(ok, "payload={payload} stderr: {stderr}");
+        assert_eq!(output, "allowed=false\n", "payload={payload}");
+    }
+
+    // External fork and deleted-fork (head.repo: null) PRs are refused with fork comment.
+    for head_repo in [serde_json::json!({ "id": 200 }), serde_json::Value::Null] {
+        let (ok, output, comments, stderr) = run_guard(
+            &pr("open", head_repo, sha, "fix/fork-pr"),
+            &format!("/centinela fix-nits {sha}"),
+        );
+        assert!(ok, "stderr: {stderr}");
+        assert_eq!(output, "allowed=false\n");
+        assert!(
+            comments.contains("refuses to check out or run tests on external fork branches"),
+            "missing fork refusal comment: {comments}"
+        );
+    }
+
+    // Mismatched or missing SHA in trigger comment is denied.
+    for comment in [
+        format!("/centinela fix-nits {other_sha}"),
+        "/centinela fix-nits".to_owned(),
+    ] {
+        let (ok, output, _, stderr) = run_guard(
+            &pr("open", serde_json::json!({ "id": 100 }), sha, "fix/nits-check"),
+            &comment,
+        );
+        assert!(ok, "stderr: {stderr}");
+        assert_eq!(output, "allowed=false\n");
+    }
+
+    // Unsafe head.ref values and multi-line head.sha fail safety validation.
+    for bad_ref in [
+        "fix/../escape",
+        "fix/trailing/",
+        "fix/branch.lock",
+        "fix/good\nINJECTED=1",
+        "fix/good\rINJECTED=1",
+    ] {
+        let (ok, output, comments, stderr) = run_guard(
+            &pr("open", serde_json::json!({ "id": 100 }), sha, bad_ref),
+            &format!("/centinela fix-nits {sha}"),
+        );
+        assert!(ok, "bad_ref={bad_ref:?} stderr: {stderr}");
+        assert_eq!(output, "allowed=false\n", "bad_ref={bad_ref:?}");
+        assert!(
+            comments.contains("failed safety validation"),
+            "bad_ref={bad_ref:?} comments: {comments}"
+        );
+    }
+    for bad_sha in [format!("{sha}\nINJECTED=1"), format!("{sha}\rINJECTED=1")] {
+        let (ok, output, comments, stderr) = run_guard(
+            &pr("open", serde_json::json!({ "id": 100 }), &bad_sha, "fix/good"),
+            &format!("/centinela fix-nits {sha}"),
+        );
+        assert!(ok, "bad_sha={bad_sha:?} stderr: {stderr}");
+        assert_eq!(output, "allowed=false\n", "bad_sha={bad_sha:?}");
+        assert!(
+            comments.contains("failed safety validation"),
+            "bad_sha={bad_sha:?} comments: {comments}"
+        );
+    }
+
+    // Malformed JSON, non-object payloads, empty response, and trailing garbage fail closed.
+    let trailing_garbage = format!(
+        "{} {{\"bad",
+        pr("open", serde_json::json!({ "id": 100 }), sha, "fix/good")
+    );
+    for bad_payload in ["{not json", "null", "[]", "", trailing_garbage.as_str()] {
+        let (ok, output, _, _) = run_guard(bad_payload, &format!("/centinela fix-nits {sha}"));
+        assert!(!ok, "expected failure for payload: {bad_payload:?}");
+        assert!(
+            !output.contains("allowed=true"),
+            "allowed=true leaked for payload {bad_payload:?}: {output}"
+        );
+    }
+
+    // Missing jq fails fast with an explicit error annotation before writing outputs.
+    let dir = TempDir::new("exec-guard-no-jq");
+    let output_path = dir.path().join("github_output");
+    fs::write(&output_path, "").unwrap();
+    let out = Command::new("/bin/bash")
+        .args(["-e", "-c", &script])
+        .current_dir(dir.path())
+        .env("PATH", "")
+        .env("GITHUB_OUTPUT", &output_path)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "expected failure when jq is absent");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("::error::jq is required"),
+        "missing jq error annotation: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(fs::read_to_string(&output_path).unwrap().is_empty());
+}
