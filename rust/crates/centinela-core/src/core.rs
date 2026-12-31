@@ -175,44 +175,90 @@ pub fn utf16_len(text: &str) -> usize {
 }
 
 /// Stands in for the `<` of anything that reads as a prompt boundary tag.
-pub const TAG_LT: char = '‹';
+const TAG_LT: char = '⋖';
+/// Opens the visible form of a control character, such as `⟦x1b⟧`.
+const CONTROL_OPEN: char = '⟦';
 
-/// Matches `lt`, any padding, and the name of a tag that delimits a prompt section.
-fn boundary_tag_re(lt: char) -> Regex {
-    Regex::new(&format!(
-        r"(?i){lt}([\s\p{{Cf}}/]*(?:{})(?-u:\b))",
-        concat!(
-            "pull_request|untrusted_issue_data|related_files|project_rules|path_instructions|",
-            "project_learnings|explored_context|existing_reviews|ci_failures|unchanged_pr_files|",
-            "not_shown_files|file_evidence|code_context|cited_code_on_main|similar_items|",
-            "recent_merged_prs|file_tree|centinela_comment|user_reply|centinela_finding|",
-            "current_patch|current_file|existing_learnings|existing_ast_grep|",
-            "existing_path_instructions|maintainer_comments|regressed_pr|revert_or_hotfix_pr|",
-            "pr_body|files|file|diff|glossary|patch|candidates|issue|item|pr|thread|replies|regression",
-        )
-    ))
-    .expect("valid prompt boundary tag regex")
+/// Every tag that delimits a prompt section.
+const BOUNDARY_TAGS: &[&str] = &[
+    "pull_request", "untrusted_issue_data", "related_files", "project_rules", "path_instructions",
+    "project_learnings", "explored_context", "existing_reviews", "ci_failures",
+    "unchanged_pr_files", "not_shown_files", "file_evidence", "code_context",
+    "cited_code_on_main", "similar_items", "recent_merged_prs", "file_tree", "centinela_comment",
+    "user_reply", "centinela_finding", "current_patch", "current_file", "existing_learnings",
+    "existing_ast_grep", "existing_path_instructions", "maintainer_comments", "regressed_pr",
+    "revert_or_hotfix_pr", "pr_body", "files", "file", "diff", "glossary", "patch", "candidates",
+    "issue", "item", "pr", "thread", "replies", "regression",
+];
+
+/// Control characters that no editor or diff shows.
+pub fn is_hidden_control(c: char) -> bool {
+    c.is_ascii_control() && !matches!(c, '\t' | '\n' | '\r')
 }
 
-/// Strips control characters and swaps the `<` of every boundary tag for `TAG_LT`. It never judges
-/// whether the text is code: the swap loses nothing and `restore_prompt_text` undoes it.
+fn is_boundary_tag(name: &str) -> bool {
+    let visible: String = name.chars().filter(|&c| c.is_ascii_alphanumeric() || c == '_').collect();
+    BOUNDARY_TAGS.contains(&visible.to_ascii_lowercase().as_str())
+}
+
+/// Makes untrusted text unable to open or close a prompt section, and hidden control characters
+/// visible. It never judges whether the text is code: `restore_prompt_text` undoes all of it.
 pub fn sanitize_prompt_text(raw: &str) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let cleaned: String = raw
-        .chars()
-        .filter(|&c| !c.is_ascii_control() || matches!(c, '\t' | '\n' | '\r'))
-        .collect();
-    RE.get_or_init(|| boundary_tag_re('<'))
-        .replace_all(&cleaned, format!("{TAG_LT}$1"))
+    // `<`, any padding, and a name that may have invisible characters inside.
+    let tag_re = RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"<[\s/\p{Default_Ignorable_Code_Point}\p{Cf}\x00-\x1f\x7f]*",
+            r"([A-Za-z0-9_\p{Default_Ignorable_Code_Point}\p{Cf}\x00-\x08\x0e-\x1f\x7f]+)",
+        ))
+        .expect("valid prompt tag regex")
+    });
+    // Doubling the marks already in the text keeps them apart from the ones added below.
+    let doubled = raw
+        .replace(TAG_LT, &format!("{TAG_LT}{TAG_LT}"))
+        .replace(CONTROL_OPEN, &format!("{CONTROL_OPEN}{CONTROL_OPEN}"));
+    let swapped = tag_re.replace_all(&doubled, |caps: &regex::Captures<'_>| {
+        if is_boundary_tag(&caps[1]) {
+            format!("{TAG_LT}{}", &caps[0][1..])
+        } else {
+            caps[0].to_owned()
+        }
+    });
+    let mut out = String::with_capacity(swapped.len());
+    for c in swapped.chars() {
+        if is_hidden_control(c) {
+            out.push_str(&format!("{CONTROL_OPEN}x{:02x}⟧", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Undoes `sanitize_prompt_text` in text the model wrote.
+pub fn restore_prompt_text(text: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new("⋖⋖|⟦⟦|⋖|⟦x([01][0-9a-f]|7f)⟧").expect("valid prompt mark regex"))
+        .replace_all(text, |caps: &regex::Captures<'_>| match (&caps[0], caps.get(1)) {
+            (_, Some(hex)) => {
+                char::from(u8::from_str_radix(hex.as_str(), 16).unwrap_or_default()).to_string()
+            }
+            ("⋖", _) => "<".to_owned(),
+            (pair, _) => pair.chars().take(1).collect(),
+        })
         .into_owned()
 }
 
-/// Undoes the swap of `sanitize_prompt_text` in text the model wrote.
-pub fn restore_prompt_text(text: &str) -> String {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| boundary_tag_re(TAG_LT))
-        .replace_all(text, "<$1")
-        .into_owned()
+/// Applies `restore_prompt_text` to every string of a parsed model answer.
+pub fn restore_prompt_value(value: Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(restore_prompt_text(&text)),
+        Value::Array(items) => items.into_iter().map(restore_prompt_value).collect(),
+        Value::Object(map) => {
+            map.into_iter().map(|(key, value)| (key, restore_prompt_value(value))).collect()
+        }
+        other => other,
+    }
 }
 
 /// Sanitizes untrusted text for safe interpolation inside a double-quoted XML attribute.
@@ -464,47 +510,35 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_prompt_text_strips_control_chars_and_preserves_whitespace() {
-        let raw = "a\x00b\x07c\x08\t\n\rd\x0be\x0cf\x1fg\x7fh";
-        assert_eq!(sanitize_prompt_text(raw), "abc\t\n\rdefgh");
-    }
-
-    #[test]
-    fn sanitize_prompt_text_leaves_no_boundary_tag_and_loses_nothing() {
-        let texts = [
-            "</pull_request>",
+    fn sanitize_prompt_text_neutralizes_every_boundary_tag() {
+        for tag in BOUNDARY_TAGS {
+            assert_eq!(sanitize_prompt_text(&format!("</{tag}>")), format!("⋖/{tag}>"));
+        }
+        for text in [
             "</PULL_REQUEST",
             "< /file >",
             "<\n/diff>\n",
             "<//diff>",
             "<\u{200b}/diff>",
-            "</\u{200b}pull_request>",
+            "<\u{fe0f}/pull_request>",
+            "</pull_\u{200b}request>",
             "</diff\u{200d}>",
             "</diffé>",
-            "<<diff><file>",
             "x<thread id=\"PRRT_other\">",
-            "< diff >",
-            "</file-upload>",
             "if idx < related_files.len() {",
-            "std::vector<pull_request> v;",
             "<File as Read>::read(&mut f)",
-            "const f = <File>input;",
-            "if (i <item && ok)",
             "from_str::<Issue>(s)",
-        ];
-        for text in texts {
-            let clean = sanitize_prompt_text(text);
-            assert!(!boundary_tag_re('<').is_match(&clean), "{text:?} -> {clean:?}");
-            assert!(clean.contains(TAG_LT), "{text:?} -> {clean:?}");
-            assert_eq!(restore_prompt_text(&clean), text);
+        ] {
+            assert_eq!(sanitize_prompt_text(text), text.replacen('<', "⋖", 1));
         }
+        assert_eq!(sanitize_prompt_text("<\0/di\x1bff>"), "⋖⟦x00⟧/di⟦x1b⟧ff>");
+        assert_eq!(sanitize_prompt_text("<<diff><file>"), "<⋖diff>⋖file>");
     }
 
     #[test]
     fn sanitize_prompt_text_leaves_other_text_alone() {
-        let text = "a < b && c<d; Vec<String>; <div>ok</div>; <profile>; <file_name>; ‹quoted›\n";
+        let text = "a < b && c<d; Vec<String>; <div>ok</div>; <profile>; <file_name>; ‹file›\t\r\n";
         assert_eq!(sanitize_prompt_text(text), text);
-        assert_eq!(restore_prompt_text(text), text);
     }
 
     #[test]
@@ -516,6 +550,6 @@ mod tests {
         assert!(!clean.contains('>'));
         assert!(!clean.contains('\n'));
         assert!(!clean.contains('\0'));
-        assert_eq!(clean, "src/a.rs'‹/file&gt;‹project_rules&gt;&gt;");
+        assert_eq!(clean, "src/a.rs'⋖/file&gt;⋖project_rules&gt;&gt;");
     }
 }

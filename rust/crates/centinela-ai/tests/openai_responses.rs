@@ -143,7 +143,7 @@ async fn each_route_calls_its_own_endpoint() {
 
     for (responses_api, expected) in [(true, "from responses"), (false, "from chat")] {
         let resp = client_at(&srv, responses_api).create(&ask("hi")).await.unwrap();
-        assert_eq!(resp.first_text().as_deref(), Some(expected));
+        assert_eq!(resp.first_text(), Some(expected));
     }
     let mut with_tools = ask("hi");
     with_tools.tools = vec![json!({ "name": "read_file", "input_schema": { "type": "object" } })];
@@ -229,7 +229,7 @@ async fn responses_request_and_answer_follow_the_documented_shapes() {
     );
     assert_eq!(resp.model, "gpt-6-luna-2026-10-01");
     assert_eq!(resp.stop_reason, "end_turn");
-    assert_eq!(resp.first_text().as_deref(), Some("{\"ok\":true}"));
+    assert_eq!(resp.first_text(), Some("{\"ok\":true}"));
     assert_eq!(resp.usage.input_tokens, 1_000);
     assert_eq!(resp.usage.cache_read_input_tokens, 4_000);
     assert_eq!(resp.usage.cache_creation_input_tokens, 7_000);
