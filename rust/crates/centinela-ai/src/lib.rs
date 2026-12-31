@@ -5,7 +5,7 @@ macro_rules! with_mark_note {
     ($prompt:expr) => {
         concat!(
             $prompt,
-            " Untrusted text is shown escaped: `⋖` is a `<` that would look like a prompt tag, `⋖⋖` is a real `⋖`, and `⟦x1b⟧` is the raw control character with that hex code. Read it that way, keep the same form when you quote it, and never report the escaping itself. A raw control character in code is real: call it by its name, such as ESC, and do not put it in a suggestion, rule or pattern. A path or attribute also has XML escapes, such as `&quot;` or `&#10;`: copy a path exactly as shown."
+            " Untrusted text is shown escaped: `⋖` is a `<` that would look like a prompt tag, `⋖⋖` is a real `⋖`, and `⟦x1b⟧` is the raw control character with that hex code. Read it that way, keep the same form when you quote it, and never report the escaping itself. A raw control character in code is real: call it by its name, such as ESC, and do not put it in a suggestion, rule or pattern. A path or attribute also has XML escapes, such as `&quot;` or `&#10;`: copy that form exactly in a path field, such as `file`, but write the real characters in code and suggestions. Code is not XML-escaped, so an `&amp;` in it is real."
         )
     };
 }

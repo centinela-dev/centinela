@@ -338,6 +338,36 @@ pub fn restore_xml_attr(text: &str) -> String {
     .into_owned()
 }
 
+/// How a model that copies a path from the prompt writes it, when that is not its real form.
+fn escaped_form(name: &str) -> Option<String> {
+    Some(restore_prompt_text(&sanitize_xml_attr(name))).filter(|shown| shown != name)
+}
+
+/// Matches `pattern` where it is not part of a longer word.
+fn whole_match(pattern: &str) -> Option<Regex> {
+    Regex::new(&format!(
+        r"(?-u:\b{{start-half}})(?:{pattern})(?-u:\b{{end-half}})"
+    ))
+    .ok()
+}
+
+/// Whether `code` has the escaped form of a file or folder name of `paths`, with or without its
+/// extension, that the code it `replaces` does not have.
+pub fn adds_escaped_path(code: &str, replaces: &str, paths: &[String]) -> bool {
+    let adds = |name: &str| {
+        escaped_form(name)
+            .filter(|form| code.contains(form) && !replaces.contains(form))
+            .is_some_and(|form| {
+                whole_match(&regex::escape(&form)).is_none_or(|re| re.is_match(code))
+            })
+    };
+    code.contains('&')
+        && paths
+            .iter()
+            .flat_map(|path| path.split('/'))
+            .any(|name| adds(name) || name.match_indices('.').any(|(dot, _)| adds(&name[..dot])))
+}
+
 /// Puts `paths`, and their file names, back in model prose that copied the form `sanitize_xml_attr`
 /// shows. Other escapes stay, and so do those of hidden characters. Sanitize the result after it.
 pub fn restore_shown_paths(prose: &str, paths: &[String]) -> String {
@@ -350,10 +380,9 @@ pub fn restore_shown_paths(prose: &str, paths: &[String]) -> String {
         .flat_map(|p| [Some(p.as_str()), p.rsplit('/').next()])
         .flatten()
     {
-        let shown = restore_prompt_text(&sanitize_xml_attr(name));
-        if shown == name || !prose.contains(&shown) {
+        let Some(shown) = escaped_form(name).filter(|form| prose.contains(form)) else {
             continue;
-        }
+        };
         let real = name.chars().map(|c| {
             let escaped = sanitize_xml_attr(c.encode_utf8(&mut [0; 4]));
             if escaped.starts_with("&#") {
@@ -372,9 +401,8 @@ pub fn restore_shown_paths(prose: &str, paths: &[String]) -> String {
         .map(|form| regex::escape(form))
         .collect::<Vec<_>>()
         .join("|");
-    let whole = format!(r"(?-u:\b{{start-half}})(?:{any})(?-u:\b{{end-half}})");
-    match Regex::new(&whole) {
-        Ok(re) if !forms.is_empty() => re
+    match whole_match(&any) {
+        Some(re) if !forms.is_empty() => re
             .replace_all(prose, |caps: &regex::Captures<'_>| {
                 real_of[&caps[0]].clone()
             })

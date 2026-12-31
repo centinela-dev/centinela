@@ -5,7 +5,9 @@ use centinela_core::checks::{
     TypoInfo, check_issue, check_pull_request_with_warn,
 };
 use centinela_core::config::{parse_config_with_warn, resolve_config_with_warn};
-use centinela_core::core::{restore_shown_paths, sanitize_prompt_text, sanitize_xml_attr};
+use centinela_core::core::{
+    adds_escaped_path, restore_shown_paths, sanitize_prompt_text, sanitize_xml_attr,
+};
 use centinela_core::hygiene::{
     BranchPrInfo, CheckRunInfo, OpenPullInfo, check_branch_state, check_ci_failures,
     check_migration_collisions, check_pr_overlap,
@@ -199,6 +201,11 @@ fn evaluate_case(entry: &Value) -> CaseOutcome {
         add_found(format!("path:{}", sanitize_xml_attr(text)));
         let paths = str_vec_field(entry, "paths");
         add_found(format!("answer:{}", restore_shown_paths(text, &paths)));
+        let replaces = entry.get("replaces").and_then(Value::as_str).unwrap_or("");
+        add_found(format!(
+            "suggestion-dropped:{}",
+            adds_escaped_path(text, replaces, &paths)
+        ));
     } else {
         let files: Vec<PrFile> = entry
             .get("files")

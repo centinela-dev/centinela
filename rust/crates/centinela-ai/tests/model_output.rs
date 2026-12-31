@@ -9,14 +9,14 @@ use centinela_ai::providers::{
 };
 use centinela_ai::review::{
     BuildPromptInput, PrContext, RenderAiCommentInput, RuleDoc, ask_claude, build_prompt,
-    load_file_contents, render_ai_comment, tier_model, verifier_model,
+    load_file_contents, plan_inline, render_ai_comment, tier_model, valid_findings, verifier_model,
 };
 use centinela_core::checks::PrFile;
 use centinela_core::config::resolve_config;
 use centinela_core::core::{sanitize_prompt_text, utf16_len};
 use centinela_github::client::GitHubClient;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::time::Duration;
@@ -140,7 +140,7 @@ async fn answers_name_a_path_in_its_real_form() {
         .result
         .unwrap();
     assert_eq!(answer["findings"][0]["file"], name);
-    assert_eq!(answer["findings"][0]["suggestion"], "\"src/r&amp;d.ts\"");
+    assert_eq!(answer["findings"][0]["suggestion"], "");
     for field in [
         "/summary",
         "/findings/0/title",
@@ -316,6 +316,84 @@ async fn a_streamed_character_or_line_break_split_between_chunks_survives() {
 }
 
 #[tokio::test]
+async fn a_suggestion_never_writes_an_escaped_path_into_the_code() {
+    let cfg = resolve_config(&json!({})).unwrap();
+    let name = "src/r&d/a&b.test.ts";
+    for (old_line, suggestion, offered) in [
+        (
+            "import x from 'y';",
+            "import x from './r&amp;d/a&amp;b.test.ts';",
+            false,
+        ),
+        (
+            "import x from 'y';",
+            "import x from './a&amp;b.test';",
+            false,
+        ),
+        ("import x from 'y';", "import x from './a&amp;b';", false),
+        ("import x from 'y';", "import x from './r&amp;d';", false),
+        (
+            "<p>a&amp;b</p>",
+            "<a href='a&amp;b.test.ts'>a&amp;b</a>",
+            false,
+        ),
+        ("import x from 'y';", "import x from './a&b.test';", true),
+        (
+            "<p>Terms</p>",
+            "<p>Terms &amp; data&amp;b &lt;T&gt;</p>",
+            true,
+        ),
+        ("<p>a&amp;b</p>", "<b>a&amp;b</b>", true),
+    ] {
+        let file = PrFile {
+            patch: Some(format!("@@ -1,1 +1,2 @@\n a\n+{old_line}")),
+            ..changed(name)
+        };
+        let srv = MockServer::start().await;
+        let review = json!({ "summary": "S", "findings": [{
+            "file": "src/r&amp;d/a&amp;b.test.ts", "startLine": 0, "line": 2, "category": "security",
+            "severity": "maintainer", "title": "T", "detail": "D", "suggestion": suggestion
+        }] });
+        let (model, _) = model_answering(&srv, &review.to_string()).await;
+        let prompt = build_prompt(&BuildPromptInput {
+            pr: &pr(),
+            files: std::slice::from_ref(&file),
+            unchanged_files: &[],
+            rules: &[],
+            path_instructions: &[],
+            learnings: &[],
+            glossary: &[],
+            existing_reviews: &[],
+            ci_failures: &[],
+            linked_issues: &[],
+            explored_context: "",
+            contents: &BTreeMap::new(),
+            related: &BTreeMap::new(),
+            stack: &[],
+            language: "en",
+            max_input_tokens: None,
+            config: &cfg,
+        });
+        let answer = ask_claude(&model, &prompt, &cfg, "fast")
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        let findings = valid_findings(&answer, &prompt.files);
+        let plan = plan_inline(&findings, &[file], &HashSet::new(), true, "assertive");
+        let expected = if offered { suggestion } else { "" };
+        assert_eq!(plan.inline.len(), 1, "the finding stays: {suggestion}");
+        assert_eq!(plan.inline[0].suggestion, expected, "{suggestion}");
+        let agent_prompt = review_comment_for(&prompt.files, &answer, true);
+        assert!(
+            agent_prompt.contains("Prompt for AI Agents"),
+            "{agent_prompt}"
+        );
+        assert_eq!(agent_prompt.contains(suggestion), offered, "{agent_prompt}");
+    }
+}
+
+#[tokio::test]
 async fn an_issue_answer_in_any_json_fence_is_read() {
     let answer = json!({
         "kind": "bug", "labels": [], "duplicateOf": null, "fixedByPr": null, "closeIfFixed": false,
@@ -410,6 +488,10 @@ fn provider_settings_ignore_variables_that_are_not_unicode() {
 }
 
 fn review_comment(files: &[String], result: &Value) -> String {
+    review_comment_for(files, result, false)
+}
+
+fn review_comment_for(files: &[String], result: &Value, show_agent_prompt: bool) -> String {
     render_ai_comment(&RenderAiCommentInput {
         head: "abcdef1",
         language: "en",
@@ -426,7 +508,7 @@ fn review_comment(files: &[String], result: &Value) -> String {
         formality: "usted",
         profile: "assertive",
         linked_issues: &[],
-        show_agent_prompt: false,
+        show_agent_prompt,
         cost: None,
         cost_usd: None,
         show_cost: false,

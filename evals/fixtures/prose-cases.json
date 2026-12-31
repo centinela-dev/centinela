@@ -163,6 +163,30 @@
     }
   },
   {
+    "id": "suggestion-with-an-escaped-path-dropped",
+    "kind": "prose",
+    "paths": ["src/r&d.ts"],
+    "text": "import x from './r&amp;d'",
+    "replaces": "import x from './y'",
+    "expect": {
+      "mustFind": [
+        "suggestion-dropped:true"
+      ]
+    }
+  },
+  {
+    "id": "suggestion-with-real-escaped-markup-kept",
+    "kind": "prose",
+    "paths": ["src/r&d.ts"],
+    "text": "<b>r&amp;d &amp; more</b>",
+    "replaces": "<p>r&amp;d</p>",
+    "expect": {
+      "mustFind": [
+        "suggestion-dropped:false"
+      ]
+    }
+  },
+  {
     "id": "prompt-ordinary-path-unchanged",
     "kind": "prose",
     "text": "src/it's [id]/página.ts",

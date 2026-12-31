@@ -16,7 +16,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use centinela_core::checks::PrFile;
 use centinela_core::core::{
-    clip_prompt_text, has_prompt_mark, restore_prompt_text, restore_prompt_value,
+    adds_escaped_path, clip_prompt_text, has_prompt_mark, restore_prompt_text, restore_prompt_value,
     restore_shown_paths, restore_xml_attr,
     sanitize_prompt_text, sanitize_xml_attr, show_hidden_controls, slice_utf16, utf16_len,
 };
@@ -261,6 +261,8 @@ pub struct BuiltPrompt {
     pub files: Vec<String>,
     /// Every path the prompt shows, in its real form.
     pub shown_paths: Vec<String>,
+    /// The patch of each file in `files`.
+    pub patches: HashMap<String, String>,
     pub full_files: usize,
     pub related_files: usize,
     pub learnings_count: usize,
@@ -1160,6 +1162,11 @@ pub fn build_prompt(input: &BuildPromptInput<'_>) -> BuiltPrompt {
     .map(str::to_owned)
     .collect();
 
+    let patches = reviewed
+        .iter()
+        .map(|f| (f.filename.clone(), f.patch.clone().unwrap_or_default()))
+        .collect();
+
     BuiltPrompt {
         system: SYSTEM_PROMPT.to_owned(),
         user,
@@ -1169,6 +1176,7 @@ pub fn build_prompt(input: &BuildPromptInput<'_>) -> BuiltPrompt {
         too_large: tokens > effective_limit_tokens,
         files: reviewed_vec,
         shown_paths,
+        patches,
         full_files: shown.len(),
         related_files: context.len(),
         learnings_count: input.learnings.len(),
@@ -2122,6 +2130,7 @@ pub async fn ask_claude(
         Ok(mut parsed) => {
             restore_finding_paths(&mut parsed, &prompt.files);
             restore_prose_paths(&mut parsed, &prompt.shown_paths);
+            drop_escaped_suggestions(&mut parsed, prompt);
             Ok(AskOutcome {
                 result: Some(parsed),
                 error: None,
@@ -2167,7 +2176,8 @@ fn restore_finding_paths(answer: &mut Value, files: &[String]) {
     }
 }
 
-/// Puts the real paths in the prose of a review answer. `suggestion` is code, so it stays as it is.
+/// Puts the real paths in the prose of a review answer. `suggestion` is code: an `&amp;` in it can
+/// be real, so `drop_escaped_suggestions` handles it.
 fn restore_prose_paths(answer: &mut Value, paths: &[String]) {
     let restore = |item: &mut Value, keys: &[&str]| {
         for key in keys {
@@ -2304,12 +2314,40 @@ pub fn commentable_lines(patch: &str) -> HashSet<i64> {
     new_file_lines(patch).into_iter().map(|(line, _)| line).collect()
 }
 
+/// The new-file lines a suggestion would replace.
+fn replaced_lines(start_line: i64, line: i64, patch: &str) -> Vec<&str> {
+    let start = if start_line > 0 {
+        start_line.min(line)
+    } else {
+        line
+    };
+    let lines = new_file_lines(patch).into_iter();
+    lines
+        .filter(|(n, _)| (start..=line).contains(n))
+        .map(|(_, text)| text)
+        .collect()
+}
+
 /// Whether the lines a suggestion would replace hold text the prompt could not show as it is.
 fn replaces_marked_line(f: &AiFinding, patch: &str) -> bool {
-    let start = if f.start_line > 0 { f.start_line.min(f.line) } else { f.line };
-    new_file_lines(patch)
+    replaced_lines(f.start_line, f.line, patch)
         .into_iter()
-        .any(|(line, text)| (start..=f.line).contains(&line) && has_prompt_mark(text))
+        .any(has_prompt_mark)
+}
+
+/// Empties each suggestion that would write the escaped form of a path into the code. It works on
+/// the answer, so the suggestion also stays out of the agent prompt.
+fn drop_escaped_suggestions(answer: &mut Value, prompt: &BuiltPrompt) {
+    let findings = answer.get_mut("findings").and_then(Value::as_array_mut);
+    for finding in findings.into_iter().flatten() {
+        let text = |key: &str| finding.get(key).and_then(Value::as_str).unwrap_or("");
+        let number = |key: &str| finding.get(key).and_then(Value::as_i64).unwrap_or(0);
+        let patch = prompt.patches.get(text("file")).map_or("", String::as_str);
+        let replaced = replaced_lines(number("startLine"), number("line"), patch).join("\n");
+        if adds_escaped_path(text("suggestion"), &replaced, &prompt.shown_paths) {
+            finding["suggestion"] = json!("");
+        }
+    }
 }
 
 pub fn finding_fingerprint(f: &AiFinding) -> String {
