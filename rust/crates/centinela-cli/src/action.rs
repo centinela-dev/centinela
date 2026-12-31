@@ -4335,11 +4335,13 @@ pub async fn run_learn(
     let is_private = repo_info.get("private").and_then(Value::as_bool) != Some(false);
     let local_path = local_learnings_path(config);
 
-    let (local_text, (packs, tracked)) = tokio::join!(
+    let (local_text, stack) = tokio::join!(
         client.file_at(local_path, base_branch),
-        async { load_stack(client, base_branch, config).await.unwrap_or_default() },
+        load_stack(client, base_branch, config),
     );
     let current_local = learnings_to_update(local_path, local_text)?;
+    // Without the stacks, the hub rules of each stack would be missing from the run.
+    let (packs, tracked) = stack.map_err(|e| format!("could not read the repository tree: {e}"))?;
     let since = current_local.get("lastHarvestAt").and_then(Value::as_str);
 
     let signals = harvest_signals(
