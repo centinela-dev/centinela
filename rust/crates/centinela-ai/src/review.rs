@@ -16,12 +16,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use centinela_core::checks::PrFile;
 use centinela_core::core::{
-    has_prompt_mark, restore_prompt_text, restore_prompt_value, sanitize_prompt_text,
-    sanitize_xml_attr, slice_utf16, utf16_len,
+    clip_prompt_text, has_prompt_mark, restore_prompt_text, restore_prompt_value, restore_xml_attr,
+    sanitize_prompt_text, sanitize_xml_attr, show_hidden_controls, slice_utf16, utf16_len,
 };
 use centinela_core::glob::GlobMatcher;
 use centinela_core::hash::sha256_hex;
-use centinela_core::learnings::{inline_code, sanitize_prose};
+use centinela_core::learnings::{inline_code, sanitize_prose, sanitize_xml_text};
 use centinela_core::walkthrough::{
     AgentPromptFinding, BudgetSection, MAX_COMMENT_CHARS, build_agent_prompt,
     enforce_comment_budget,
@@ -781,6 +781,26 @@ pub struct BuildPromptInput<'a> {
     pub config: &'a Value,
 }
 
+/// One line of `<existing_reviews>`: no field can start another line.
+fn existing_review_line(review: &Value) -> String {
+    let field = |key: &str, or: &'static str| {
+        review
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or(or)
+            .to_owned()
+    };
+    let body = field("body", "");
+    let words: Vec<&str> = body.split_whitespace().collect();
+    format!(
+        "- {} on {}:{}: {}",
+        sanitize_prompt_text(&field("user", "reviewer")),
+        sanitize_xml_attr(&field("path", "PR")),
+        review.get("line").and_then(Value::as_i64).unwrap_or(0),
+        sanitize_xml_text(&words.join(" "), 200),
+    )
+}
+
 /// Builds the full AI review prompt with explicit XML untrusted-data boundaries and cache prefix split.
 pub fn build_prompt(input: &BuildPromptInput<'_>) -> BuiltPrompt {
     let reviewed = reviewable_files(input.files, input.config);
@@ -791,8 +811,11 @@ pub fn build_prompt(input: &BuildPromptInput<'_>) -> BuiltPrompt {
         .filter(|f| !reviewed_names.contains(f.filename.as_str()))
         .map(|f| f.filename.as_str())
         .collect();
-    // Sanitized as one text: a tag must not form across two names.
-    let not_shown = sanitize_prompt_text(&skipped.join("\n"));
+    let not_shown = skipped
+        .iter()
+        .map(|f| sanitize_xml_attr(f))
+        .collect::<Vec<_>>()
+        .join("\n");
     let stack_labels: Vec<String> = input
         .stack
         .iter()
@@ -803,7 +826,7 @@ pub fn build_prompt(input: &BuildPromptInput<'_>) -> BuiltPrompt {
         .map(|f| {
             format!(
                 "--- {} ({})\n{}",
-                sanitize_prompt_text(&f.filename),
+                sanitize_xml_attr(&f.filename),
                 sanitize_prompt_text(f.status.as_deref().unwrap_or("modified")),
                 sanitize_prompt_text(f.patch.as_deref().unwrap_or(""))
             )
@@ -855,23 +878,7 @@ pub fn build_prompt(input: &BuildPromptInput<'_>) -> BuiltPrompt {
         .existing_reviews
         .iter()
         .take(20)
-        .map(|r| {
-            let clean_body =
-                sanitize_prompt_text(r.get("body").and_then(Value::as_str).unwrap_or(""));
-            let body: String = clean_body
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(200)
-                .collect();
-            format!(
-                "- {} on {}:{}: {body}",
-                sanitize_prompt_text(r.get("user").and_then(Value::as_str).unwrap_or("reviewer")),
-                sanitize_prompt_text(r.get("path").and_then(Value::as_str).unwrap_or("PR")),
-                r.get("line").and_then(Value::as_i64).unwrap_or(0),
-            )
-        })
+        .map(existing_review_line)
         .collect();
     let ci_lines: Vec<String> = input
         .ci_failures
@@ -899,7 +906,7 @@ pub fn build_prompt(input: &BuildPromptInput<'_>) -> BuiltPrompt {
         .map(|f| {
             format!(
                 "- {} ({})",
-                sanitize_prompt_text(&f.filename),
+                sanitize_xml_attr(&f.filename),
                 sanitize_prompt_text(f.status.as_deref().unwrap_or("modified"))
             )
         })
@@ -1271,6 +1278,15 @@ pub async fn execute_read_only_tool(
     pr: &PrContext,
     tracked: &[String],
 ) -> String {
+    // The prompt shows paths escaped, and tool results show them raw.
+    let path_arg = |key: &str| {
+        let path = input.get(key).and_then(Value::as_str).unwrap_or("");
+        if tracked.iter().any(|t| t == path) {
+            path.to_owned()
+        } else {
+            restore_xml_attr(path)
+        }
+    };
     match name {
         "search_code" => {
             let query: String = input
@@ -1284,11 +1300,8 @@ pub async fn execute_read_only_tool(
             if query.is_empty() {
                 return "Empty query.".to_owned();
             }
-            let prefix = input
-                .get("pathPrefix")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim_start_matches('/');
+            let prefix = path_arg("pathPrefix");
+            let prefix = prefix.trim_start_matches('/');
             let q = if prefix.is_empty() {
                 query.clone()
             } else {
@@ -1320,11 +1333,8 @@ pub async fn execute_read_only_tool(
             }
         }
         "read_file" => {
-            let file = input
-                .get("path")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim_start_matches('/');
+            let file = path_arg("path");
+            let file = file.trim_start_matches('/');
             if file.is_empty() || file.contains("..") {
                 return "Invalid path.".to_owned();
             }
@@ -1361,11 +1371,8 @@ pub async fn execute_read_only_tool(
             slice.chars().take(MAX_TOOL_OUTPUT_CHARS).collect()
         }
         "list_dir" => {
-            let dir = input
-                .get("path")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim_matches('/');
+            let dir = path_arg("path");
+            let dir = dir.trim_matches('/');
             if dir.contains("..") {
                 return "Invalid path.".to_owned();
             }
@@ -1442,11 +1449,8 @@ pub async fn execute_read_only_tool(
             }
         }
         "get_recent_commits" => {
-            let target = input
-                .get("path")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim_start_matches('/');
+            let target = path_arg("path");
+            let target = target.trim_start_matches('/');
             if target.contains("..") {
                 return "Invalid path.".to_owned();
             }
@@ -1492,6 +1496,15 @@ pub async fn execute_read_only_tool(
     }
 }
 
+/// Cuts a built prompt after a space or line break, which no mark or tag name contains.
+fn clip_built_prompt(prompt: &str, max: usize) -> &str {
+    let cut = slice_utf16(prompt, max);
+    if cut.len() == prompt.len() {
+        return prompt;
+    }
+    cut.trim_end_matches(|c: char| !c.is_whitespace())
+}
+
 /// Phase 1 agentic context exploration using read-only GitHub API tools.
 pub async fn explore_context(
     model: &ModelClient,
@@ -1532,7 +1545,7 @@ pub async fn explore_context(
 
     let explore_model = tier_model(config, model.provider(), "fast");
 
-    let clipped_user: String = prompt.user.chars().take(EXPLORE_MAX_PROMPT_CHARS).collect();
+    let clipped_user = clip_built_prompt(&prompt.user, EXPLORE_MAX_PROMPT_CHARS);
     let explore_payload = format!(
         "Inspect this PR and fetch any missing cross-file context (callers, sibling implementations, desktop/Electron policies, sync contracts, overview readers, or open overlapping PRs).\n\n{clipped_user}"
     );
@@ -1626,6 +1639,7 @@ pub async fn explore_context(
 }
 
 /// Line-based hunk splitter (zero lookahead) returning only patch hunks near candidate findings.
+/// Takes and returns raw text; the limit is on its sanitized length.
 pub fn extract_relevant_patch_hunks(
     patch: &str,
     target_findings: &[&AiFinding],
@@ -1680,7 +1694,7 @@ pub fn extract_relevant_patch_hunks(
     } else {
         picked.join("\n")
     };
-    source.chars().take(max_chars).collect()
+    clip_prompt_text(&source, max_chars).to_owned()
 }
 
 fn hunk_header_re() -> &'static Regex {
@@ -1716,15 +1730,11 @@ fn build_verifier_evidence(
         let patch_snippet = file_map
             .get(file)
             .and_then(|e| e.patch.as_deref())
-            .map(|p| {
-                let clean = sanitize_prompt_text(p);
-                extract_relevant_patch_hunks(&clean, &file_findings, 3000)
-            })
+            .map(|p| extract_relevant_patch_hunks(p, &file_findings, 3000))
             .unwrap_or_default();
         let mut snippets = Vec::new();
         if let Some(full) = contents.get(file) {
-            let clean_full = sanitize_prompt_text(full);
-            let lines: Vec<&str> = clean_full.split('\n').collect();
+            let lines: Vec<&str> = full.split('\n').collect();
             if !lines.is_empty() {
                 let per_budget = (4000 / file_findings.len().max(1)).max(600);
                 for f in &file_findings {
@@ -1732,16 +1742,13 @@ fn build_verifier_evidence(
                     let start = (base_start - 20).max(1) as usize;
                     let end = ((f.line.max(base_start) + 20) as usize).min(lines.len());
                     if start <= end {
-                        let s: String = lines[start - 1..end]
+                        let s = lines[start - 1..end]
                             .iter()
                             .enumerate()
                             .map(|(i, t)| format!("{:>5}| {t}", start + i))
                             .collect::<Vec<_>>()
-                            .join("\n")
-                            .chars()
-                            .take(per_budget)
-                            .collect();
-                        snippets.push(s);
+                            .join("\n");
+                        snippets.push(clip_prompt_text(&s, per_budget).to_owned());
                     }
                 }
             }
@@ -1752,7 +1759,12 @@ fn build_verifier_evidence(
         let open_tag = format!("<file_evidence path=\"{}\">", sanitize_xml_attr(file));
         let close_tag = "</file_evidence>";
         let code_context = snippets.join("\n...\n");
+        // Payloads stay raw until here, so every cut comes before the sanitizing.
         let wrap_evidence = |patch_body: &str, ctx_body: &str| -> String {
+            let (patch_body, ctx_body) = (
+                sanitize_prompt_text(patch_body),
+                sanitize_prompt_text(ctx_body),
+            );
             let mut parts = vec![open_tag.clone()];
             if !patch_body.is_empty() {
                 parts.push(format!("<patch>\n{patch_body}\n</patch>"));
@@ -1772,80 +1784,59 @@ fn build_verifier_evidence(
             block
         } else {
             // Clip the payloads, not the block, so the closing tags stay intact.
-            let patch_chars = patch_snippet.chars().count();
-            let ctx_chars = code_context.chars().count();
-            let overhead = block.chars().count() - patch_chars - ctx_chars;
+            let patch_chars = utf16_len(&sanitize_prompt_text(&patch_snippet));
+            let ctx_chars = utf16_len(&sanitize_prompt_text(&code_context));
+            let overhead = block_len - patch_chars - ctx_chars;
             let budget = max_chars.saturating_sub(overhead);
             // Each payload gets half, plus whatever the other one leaves unused.
             let patch_cap = patch_chars.min((budget / 2).max(budget.saturating_sub(ctx_chars)));
-            let clipped_patch: String = patch_snippet.chars().take(patch_cap).collect();
-            let clipped_ctx: String = code_context.chars().take(budget - patch_cap).collect();
-            wrap_evidence(&clipped_patch, &clipped_ctx)
+            wrap_evidence(
+                clip_prompt_text(&patch_snippet, patch_cap),
+                clip_prompt_text(&code_context, budget - patch_cap),
+            )
         };
         used += utf16_len(&final_block);
         blocks.push(final_block);
     }
 
     if !rules.is_empty() && used < max_chars {
-        let compact: String = rules
+        let texts = rules
             .iter()
-            .map(|r| {
-                let clean_text = sanitize_prompt_text(&r.text);
-                format!(
-                    "[{}]\n{}",
-                    sanitize_prompt_text(&r.file),
-                    clean_text.chars().take(1500).collect::<String>()
-                )
-            })
+            .map(|r| format!("[{}]\n{}", r.file, clip_prompt_text(&r.text, 1500)))
             .collect::<Vec<_>>()
-            .join("\n")
-            .chars()
-            .take(3000.min(max_chars.saturating_sub(used)))
-            .collect();
+            .join("\n");
+        let compact = sanitize_xml_text(&texts, 3000.min(max_chars.saturating_sub(used)));
         if !compact.is_empty() {
             used += utf16_len(&compact);
             blocks.push(format!("<project_rules>\n{compact}\n</project_rules>"));
         }
     }
-    let clean_explored = sanitize_prompt_text(explored_context);
-    if !clean_explored.is_empty() && used < max_chars {
-        let compact: String = clean_explored
-            .chars()
-            .take(2500.min(max_chars.saturating_sub(used)))
-            .collect();
+    if !explored_context.is_empty() && used < max_chars {
+        let compact = sanitize_xml_text(explored_context, 2500.min(max_chars.saturating_sub(used)));
         if !compact.is_empty() {
             used += utf16_len(&compact);
             blocks.push(format!("<explored_context>\n{compact}\n</explored_context>"));
         }
     }
-    let existing_lines: Vec<String> = existing_reviews
-        .iter()
-        .take(20)
-        .map(|r| {
-            let clean_body =
-                sanitize_prompt_text(r.get("body").and_then(Value::as_str).unwrap_or(""));
-            let body: String = clean_body
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(200)
-                .collect();
-            format!(
-                "- {} on {}:{}: {body}",
-                sanitize_prompt_text(r.get("user").and_then(Value::as_str).unwrap_or("reviewer")),
-                sanitize_prompt_text(r.get("path").and_then(Value::as_str).unwrap_or("PR")),
-                r.get("line").and_then(Value::as_i64).unwrap_or(0),
-            )
-        })
-        .collect();
-    if !existing_lines.is_empty() && used < max_chars {
-        let joined: String = existing_lines
-            .join("\n")
-            .chars()
-            .take(max_chars.saturating_sub(used).max(400))
+    if used < max_chars {
+        let mut left = (max_chars - used).max(400);
+        let mut lines: Vec<String> = existing_reviews
+            .iter()
+            .take(20)
+            .map(existing_review_line)
             .collect();
-        blocks.push(format!("<existing_reviews>\n{joined}\n</existing_reviews>"));
+        lines.retain(|line| {
+            let len = utf16_len(line) + 1;
+            let fits = len <= left;
+            left -= if fits { len } else { 0 };
+            fits
+        });
+        if !lines.is_empty() {
+            blocks.push(format!(
+                "<existing_reviews>\n{}\n</existing_reviews>",
+                lines.join("\n")
+            ));
+        }
     }
     blocks.join("\n\n")
 }
@@ -1857,7 +1848,7 @@ fn serialize_verifier_candidates(findings: &[AiFinding]) -> String {
         .map(|(index, f)| {
             json!({
                 "index": index,
-                "file": sanitize_prompt_text(&f.file),
+                "file": sanitize_xml_attr(&f.file),
                 "line": f.line,
                 "category": sanitize_prompt_text(&f.category),
                 "severity": sanitize_prompt_text(&f.severity),
@@ -1916,7 +1907,7 @@ pub async fn verify_findings(
         String::new()
     };
     let evidence_block = if slim.is_empty() {
-        prompt.user.chars().take(max_evidence).collect()
+        clip_built_prompt(&prompt.user, max_evidence).to_owned()
     } else {
         slim
     };
@@ -2096,13 +2087,16 @@ pub async fn ask_claude(
     }
     let text = resp.first_text().unwrap_or("");
     match parse_answer::<Value>(text) {
-        Ok(parsed) => Ok(AskOutcome {
-            result: Some(parsed),
-            error: None,
-            usage: resp.usage,
-            model: used_model,
-            tier: tier.to_owned(),
-        }),
+        Ok(mut parsed) => {
+            restore_finding_paths(&mut parsed, &prompt.files);
+            Ok(AskOutcome {
+                result: Some(parsed),
+                error: None,
+                usage: resp.usage,
+                model: used_model,
+                tier: tier.to_owned(),
+            })
+        }
         Err(_) => Ok(AskOutcome {
             result: None,
             error: Some("unreadable".to_owned()),
@@ -2121,15 +2115,28 @@ fn code_ref(f: &AiFinding) -> String {
     }
 }
 
+/// Puts the real path in each finding of a model answer, which copies the form the prompt shows.
+fn restore_finding_paths(answer: &mut Value, files: &[String]) {
+    let Some(findings) = answer.get_mut("findings").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for path in findings.iter_mut().filter_map(|f| f.get_mut("file")) {
+        let Some(shown) = path.as_str() else { continue };
+        let raw = restore_xml_attr(shown);
+        let real = files
+            .iter()
+            .find(|f| **f == raw)
+            .or_else(|| files.iter().find(|f| *f == shown))
+            .or_else(|| files.iter().find(|f| show_hidden_controls(f) == raw));
+        if let Some(real) = real {
+            *path = json!(real);
+        }
+    }
+}
+
 /// Keeps findings strictly pointing at files changed by this PR with valid category/severity.
 pub fn valid_findings(result: &Value, changed_files: &[String]) -> Vec<AiFinding> {
-    // The prompt shows sanitized paths, so match on that form when the exact name is not there.
-    let find_changed = |file: &str| {
-        changed_files.iter().find(|f| *f == file).or_else(|| {
-            let shown = sanitize_xml_attr(file);
-            changed_files.iter().find(|f| sanitize_xml_attr(f) == shown)
-        })
-    };
+    let find_changed = |file: &str| changed_files.iter().find(|f| *f == file);
     let Some(arr) = result.get("findings").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -2999,11 +3006,19 @@ mod tests {
         assert!(!prompt.user.contains("Rule </project_rules>"));
         assert!(!prompt.user.contains("/* </related_files> */"));
         assert!(!prompt.user.contains("rust</diff>"));
-        assert!(prompt.user.contains("dist/⋖/diff>.min.js⋖\ndiff>.min.js\n</not_shown_files>"));
+        assert!(
+            prompt
+                .user
+                .contains("dist/⋖/diff&gt;.min.js&lt;\ndiff&gt;.min.js\n</not_shown_files>")
+        );
         // A tag split between the title and the body.
         assert!(prompt.user.contains("⋖\n\n/pull_request> Body"));
-        assert!(prompt.user.contains("file=\"AGENTS.md'⋖/project_rules&gt;\""));
-        assert!(prompt.user.contains("path=\"src/a.rs'⋖/file&gt;\""));
+        assert!(
+            prompt
+                .user
+                .contains("file=\"AGENTS.md&quot;⋖/project_rules&gt;\"")
+        );
+        assert!(prompt.user.contains("path=\"src/a.rs&quot;⋖/file&gt;\""));
         // Sanitized before 200-char truncation on existing_reviews body.
         assert!(!prompt.user.contains("aaa</existing_reviews"));
         assert!(!prompt.dynamic_user.contains("Fix </pull_request>"));
@@ -3118,10 +3133,149 @@ mod tests {
             }] })
         };
         for shown in [sanitize_prompt_text(&raw), sanitize_xml_attr(&raw), raw.clone()] {
-            let answer = restore_prompt_value(finding(&shown));
+            let mut answer = restore_prompt_value(finding(&shown));
+            restore_finding_paths(&mut answer, std::slice::from_ref(&raw));
             let found = valid_findings(&answer, std::slice::from_ref(&raw));
             assert_eq!(found.first().map(|f| &f.file), Some(&raw), "{shown:?}");
         }
         assert!(valid_findings(&finding("other.ts"), &[raw]).is_empty());
+    }
+
+    #[test]
+    fn a_finding_never_moves_to_a_path_that_looks_alike() {
+        let names = [
+            "a'b.ts",
+            "a\"b.ts",
+            "src/auth.ts",
+            "src/au\nth.ts",
+            "src/au\tth.ts",
+            "src/au\u{200b}th.ts",
+            "a&b.ts",
+            "a&amp;b.ts",
+            "x\x1b.ts",
+            "x⟦x1b⟧.ts",
+        ]
+        .map(str::to_owned);
+        let files: Vec<PrFile> = names
+            .iter()
+            .map(|name| PrFile {
+                filename: name.clone(),
+                patch: Some("@@ -1,1 +1,1 @@\n+x".to_owned()),
+                ..Default::default()
+            })
+            .collect();
+        let contents: BTreeMap<String, String> = names
+            .iter()
+            .map(|name| (name.clone(), "x".to_owned()))
+            .collect();
+        let (pr, cfg) = (sample_pr(), json!({}));
+        let prompt = build_prompt(&BuildPromptInput {
+            pr: &pr,
+            files: &files,
+            unchanged_files: &[],
+            rules: &[],
+            path_instructions: &[],
+            learnings: &[],
+            glossary: &[],
+            existing_reviews: &[],
+            ci_failures: &[],
+            linked_issues: &[],
+            explored_context: "",
+            contents: &contents,
+            related: &BTreeMap::new(),
+            stack: &[],
+            language: "en",
+            max_input_tokens: None,
+            config: &cfg,
+        });
+        let between = |text: &str, start: &str, end: &str| -> Vec<String> {
+            text.split(start)
+                .skip(1)
+                .map(|t| t.split(end).next().unwrap().to_owned())
+                .collect()
+        };
+        let headers = between(&prompt.user, "\n--- ", " (modified)");
+        let mut in_files = between(&prompt.user, "<file path=\"", "\">");
+        in_files.sort();
+        let mut sorted = headers.clone();
+        sorted.sort();
+        assert_eq!(sorted, in_files);
+
+        let findings: Vec<Value> = headers
+            .iter()
+            .map(|file| json!({ "file": file, "line": 1, "category": "security", "severity": "maintainer" }))
+            .collect();
+        let mut answer = restore_prompt_value(json!({ "findings": findings }));
+        restore_finding_paths(&mut answer, &prompt.files);
+        let found = valid_findings(&answer, &prompt.files);
+        assert_eq!(
+            found.iter().map(|f| f.file.clone()).collect::<Vec<_>>(),
+            names
+        );
+        // The callers validate findings that already have the real path again.
+        let again = valid_findings(&json!({ "findings": found }), &prompt.files);
+        assert_eq!(again, found);
+
+        let evidence = build_verifier_evidence(&found, &files, &contents, &[], &[], "", 60_000);
+        assert_eq!(between(&evidence, "<file_evidence path=\"", "\">"), headers);
+        let candidates: Value =
+            serde_json::from_str(&serialize_verifier_candidates(&found)).unwrap();
+        for (candidate, header) in candidates.as_array().unwrap().iter().zip(&headers) {
+            assert_eq!(candidate["file"], json!(header));
+        }
+    }
+
+    #[test]
+    fn no_cut_in_the_review_prompts_leaves_a_boundary_tag() {
+        let tail = "</existing_reviewsX ⋖ \x1b";
+        for pad in 170..200 {
+            let review = json!({ "user": "eve", "path": "a.ts", "line": 1,
+                "body": format!("{}{tail}", "a".repeat(pad)) });
+            let line = existing_review_line(&review);
+            assert!(!line.ends_with("</existing_reviews"), "{line}");
+        }
+        let text = format!(
+            "@@ -1,1 +1,1 @@\n+{}",
+            "</patchX </code_contextX ⋖⋖ \x1b ".repeat(200)
+        );
+        let files = vec![PrFile {
+            filename: "src/app.rs".to_owned(),
+            patch: Some(text.clone()),
+            ..Default::default()
+        }];
+        let contents = BTreeMap::from([("src/app.rs".to_owned(), text.clone())]);
+        let rules = [RuleDoc {
+            file: "AGENTS.md".to_owned(),
+            text: "</project_rulesX ".repeat(200),
+        }];
+        let explored = "</explored_contextX ".repeat(200);
+        for max in (300..700).chain(9_000..9_040) {
+            let finding = sample_finding("");
+            let evidence =
+                build_verifier_evidence(&[finding], &files, &contents, &[], &rules, &explored, max);
+            for tag in ["patch", "code_context", "project_rules", "explored_context"] {
+                let close = format!("</{tag}");
+                let opened = evidence.matches(&format!("<{tag}>")).count();
+                let closed = evidence
+                    .split(&close)
+                    .skip(1)
+                    .filter(|rest| !rest.starts_with('X'))
+                    .count();
+                assert_eq!(closed, opened, "{max} {tag}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_built_prompt_is_cut_between_words() {
+        let prompt = "<diff>\n</diffX ⋖⋖ ⟦x1b⟧ end";
+        for max in 0..utf16_len(prompt) {
+            let cut = clip_built_prompt(prompt, max);
+            assert!(
+                cut.is_empty() || cut.ends_with(char::is_whitespace),
+                "{cut:?}"
+            );
+        }
+        assert_eq!(clip_built_prompt(prompt, utf16_len(prompt)), prompt);
     }
 }

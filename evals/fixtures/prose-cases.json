@@ -103,5 +103,62 @@
         "prompt:if a < b { let v: Vec<String>; } <div>ok</div> <file_name>"
       ]
     }
+  },
+  {
+    "id": "prompt-cut-never-forms-a-boundary-tag",
+    "kind": "prose",
+    "text": "still open </repliesX> now",
+    "expect": {
+      "mustFind": [
+        "prompt:still open </repliesX> now",
+        "prompt-20:still open ⋖/replies"
+      ]
+    }
+  },
+  {
+    "id": "prompt-cut-never-splits-a-mark",
+    "kind": "prose",
+    "text": "sixteen letters \u001b then",
+    "expect": {
+      "mustFind": [
+        "prompt-20:sixteen letters "
+      ]
+    }
+  },
+  {
+    "id": "prompt-path-double-quote-shown",
+    "kind": "prose",
+    "text": "src/a\"b.ts",
+    "expect": {
+      "mustFind": [
+        "path:src/a&quot;b.ts"
+      ],
+      "mustNotFind": [
+        "path:src/a'b.ts"
+      ]
+    }
+  },
+  {
+    "id": "prompt-path-line-break-shown",
+    "kind": "prose",
+    "text": "src/au\nth.ts",
+    "expect": {
+      "mustFind": [
+        "path:src/au&#10;th.ts"
+      ],
+      "mustNotFind": [
+        "path:src/auth.ts"
+      ]
+    }
+  },
+  {
+    "id": "prompt-ordinary-path-unchanged",
+    "kind": "prose",
+    "text": "src/it's [id]/página.ts",
+    "expect": {
+      "mustFind": [
+        "path:src/it's [id]/página.ts"
+      ]
+    }
   }
 ]

@@ -5,14 +5,14 @@ use centinela_core::checks::{
     TypoInfo, check_issue, check_pull_request_with_warn,
 };
 use centinela_core::config::{parse_config_with_warn, resolve_config_with_warn};
-use centinela_core::core::sanitize_prompt_text;
+use centinela_core::core::{sanitize_prompt_text, sanitize_xml_attr};
 use centinela_core::hygiene::{
     BranchPrInfo, CheckRunInfo, OpenPullInfo, check_branch_state, check_ci_failures,
     check_migration_collisions, check_pr_overlap,
 };
 use centinela_core::learnings::{
     apply_suppressions, detect_regression_pulls, escape_prose, inline_code, plan_learning_updates,
-    sanitize_prose,
+    sanitize_prose, sanitize_xml_text,
 };
 use centinela_core::packs::apply_stack;
 use centinela_core::time_util::parse_iso8601_ms;
@@ -195,6 +195,8 @@ fn evaluate_case(entry: &Value) -> CaseOutcome {
         add_found(format!("comment:{}", escape_prose(text, 700)));
         add_found(format!("code:{}", inline_code(text, 200)));
         add_found(format!("prompt:{}", sanitize_prompt_text(text)));
+        add_found(format!("prompt-20:{}", sanitize_xml_text(text, 20)));
+        add_found(format!("path:{}", sanitize_xml_attr(text)));
     } else {
         let files: Vec<PrFile> = entry
             .get("files")

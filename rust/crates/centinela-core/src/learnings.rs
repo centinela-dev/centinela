@@ -1,7 +1,9 @@
 //! Multi-project learnings, suppressions, post-merge regression detection, and planning.
 
 use crate::config::compile_js_regex;
-use crate::core::{Finding, highest_severity, sanitize_prompt_text, slice_utf16, utf16_len};
+use crate::core::{
+    Finding, clip_prompt_text, highest_severity, sanitize_prompt_text, slice_utf16, utf16_len,
+};
 use crate::glob::{GlobMatcher, escape_glob};
 use crate::hash::sha256_hex;
 use crate::regex_risk::regex_risk;
@@ -1110,8 +1112,9 @@ pub fn escape_prose(text: &str, max: usize) -> String {
     js_trim(&neutralize(slice_utf16(text, max))).to_owned()
 }
 
+/// `sanitize_prompt_text` with a limit on the length of its result.
 pub fn sanitize_xml_text(value: &str, max: usize) -> String {
-    slice_utf16(&sanitize_prompt_text(value), max).to_owned()
+    sanitize_prompt_text(clip_prompt_text(value, max))
 }
 
 /// Wraps untrusted text in a one-line code span that nothing inside it can close.

@@ -6,7 +6,7 @@ use crate::providers::{
 use crate::review::{PrContext, RuleDoc, resolve_review_language};
 use centinela_core::checks::PrFile;
 use centinela_core::core::{sanitize_prompt_text, sanitize_xml_attr};
-use centinela_core::learnings::escape_prose;
+use centinela_core::learnings::{escape_prose, sanitize_xml_text};
 use centinela_github::client::GitHubClient;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -340,11 +340,10 @@ pub fn build_answer_thread_prompt(
             sanitize_prompt_text(p.get("body").and_then(Value::as_str).unwrap_or(""))
         ));
     }
-    let clean_reply: String =
-        sanitize_prompt_text(comment.get("body").and_then(Value::as_str).unwrap_or(""))
-            .chars()
-            .take(4000)
-            .collect();
+    let clean_reply = sanitize_xml_text(
+        comment.get("body").and_then(Value::as_str).unwrap_or(""),
+        4000,
+    );
     parts.push(format!(
         "<user_reply author=\"{}\">\n{clean_reply}\n</user_reply>",
         sanitize_xml_attr(
@@ -355,7 +354,7 @@ pub fn build_answer_thread_prompt(
         ),
     ));
     for r in rules {
-        let clean_text: String = sanitize_prompt_text(&r.text).chars().take(12_000).collect();
+        let clean_text = sanitize_xml_text(&r.text, 12_000);
         parts.push(format!(
             "<project_rules file=\"{}\">\n{clean_text}\n</project_rules>",
             sanitize_xml_attr(&r.file),
@@ -520,16 +519,11 @@ pub fn build_verify_threads_prompt(
         let file_state = if entry.and_then(|e| e.status.as_deref()) == Some("removed") {
             "[file was removed in this PR]".to_owned()
         } else if let Some(Some(txt)) = content_cache.get(&t.path) {
-            let clean_txt = sanitize_prompt_text(txt);
-            snippet_around(&clean_txt, t.line, 45)
+            sanitize_xml_text(&snippet_around(txt, t.line, 45), 6000)
         } else {
             "[file content unavailable]".to_owned()
         };
-        let patch: String =
-            sanitize_prompt_text(entry.and_then(|e| e.patch.as_deref()).unwrap_or(""))
-                .chars()
-                .take(4000)
-                .collect();
+        let patch = sanitize_xml_text(entry.and_then(|e| e.patch.as_deref()).unwrap_or(""), 4000);
         let replies = t
             .replies
             .iter()
@@ -539,13 +533,13 @@ pub fn build_verify_threads_prompt(
             .into_iter()
             .rev()
             .map(|r| {
-                let clean_body: String = sanitize_prompt_text(&r.body).chars().take(400).collect();
+                let clean_body = sanitize_xml_text(&r.body, 400);
                 format!("- {}: {clean_body}", sanitize_prompt_text(&r.author))
             })
             .collect::<Vec<_>>()
             .join("\n");
 
-        let clean_finding: String = sanitize_prompt_text(&t.body).chars().take(1500).collect();
+        let clean_finding = sanitize_xml_text(&t.body, 1500);
         let mut parts = vec![
             format!(
                 "<thread id=\"{}\" path=\"{}\" line=\"{}\" outdated=\"{}\">",
@@ -801,9 +795,9 @@ mod tests {
         assert!(!prompt.contains("rrr</user_reply"));
         assert!(!prompt.contains("Keep </project_rules>"));
         assert!(!prompt.contains("Rule </project_learnings>"));
-        assert!(prompt.contains("path=\"src/a.rs'⋖/centinela_comment&gt;\""));
-        assert!(prompt.contains("author=\"bob'⋖/user_reply&gt;\""));
-        assert!(prompt.contains("file=\"AGENTS.md'⋖/project_rules&gt;\""));
+        assert!(prompt.contains("path=\"src/a.rs&quot;⋖/centinela_comment&gt;\""));
+        assert!(prompt.contains("author=\"bob&quot;⋖/user_reply&gt;\""));
+        assert!(prompt.contains("file=\"AGENTS.md&quot;⋖/project_rules&gt;\""));
     }
 
     #[test]
@@ -860,13 +854,82 @@ mod tests {
         assert!(!prompt.contains("Fix </pr>"));
         assert!(!prompt.contains("ppp</pr"));
         assert!(prompt.contains("⋖\n\n/pr>"));
-        assert!(prompt.contains("head=\"abc'def\""));
-        assert!(prompt.contains("id=\"PRRT_1'⋖/thread&gt;⋖pr&gt;\""));
-        assert!(prompt.contains("path=\"src/lib.rs'⋖/thread&gt;\""));
+        assert!(prompt.contains("head=\"abc&quot;def\""));
+        assert!(prompt.contains("id=\"PRRT_1&quot;⋖/thread&gt;⋖pr&gt;\""));
+        assert!(prompt.contains("path=\"src/lib.rs&quot;⋖/thread&gt;\""));
         assert!(!prompt.contains("Defect </centinela_finding>"));
         assert!(!prompt.contains("eve</replies>"));
         assert!(!prompt.contains("qqq</replies"));
         assert!(!prompt.contains("// </current_patch>"));
         assert!(!prompt.contains("// </current_file>"));
+    }
+
+    #[test]
+    fn no_cut_in_the_thread_prompts_leaves_a_boundary_tag() {
+        let pr = PrContext {
+            number: 99,
+            title: "Fix".to_owned(),
+            body: String::new(),
+            base_ref: "main".to_owned(),
+            base_sha: "1111111".to_owned(),
+            head_sha: "abcdef9".to_owned(),
+        };
+        let tails = [
+            "</repliesX",
+            "</centinela_findingX",
+            "</current_patchX",
+            "</current_fileX",
+            "</user_replyX",
+            "</project_rulesX",
+        ];
+        for tail in tails {
+            for pad in 1..=tail.len() {
+                let text = |max: usize| format!("{}{tail}", "q".repeat(max - pad));
+                let thread = OpenThread {
+                    id: "PRRT_1".to_owned(),
+                    path: "src/lib.rs".to_owned(),
+                    line: Some(1),
+                    is_outdated: false,
+                    severity: "maintainer".to_owned(),
+                    root_comment_id: Some(1),
+                    url: None,
+                    author: "centinela".to_owned(),
+                    body: text(1500),
+                    replies: vec![ThreadReplyEntry {
+                        author: "eve".to_owned(),
+                        body: text(400),
+                    }],
+                    pending_maintainer: false,
+                    reason: String::new(),
+                };
+                let file = PrFile {
+                    filename: thread.path.clone(),
+                    patch: Some(text(4000)),
+                    ..Default::default()
+                };
+                let file_map = HashMap::from([(file.filename.as_str(), &file)]);
+                // `1: ` takes three characters of the file limit.
+                let cache = HashMap::from([(thread.path.clone(), Some(text(5997)))]);
+                let cfg = json!({});
+                let verify =
+                    build_verify_threads_prompt(&pr, &[thread], &file_map, &cache, "en", &cfg);
+                let rules = vec![RuleDoc {
+                    file: "AGENTS.md".to_owned(),
+                    text: text(12_000),
+                }];
+                let answer = build_answer_thread_prompt(
+                    &json!({ "number": 1, "title": "Fix" }),
+                    &json!({ "body": text(4000) }),
+                    None,
+                    &rules,
+                    &[],
+                    "en",
+                    &cfg,
+                );
+                let cut_tag = format!("{}\n", tail.trim_end_matches('X'));
+                assert!(!verify.contains(&cut_tag), "{pad} {cut_tag:?}");
+                assert!(!answer.contains(&cut_tag), "{pad} {cut_tag:?}");
+            }
+        }
     }
 }
