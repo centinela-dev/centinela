@@ -1,7 +1,7 @@
 //! Multi-project learnings, suppressions, post-merge regression detection, and planning.
 
 use crate::config::compile_js_regex;
-use crate::core::{Finding, highest_severity, slice_utf16, utf16_len};
+use crate::core::{Finding, highest_severity, sanitize_prompt_text, slice_utf16, utf16_len};
 use crate::glob::{GlobMatcher, escape_glob};
 use crate::hash::sha256_hex;
 use crate::regex_risk::regex_risk;
@@ -1111,16 +1111,7 @@ pub fn escape_prose(text: &str, max: usize) -> String {
 }
 
 pub fn sanitize_xml_text(value: &str, max: usize) -> String {
-    static CTRL_RE: OnceLock<Regex> = OnceLock::new();
-    static TAG_RE: OnceLock<Regex> = OnceLock::new();
-    let ctrl_re =
-        CTRL_RE.get_or_init(|| Regex::new(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]").unwrap());
-    let tag_re = TAG_RE.get_or_init(|| {
-        Regex::new(r"(?i)<\s*/?\s*(?:existing_learnings|existing_ast_grep|existing_path_instructions|maintainer_comments|regression|regressed_pr|revert_or_hotfix_pr|pr_body|diff)\b[^>]*>").unwrap()
-    });
-    let no_ctrl = ctrl_re.replace_all(value, "");
-    let no_tags = tag_re.replace_all(&no_ctrl, "[redacted-tag]");
-    slice_utf16(&no_tags, max).to_owned()
+    slice_utf16(&sanitize_prompt_text(value), max).to_owned()
 }
 
 /// Wraps untrusted text in a one-line code span that nothing inside it can close.

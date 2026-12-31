@@ -5,6 +5,7 @@ All notable changes to Centinela are documented in this file.
 ## [Unreleased]
 
 ### Security
+- **Prompt-boundary XML tag sanitization (`rust/crates/centinela-core`, `rust/crates/centinela-ai`):** unified control-character stripping and delimiter-only XML boundary tag redaction (`sanitize_prompt_text` / `sanitize_xml_attr`) across AI review, critic verifier, issue triage, conversation reply, thread verification, and learning prompts while preserving line counts and legitimate code syntax (generics, turbofish, and `<` comparisons). Also blocks `[redacted-tag]` markers from one-click suggestions and agent prompts.
 - **Tier 2 execute workflow hardening (`.github/workflows/reusable-centinela-execute.yml`):** bumped `anthropics/claude-code-action` from `v1.0.290` to `v1.0.298` (`bbf0250c9672175517039bce8e01e0ec1dfc7b23`), replaced the five `node -e` PR-payload calls with `jq`, and made the `head.sha` and `head.ref` checks match the whole value instead of any one line.
 - **GitHub API origin pinning and same-origin redirects (`rust/crates/centinela-github`):** `GitHubClient` now validates `api_base`, pins `request()` and paginated `Link: rel="next"` URLs to `api_base`'s scheme and origin without embedded credentials, and restricts HTTP redirects to the same origin (up to 5 hops) so `Bearer` tokens are never sent off-origin or downgraded.
 

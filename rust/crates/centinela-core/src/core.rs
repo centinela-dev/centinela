@@ -174,6 +174,85 @@ pub fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
+fn prompt_boundary_tag_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)<\s*(/?)\s*(",
+            "pull_request|untrusted_issue_data|related_files|project_rules|path_instructions|",
+            "project_learnings|explored_context|existing_reviews|ci_failures|unchanged_pr_files|",
+            "file_evidence|code_context|cited_code_on_main|similar_items|recent_merged_prs|",
+            "file_tree|centinela_comment|user_reply|centinela_finding|current_patch|current_file|",
+            "existing_learnings|existing_ast_grep|existing_path_instructions|maintainer_comments|",
+            "regressed_pr|revert_or_hotfix_pr|pr_body|",
+            "files|file|diff|glossary|patch|candidates|issue|item|pr|thread|replies|regression",
+            r")\b",
+        ))
+        .expect("valid prompt boundary tag regex")
+    })
+}
+
+/// Strips control characters and neutralizes XML boundary tag delimiters while preserving line count
+/// and legitimate code constructs (generics, turbofish, and `<` comparisons).
+pub fn sanitize_prompt_text(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| {
+            let cp = c as u32;
+            !(cp <= 0x08 || cp == 0x0b || cp == 0x0c || (0x0e..=0x1f).contains(&cp) || cp == 0x7f)
+        })
+        .collect();
+    prompt_boundary_tag_re()
+        .replace_all(&cleaned, |caps: &regex::Captures<'_>| {
+            let m = caps.get(0).expect("full match");
+            let slash = &caps[1];
+            let name_match = caps.get(2).expect("tag name");
+            let name = name_match.as_str();
+            let should_redact = if !slash.is_empty() || name.contains('_') {
+                true
+            } else {
+                // Single-word opening tags redact only when they look like XML tags, not code.
+                let direct_after_lt = name_match.start() == m.start() + 1;
+                let before = &cleaned[..m.start()];
+                let preceded_by_code = before
+                    .as_bytes()
+                    .last()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    || before.ends_with("::");
+                let followed_by_delim = cleaned[m.end()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c == '>' || c == '/' || c.is_whitespace());
+                direct_after_lt && !preceded_by_code && followed_by_delim
+            };
+            if !should_redact {
+                return m.as_str().to_owned();
+            }
+            let newlines = m.as_str().bytes().filter(|&b| b == b'\n').count();
+            if newlines == 0 {
+                "[redacted-tag]".to_owned()
+            } else {
+                format!("[redacted-tag]{}", "\n".repeat(newlines))
+            }
+        })
+        .into_owned()
+}
+
+/// Sanitizes untrusted text for safe interpolation inside a double-quoted XML attribute.
+pub fn sanitize_xml_attr(raw: &str) -> String {
+    let no_ctrl: String = raw.chars().filter(|c| !c.is_ascii_control()).collect();
+    let mut out = String::with_capacity(no_ctrl.len());
+    for ch in sanitize_prompt_text(&no_ctrl).chars() {
+        match ch {
+            '"' => out.push('\''),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// The text of a `##` or `###` Markdown heading, or `None`; parsed without backtracking regexes.
 pub fn heading_of(line: &str) -> Option<String> {
     let bytes = line.as_bytes();
@@ -405,5 +484,92 @@ mod tests {
         assert_eq!(parsed.approved.as_deref(), Some("feedface"));
         assert_eq!(parsed.tree.as_deref(), Some("12345678"));
         assert_eq!(parsed.seen, Some(vec!["aa11".into(), "bb22".into()]));
+    }
+
+    #[test]
+    fn sanitize_prompt_text_strips_control_chars_and_preserves_whitespace() {
+        let raw = "a\x00b\x07c\x08\t\n\rd\x0be\x0cf\x1fg\x7fh";
+        assert_eq!(sanitize_prompt_text(raw), "abc\t\n\rdefgh");
+    }
+
+    #[test]
+    fn sanitize_prompt_text_redacts_closing_and_boundary_tags() {
+        let tags = [
+            "pull_request", "untrusted_issue_data", "diff", "files", "file", "related_files",
+            "project_rules", "path_instructions", "project_learnings", "glossary",
+            "explored_context", "existing_reviews", "ci_failures", "unchanged_pr_files",
+            "file_evidence", "patch", "code_context", "candidates", "issue",
+            "cited_code_on_main", "similar_items", "recent_merged_prs", "file_tree", "item",
+            "centinela_comment", "user_reply", "pr", "thread", "centinela_finding", "replies",
+            "current_patch", "current_file", "existing_learnings", "existing_ast_grep",
+            "existing_path_instructions", "maintainer_comments", "regression", "regressed_pr",
+            "revert_or_hotfix_pr", "pr_body",
+        ];
+        for tag in tags {
+            let closing = format!("</{tag}>");
+            assert_eq!(sanitize_prompt_text(&closing), "[redacted-tag]>", "{tag}");
+            let upper = format!("</{}>", tag.to_ascii_uppercase());
+            assert_eq!(sanitize_prompt_text(&upper), "[redacted-tag]>", "{tag}");
+        }
+
+        // Whitespace-padded, malformed, and unterminated closing tags are always redacted.
+        assert_eq!(sanitize_prompt_text("< /file >"), "[redacted-tag] >");
+        assert_eq!(sanitize_prompt_text("</ pull_request >"), "[redacted-tag] >");
+        assert_eq!(sanitize_prompt_text("</diff,>"), "[redacted-tag],>");
+        assert_eq!(sanitize_prompt_text("</pull_request/ >"), "[redacted-tag]/ >");
+        assert_eq!(sanitize_prompt_text("</project_rules:x>"), "[redacted-tag]:x>");
+        assert_eq!(sanitize_prompt_text("</pull_request"), "[redacted-tag]");
+        assert_eq!(sanitize_prompt_text("foo</file>"), "foo[redacted-tag]>");
+
+        // Underscore openers redact even when whitespace-padded.
+        assert_eq!(sanitize_prompt_text("< PROJECT_RULES >"), "[redacted-tag] >");
+        assert_eq!(sanitize_prompt_text("<project_rules/>"), "[redacted-tag]/>");
+
+        // Direct single-word openers redact; JSX is redacted as an accepted trade-off.
+        assert_eq!(sanitize_prompt_text("<file>"), "[redacted-tag]>");
+        assert_eq!(sanitize_prompt_text(r#"<file path="x">"#), r#"[redacted-tag] path="x">"#);
+        assert_eq!(sanitize_prompt_text("<diff/>"), "[redacted-tag]/>");
+        assert_eq!(sanitize_prompt_text("<Item key={x}>"), "[redacted-tag] key={x}>");
+    }
+
+    #[test]
+    fn sanitize_prompt_text_preserves_code_constructs_and_line_count() {
+        let code = concat!(
+            "let a: Vec<File> = vec![];\n",
+            "let b: Option<Item> = None;\n",
+            "let c: Result<File, io::Error> = Ok(f);\n",
+            "let d: HashMap<Item, usize> = HashMap::new();\n",
+            "let e = from_str::<Issue>(s);\n",
+            "let f = parse::<File>();\n",
+            "if len < diff + 1 {\n",
+            "    // < file\n",
+            "    let ok = a < file && i < item && j > 0;\n",
+            "    let pad = \"< file >\";\n",
+            "    let html = \"<div>ok</div>\";\n",
+            "    let x = y > 0;\n",
+            "}\n",
+        );
+        assert_eq!(sanitize_prompt_text(code), code);
+
+        let multiline = "before\n<\n/pull_request>\nafter\n";
+        let sanitized = sanitize_prompt_text(multiline);
+        assert_eq!(sanitized, "before\n[redacted-tag]\n>\nafter\n");
+        assert_eq!(
+            sanitized.matches('\n').count(),
+            multiline.matches('\n').count()
+        );
+    }
+
+    #[test]
+    fn sanitize_xml_attr_neutralizes_delimiters_quotes_and_controls() {
+        let raw = "src/a.rs\"</file>\n<project_rules>\x00>";
+        let clean = sanitize_xml_attr(raw);
+        assert!(!clean.contains('"'));
+        assert!(!clean.contains('<'));
+        assert!(!clean.contains('>'));
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\0'));
+        assert!(clean.contains("[redacted-tag]"));
+        assert!(clean.contains('&'));
     }
 }
