@@ -583,7 +583,9 @@ node() { return 127; }
 
 /// cargo-deny accepts an ignore without a reason, so each line must carry both.
 fn validate_deny_ignore_entries(toml: &str) -> Result<(), String> {
-    let entry = Regex::new(r#"^\{ id = "[^"]+", reason = "[^"]*[^"\s][^"]*" \},?$"#).unwrap();
+    let entry =
+        Regex::new(r#"^\{ id = "[^"]+", reason = "[^"]*[^"\s][^"]*"(, expiry = "[^"]+")? \},?$"#)
+            .unwrap();
     let mut lines = toml.lines().map(str::trim);
     if !lines.any(|line| line == "ignore = [") {
         return Err("write ignores as a multi-line `ignore = [` array".to_owned());
@@ -617,13 +619,15 @@ fn rust_advisories_workflow_and_deny_config_enforce_invariants() {
     );
 
     let install_script = step_script(&workflow, "Install cargo-deny");
-    assert!(install_script.contains("sha256sum --check --strict"));
+    assert!(install_script.contains("sha256sum --check --strict)\n"));
     assert!(install_script.contains("--strip-components=1"));
 
     let check_script = step_script(&workflow, "Check RustSec advisories");
-    assert!(check_script.contains("--manifest-path rust/Cargo.toml"));
-    assert!(check_script.contains("--config rust/deny.toml"));
-    assert!(check_script.contains("--locked check advisories"));
+    assert_eq!(
+        check_script.trim(),
+        r#""$RUNNER_TEMP/cargo-deny/cargo-deny" --manifest-path rust/Cargo.toml --config rust/deny.toml --locked check advisories"#
+    );
+    assert!(!workflow.contains("continue-on-error"));
 
     let on_section = workflow
         .split("\npermissions:")
@@ -656,9 +660,16 @@ fn rust_advisories_workflow_and_deny_config_enforce_invariants() {
         "rust-advisories.yml must include a schedule cron trigger"
     );
     assert!(on_section.contains("workflow_dispatch:"));
-    assert!(workflow.contains("contents: read"));
+    assert!(workflow.contains("\npermissions:\n  contents: read\n\n"));
+    assert_eq!(workflow.matches("permissions:").count(), 1);
 
-    assert!(deny.contains("[advisories]"));
+    // Another table, such as `[graph] exclude`, can hide advisories with no reason given.
+    let mut settings = deny
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'));
+    assert_eq!(settings.next(), Some("[advisories]"));
+    assert!(!settings.any(|line| line.starts_with('[')));
     assert!(
         !Regex::new(r"(?m)^\s*version\s*=").unwrap().is_match(&deny),
         "rust/deny.toml must not set deprecated version = 2"
@@ -689,8 +700,12 @@ fn rust_advisories_workflow_and_deny_config_enforce_invariants() {
     ] {
         assert!(listed(bad).is_err(), "{bad} must be rejected");
     }
-    let good = r#"{ id = "RUSTSEC-2026-0001", reason = "mitigated [upstream]" },"#;
-    assert_eq!(listed(good), Ok(()));
+    for good in [
+        r#"{ id = "RUSTSEC-2026-0001", reason = "mitigated [upstream]" },"#,
+        r#"{ id = "RUSTSEC-2026-0001", reason = "x", expiry = "2027-06-30" },"#,
+    ] {
+        assert_eq!(listed(good), Ok(()));
+    }
     assert!(
         validate_deny_ignore_entries(r#""ignore" = ["RUSTSEC-2026-0001"]"#).is_err(),
         "a list the validator cannot read must be rejected"
