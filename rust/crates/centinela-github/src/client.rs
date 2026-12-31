@@ -1054,41 +1054,29 @@ impl GitHubClient {
             .data)
     }
 
-    async fn open_pull_number(
+    /// The open pull request from `head`, a branch of the target repository itself.
+    pub async fn open_pull(
         &self,
         target_repo: Option<&str>,
         head: &str,
-    ) -> Result<Option<u64>, GitHubError> {
+    ) -> Result<Option<Value>, GitHubError> {
         let parsed = match target_repo {
             Some(r) => RepoRef::parse(r)?,
             None => self.repo.clone(),
         };
-        let target = parsed.full_name();
-        let existing = self
+        let mut existing = self
             .request(
                 Method::GET,
                 &format!(
-                    "{}/repos/{target}/pulls?state=open&head={}",
+                    "{}/repos/{}/pulls?state=open&head={}",
                     self.api_base,
+                    parsed.full_name(),
                     encode_uri_component(&format!("{}:{head}", parsed.owner))
                 ),
                 RequestOptions::default(),
             )
             .await?;
-        Ok(existing
-            .data
-            .as_array()
-            .and_then(|arr| arr.first())
-            .and_then(|p| p.get("number"))
-            .and_then(Value::as_u64))
-    }
-
-    pub async fn has_open_pull(
-        &self,
-        target_repo: Option<&str>,
-        head: &str,
-    ) -> Result<bool, GitHubError> {
-        Ok(self.open_pull_number(target_repo, head).await?.is_some())
+        Ok(existing.data.get_mut(0).map(Value::take))
     }
 
     pub async fn open_or_update_pull(
@@ -1099,12 +1087,14 @@ impl GitHubClient {
         title: &str,
         body: &str,
     ) -> Result<Value, GitHubError> {
-        let parsed = match target_repo {
-            Some(r) => RepoRef::parse(r)?,
-            None => self.repo.clone(),
+        let target = match target_repo {
+            Some(r) => RepoRef::parse(r)?.full_name(),
+            None => self.repo.full_name(),
         };
-        let target = parsed.full_name();
-        if let Some(open_num) = self.open_pull_number(target_repo, head).await? {
+        let existing = self.open_pull(target_repo, head).await?;
+        if let Some(open_num) =
+            existing.as_ref().and_then(|p| p.get("number")).and_then(Value::as_u64)
+        {
             return Ok(self
                 .request(
                     Method::PATCH,
