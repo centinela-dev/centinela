@@ -191,41 +191,28 @@ const BOUNDARY_TAGS: &[&str] = &[
     "issue", "item", "pr", "thread", "replies", "regression",
 ];
 
-/// Control characters that no editor or diff shows.
-pub fn is_hidden_control(c: char) -> bool {
-    c.is_ascii_control() && !matches!(c, '\t' | '\n' | '\r')
+/// Control characters that no editor or diff shows, C1 included.
+fn is_hidden_control(c: char) -> bool {
+    c.is_control() && !matches!(c, '\t' | '\n' | '\r')
 }
 
+/// Whether `name`, read without its invisible characters or up to one of them, is a boundary tag.
 fn is_boundary_tag(name: &str) -> bool {
-    let visible: String = name.chars().filter(|&c| c.is_ascii_alphanumeric() || c == '_').collect();
-    BOUNDARY_TAGS.contains(&visible.to_ascii_lowercase().as_str())
+    let mut visible = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            visible.push(c.to_ascii_lowercase());
+        } else if BOUNDARY_TAGS.contains(&visible.as_str()) {
+            return true;
+        }
+    }
+    BOUNDARY_TAGS.contains(&visible.as_str())
 }
 
-/// Makes untrusted text unable to open or close a prompt section, and hidden control characters
-/// visible. It never judges whether the text is code: `restore_prompt_text` undoes all of it.
-pub fn sanitize_prompt_text(raw: &str) -> String {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    // `<`, any padding, and a name that may have invisible characters inside.
-    let tag_re = RE.get_or_init(|| {
-        Regex::new(concat!(
-            r"<[\s/\p{Default_Ignorable_Code_Point}\p{Cf}\x00-\x1f\x7f]*",
-            r"([A-Za-z0-9_\p{Default_Ignorable_Code_Point}\p{Cf}\x00-\x08\x0e-\x1f\x7f]+)",
-        ))
-        .expect("valid prompt tag regex")
-    });
-    // Doubling the marks already in the text keeps them apart from the ones added below.
-    let doubled = raw
-        .replace(TAG_LT, &format!("{TAG_LT}{TAG_LT}"))
-        .replace(CONTROL_OPEN, &format!("{CONTROL_OPEN}{CONTROL_OPEN}"));
-    let swapped = tag_re.replace_all(&doubled, |caps: &regex::Captures<'_>| {
-        if is_boundary_tag(&caps[1]) {
-            format!("{TAG_LT}{}", &caps[0][1..])
-        } else {
-            caps[0].to_owned()
-        }
-    });
-    let mut out = String::with_capacity(swapped.len());
-    for c in swapped.chars() {
+/// Writes each hidden control character in its visible form.
+pub fn show_hidden_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
         if is_hidden_control(c) {
             out.push_str(&format!("{CONTROL_OPEN}x{:02x}⟧", c as u32));
         } else {
@@ -235,18 +222,41 @@ pub fn sanitize_prompt_text(raw: &str) -> String {
     out
 }
 
-/// Undoes `sanitize_prompt_text` in text the model wrote.
-pub fn restore_prompt_text(text: &str) -> String {
+/// Whether code holds a hidden control character or a mark that may stand for something else, so
+/// a copy of it from a model answer cannot be trusted to match the source.
+pub fn has_prompt_mark(code: &str) -> bool {
+    code.contains(|c| matches!(c, TAG_LT | CONTROL_OPEN) || is_hidden_control(c))
+}
+
+/// Makes untrusted text unable to open or close a prompt section, and hidden control characters
+/// visible. It never judges whether the text is code: `restore_prompt_text` puts every `<` back.
+pub fn sanitize_prompt_text(raw: &str) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new("⋖⋖|⟦⟦|⋖|⟦x([01][0-9a-f]|7f)⟧").expect("valid prompt mark regex"))
-        .replace_all(text, |caps: &regex::Captures<'_>| match (&caps[0], caps.get(1)) {
-            (_, Some(hex)) => {
-                char::from(u8::from_str_radix(hex.as_str(), 16).unwrap_or_default()).to_string()
-            }
-            ("⋖", _) => "<".to_owned(),
-            (pair, _) => pair.chars().take(1).collect(),
-        })
-        .into_owned()
+    // `<`, any padding, and a name that may have invisible characters inside.
+    let tag_re = RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"<[\s/\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}]*",
+            r"([A-Za-z0-9_\p{Default_Ignorable_Code_Point}\p{Cf}[\p{Cc}--[\t\n\r]]]+)",
+        ))
+        .expect("valid prompt tag regex")
+    });
+    // Doubling the marks already in the text keeps them apart from the ones added below.
+    let doubled = raw.replace(TAG_LT, "⋖⋖");
+    let swapped = tag_re.replace_all(&doubled, |caps: &regex::Captures<'_>| {
+        if is_boundary_tag(&caps[1]) {
+            format!("{TAG_LT}{}", &caps[0][1..])
+        } else {
+            caps[0].to_owned()
+        }
+    });
+    show_hidden_controls(&swapped)
+}
+
+/// Puts back every `<` that `sanitize_prompt_text` swapped, in text the model wrote. Control
+/// characters stay visible: the answer goes to terminals and comments.
+pub fn restore_prompt_text(text: &str) -> String {
+    let pairs: Vec<String> = text.split("⋖⋖").map(|part| part.replace(TAG_LT, "<")).collect();
+    show_hidden_controls(&pairs.join("⋖"))
 }
 
 /// Applies `restore_prompt_text` to every string of a parsed model answer.
@@ -263,9 +273,9 @@ pub fn restore_prompt_value(value: Value) -> Value {
 
 /// Sanitizes untrusted text for safe interpolation inside a double-quoted XML attribute.
 pub fn sanitize_xml_attr(raw: &str) -> String {
-    let no_ctrl: String = raw.chars().filter(|c| !c.is_ascii_control()).collect();
-    let mut out = String::with_capacity(no_ctrl.len());
-    for ch in sanitize_prompt_text(&no_ctrl).chars() {
+    let one_line = raw.replace(['\t', '\n', '\r'], "");
+    let mut out = String::with_capacity(one_line.len());
+    for ch in sanitize_prompt_text(&one_line).chars() {
         match ch {
             '"' => out.push('\''),
             '<' => out.push_str("&lt;"),
@@ -533,6 +543,9 @@ mod tests {
         }
         assert_eq!(sanitize_prompt_text("<\0/di\x1bff>"), "⋖⟦x00⟧/di⟦x1b⟧ff>");
         assert_eq!(sanitize_prompt_text("<<diff><file>"), "<⋖diff>⋖file>");
+        assert_eq!(sanitize_prompt_text("<\u{80}/diff>"), "⋖⟦x80⟧/diff>");
+        assert_eq!(sanitize_prompt_text("</pull_\u{85}request>"), "⋖/pull_⟦x85⟧request>");
+        assert_eq!(sanitize_prompt_text("<file\x0cpath='x'>"), "⋖file⟦x0c⟧path='x'>");
     }
 
     #[test]
@@ -550,6 +563,6 @@ mod tests {
         assert!(!clean.contains('>'));
         assert!(!clean.contains('\n'));
         assert!(!clean.contains('\0'));
-        assert_eq!(clean, "src/a.rs'⋖/file&gt;⋖project_rules&gt;&gt;");
+        assert_eq!(clean, "src/a.rs'⋖/file&gt;⋖project_rules&gt;⟦x00⟧&gt;");
     }
 }

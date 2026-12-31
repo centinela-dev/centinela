@@ -4,7 +4,7 @@ use crate::providers::{
     AiError, ModelClient, ModelRequest, ModelResponse, TokenUsage, parse_answer,
     resolve_model_for_provider,
 };
-use centinela_core::core::{sanitize_prompt_text, slice_utf16, utf16_len};
+use centinela_core::core::{has_prompt_mark, sanitize_prompt_text, slice_utf16, utf16_len};
 use centinela_core::glob::GlobMatcher;
 use centinela_core::learnings::{
     AST_GREP_SEVERITIES, LEARNING_CATEGORIES, detect_regression_pulls, learning_id,
@@ -650,8 +650,18 @@ fn parse_reply(resp: &ModelResponse) -> Result<Value, &'static str> {
         "max_tokens" => return Err("truncated"),
         _ => {}
     }
-    parse_answer(strip_code_fences(resp.first_text().unwrap_or("")))
-        .map_err(|_| "unreadable")
+    let mut parsed: Value = parse_answer(strip_code_fences(resp.first_text().unwrap_or("")))
+        .map_err(|_| "unreadable")?;
+    // A rule or pattern with a mark in it would never match the real code.
+    for candidates in parsed
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|answer| answer.values_mut())
+        .filter_map(Value::as_array_mut)
+    {
+        candidates.retain(|candidate| !has_prompt_mark(&candidate.to_string()));
+    }
+    Ok(parsed)
 }
 
 fn distill_model_name(model: &ModelClient, config: &Value) -> String {
@@ -1190,6 +1200,12 @@ mod tests {
         assert_eq!(
             parse_reply(&reply("end_turn", "```json\n{}\n```")),
             Ok(json!({}))
+        );
+        // A candidate with a control mark in place of real code is dropped.
+        let answer = r#"{"learnings":[{"pattern":"⟦x1b⟧\\["},{"pattern":"\u001b"},{"pattern":"Vec⋖File>"}]}"#;
+        assert_eq!(
+            parse_reply(&reply("end_turn", answer)),
+            Ok(json!({ "learnings": [{ "pattern": "Vec<File>" }] }))
         );
     }
 

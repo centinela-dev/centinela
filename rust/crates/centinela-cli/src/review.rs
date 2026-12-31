@@ -17,7 +17,7 @@ use centinela_core::checks::{
     check_sensitive, check_size,
 };
 use centinela_core::config::{parse_config_with_warn, resolve_config_with_warn};
-use centinela_core::core::{Finding, slice_utf16, utf16_len};
+use centinela_core::core::{Finding, show_hidden_controls, slice_utf16, utf16_len};
 use centinela_core::diff::{DiffFile, parse_unified_diff, untracked_entry};
 use centinela_core::enrich::{changed_dependencies, locale_gaps_with_reader, pinned_version};
 use centinela_core::packs::{apply_stack, detect_packs, manifest_paths};
@@ -852,7 +852,8 @@ pub fn format_review_output(result: &LocalReviewResult, format: &str) -> String 
             lines.push(format!("- {loc} ({}): {}{suffix}", f.category, f.title));
         }
     }
-    lines.join("\n")
+    // Paths and findings quote the reviewed code, and this text goes to a terminal.
+    show_hidden_controls(&lines.join("\n"))
 }
 
 pub fn run_review(args: &[String]) -> ExitCode {
@@ -907,5 +908,43 @@ pub fn run_review(args: &[String]) -> ExitCode {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_output_never_prints_a_hidden_control_character() {
+        let result = LocalReviewResult {
+            mode: "staged".to_owned(),
+            files: vec!["a.rs".to_owned()],
+            effort: EffortEstimate {
+                score: 1,
+                lines: 1,
+                file_count: 1,
+                layers: Vec::new(),
+                sensitive_count: 0,
+                exported_changes: 0,
+            },
+            walkthrough: None,
+            findings: vec![NormalizedFinding {
+                id: "x".to_owned(),
+                category: "security".to_owned(),
+                severity: "maintainer".to_owned(),
+                file: Some("a\x1b[2J.rs".to_owned()),
+                line: Some(1),
+                title: "Title \x1b]52;c;eA==\x07".to_owned(),
+                detail: "Detail \u{9b}2J".to_owned(),
+                source: "ai".to_owned(),
+            }],
+            ai_findings: Vec::new(),
+        };
+        let text = format_review_output(&result, "text");
+        assert!(
+            text.ends_with("- a⟦x1b⟧[2J.rs:1 (security): Title ⟦x1b⟧]52;c;eA==⟦x07⟧ — Detail ⟦x9b⟧2J"),
+            "{text:?}"
+        );
     }
 }

@@ -520,7 +520,7 @@ impl ModelResponse {
     }
 }
 
-/// Parses a JSON answer and undoes `sanitize_prompt_text` in its strings.
+/// Parses a JSON answer and applies `restore_prompt_text` to its strings.
 pub fn parse_answer<T: DeserializeOwned>(text: &str) -> serde_json::Result<T> {
     serde_json::from_value(restore_prompt_value(serde_json::from_str(text)?))
 }

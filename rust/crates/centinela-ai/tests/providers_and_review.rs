@@ -416,7 +416,7 @@ async fn explorer_verifier_budgets_and_ai_comment_render_contracts() {
     let sent = ai_srv.received_requests().await.unwrap();
     let sent = String::from_utf8_lossy(&sent[1].body).into_owned();
     assert!(sent.contains("check() {} // ⋖/pull_request>"), "{sent}");
-    assert!(sent.contains("`⋖⋖` or `⟦⟦` is a real `⋖` or `⟦`"), "{sent}");
+    assert!(sent.contains("`⋖⋖` is a real `⋖`"), "{sent}");
 
     let raw_findings = valid_findings(
         &json!({
