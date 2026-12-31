@@ -4,6 +4,9 @@ All notable changes to Centinela are documented in this file.
 
 ## [Unreleased]
 
+### Security
+- **Tier 2 execute workflow hardening (`.github/workflows/reusable-centinela-execute.yml`):** bumped `anthropics/claude-code-action` from `v1.0.290` to `v1.0.298` (`bbf0250c9672175517039bce8e01e0ec1dfc7b23`), replaced the five `node -e` PR-payload calls with `jq`, and made the `head.sha` and `head.ref` checks match the whole value instead of any one line.
+
 ### Fixed
 - **Self-learning shared cursor & stack inspection (`rust/crates/centinela-cli`, `rust/crates/centinela-github`):** shared-only learning runs now open or update the hub PR first and then persist `lastHarvestAt` in the repository's learning PR (also when the hub already holds every harvested rule, so an interrupted run recovers), merge pending rules from an open hub PR branch with hub `main` without resurrecting retired rules, and fail closed when repository stack inspection fails.
 - **Repeatable Intel macOS builds (`.github/workflows/release.yml`):** the `x86_64-apple-darwin` binary is now linked with the LLD of the pinned Rust toolchain. Apple's linker gave one of two digests at random, so a release could stop at the check of the digests pinned in `action.yml`.
