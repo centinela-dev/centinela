@@ -786,6 +786,15 @@ pub struct BuildPromptInput<'a> {
     pub config: &'a Value,
 }
 
+/// A sanitized patch under its file: it can hold any line, but never this tag.
+pub(crate) fn patch_block(path: &str, status: &str, clean_patch: &str) -> String {
+    format!(
+        "<file path=\"{}\" status=\"{}\">\n{clean_patch}\n</file>",
+        sanitize_xml_attr(path),
+        sanitize_xml_attr(status),
+    )
+}
+
 /// One line of `<existing_reviews>`: no field can start another line.
 fn existing_review_line(review: &Value) -> String {
     let field = |key: &str, or: &'static str| {
@@ -827,12 +836,10 @@ pub fn build_prompt(input: &BuildPromptInput<'_>) -> BuiltPrompt {
     let diff = reviewed
         .iter()
         .map(|f| {
-            // A patch can hold any line, but never this tag.
-            format!(
-                "<file path=\"{}\" status=\"{}\">\n{}\n</file>",
-                sanitize_xml_attr(&f.filename),
-                sanitize_xml_attr(f.status.as_deref().unwrap_or("modified")),
-                sanitize_prompt_text(f.patch.as_deref().unwrap_or(""))
+            patch_block(
+                &f.filename,
+                f.status.as_deref().unwrap_or("modified"),
+                &sanitize_prompt_text(f.patch.as_deref().unwrap_or("")),
             )
         })
         .collect::<Vec<_>>()
