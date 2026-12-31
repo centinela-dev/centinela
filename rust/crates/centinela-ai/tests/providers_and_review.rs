@@ -327,6 +327,26 @@ async fn explorer_verifier_budgets_and_ai_comment_render_contracts() {
         "src/auth.ts"
     );
 
+    // A path copied from the prompt is escaped; one from a tool result is raw.
+    let name = "src/r&d.ts";
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/contents/src/r%26d.ts"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+        .mount(&gh_srv)
+        .await;
+    for shown in [name, "src/r&amp;d.ts"] {
+        let input = json!({ "path": shown });
+        let text = execute_read_only_tool("read_file", &input, &gh, &pr, &[name.to_owned()]).await;
+        assert_eq!(text, "    1| ok", "{shown}");
+    }
+    // The same order as for the paths of findings: the form of the prompt goes first.
+    let both = [name.to_owned(), "src/r&amp;d.ts".to_owned()];
+    let input = json!({ "path": "src/r&amp;d.ts" });
+    assert_eq!(
+        execute_read_only_tool("read_file", &input, &gh, &pr, &both).await,
+        "    1| ok"
+    );
+
     let ai_srv = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/messages"))

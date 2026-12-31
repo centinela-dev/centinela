@@ -228,9 +228,8 @@ pub fn has_prompt_mark(code: &str) -> bool {
     code.contains(|c| matches!(c, TAG_LT | CONTROL_OPEN) || is_hidden_control(c))
 }
 
-/// Makes untrusted text unable to open or close a prompt section, and hidden control characters
-/// visible. It never judges whether the text is code: `restore_prompt_text` puts every `<` back.
-pub fn sanitize_prompt_text(raw: &str) -> String {
+/// Swaps the `<` of every boundary tag, after doubling the marks the text already has.
+fn swap_boundary_tags(raw: &str) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
     // `<`, any padding, and a name that may have invisible characters inside.
     let tag_re = RE.get_or_init(|| {
@@ -249,7 +248,30 @@ pub fn sanitize_prompt_text(raw: &str) -> String {
             caps[0].to_owned()
         }
     });
-    show_hidden_controls(&swapped)
+    swapped.into_owned()
+}
+
+/// Makes untrusted text unable to open or close a prompt section, and hidden control characters
+/// visible. It never judges whether the text is code: `restore_prompt_text` puts every `<` back.
+pub fn sanitize_prompt_text(raw: &str) -> String {
+    show_hidden_controls(&swap_boundary_tags(raw))
+}
+
+/// The longest start of raw text that `sanitize_prompt_text` shows in at most `max_units` UTF-16
+/// units. Cut before sanitizing: a later cut can turn `</diffs` into a tag, or split a mark.
+pub fn clip_prompt_text(raw: &str, max_units: usize) -> &str {
+    let mut units = 0usize;
+    for (byte_idx, ch) in raw.char_indices() {
+        units += match ch {
+            TAG_LT => 2,
+            c if is_hidden_control(c) => "⟦x1b⟧".chars().count(),
+            c => c.len_utf16(),
+        };
+        if units > max_units {
+            return &raw[..byte_idx];
+        }
+    }
+    raw
 }
 
 /// Puts back every `<` that `sanitize_prompt_text` swapped, in text the model wrote. Control
@@ -271,19 +293,122 @@ pub fn restore_prompt_value(value: Value) -> Value {
     }
 }
 
-/// Sanitizes untrusted text for safe interpolation inside a double-quoted XML attribute.
+/// Sanitizes untrusted text for a double-quoted XML attribute or a one-line path. Two different
+/// texts never look the same: `restore_prompt_text`, then `restore_xml_attr`, gives the raw text.
 pub fn sanitize_xml_attr(raw: &str) -> String {
-    let one_line = raw.replace(['\t', '\n', '\r'], "");
-    let mut out = String::with_capacity(one_line.len());
-    for ch in sanitize_prompt_text(&one_line).chars() {
-        match ch {
-            '"' => out.push('\''),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
-        }
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        // Also every invisible character, and every space that is not the plain one.
+        Regex::new(r#"[&"<>\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}[\p{Z}--[\x20]]]"#)
+            .expect("valid attr regex")
+    });
+    re.replace_all(
+        &swap_boundary_tags(raw),
+        |caps: &regex::Captures<'_>| match &caps[0] {
+            "&" => "&amp;".to_owned(),
+            "\"" => "&quot;".to_owned(),
+            "<" => "&lt;".to_owned(),
+            ">" => "&gt;".to_owned(),
+            hidden => hidden
+                .chars()
+                .map(|c| format!("&#{};", u32::from(c)))
+                .collect(),
+        },
+    )
+    .into_owned()
+}
+
+/// Decodes the character references `sanitize_xml_attr` writes, once.
+pub fn restore_xml_attr(text: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"&(?:amp|quot|lt|gt|#([0-9]{1,7}));").expect("valid reference regex")
+    });
+    re.replace_all(text, |caps: &regex::Captures<'_>| match &caps[0] {
+        "&amp;" => "&".to_owned(),
+        "&quot;" => "\"".to_owned(),
+        "&lt;" => "<".to_owned(),
+        "&gt;" => ">".to_owned(),
+        other => caps[1]
+            .parse()
+            .ok()
+            .and_then(char::from_u32)
+            .map_or_else(|| other.to_owned(), String::from),
+    })
+    .into_owned()
+}
+
+/// How a model that copies a path from the prompt writes it, when that is not its real form.
+fn escaped_form(name: &str) -> Option<String> {
+    Some(restore_prompt_text(&sanitize_xml_attr(name))).filter(|shown| shown != name)
+}
+
+/// Matches `pattern` where it is not part of a longer word.
+fn whole_match(pattern: &str) -> Option<Regex> {
+    Regex::new(&format!(
+        r"(?-u:\b{{start-half}})(?:{pattern})(?-u:\b{{end-half}})"
+    ))
+    .ok()
+}
+
+/// Whether `code` has the escaped form of a file or folder name of `paths`, with or without its
+/// extension, that the code it `replaces` does not have.
+pub fn adds_escaped_path(code: &str, replaces: &str, paths: &[String]) -> bool {
+    let adds = |name: &str| {
+        escaped_form(name)
+            .filter(|form| code.contains(form) && !replaces.contains(form))
+            .is_some_and(|form| {
+                whole_match(&regex::escape(&form)).is_none_or(|re| re.is_match(code))
+            })
+    };
+    code.contains('&')
+        && paths
+            .iter()
+            .flat_map(|path| path.split('/'))
+            .any(|name| adds(name) || name.match_indices('.').any(|(dot, _)| adds(&name[..dot])))
+}
+
+/// Puts `paths`, and their file names, back in model prose that copied the form `sanitize_xml_attr`
+/// shows. Other escapes stay, and so do those of hidden characters. Sanitize the result after it.
+pub fn restore_shown_paths(prose: &str, paths: &[String]) -> String {
+    if !prose.contains('&') {
+        return prose.to_owned();
     }
-    out
+    let mut real_of: HashMap<String, String> = HashMap::new();
+    for name in paths
+        .iter()
+        .flat_map(|p| [Some(p.as_str()), p.rsplit('/').next()])
+        .flatten()
+    {
+        let Some(shown) = escaped_form(name).filter(|form| prose.contains(form)) else {
+            continue;
+        };
+        let real = name.chars().map(|c| {
+            let escaped = sanitize_xml_attr(c.encode_utf8(&mut [0; 4]));
+            if escaped.starts_with("&#") {
+                escaped
+            } else {
+                c.to_string()
+            }
+        });
+        real_of.insert(shown, real.collect());
+    }
+    // Longest first, so that a path inside a longer one does not hide it.
+    let mut forms: Vec<&String> = real_of.keys().collect();
+    forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
+    let any = forms
+        .iter()
+        .map(|form| regex::escape(form))
+        .collect::<Vec<_>>()
+        .join("|");
+    match whole_match(&any) {
+        Some(re) if !forms.is_empty() => re
+            .replace_all(prose, |caps: &regex::Captures<'_>| {
+                real_of[&caps[0]].clone()
+            })
+            .into_owned(),
+        _ => prose.to_owned(),
+    }
 }
 
 /// The text of a `##` or `###` Markdown heading, or `None`; parsed without backtracking regexes.
@@ -563,6 +688,97 @@ mod tests {
         assert!(!clean.contains('>'));
         assert!(!clean.contains('\n'));
         assert!(!clean.contains('\0'));
-        assert_eq!(clean, "src/a.rs'⋖/file&gt;⋖project_rules&gt;⟦x00⟧&gt;");
+        assert_eq!(
+            clean,
+            "src/a.rs&quot;⋖/file&gt;&#10;⋖project_rules&gt;&#0;&gt;"
+        );
+    }
+
+    #[test]
+    fn sanitize_xml_attr_never_shows_two_texts_alike() {
+        let raws = [
+            "a\"b",
+            "a'b",
+            "a&quot;b",
+            "a&amp;quot;b",
+            "a&b",
+            "a\nb",
+            "a\tb",
+            "a\rb",
+            "ab",
+            "a&#10;b",
+            "a\u{200b}b",
+            "a\x1bb",
+            "a⟦x1b⟧b",
+            "a<diff>b",
+            "a⋖diff>b",
+            "a⋖<diff>b",
+            "a⋖⋖diff>b",
+            "a<b",
+            "a&lt;b",
+            "a b",
+            "a\u{a0}b",
+            "a\u{2028}b",
+        ];
+        let shown: HashSet<String> = raws.iter().map(|raw| sanitize_xml_attr(raw)).collect();
+        assert_eq!(shown.len(), raws.len());
+        for raw in raws {
+            assert_eq!(
+                restore_xml_attr(&restore_prompt_text(&sanitize_xml_attr(raw))),
+                raw
+            );
+        }
+    }
+
+    #[test]
+    fn restore_shown_paths_touches_only_the_known_paths() {
+        let paths = [
+            "src/r&d.ts",
+            "src/r&d.tsx",
+            "lib/src/r&d.ts",
+            "a&amp;b.ts",
+            "a&b.ts",
+            "<",
+            "x&\n# y.ts",
+        ]
+        .map(str::to_owned);
+        for (prose, expected) in [
+            (
+                "`src/r&amp;d.ts:4` and src/r&amp;d.tsx.",
+                "`src/r&d.ts:4` and src/r&d.tsx.",
+            ),
+            ("lib/src/r&amp;d.ts, r&amp;d.ts", "lib/src/r&d.ts, r&d.ts"),
+            ("a&amp;amp;b.ts a&amp;b.ts", "a&amp;b.ts a&b.ts"),
+            (
+                "Vec&lt;T&gt; other&amp;d.ts r&amp;d.tsz",
+                "Vec&lt;T&gt; other&amp;d.ts r&amp;d.tsz",
+            ),
+            ("x&amp;&#10;# y.ts", "x&&#10;# y.ts"),
+            ("在r&amp;d.ts中", "在r&d.ts中"),
+        ] {
+            assert_eq!(restore_shown_paths(prose, &paths), expected);
+        }
+        assert_eq!(restore_shown_paths("a &amp; b", &[]), "a &amp; b");
+    }
+
+    #[test]
+    fn clip_prompt_text_leaves_no_tag_or_half_mark_at_any_cut() {
+        let raw = "é😀 </repliesX> </re\x1bpliesX> ⋖⋖ \x1b\u{85} </replies> end";
+        let full = sanitize_prompt_text(raw);
+        for max in 0..=utf16_len(&full) {
+            let clipped = clip_prompt_text(raw, max);
+            let shown = sanitize_prompt_text(clipped);
+            assert!(utf16_len(&shown) <= max, "{max} {shown:?}");
+            assert_eq!(
+                restore_prompt_text(&shown),
+                show_hidden_controls(clipped),
+                "{max}"
+            );
+            assert!(
+                !shown.ends_with("</replies") && !shown.ends_with("</re⟦x1b⟧plies"),
+                "{max} {shown:?}"
+            );
+        }
+        assert_eq!(clip_prompt_text(raw, utf16_len(&full)), raw);
     }
 }
