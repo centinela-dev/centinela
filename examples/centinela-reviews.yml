@@ -28,7 +28,8 @@ jobs:
       pull-requests: write
       statuses: write
     steps:
-      # Pass the same `typos` and `ast-grep` inputs as centinela.yml, so both find the same items.
+      # Pass the same `typos` and `ast-grep` inputs as centinela.yml. With `rules.astGrep` and no
+      # ast-grep here, the status fails until `/centinela recheck`.
       - uses: centinela-dev/centinela@v2
         with:
           shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}

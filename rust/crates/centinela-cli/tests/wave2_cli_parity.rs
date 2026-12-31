@@ -199,7 +199,7 @@ fn the_shipped_workflows_update_the_status_after_a_fork_review() {
 #[test]
 fn doctor_warns_when_a_fork_review_would_not_update_the_status() {
     let missing = "no workflow follows its runs";
-    let ast_grep = "would drop the ast-grep findings";
+    let ast_grep = "gets a failing status until `/centinela recheck`";
     let main = |event: &str, name: &str, with: &str| {
         format!(
             "name: {name}\non:\n  {event}:\n  pull_request_review:\n    types: [submitted, dismissed]\njobs:\n  c:\n    permissions:\n      id-token: write\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v2\n{with}"

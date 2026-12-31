@@ -114,19 +114,25 @@ fn review_trigger_omits_dismissed(text: &str) -> bool {
         .is_some_and(|block| block.contains("types") && !block.contains("dismissed"))
 }
 
-/// The text of the workflow that runs Centinela again after each run of the one named `name`.
-fn follow_up_workflow(wf_dir: &Path, name: &str) -> Option<String> {
+/// Whether a workflow, without its comments, runs Centinela after each run of the one named `name`.
+pub fn follows_workflow(text: &str, name: &str) -> bool {
     let named = Regex::new(&format!(
         r#"(?m)(?:[:\[,'"]|^\s*-)\s*{}\s*(?:$|[\],'"])"#,
         regex::escape(name)
-    ))
-    .ok()?;
+    ));
+    !name.is_empty()
+        && text.contains("centinela-dev/centinela")
+        && trigger_block(text, "workflow_run")
+            .is_some_and(|block| named.is_ok_and(|re| re.is_match(&block)))
+}
+
+/// The text of the workflow that runs Centinela again after each run of the one named `name`.
+fn follow_up_workflow(wf_dir: &Path, name: &str) -> Option<String> {
     fs::read_dir(wf_dir).ok()?.flatten().find_map(|entry| {
         let path = entry.path();
         let is_yaml = path.extension().is_some_and(|ext| ext == "yml" || ext == "yaml");
         let text = strip_yaml_comments(&fs::read_to_string(is_yaml.then_some(path)?).ok()?);
-        let block = trigger_block(&text, "workflow_run")?;
-        (named.is_match(&block) && text.contains("centinela-dev/centinela")).then_some(text)
+        follows_workflow(&text, name).then_some(text)
     })
 }
 
@@ -250,7 +256,7 @@ fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<Work
                 "no workflow follows its runs, so a review of a fork's pull request, which gets a read-only token, does not update the status (add examples/centinela-reviews.yml as .github/workflows/centinela-reviews.yml)",
             ),
             Some(follow_up) if passes_ast_grep(&text) && !passes_ast_grep(&follow_up) => warnings.push(
-                "passes `ast-grep: 'true'` but the workflow that follows its review runs does not, so a review of a fork's pull request would drop the ast-grep findings",
+                "passes `ast-grep: 'true'` but the workflow that follows its review runs does not, so a review of a fork's pull request gets a failing status until `/centinela recheck`",
             ),
             Some(_) => {}
         }

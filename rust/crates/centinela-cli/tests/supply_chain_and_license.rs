@@ -328,6 +328,8 @@ fn action_yml_exposes_expected_inputs_and_runs_pure_rust_binary() {
     assert!(action.contains("sha256sum --check --strict"));
     assert!(action.contains("CENTINELA_RUN_EVENTS_FILE_INPUT"));
     assert!(action.contains("CENTINELA_CLOUD_URL_INPUT"));
+    // Without the App key the binary still runs, to check that a follow-up workflow exists.
+    assert!(action.contains("- name: Review\n      shell: bash\n      env:\n        CENTINELA_APP_KEY_MISSING: ${{ steps.fork.outputs.no-app-key }}\n"));
 
     // GitHub Models stays retired and is never forwarded by reusable-centinela.yml.
     assert!(Regex::new(r"github-models-token:\n\s+description: Retired in v2.*leaves AI off").unwrap().is_match(&action));

@@ -184,6 +184,11 @@ impl GitHubClient {
         })
     }
 
+    /// The same client, writing statuses under another context.
+    pub fn with_status_context(&self, status_context: &str) -> Self {
+        Self { status_context: status_context.to_owned(), ..self.clone() }
+    }
+
     pub fn repo(&self) -> &RepoRef {
         &self.repo
     }

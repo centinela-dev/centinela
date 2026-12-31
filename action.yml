@@ -272,18 +272,17 @@ runs:
       shell: bash
       run: echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
 
-    # Without the App key a review would post as another bot, so it is left to centinela-reviews.yml.
+    # Without the App key a review would post as another bot, so the CLI only checks that
+    # centinela-reviews.yml updates the result, and fails when that workflow is missing.
     - name: Check for a fork review without secrets
       id: fork
       if: ${{ github.event_name == 'pull_request_review' && github.event.pull_request.head.repo.full_name != github.repository && inputs.app-client-id != '' && inputs.app-private-key == '' }}
       shell: bash
-      run: |
-        echo "::notice::centinela: this fork review run has no App key; the centinela-reviews.yml workflow updates the result, or comment /centinela recheck"
-        echo "skip=true" >> "$GITHUB_OUTPUT"
+      run: echo "no-app-key=true" >> "$GITHUB_OUTPUT"
 
     - name: Mint Centinela app token
       id: app
-      if: ${{ inputs.app-client-id != '' && steps.fork.outputs.skip != 'true' }}
+      if: ${{ inputs.app-client-id != '' && steps.fork.outputs.no-app-key != 'true' }}
       uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
       with:
         client-id: ${{ inputs.app-client-id }}
@@ -296,9 +295,9 @@ runs:
         permission-statuses: write
 
     - name: Review
-      if: ${{ steps.fork.outputs.skip != 'true' }}
       shell: bash
       env:
+        CENTINELA_APP_KEY_MISSING: ${{ steps.fork.outputs.no-app-key }}
         CENTINELA_BIN: ${{ steps.centinela.outputs.bin }}
         GITHUB_TOKEN: ${{ steps.app.outputs.token || inputs.github-token }}
         CENTINELA_BOT_LOGIN: ${{ steps.app.outputs.app-slug && format('{0}[bot]', steps.app.outputs.app-slug) || 'github-actions[bot]' }}

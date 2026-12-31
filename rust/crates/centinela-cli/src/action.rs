@@ -1,5 +1,6 @@
 //! Native GitHub Actions orchestrator (`centinela action`).
 
+use crate::doctor::follows_workflow;
 use crate::external_tools::{ast_grep_targets, find_ast_grep_findings, find_typos};
 use crate::process::unicode_env;
 use crate::rule_sources;
@@ -48,6 +49,7 @@ use centinela_core::core::{
     Finding, ParsedMarker, compare_findings, is_first_timer, parse_marker, read_marker,
 };
 use centinela_core::enrich::{changed_dependencies, locale_gaps_with_reader, pinned_version};
+use centinela_core::event_policy::strip_yaml_comments;
 use centinela_core::hash::review_key;
 use centinela_core::hygiene::{
     BranchPrInfo, CheckRunInfo, OpenPullInfo, check_branch_state, check_ci_failures,
@@ -95,10 +97,15 @@ const MAX_DEPENDENCIES: usize = 10;
 const MAX_LOCALE_GAPS: usize = 10;
 const BACKFILL_LIMIT: usize = 10;
 const BACKFILL_SCAN: usize = 50;
-/// Open pull requests, latest activity first, searched for the head of a finished review run.
-const REVIEW_RUN_SCAN: usize = 300;
+/// Open pull requests, latest activity first, searched for the ones that share a head commit.
+const SAME_HEAD_SCAN: usize = 300;
 /// The action of a run that follows a finished review run, which GitHub names only `completed`.
 const REVIEW_FOLLOW_UP: &str = "review-follow-up";
+/// The action of a dry run that only asks for the result of another pull request.
+const SAME_HEAD_CHECK: &str = "same-head-check";
+/// How often a review starts again because its approval changed while it ran.
+const TRIAGE_ATTEMPTS: usize = 3;
+const FOLLOW_UP_WORKFLOW: &str = ".github/workflows/centinela-reviews.yml";
 
 fn now_epoch_ms() -> i64 {
     SystemTime::now()
@@ -990,8 +997,8 @@ pub struct RunOptions {
 
 impl RunOptions {
     fn provider_env(&self) -> ProviderEnv {
-        // A follow-up only updates the result of a review: with no provider, no path can spend.
-        if self.action.as_deref() == Some(REVIEW_FOLLOW_UP) {
+        // These runs only update or compare a result: with no provider, no path can spend.
+        if matches!(self.action.as_deref(), Some(REVIEW_FOLLOW_UP | SAME_HEAD_CHECK)) {
             return ProviderEnv::from_map(&HashMap::new());
         }
         ProviderEnv::from_map(&self.env)
@@ -1628,15 +1635,10 @@ fn is_fork_pull(pr: &Value) -> bool {
     base.is_some_and(|b| head.is_none_or(|h| !h.eq_ignore_ascii_case(b)))
 }
 
-/// The one open pull request at the head a finished review run was about. The payload is untrusted
-/// and lists no pull request for a fork, so only its SHA is used, compared with what the API says.
-async fn pull_of_review_run(
-    client: &GitHubClient,
-    head_sha: &str,
-    log: &mut dyn FnMut(String),
-) -> Result<Option<Value>, String> {
+/// The open pull requests of this repository with this head, compared with what the API says.
+async fn open_pulls_at(client: &GitHubClient, head_sha: &str) -> Result<Vec<Value>, String> {
     let mut open = client
-        .open_pulls(REVIEW_RUN_SCAN)
+        .open_pulls(SAME_HEAD_SCAN)
         .await
         .map_err(|e| e.to_string())?;
     open.retain(|pr| {
@@ -1647,16 +1649,138 @@ async fn pull_of_review_run(
                 .and_then(Value::as_str)
                 .is_some_and(|repo| repo.eq_ignore_ascii_case(&client.repo().full_name()))
     });
-    if open.len() == 1 {
-        return Ok(open.pop());
+    Ok(open)
+}
+
+fn has_label(pr: &Value, name: &str) -> bool {
+    pr.get("labels")
+        .and_then(Value::as_array)
+        .is_some_and(|all| all.iter().any(|l| l.get("name").and_then(Value::as_str) == Some(name)))
+}
+
+/// The reviews that can give or withdraw an approval.
+fn review_votes(reviews: &[Value]) -> Vec<(Option<&str>, Option<&str>, Option<&str>)> {
+    reviews
+        .iter()
+        .map(|r| {
+            let field = |at: &str| r.pointer(at).and_then(Value::as_str);
+            (field("/user/login"), field("/state"), field("/commit_id"))
+        })
+        .filter(|(_, state, _)| {
+            matches!(state, Some("APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"))
+        })
+        .collect()
+}
+
+/// The options to review another pull request, with the config of its own base commit.
+async fn options_for_pull(options: &RunOptions, pr: &Value) -> Result<RunOptions, String> {
+    let base = |at: &str| pr.pointer(at).and_then(Value::as_str);
+    let git_ref = base("/base/sha").map(ToOwned::to_owned);
+    let config = load_config(&options.client, None, git_ref.as_deref(), &mut |_| {}).await?;
+    let context = config.get("statusContext").and_then(Value::as_str).unwrap_or("centinela");
+    Ok(RunOptions {
+        client: options.client.with_status_context(context),
+        version: rule_sources::version(&config)?,
+        number: pr.get("number").and_then(Value::as_u64).unwrap_or(0),
+        default_branch: base("/base/repo/default_branch").map(|b| base("/base/ref") == Some(b)),
+        git_ref,
+        config,
+        author_is_maintainer: None,
+        ..options.clone()
+    })
+}
+
+/// The status to write for a head commit. Every open pull request with that head shares it, so a
+/// success gives way to the first of the others that has no success.
+async fn shared_status(
+    options: &RunOptions,
+    head_sha: &str,
+    state: &'static str,
+    description: String,
+) -> Result<(&'static str, String), String> {
+    if state != "success" {
+        return Ok((state, description));
     }
-    log(match open.len() {
-        0 => "no open pull request has the reviewed commit as its head; nothing to do".to_owned(),
-        n => format!(
-            "::warning::centinela: {n} open pull requests have the reviewed commit as their head, so none was updated; comment /centinela recheck on the right one"
-        ),
-    });
-    Ok(None)
+    for pr in open_pulls_at(&options.client, head_sha).await? {
+        if pr.get("number").and_then(Value::as_u64) == Some(options.number) {
+            continue;
+        }
+        let mut other = options_for_pull(options, &pr).await?;
+        if other.config.get("statusContext") != options.config.get("statusContext") {
+            continue;
+        }
+        other.dry_run = true;
+        other.recheck = true;
+        other.force = false;
+        if options.action.as_deref() != Some(REVIEW_FOLLOW_UP) {
+            other.action = Some(SAME_HEAD_CHECK.to_owned());
+        }
+        let result = Box::pin(triage_pull_request(&other, &mut |_| {})).await?;
+        if let Some((_, result)) = result
+            && result.state != "success"
+        {
+            let held = format!("Held back by #{}, which has the same commit", other.number);
+            return Ok((result.state, held));
+        }
+    }
+    Ok((state, description))
+}
+
+async fn set_skipped_status(
+    options: &RunOptions,
+    head_sha: &str,
+    state: &'static str,
+    description: String,
+    log: &mut dyn FnMut(String),
+) {
+    let written = match shared_status(options, head_sha, state, description).await {
+        Ok((state, description)) => options
+            .client
+            .set_status(head_sha, state, &description)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        Err(err) => Err(err),
+    };
+    if let Err(err) = written {
+        log(format!("could not set the skipped status: {err}"));
+    }
+}
+
+/// Whether the default branch has a workflow that updates the result after this review run.
+async fn has_follow_up_workflow(client: &GitHubClient, env: &HashMap<String, String>) -> bool {
+    let name = env.get("GITHUB_WORKFLOW").map(String::as_str).unwrap_or("");
+    let Ok(repository) = client.repository().await else {
+        return false;
+    };
+    let Some(branch) = repository.get("default_branch").and_then(Value::as_str) else {
+        return false;
+    };
+    let files = client.list_dir(".github/workflows", branch).await.unwrap_or_default();
+    let paths = files.iter().filter_map(|f| f.get("path").and_then(Value::as_str));
+    for path in paths.filter(|p| p.ends_with(".yml") || p.ends_with(".yaml")) {
+        if let Ok(Some(text)) = client.file_at(path, branch).await
+            && follows_workflow(&strip_yaml_comments(&text), name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ends a fork review run that cannot write. It is clean only when another run updates the result.
+async fn end_fork_review(
+    client: &GitHubClient,
+    env: &HashMap<String, String>,
+    reason: &str,
+) -> Result<(), String> {
+    if has_follow_up_workflow(client, env).await {
+        println!("::notice::centinela: {reason}; the workflow that follows this run updates the result");
+        return Ok(());
+    }
+    Err(format!(
+        "centinela: {reason}, so the status was not updated. Add {FOLLOW_UP_WORKFLOW} to the default branch (copy examples/centinela-reviews.yml), or comment /centinela recheck"
+    ))
 }
 
 /// Whether a review run failed only because GitHub gave the fork's pull request a read-only token.
@@ -1670,8 +1794,25 @@ async fn is_read_only_fork_review(options: &RunOptions, err: &str) -> bool {
             .is_ok_and(|pr| is_fork_pull(&pr))
 }
 
+/// Reviews a pull request, again when its approval changed before the result was written.
 pub async fn triage_pull_request(
     options: &RunOptions,
+    log: &mut dyn FnMut(String),
+) -> Result<Option<(Vec<Finding>, TriageOutcome)>, String> {
+    for _ in 0..TRIAGE_ATTEMPTS {
+        let mut stale = false;
+        let result = triage_once(options, &mut stale, log).await?;
+        if !stale {
+            return Ok(result);
+        }
+        log(format!("#{} its approval changed during the review; starting again", options.number));
+    }
+    Err(format!("centinela: the approval of #{} kept changing; nothing was written", options.number))
+}
+
+async fn triage_once(
+    options: &RunOptions,
+    stale: &mut bool,
     log: &mut dyn FnMut(String),
 ) -> Result<Option<(Vec<Finding>, TriageOutcome)>, String> {
     let started_at = now_epoch_ms();
@@ -1746,10 +1887,8 @@ pub async fn triage_pull_request(
         });
     if is_automation && !options.force {
         if !options.dry_run {
-            let skipped = client.set_status(head_sha, "success", "Skipped: automation author");
-            if let Err(err) = skipped.await {
-                log(format!("could not set the skipped status: {err}"));
-            }
+            let desc = "Skipped: automation author".to_owned();
+            set_skipped_status(options, head_sha, "success", desc, log).await;
         }
         log(format!("#{number} skipped: automation author"));
         return Ok(None);
@@ -1765,8 +1904,13 @@ pub async fn triage_pull_request(
         Some(author_is_maintainer),
     ) && !options.force
     {
+        let awaiting = skip == "external contributor without opt-in label";
+        if awaiting && options.dry_run {
+            log(format!("#{number} skipped: {skip}"));
+            let pending = TriageOutcome { state: "pending", blocking: false, maintainer: false };
+            return Ok(Some((Vec::new(), pending)));
+        }
         if skip != "draft" && !options.dry_run {
-            let awaiting = skip == "external contributor without opt-in label";
             let opt_in = config
                 .get("optInLabel")
                 .and_then(Value::as_str)
@@ -1777,9 +1921,7 @@ pub async fn triage_pull_request(
                 format!("Skipped: {skip}")
             };
             let state = if awaiting { "pending" } else { "success" };
-            if let Err(err) = client.set_status(head_sha, state, &desc).await {
-                log(format!("could not set the skipped status: {err}"));
-            }
+            set_skipped_status(options, head_sha, state, desc, log).await;
         }
         log(format!("#{number} skipped: {skip}"));
         return Ok(None);
@@ -1839,7 +1981,11 @@ pub async fn triage_pull_request(
     let carrying = carry
         && tree.is_some()
         && previous.as_ref().and_then(|p| p.tree.as_deref()) == tree.as_deref();
-    if labeled && approved_sha.is_none() && !carrying && !options.dry_run {
+    // A follow-up can run before the run of a label just added, so it never removes that label.
+    let follow_up = options.action.as_deref() == Some(REVIEW_FOLLOW_UP);
+    let mut keeps_label = labeled;
+    if labeled && approved_sha.is_none() && !carrying && !options.dry_run && !follow_up {
+        keeps_label = false;
         client
             .remove_label(number, override_label)
             .await
@@ -1873,9 +2019,12 @@ pub async fn triage_pull_request(
         &key_labels,
     )
     .map_err(|e| e.to_string())?;
+    // While it was closed or a draft, another pull request could set the status of this commit.
+    let returned = matches!(options.action.as_deref(), Some("reopened" | "ready_for_review"));
     if existing_body.and_then(read_marker).as_deref() == Some(key.as_str())
         && !options.force
         && !options.recheck
+        && !returned
     {
         log(format!("#{number} unchanged since the last review"));
         return Ok(None);
@@ -1983,6 +2132,7 @@ pub async fn triage_pull_request(
         Vec::new()
     };
 
+    let mut incomplete = false;
     let ast_findings = if let Some(ast_rules) = effective
         .pointer("/rules/astGrep")
         .and_then(Value::as_array)
@@ -2006,6 +2156,7 @@ pub async fn triage_pull_request(
                 return Err("centinela: ast-grep binary is required (CENTINELA_REQUIRE_AST_GREP=1) but was not found".to_owned());
             }
             None => {
+                incomplete = follow_up;
                 log("no usable ast-grep binary found; structural rules skipped".to_owned());
                 Vec::new()
             }
@@ -2056,7 +2207,8 @@ pub async fn triage_pull_request(
     if carrying {
         if carry_approval(previous.as_ref(), tree.as_deref(), &findings) {
             approved_sha = Some(head_sha.to_owned());
-        } else if !options.dry_run {
+        } else if !options.dry_run && !follow_up {
+            keeps_label = false;
             client
                 .remove_label(number, override_label)
                 .await
@@ -2067,7 +2219,12 @@ pub async fn triage_pull_request(
     let welcome = welcome_for(assoc, config, &tracked);
 
     let approved = approved_sha.is_some();
-    let result = outcome(&findings, approved);
+    let mut result = outcome(&findings, approved);
+    // The run this one follows may have found something with the binary that is missing here.
+    let unproven = incomplete && !approved && result.state == "success";
+    if unproven {
+        result.state = "failure";
+    }
     let language = resolve_ui_language(title, pr_body, &effective);
     let prov_env = options.provider_env();
     let cfg_provider = effective.pointer("/ai/provider").and_then(Value::as_str);
@@ -2339,7 +2496,9 @@ pub async fn triage_pull_request(
     });
 
     let non_sugg = findings.iter().filter(|f| f.severity != "suggestion").count();
-    let description = if result.state == "success" {
+    let description = if unproven {
+        "ast-grep is missing in the follow-up workflow; comment /centinela recheck".to_owned()
+    } else if result.state == "success" {
         if approved {
             "Approved by a maintainer".to_owned()
         } else {
@@ -2411,6 +2570,7 @@ pub async fn triage_pull_request(
         }
     }
 
+    let (state, description) = shared_status(options, head_sha, result.state, description).await?;
     // Re-check head SHA right before mutating GitHub state so stale results never bind to a newer push.
     let current = client.pull(number).await.map_err(|e| e.to_string())?;
     if current.pointer("/head/sha").and_then(Value::as_str) != Some(head_sha) {
@@ -2419,11 +2579,28 @@ pub async fn triage_pull_request(
         ));
         return Ok(None);
     }
+    // Runs of the same pull request can overlap, and an old approval must not outlive its withdrawal.
+    let has_label_now = has_label(&current, override_label);
+    if !labeled && has_label_now {
+        log(format!("#{number} got the {override_label} label; leaving it to the run of that label"));
+        return Ok(None);
+    }
+    let latest_reviews = client.reviews(number).await.unwrap_or_default();
+    let lost_label = keeps_label && !has_label_now;
+    if lost_label || review_votes(&latest_reviews) != review_votes(&pr_reviews) {
+        *stale = true;
+        return Ok(None);
+    }
 
+    // The comment holds the review key, which stops the next run, so it is saved last.
     client
-        .upsert_comment(number, existing_id, &body)
+        .set_status(head_sha, state, &description)
         .await
         .map_err(|e| e.to_string())?;
+    if incomplete {
+        log(format!("::warning::centinela: #{number} only its status was updated: pass `ast-grep: 'true'` in the follow-up workflow too"));
+        return Ok(None);
+    }
     let mut managed: Vec<String> = config
         .pointer("/labels/size")
         .and_then(Value::as_object)
@@ -2436,7 +2613,7 @@ pub async fn triage_pull_request(
     }
     sync_labels(client, number, &labels, &wanted, &managed).await?;
     client
-        .set_status(head_sha, result.state, &description)
+        .upsert_comment(number, existing_id, &body)
         .await
         .map_err(|e| e.to_string())?;
     log(format!(
@@ -4836,12 +5013,22 @@ pub fn run_action(args: &[String]) -> ExitCode {
             target.config_file.as_deref(),
             &env,
         );
+        if env.get("CENTINELA_APP_KEY_MISSING").map(String::as_str) == Some("true") {
+            let reason = "this fork review run has no App key";
+            return end_fork_review(&init_client, &env, reason).await;
+        }
+        let mut same_head = Vec::new();
         if target.action.as_deref() == Some(REVIEW_FOLLOW_UP) {
+            // The payload is untrusted and lists no pull request for a fork, so only its SHA is used.
             let head_sha = target.event_head_sha.as_deref().unwrap_or("");
-            let mut log = |msg: String| println!("{msg}");
-            let Some(pr) = pull_of_review_run(&init_client, head_sha, &mut log).await? else {
+            same_head = open_pulls_at(&init_client, head_sha).await?;
+            // The run of a pull request from this repository already updated its result.
+            same_head.retain(is_fork_pull);
+            if same_head.is_empty() {
+                println!("no open pull request from a fork has the reviewed commit; nothing to do");
                 return Ok(());
-            };
+            }
+            let pr = same_head.remove(0);
             let base = |at: &str| pr.pointer(at).and_then(Value::as_str);
             target.number = pr.get("number").and_then(Value::as_u64);
             target.git_ref = base("/base/sha").map(ToOwned::to_owned);
@@ -4996,14 +5183,23 @@ pub fn run_action(args: &[String]) -> ExitCode {
             return Ok(());
         }
         if target.kind == "pr" {
-            if let Err(err) = triage_pull_request(&options, &mut log).await {
+            let mut result = triage_pull_request(&options, &mut log).await.map(|_| ());
+            for pr in &same_head {
+                let next = match options_for_pull(&options, pr).await {
+                    Ok(other) => triage_pull_request(&other, &mut log).await.map(|_| ()),
+                    Err(err) => Err(err),
+                };
+                result = result.and(next);
+            }
+            if let Err(err) = result {
                 if !is_read_only_fork_review(&options, &err).await {
                     return Err(err);
                 }
-                log(format!(
-                    "::notice::centinela: #{} is from a fork and this review run has a read-only token; the centinela-reviews.yml workflow updates the result, or comment /centinela recheck",
+                let reason = format!(
+                    "#{} is from a fork and this review run has a read-only token",
                     options.number
-                ));
+                );
+                return end_fork_review(&options.client, &options.env, &reason).await;
             }
         } else {
             triage_issue(&options, false, &mut log).await?;
