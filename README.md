@@ -117,7 +117,7 @@ Use `--mode team` for private/internal repositories (generates a safer `pull_req
 
 Or set it up manually:
 
-1. Copy [examples/centinela.yml](./examples/centinela.yml) to `.github/workflows/centinela.yml` (or call [reusable-centinela.yml](./.github/workflows/reusable-centinela.yml)). Also copy [examples/centinela-reviews.yml](./examples/centinela-reviews.yml) to `.github/workflows/centinela-reviews.yml`: GitHub gives a read-only token to a review of a fork's pull request, so this second workflow updates the status when an approval is given or withdrawn. It finds the pull request by its head commit, runs no AI and never reads anything the first run produced. Without it, comment `/centinela recheck` after such a review.
+1. Copy [examples/centinela.yml](./examples/centinela.yml) to `.github/workflows/centinela.yml` (or call [reusable-centinela.yml](./.github/workflows/reusable-centinela.yml)). Also copy [examples/centinela-reviews.yml](./examples/centinela-reviews.yml) to `.github/workflows/centinela-reviews.yml`: GitHub gives a read-only token to a review of a fork's pull request, so this second workflow updates the status when an approval is given or withdrawn. It finds the pull request by its head commit, runs no AI and never reads anything the first run produced. Open pull requests with the same head commit share one status, so it passes only when each of them does. Without this file, the review run fails and names it; comment `/centinela recheck` to update the status.
 2. Add `.github/centinela.json` with what is specific to your project. Every key is optional; see [Configuration](#configuration).
 3. Optional, to post with the Centinela name and avatar: install the Centinela GitHub App on the repository and set its credentials.
 
