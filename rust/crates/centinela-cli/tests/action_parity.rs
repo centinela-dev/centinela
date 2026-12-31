@@ -583,6 +583,21 @@ async fn learning_writes_nothing_when_its_inputs_cannot_be_read() {
 }
 
 #[tokio::test]
+async fn learning_stops_when_the_repository_tree_cannot_be_read() {
+    let srv = learning_repo().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/git/trees/trunk"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({ "message": "tree error" })))
+        .with_priority(1)
+        .mount(&srv)
+        .await;
+    let out = action(&srv, &["--learn"], &[]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("could not read the repository tree"), "{}", text(&out));
+    assert!(writes(&srv).await.is_empty());
+}
+
+#[tokio::test]
 async fn learning_shares_nothing_when_the_repository_may_be_private() {
     let unknown = json!({ "default_branch": "trunk" });
     for (status, body, args, expected) in [
