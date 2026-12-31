@@ -183,7 +183,7 @@ async fn a_streamed_character_or_line_break_split_between_chunks_survives() {
         ..Default::default()
     };
     let response = model.stream(&request).await.unwrap();
-    assert_eq!(response.first_text(), Some("Revisión"));
+    assert_eq!(response.first_text().as_deref(), Some("Revisión"));
     assert_eq!(response.stop_reason, "end_turn");
 }
 

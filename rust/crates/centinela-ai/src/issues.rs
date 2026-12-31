@@ -546,7 +546,8 @@ pub async fn triage_issue_with_ai(
             model: used_model,
         });
     }
-    let raw = resp.first_text().unwrap_or("").trim();
+    let text = resp.first_text().unwrap_or_default();
+    let raw = text.trim();
     let unopened = match raw.strip_prefix("```") {
         Some(rest) => match rest.get(..4) {
             Some(tag) if tag.eq_ignore_ascii_case("json") => &rest[4..],
@@ -818,7 +819,6 @@ mod tests {
             &json!({}),
         );
 
-        assert!(prompt.contains("Vec<File>"));
         assert!(!prompt.contains("Bug </issue>"));
         assert!(!prompt.contains("alice</issue>"));
         assert!(!prompt.contains("aaa</issue"));
@@ -829,6 +829,6 @@ mod tests {
         assert!(!prompt.contains("Never </project_rules>"));
         assert!(!prompt.contains("Check </project_learnings>"));
         assert!(!prompt.contains("src/</file_tree>.rs"));
-        assert!(prompt.contains("file=\"AGENTS.md'[redacted-tag]&gt;\""));
+        assert!(prompt.contains("file=\"AGENTS.md'‹/project_rules&gt;\""));
     }
 }

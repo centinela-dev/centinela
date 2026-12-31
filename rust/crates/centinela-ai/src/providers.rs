@@ -2,6 +2,7 @@
 //! with header-only auth, real Anthropic SSE streaming, explicit timeouts, and provider-safe schemas.
 
 use centinela_core::config::{RETIRED_AI_PROVIDER, retired_provider_message};
+use centinela_core::core::restore_prompt_text;
 use centinela_github::client::encode_uri_component;
 use centinela_github::oidc::{DEFAULT_ANTHROPIC_AUDIENCE, OidcEnv, actions_identity_token};
 use futures_util::StreamExt;
@@ -510,11 +511,13 @@ pub struct ModelResponse {
 }
 
 impl ModelResponse {
-    pub fn first_text(&self) -> Option<&str> {
+    /// The model's answer, with the `<` that `sanitize_prompt_text` swapped put back.
+    pub fn first_text(&self) -> Option<String> {
         self.content
             .iter()
             .find(|b| b.get("type").and_then(Value::as_str) == Some("text"))
             .and_then(|b| b.get("text").and_then(Value::as_str))
+            .map(restore_prompt_text)
     }
 }
 
