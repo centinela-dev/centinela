@@ -93,6 +93,21 @@ struct WorkflowInspect {
     text: String,
 }
 
+/// True when the `pull_request_review` trigger lists its `types` and leaves out `dismissed`.
+fn review_trigger_omits_dismissed(text: &str) -> bool {
+    static KEY: OnceLock<Regex> = OnceLock::new();
+    let key = KEY.get_or_init(|| Regex::new(r#"^\s*['"]?pull_request_review['"]?\s*:"#).unwrap());
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let mut lines = text.lines().skip_while(|line| !key.is_match(line));
+    let Some(head) = lines.next() else {
+        return false;
+    };
+    let block: String = std::iter::once(head)
+        .chain(lines.take_while(|l| l.trim().is_empty() || indent(l) > indent(head)))
+        .collect();
+    block.contains("types") && !block.contains("dismissed")
+}
+
 fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<WorkflowInspect>) {
     static USES_REUSABLE: OnceLock<Regex> = OnceLock::new();
     static ID_TOKEN_RE: OnceLock<Regex> = OnceLock::new();
@@ -100,6 +115,7 @@ fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<Work
     static PRT_RE: OnceLock<Regex> = OnceLock::new();
     static AST_QUOTED_RE: OnceLock<Regex> = OnceLock::new();
     static AST_UNQUOTED_RE: OnceLock<Regex> = OnceLock::new();
+    static APPROVED_STATE_RE: OnceLock<Regex> = OnceLock::new();
 
     let uses_reusable_re = USES_REUSABLE
         .get_or_init(|| Regex::new(r"(?:^|\s)uses\s*:\s*\S*reusable-centinela\.yml\b").unwrap());
@@ -112,6 +128,8 @@ fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<Work
         .get_or_init(|| Regex::new(r#"(?i)(?:^|\s)ast-grep\s*:\s*['"]true['"](?:\s|$)"#).unwrap());
     let ast_unquoted_re = AST_UNQUOTED_RE
         .get_or_init(|| Regex::new(r"(?i)(?:^|\s)ast-grep\s*:\s*true(?:\s|$)").unwrap());
+    let approved_state_re =
+        APPROVED_STATE_RE.get_or_init(|| Regex::new(r#"['"]approved['"]"#).unwrap());
 
     let wf_dir = root.join(".github/workflows");
     let mut wf_path: Option<PathBuf> = None;
@@ -191,6 +209,21 @@ fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<Work
                 "`rules.astGrep` is configured but workflow does not pass `ast-grep: 'true'`",
             );
         }
+    }
+    if review_trigger_omits_dismissed(&text) {
+        warnings.push(
+            "`pull_request_review` trigger omits `dismissed`; dismissing a maintainer approval will leave the status green (use `types: [submitted, dismissed]`)",
+        );
+    }
+    // Only the jobs, so that `dismissed` in the trigger does not count as part of the filter.
+    let jobs = text.split_once("\njobs:").map_or("", |(_, jobs)| jobs);
+    if jobs.contains("github.event.review.state")
+        && approved_state_re.is_match(jobs)
+        && !(jobs.contains("changes_requested") && jobs.contains("dismissed"))
+    {
+        warnings.push(
+            "job `if:` accepts `approved` reviews but not both `changes_requested` and `dismissed`; revoking an approval will leave the status green",
+        );
     }
 
     let wf = WorkflowInspect {
