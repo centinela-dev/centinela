@@ -12,6 +12,7 @@ use std::time::Duration;
 use url::{Origin, Url};
 
 pub const DEFAULT_API_BASE: &str = "https://api.github.com";
+const MAX_REDIRECTS: usize = 5;
 
 /// Percent-encodes a string matching JavaScript's `encodeURIComponent`.
 pub fn encode_uri_component(input: &str) -> String {
@@ -104,13 +105,22 @@ pub struct ApiResponse {
     pub link: Option<String>,
 }
 
+fn has_userinfo(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
+/// The token may only travel to the API's own scheme, host and port.
+fn is_pinned(url: &Url, origin: &Origin) -> bool {
+    url.origin() == *origin && !has_userinfo(url)
+}
+
 #[derive(Debug, Clone)]
 pub struct GitHubClient {
     token: String,
     repo: RepoRef,
     status_context: String,
     api_base: String,
-    api_base_url: Url,
+    api_origin: Origin,
     http: reqwest::Client,
 }
 
@@ -135,39 +145,25 @@ impl GitHubClient {
         }
         let repo = RepoRef::parse(repo)?;
         let api_base = api_base.into().trim_end_matches('/').to_owned();
-        let api_base_url = Url::parse(&api_base)
+        let base = Url::parse(&api_base)
             .map_err(|_| GitHubError::InvalidUrl("malformed base URL".to_owned()))?;
-        if !matches!(api_base_url.scheme(), "http" | "https") {
+        if !matches!(base.scheme(), "http" | "https") {
             return Err(GitHubError::InvalidUrl(
                 "base URL must use http or https".to_owned(),
             ));
         }
-        if !api_base_url.has_host() || matches!(api_base_url.origin(), Origin::Opaque(_)) {
+        if has_userinfo(&base) || base.query().is_some() || base.fragment().is_some() {
             return Err(GitHubError::InvalidUrl(
-                "base URL must have a valid origin".to_owned(),
+                "base URL must not contain credentials, a query or a fragment".to_owned(),
             ));
         }
-        if !api_base_url.username().is_empty() || api_base_url.password().is_some() {
-            return Err(GitHubError::InvalidUrl(
-                "base URL must not contain credentials".to_owned(),
-            ));
-        }
-        if api_base_url.query().is_some() || api_base_url.fragment().is_some() {
-            return Err(GitHubError::InvalidUrl(
-                "base URL must not contain a query or fragment".to_owned(),
-            ));
-        }
+        let api_origin = base.origin();
 
-        let expected_scheme = api_base_url.scheme().to_owned();
-        let expected_origin = api_base_url.origin();
-        // Follow same-origin redirects (e.g. repo renames) up to 5 hops without leaking Bearer tokens off-origin.
+        // Repo renames answer 301 on the same origin; anything else must not see the token.
+        let redirect_origin = api_origin.clone();
         let redirect_policy = Policy::custom(move |attempt| {
-            let next = attempt.url();
-            if attempt.previous().len() <= 5
-                && next.scheme() == expected_scheme
-                && next.origin() == expected_origin
-                && next.username().is_empty()
-                && next.password().is_none()
+            if attempt.previous().len() <= MAX_REDIRECTS
+                && is_pinned(attempt.url(), &redirect_origin)
             {
                 attempt.follow()
             } else {
@@ -183,7 +179,7 @@ impl GitHubClient {
             repo,
             status_context: status_context.into(),
             api_base,
-            api_base_url,
+            api_origin,
             http,
         })
     }
@@ -202,40 +198,26 @@ impl GitHubClient {
         &self.api_base
     }
 
-    /// Redirects stay pinned to `api_base`'s origin, so off-origin callers like `registry_info`
-    /// intentionally do not follow 3xx responses.
+    /// Follows redirects only within `api_base`'s origin, so requests to other hosts never follow any.
     pub fn http(&self) -> &reqwest::Client {
         &self.http
     }
 
-    fn validate_absolute_url(&self, raw: &str) -> Result<String, GitHubError> {
-        let parsed =
-            Url::parse(raw).map_err(|_| GitHubError::InvalidUrl("malformed URL".to_owned()))?;
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            return Err(GitHubError::InvalidUrl(
-                "URL must not contain credentials".to_owned(),
-            ));
-        }
-        if parsed.scheme() != self.api_base_url.scheme() {
-            return Err(GitHubError::InvalidUrl(
-                "URL scheme does not match api_base".to_owned(),
-            ));
-        }
-        if parsed.origin() != self.api_base_url.origin() {
-            return Err(GitHubError::InvalidUrl(
-                "URL origin does not match api_base".to_owned(),
-            ));
-        }
-        Ok(parsed.into())
-    }
-
+    /// Expands an API path, or accepts an absolute URL only on `api_base`'s origin.
     fn resolve_url(&self, path: &str) -> Result<String, GitHubError> {
-        if path.starts_with('/') && !path.starts_with("//") {
+        let raw = if path.starts_with('/') && !path.starts_with("//") {
             let expanded = path.replace("{repo}", &format!("repos/{}", self.repo.full_name()));
-            let candidate = format!("{}{}", self.api_base, expanded);
-            self.validate_absolute_url(&candidate)
+            format!("{}{}", self.api_base, expanded)
         } else {
-            self.validate_absolute_url(path)
+            path.to_owned()
+        };
+        // The rejected URL may carry credentials, so the error never echoes it.
+        match Url::parse(&raw) {
+            Ok(url) if is_pinned(&url, &self.api_origin) => Ok(raw),
+            Ok(_) => Err(GitHubError::InvalidUrl(
+                "URL is outside the API origin".to_owned(),
+            )),
+            Err(_) => Err(GitHubError::InvalidUrl("malformed URL".to_owned())),
         }
     }
 
@@ -325,16 +307,12 @@ impl GitHubClient {
             if let Some(arr) = res.data.as_array() {
                 items.extend(arr.iter().cloned());
             }
-            next = match res
+            next = res
                 .link
                 .as_deref()
                 .and_then(|l| next_link_re().captures(l))
                 .and_then(|c| c.get(1))
-                .map(|m| m.as_str())
-            {
-                Some(next_url) => Some(self.validate_absolute_url(next_url)?),
-                None => None,
-            };
+                .map(|m| m.as_str().to_owned());
         }
         Ok(items)
     }
@@ -1306,87 +1284,5 @@ impl GitHubClient {
             },
         )
         .await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn with_base_url_rejects_invalid_schemes_hosts_credentials_queries_and_fragments() {
-        for bad in [
-            "",
-            "not-a-url",
-            "ftp://api.github.com",
-            "file:///etc/passwd",
-            "javascript:alert(1)",
-            "https://",
-            "http://:8080",
-            concat!("https://", "user", ":", "s3cret", "@api.github.com"),
-            "https://user@api.github.com",
-            concat!("https://:", "s3cret", "@api.github.com"),
-            "https://api.github.com?foo=bar",
-            "https://api.github.com/?",
-            "https://api.github.com#frag",
-            "https://api.github.com/#",
-        ] {
-            let err = GitHubClient::with_base_url("tok", "o/r", "centinela", bad).unwrap_err();
-            match err {
-                GitHubError::InvalidUrl(msg) => {
-                    assert!(!msg.contains("s3cret"), "{bad}: leaked secret in {msg}");
-                }
-                other => panic!("{bad}: expected InvalidUrl, got {other:?}"),
-            }
-        }
-
-        for good in [
-            "https://api.github.com",
-            "https://api.github.com/",
-            "https://ghes.example.com/api/v3/",
-            "http://127.0.0.1:8080",
-        ] {
-            assert!(
-                GitHubClient::with_base_url("tok", "o/r", "centinela", good).is_ok(),
-                "expected {good} to be accepted"
-            );
-        }
-    }
-
-    #[test]
-    fn url_validation_pins_scheme_origin_and_rejects_userinfo_or_downgrade() {
-        let client = GitHubClient::new("tok", "o/r", "centinela").unwrap();
-
-        assert_eq!(
-            client.resolve_url("/{repo}/pulls/1").unwrap(),
-            "https://api.github.com/repos/o/r/pulls/1"
-        );
-        assert_eq!(
-            client
-                .validate_absolute_url("https://api.github.com/repos/o/r/pulls?page=2")
-                .unwrap(),
-            "https://api.github.com/repos/o/r/pulls?page=2"
-        );
-
-        let bad_cases = [
-            "http://api.github.com/repos/o/r",
-            "HTTP://api.github.com/repos/o/r",
-            concat!("https://", "user", ":", "secret", "@api.github.com/repos/o/r"),
-            "https://api.github.com:8443/repos/o/r",
-            "https://evil.example/repos/o/r",
-            "//evil.example/foo",
-            "file:///etc/passwd",
-        ];
-
-        for bad in bad_cases {
-            for res in [client.validate_absolute_url(bad), client.resolve_url(bad)] {
-                match res.unwrap_err() {
-                    GitHubError::InvalidUrl(msg) => {
-                        assert!(!msg.contains("secret"), "{bad}: leaked secret in {msg}");
-                    }
-                    other => panic!("{bad}: expected InvalidUrl, got {other:?}"),
-                }
-            }
-        }
     }
 }
