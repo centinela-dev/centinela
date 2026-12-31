@@ -7,6 +7,7 @@ use centinela_core::checks::{
 use centinela_core::config::{parse_config_with_warn, resolve_config_with_warn};
 use centinela_core::core::{
     adds_escaped_path, restore_shown_paths, sanitize_prompt_text, sanitize_xml_attr,
+    show_one_line_path,
 };
 use centinela_core::hygiene::{
     BranchPrInfo, CheckRunInfo, OpenPullInfo, check_branch_state, check_ci_failures,
@@ -18,6 +19,7 @@ use centinela_core::learnings::{
 };
 use centinela_core::packs::apply_stack;
 use centinela_core::time_util::parse_iso8601_ms;
+use centinela_core::walkthrough::{AgentPromptFinding, build_agent_prompt};
 use centinela_core::workflows::WorkflowFile;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -199,6 +201,11 @@ fn evaluate_case(entry: &Value) -> CaseOutcome {
         add_found(format!("prompt:{}", sanitize_prompt_text(text)));
         add_found(format!("prompt-20:{}", sanitize_xml_text(text, 20)));
         add_found(format!("path:{}", sanitize_xml_attr(text)));
+        add_found(format!("shown-path:{}", show_one_line_path(text)));
+        let finding = AgentPromptFinding { title: Some(text.to_owned()), ..Default::default() };
+        let agent = build_agent_prompt(&[finding], 1);
+        let item = agent.split("\n<review_findings>\n").nth(1).unwrap_or("");
+        add_found(format!("agent-prompt:{}", item.trim_end_matches("\n</review_findings>")));
         let paths = str_vec_field(entry, "paths");
         add_found(format!("answer:{}", restore_shown_paths(text, &paths)));
         let replaces = entry.get("replaces").and_then(Value::as_str).unwrap_or("");
