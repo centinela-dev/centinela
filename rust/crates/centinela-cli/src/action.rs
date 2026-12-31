@@ -55,10 +55,10 @@ use centinela_core::hygiene::{
 };
 use centinela_core::language::detect_language;
 use centinela_core::learnings::{
-    add_to_pending_hub_doc, all_hub_rules, apply_suppressions, can_share, effective_hub_rules,
-    learning_stacks_for, merge_learning_layers, parse_learnings_doc, plan_learning_updates,
-    render_learn_command_reply, render_learning_pr_body, select_learnings_for_files,
-    shared_learning_keys, shared_source_label, unreadable_private_patterns,
+    all_hub_rules, apply_suppressions, can_share, effective_hub_rules, learning_stacks_for,
+    merge_learning_layers, parse_learnings_doc, plan_learning_updates, render_learn_command_reply,
+    render_learning_pr_body, select_learnings_for_files, shared_learning_keys, shared_source_label,
+    unreadable_private_patterns,
 };
 use centinela_core::lifecycle::{
     DAY_MS, last_activity, lifecycle_action, lifecycle_comment, reminder_at,
@@ -1256,25 +1256,6 @@ fn learnings_to_update(
             whole.then_some(parsed)
         })
         .ok_or_else(|| format!("{file} is not a valid learnings store; fix it and run again"))
-}
-
-/// The body of a learning pull request: what an open one already says, without the rules in
-/// `dropped`, followed by what this run adds.
-fn learning_pull_body(open: Option<&Value>, dropped: &[String], added: &str) -> String {
-    let current = open.and_then(|pr| pr.get("body")).and_then(Value::as_str).unwrap_or("");
-    let kept: Vec<&str> = current
-        .lines()
-        .filter(|line| !dropped.iter().any(|id| line.contains(&format!("`{id}`"))))
-        .collect();
-    let kept = kept.join("\n");
-    let (kept, added) = (kept.trim(), added.trim());
-    if kept.contains(added) {
-        kept.to_owned()
-    } else if kept.is_empty() {
-        added.to_owned()
-    } else {
-        format!("{kept}\n\n{added}")
-    }
 }
 
 async fn load_shared_to_update(
@@ -4354,20 +4335,13 @@ pub async fn run_learn(
     let is_private = repo_info.get("private").and_then(Value::as_bool) != Some(false);
     let local_path = local_learnings_path(config);
 
-    // The store on an open learning PR already has the rules and the cursor of the runs before.
-    let branch = "chore/centinela-learnings";
-    let local_pr = client
-        .open_pull(Some(&options.repo), branch)
-        .await
-        .map_err(|e| format!("could not read the open learning pull request: {e}"))?;
-    let local_ref = if local_pr.is_some() { branch } else { base_branch };
     let (local_text, stack) = tokio::join!(
-        client.file_at(local_path, local_ref),
+        client.file_at(local_path, base_branch),
         load_stack(client, base_branch, config),
     );
     let current_local = learnings_to_update(local_path, local_text)?;
-    let (packs, tracked) =
-        stack.map_err(|e| format!("could not inspect the repository stack: {e}"))?;
+    // Without the stacks, the hub rules of each stack would be missing from the run.
+    let (packs, tracked) = stack.map_err(|e| format!("could not read the repository tree: {e}"))?;
     let since = current_local.get("lastHarvestAt").and_then(Value::as_str);
 
     let signals = harvest_signals(
@@ -4619,111 +4593,8 @@ pub async fn run_learn(
 
     let mut local_pr_url: Option<String> = None;
     let mut shared_pr_url: Option<String> = None;
-    // The hub goes first: `lastHarvestAt` must not move past rules that never got there.
-    if let Some(ref sr) = shared_ref
-        && let Some(shared_updates) = plan.get("sharedUpdates").and_then(Value::as_object)
-        && !shared_updates.is_empty()
-    {
-        let source_label = shared_source_label(&options.repo, is_private);
-        let shared_branch = format!("chore/centinela-learnings-{source_label}");
-        let dir = shared_learnings_dir(sr);
-        client
-            .ensure_branch(Some(&sr.repo), &shared_branch, &sr.r#ref)
-            .await
-            .map_err(|e| e.to_string())?;
-        let hub_pr = client
-            .open_pull(Some(&sr.repo), &shared_branch)
-            .await
-            .map_err(|e| format!("could not read the open hub pull request: {e}"))?;
-        let mut dropped = Vec::new();
-        let mut listed = Vec::new();
-        for (key, doc) in shared_updates {
-            let mut doc = doc.clone();
-            if hub_pr.is_some() {
-                let file = format!("{dir}/{key}");
-                let text =
-                    client.external_file_to_update(&sr.repo, &file, &shared_branch).await;
-                if !matches!(text, Ok(None)) {
-                    let name = format!("{}/{file}@{shared_branch}", sr.repo);
-                    let pending = learnings_to_update(&name, text)?;
-                    let (merged, removed) =
-                        add_to_pending_hub_doc(&pending, key, &plan_input, &plan);
-                    doc = merged;
-                    dropped.extend(removed);
-                }
-            }
-            let holds = |id: &Value| {
-                doc["learnings"].as_array().is_some_and(|all| all.iter().any(|r| r["id"] == *id))
-            };
-            let added = plan["addedShared"].as_array().into_iter().flatten();
-            listed.extend(
-                added.filter(|a| a["targetKey"] == **key && holds(&a["entry"]["id"])).cloned(),
-            );
-            let doc_json = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
-            client
-                .upsert_repo_file(
-                    Some(&sr.repo),
-                    &format!("{dir}/{key}"),
-                    &format!("{doc_json}\n"),
-                    &shared_branch,
-                    &format!("chore(centinela): update {key} from {source_label}"),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        if !dropped.is_empty() {
-            log(format!(
-                "learn: removed {} pending rule(s) from the hub pull request: retired, suppressed or private",
-                dropped.len()
-            ));
-        }
-        let hub_text = hub_pr.as_ref().and_then(|pr| pr["body"].as_str()).unwrap_or("");
-        listed.retain(|a| {
-            !a["entry"]["id"].as_str().is_some_and(|id| hub_text.contains(&format!("`{id}`")))
-        });
-        let shared_body = render_learning_pr_body(
-            &json!({
-                "addedLocal": [],
-                "addedShared": listed,
-                "retirements": [],
-                "promotions": [],
-                "regressions": [],
-                "astGrepProposals": [],
-                "pathInstructionProposals": [],
-                "postMergeFixes": [],
-            }),
-            if is_private {
-                "private repository"
-            } else {
-                &options.repo
-            },
-            ui_language,
-            formality,
-        );
-        let shared_pr = client
-            .open_or_update_pull(
-                Some(&sr.repo),
-                &shared_branch,
-                &sr.r#ref,
-                &format!("chore(centinela): fleet learnings from {source_label}"),
-                &learning_pull_body(hub_pr.as_ref(), &dropped, &shared_body),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        shared_pr_url = shared_pr
-            .get("html_url")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-    }
-
-    // A rule the hub already holds counts too: after a run that stopped between its hub PR and this
-    // commit, later runs would otherwise read the same comments again.
-    let skipped_known = plan.get("skippedKnown").and_then(Value::as_u64).unwrap_or(0);
-    if added_local_len > 0
-        || retirements_len > 0
-        || added_shared_len > 0
-        || (may_share && skipped_known > 0)
-    {
+    let branch = "chore/centinela-learnings";
+    if added_local_len > 0 || retirements_len > 0 {
         client
             .ensure_branch(Some(&options.repo), branch, base_branch)
             .await
@@ -4746,11 +4617,70 @@ pub async fn run_learn(
                 branch,
                 base_branch,
                 "chore(centinela): update learned rules",
-                &learning_pull_body(local_pr.as_ref(), &[], &body),
+                &body,
             )
             .await
             .map_err(|e| e.to_string())?;
         local_pr_url = pr
+            .get("html_url")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+    }
+
+    if let Some(ref sr) = shared_ref
+        && let Some(shared_updates) = plan.get("sharedUpdates").and_then(Value::as_object)
+        && !shared_updates.is_empty()
+    {
+        let source_label = shared_source_label(&options.repo, is_private);
+        let shared_branch = format!("chore/centinela-learnings-{source_label}");
+        let dir = shared_learnings_dir(sr);
+        client
+            .ensure_branch(Some(&sr.repo), &shared_branch, &sr.r#ref)
+            .await
+            .map_err(|e| e.to_string())?;
+        for (key, doc) in shared_updates {
+            let doc_json = serde_json::to_string_pretty(doc).map_err(|e| e.to_string())?;
+            client
+                .upsert_repo_file(
+                    Some(&sr.repo),
+                    &format!("{dir}/{key}"),
+                    &format!("{doc_json}\n"),
+                    &shared_branch,
+                    &format!("chore(centinela): update {key} from {source_label}"),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let shared_body = render_learning_pr_body(
+            &json!({
+                "addedLocal": [],
+                "addedShared": plan.get("addedShared").cloned().unwrap_or_else(|| json!([])),
+                "retirements": [],
+                "promotions": [],
+                "regressions": [],
+                "astGrepProposals": [],
+                "pathInstructionProposals": [],
+                "postMergeFixes": [],
+            }),
+            if is_private {
+                "private repository"
+            } else {
+                &options.repo
+            },
+            ui_language,
+            formality,
+        );
+        let shared_pr = client
+            .open_or_update_pull(
+                Some(&sr.repo),
+                &shared_branch,
+                &sr.r#ref,
+                &format!("chore(centinela): fleet learnings from {source_label}"),
+                &shared_body,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        shared_pr_url = shared_pr
             .get("html_url")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);

@@ -2113,54 +2113,6 @@ pub fn plan_learning_updates(input: &Value) -> Value {
     plan
 }
 
-/// Adds the shared rules of `plan` for the hub file `key` to `pending`, the copy of that file on an
-/// open hub pull request, so rules and edits waiting for review there stay. Pending rules that the
-/// hub turned off meanwhile, or that now hold a private term, are removed; their ids are returned.
-pub fn add_to_pending_hub_doc(
-    pending: &Value,
-    key: &str,
-    plan_input: &Value,
-    plan: &Value,
-) -> (Value, Vec<String>) {
-    let strings = |at: &str| -> Vec<String> {
-        let list = plan_input.pointer(at).and_then(Value::as_array).into_iter().flatten();
-        list.filter_map(Value::as_str).map(str::to_owned).collect()
-    };
-    let patterns = strings("/config/learnings/privatePatterns");
-    let private_repo = (plan_input["isPrivate"] == true)
-        .then(|| plan_input["repo"].as_str().and_then(|repo| repo.rsplit('/').next()))
-        .flatten();
-    let empty = Map::new();
-    let hub = plan_input["currentShared"].as_object().unwrap_or(&empty);
-    let mut turned_off = all_hub_rules(hub, &strings("/stacks"));
-    turned_off.retain(|rule| rule["hubStatus"].is_string());
-    let on_hub = hub.get(key).and_then(|doc| doc["learnings"].as_array());
-
-    let mut doc = parse_learnings_doc(Some(pending));
-    let mut dropped = Vec::new();
-    if let Some(rules) = doc["learnings"].as_array_mut() {
-        rules.retain(|rule| {
-            // A rule the hub file also has is the hub's to change; merging the branch keeps that.
-            let keep = on_hub.into_iter().flatten().any(|held| held["id"] == rule["id"])
-                || !(holds_private_terms(rule, &patterns, private_repo)
-                    || turned_off.iter().any(|off| rule_text(off) == rule_text(rule)));
-            if !keep {
-                dropped.push(rule["id"].as_str().unwrap_or("").to_owned());
-            }
-            keep
-        });
-        for added in plan["addedShared"].as_array().into_iter().flatten() {
-            let entry = &added["entry"];
-            if added["targetKey"] == key
-                && !rules.iter().any(|r| r["id"] == entry["id"] || rule_text(r) == rule_text(entry))
-            {
-                rules.push(entry.clone());
-            }
-        }
-    }
-    (doc, dropped)
-}
-
 fn format_origin_tag(origin: Option<&Value>, es: bool) -> String {
     let Some(o) = origin.and_then(Value::as_object) else {
         return String::new();
