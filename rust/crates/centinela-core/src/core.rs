@@ -338,6 +338,51 @@ pub fn restore_xml_attr(text: &str) -> String {
     .into_owned()
 }
 
+/// Puts `paths`, and their file names, back in model prose that copied the form `sanitize_xml_attr`
+/// shows. Other escapes stay, and so do those of hidden characters. Sanitize the result after it.
+pub fn restore_shown_paths(prose: &str, paths: &[String]) -> String {
+    if !prose.contains('&') {
+        return prose.to_owned();
+    }
+    let mut real_of: HashMap<String, String> = HashMap::new();
+    for name in paths
+        .iter()
+        .flat_map(|p| [Some(p.as_str()), p.rsplit('/').next()])
+        .flatten()
+    {
+        let shown = restore_prompt_text(&sanitize_xml_attr(name));
+        if shown == name || !prose.contains(&shown) {
+            continue;
+        }
+        let real = name.chars().map(|c| {
+            let escaped = sanitize_xml_attr(c.encode_utf8(&mut [0; 4]));
+            if escaped.starts_with("&#") {
+                escaped
+            } else {
+                c.to_string()
+            }
+        });
+        real_of.insert(shown, real.collect());
+    }
+    // Longest first, so that a path inside a longer one does not hide it.
+    let mut forms: Vec<&String> = real_of.keys().collect();
+    forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
+    let any = forms
+        .iter()
+        .map(|form| regex::escape(form))
+        .collect::<Vec<_>>()
+        .join("|");
+    let whole = format!(r"(?-u:\b{{start-half}})(?:{any})(?-u:\b{{end-half}})");
+    match Regex::new(&whole) {
+        Ok(re) if !forms.is_empty() => re
+            .replace_all(prose, |caps: &regex::Captures<'_>| {
+                real_of[&caps[0]].clone()
+            })
+            .into_owned(),
+        _ => prose.to_owned(),
+    }
+}
+
 /// The text of a `##` or `###` Markdown heading, or `None`; parsed without backtracking regexes.
 pub fn heading_of(line: &str) -> Option<String> {
     let bytes = line.as_bytes();
@@ -655,6 +700,37 @@ mod tests {
                 raw
             );
         }
+    }
+
+    #[test]
+    fn restore_shown_paths_touches_only_the_known_paths() {
+        let paths = [
+            "src/r&d.ts",
+            "src/r&d.tsx",
+            "lib/src/r&d.ts",
+            "a&amp;b.ts",
+            "a&b.ts",
+            "<",
+            "x&\n# y.ts",
+        ]
+        .map(str::to_owned);
+        for (prose, expected) in [
+            (
+                "`src/r&amp;d.ts:4` and src/r&amp;d.tsx.",
+                "`src/r&d.ts:4` and src/r&d.tsx.",
+            ),
+            ("lib/src/r&amp;d.ts, r&amp;d.ts", "lib/src/r&d.ts, r&d.ts"),
+            ("a&amp;amp;b.ts a&amp;b.ts", "a&amp;b.ts a&b.ts"),
+            (
+                "Vec&lt;T&gt; other&amp;d.ts r&amp;d.tsz",
+                "Vec&lt;T&gt; other&amp;d.ts r&amp;d.tsz",
+            ),
+            ("x&amp;&#10;# y.ts", "x&&#10;# y.ts"),
+            ("在r&amp;d.ts中", "在r&d.ts中"),
+        ] {
+            assert_eq!(restore_shown_paths(prose, &paths), expected);
+        }
+        assert_eq!(restore_shown_paths("a &amp; b", &[]), "a &amp; b");
     }
 
     #[test]

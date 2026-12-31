@@ -1,15 +1,15 @@
 //! Model output and long or non-Latin input must never break a run or reach GitHub as live markup.
 
 use centinela_ai::conversation::{
-    OpenThread, ThreadReplyResult, render_thread_reply, verify_open_threads,
+    OpenThread, ThreadReplyResult, answer_thread, render_thread_reply, verify_open_threads,
 };
 use centinela_ai::issues::{IssueTriageResult, render_issue_ai_comment, triage_issue_with_ai};
 use centinela_ai::providers::{
     ModelAuth, ModelClient, ModelRequest, ProviderEnv, ProviderKind, parse_answer,
 };
 use centinela_ai::review::{
-    BuildPromptInput, PrContext, RenderAiCommentInput, build_prompt, load_file_contents,
-    render_ai_comment, tier_model, verifier_model,
+    BuildPromptInput, PrContext, RenderAiCommentInput, RuleDoc, ask_claude, build_prompt,
+    load_file_contents, render_ai_comment, tier_model, verifier_model,
 };
 use centinela_core::checks::PrFile;
 use centinela_core::config::resolve_config;
@@ -92,6 +92,132 @@ async fn a_thread_past_the_end_of_a_shrunk_file_is_still_verified() {
     let done = verify_open_threads(&model, &client, &pr(), &[thread], &files, "en", &cfg).await;
     assert_eq!(done.resolved.len(), 1, "{:?}", done.error);
     assert!(!done.resolved[0].reason.contains("!["));
+}
+
+#[tokio::test]
+async fn answers_name_a_path_in_its_real_form() {
+    let cfg = resolve_config(&json!({})).unwrap();
+    let name = "src/r&d.ts";
+    let said = "In `src/r&amp;d.ts:2` and r&amp;d.ts, Vec&lt;T&gt; and docs/R&amp;D.md";
+    let real = "In `src/r&d.ts:2` and r&d.ts, Vec&lt;T&gt; and docs/R&D.md";
+    let rules = [RuleDoc {
+        file: "docs/R&D.md".to_owned(),
+        text: "Rule.".to_owned(),
+    }];
+
+    let srv = MockServer::start().await;
+    let review = json!({
+        "summary": said,
+        "findings": [{
+            "file": "src/r&amp;d.ts", "line": 2, "category": "security", "severity": "maintainer",
+            "title": said, "detail": said, "suggestion": "\"src/r&amp;d.ts\""
+        }],
+        "linkedIssues": [{ "number": 1, "status": "met", "note": said }]
+    });
+    let (model, _) = model_answering(&srv, &review.to_string()).await;
+    let prompt = build_prompt(&BuildPromptInput {
+        pr: &pr(),
+        files: &[changed(name)],
+        unchanged_files: &[],
+        rules: &rules,
+        path_instructions: &[],
+        learnings: &[],
+        glossary: &[],
+        existing_reviews: &[],
+        ci_failures: &[],
+        linked_issues: &[],
+        explored_context: "",
+        contents: &BTreeMap::new(),
+        related: &BTreeMap::new(),
+        stack: &[],
+        language: "en",
+        max_input_tokens: None,
+        config: &cfg,
+    });
+    let answer = ask_claude(&model, &prompt, &cfg, "fast")
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(answer["findings"][0]["file"], name);
+    assert_eq!(answer["findings"][0]["suggestion"], "\"src/r&amp;d.ts\"");
+    for field in [
+        "/summary",
+        "/findings/0/title",
+        "/findings/0/detail",
+        "/linkedIssues/0/note",
+    ] {
+        assert_eq!(answer.pointer(field).unwrap(), real, "{field}");
+    }
+
+    let srv = MockServer::start().await;
+    let reply = json!({ "reply": said, "outcome": "answered", "learningCandidate": said });
+    let (model, _) = model_answering(&srv, &reply.to_string()).await;
+    let (item, comment) = (json!({ "number": 7 }), json!({ "body": "Why?" }));
+    let parent = json!({ "path": name, "line": 2, "body": "Bug" });
+    let reply = answer_thread(
+        &model,
+        &item,
+        &comment,
+        Some(&parent),
+        &rules,
+        &[],
+        "en",
+        &cfg,
+    )
+    .await
+    .unwrap()
+    .result
+    .unwrap();
+    assert_eq!(
+        (reply.reply.as_str(), reply.learning_candidate.as_str()),
+        (real, real)
+    );
+
+    let srv = MockServer::start().await;
+    let decisions = json!({ "decisions": [{
+        "threadId": "T1", "status": "addressed", "reason": "Fixed in `src/r&amp;d.ts`"
+    }] });
+    let (model, client) = model_answering(&srv, &decisions.to_string()).await;
+    let thread = OpenThread {
+        id: "T1".to_owned(),
+        path: name.to_owned(),
+        line: Some(2),
+        is_outdated: false,
+        severity: "maintainer".to_owned(),
+        root_comment_id: Some(1),
+        url: None,
+        author: "bot".to_owned(),
+        body: "Bug".to_owned(),
+        replies: Vec::new(),
+        pending_maintainer: false,
+        reason: String::new(),
+    };
+    let files = [changed(name)];
+    let done = verify_open_threads(&model, &client, &pr(), &[thread], &files, "en", &cfg).await;
+    assert_eq!(done.resolved[0].reason, "Fixed in `src/r&d.ts`");
+
+    let srv = MockServer::start().await;
+    let triage = json!({ "summary": "See docs/R&amp;D.md", "questions": ["docs/R&amp;D.md?"] });
+    let (model, client) = model_answering(&srv, &triage.to_string()).await;
+    let issue = json!({ "number": 3, "title": "Bug", "body": "" });
+    let triage = triage_issue_with_ai(
+        &model,
+        &client,
+        &issue,
+        &rules,
+        &[],
+        &[],
+        "main",
+        "en",
+        &cfg,
+    )
+    .await
+    .unwrap()
+    .result
+    .unwrap();
+    assert_eq!(triage.summary, "See docs/R&D.md");
+    assert_eq!(triage.questions, ["docs/R&D.md?"]);
 }
 
 #[test]

@@ -152,6 +152,17 @@
     }
   },
   {
+    "id": "answer-names-a-shown-path-in-its-real-form",
+    "kind": "prose",
+    "paths": ["src/r&d.ts"],
+    "text": "`src/r&amp;d.ts:2` and r&amp;d.ts return Vec&lt;T&gt;",
+    "expect": {
+      "mustFind": [
+        "answer:`src/r&d.ts:2` and r&d.ts return Vec&lt;T&gt;"
+      ]
+    }
+  },
+  {
     "id": "prompt-ordinary-path-unchanged",
     "kind": "prose",
     "text": "src/it's [id]/página.ts",

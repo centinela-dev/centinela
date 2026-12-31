@@ -4,7 +4,7 @@ use crate::providers::{
     AiError, ModelClient, ModelRequest, TokenUsage, parse_answer, resolve_model_for_provider,
 };
 use crate::review::{RuleDoc, resolve_review_language};
-use centinela_core::core::{sanitize_prompt_text, sanitize_xml_attr};
+use centinela_core::core::{restore_shown_paths, sanitize_prompt_text, sanitize_xml_attr};
 use centinela_core::hash::sha256_hex;
 use centinela_core::learnings::{escape_prose, inline_code, sanitize_xml_text};
 use centinela_github::client::GitHubClient;
@@ -553,6 +553,9 @@ pub async fn triage_issue_with_ai(
         });
     };
 
+    let rule_files: Vec<String> = rules.iter().map(|r| r.file.clone()).collect();
+    let prose = |text: &str| restore_shown_paths(text, &rule_files);
+
     let mut seen_labels = HashSet::new();
     let labels: Vec<String> = parsed
         .get("labels")
@@ -601,7 +604,7 @@ pub async fn triage_issue_with_ai(
                 .map(|a| {
                     a.iter()
                         .filter_map(Value::as_str)
-                        .map(ToOwned::to_owned)
+                        .map(prose)
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -611,20 +614,20 @@ pub async fn triage_issue_with_ai(
                 .map(|a| {
                     a.iter()
                         .filter_map(Value::as_str)
-                        .map(ToOwned::to_owned)
+                        .map(prose)
                         .collect()
                 })
                 .unwrap_or_default(),
             contribution_brief: parsed
                 .get("contributionBrief")
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
+                .map(prose)
+                .unwrap_or_default(),
             summary: parsed
                 .get("summary")
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
+                .map(prose)
+                .unwrap_or_default(),
         }),
         error: None,
         stop_reason: None,

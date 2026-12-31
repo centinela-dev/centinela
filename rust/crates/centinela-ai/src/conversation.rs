@@ -5,7 +5,7 @@ use crate::providers::{
 };
 use crate::review::{PrContext, RuleDoc, resolve_review_language};
 use centinela_core::checks::PrFile;
-use centinela_core::core::{sanitize_prompt_text, sanitize_xml_attr};
+use centinela_core::core::{restore_shown_paths, sanitize_prompt_text, sanitize_xml_attr};
 use centinela_core::learnings::{escape_prose, sanitize_xml_text};
 use centinela_github::client::GitHubClient;
 use regex::Regex;
@@ -436,7 +436,19 @@ pub async fn answer_thread(
         .await?;
 
     let text = resp.first_text().unwrap_or("");
-    let result = parse_answer::<ThreadReplyResult>(text).ok();
+    let mut result = parse_answer::<ThreadReplyResult>(text).ok();
+    if let Some(answer) = &mut result {
+        let parent = parent_comment.and_then(|p| p.get("path")?.as_str());
+        let paths: Vec<String> = rules
+            .iter()
+            .map(|r| r.file.as_str())
+            .chain(parent)
+            .map(str::to_owned)
+            .collect();
+        for prose in [&mut answer.reply, &mut answer.learning_candidate] {
+            *prose = restore_shown_paths(prose, &paths);
+        }
+    }
     Ok(AnswerThreadOutcome { result, parent_fp })
 }
 
@@ -698,13 +710,15 @@ pub async fn verify_open_threads(
                         }
                     }
                 }
+                let paths: Vec<String> = batch.iter().map(|t| t.path.clone()).collect();
                 for t in batch {
                     if let Some(dec) = by_id.get(t.id.as_str())
                         && dec.get("status").and_then(Value::as_str) == Some("addressed")
                     {
                         let mut updated = t.clone();
                         let raw_reason = dec.get("reason").and_then(Value::as_str).unwrap_or("");
-                        updated.reason = escape_prose(raw_reason, 200);
+                        updated.reason =
+                            escape_prose(&restore_shown_paths(raw_reason, &paths), 200);
                         resolved.push(updated);
                     } else {
                         still_open.push(t.clone());

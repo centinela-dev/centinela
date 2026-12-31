@@ -16,7 +16,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use centinela_core::checks::PrFile;
 use centinela_core::core::{
-    clip_prompt_text, has_prompt_mark, restore_prompt_text, restore_prompt_value, restore_xml_attr,
+    clip_prompt_text, has_prompt_mark, restore_prompt_text, restore_prompt_value,
+    restore_shown_paths, restore_xml_attr,
     sanitize_prompt_text, sanitize_xml_attr, show_hidden_controls, slice_utf16, utf16_len,
 };
 use centinela_core::glob::GlobMatcher;
@@ -258,6 +259,8 @@ pub struct BuiltPrompt {
     pub tokens: usize,
     pub too_large: bool,
     pub files: Vec<String>,
+    /// Every path the prompt shows, in its real form.
+    pub shown_paths: Vec<String>,
     pub full_files: usize,
     pub related_files: usize,
     pub learnings_count: usize,
@@ -1131,6 +1134,32 @@ pub fn build_prompt(input: &BuildPromptInput<'_>) -> BuiltPrompt {
     let tokens =
         ((utf16_len(SYSTEM_PROMPT) + utf16_len(&user)) as f64 / CHARS_PER_TOKEN).ceil() as usize;
 
+    let review_paths = input
+        .existing_reviews
+        .iter()
+        .filter_map(|r| r.get("path")?.as_str());
+    let shown_paths = (input
+        .files
+        .iter()
+        .chain(input.unchanged_files)
+        .map(|f| f.filename.as_str()))
+    .chain(
+        input
+            .contents
+            .keys()
+            .chain(input.related.keys())
+            .map(String::as_str),
+    )
+    .chain(input.rules.iter().map(|r| r.file.as_str()))
+    .chain(
+        matched_path_rules
+            .iter()
+            .flat_map(|p| p.paths.iter().map(String::as_str)),
+    )
+    .chain(review_paths)
+    .map(str::to_owned)
+    .collect();
+
     BuiltPrompt {
         system: SYSTEM_PROMPT.to_owned(),
         user,
@@ -1139,6 +1168,7 @@ pub fn build_prompt(input: &BuildPromptInput<'_>) -> BuiltPrompt {
         tokens,
         too_large: tokens > effective_limit_tokens,
         files: reviewed_vec,
+        shown_paths,
         full_files: shown.len(),
         related_files: context.len(),
         learnings_count: input.learnings.len(),
@@ -1281,10 +1311,12 @@ pub async fn execute_read_only_tool(
     // The prompt shows paths escaped, and tool results show them raw.
     let path_arg = |key: &str| {
         let path = input.get(key).and_then(Value::as_str).unwrap_or("");
-        if tracked.iter().any(|t| t == path) {
+        let raw = restore_xml_attr(path);
+        let tracks = |p: &str| tracked.iter().any(|t| t == p);
+        if tracks(path) && !tracks(&raw) {
             path.to_owned()
         } else {
-            restore_xml_attr(path)
+            raw
         }
     };
     match name {
@@ -2089,6 +2121,7 @@ pub async fn ask_claude(
     match parse_answer::<Value>(text) {
         Ok(mut parsed) => {
             restore_finding_paths(&mut parsed, &prompt.files);
+            restore_prose_paths(&mut parsed, &prompt.shown_paths);
             Ok(AskOutcome {
                 result: Some(parsed),
                 error: None,
@@ -2130,6 +2163,31 @@ fn restore_finding_paths(answer: &mut Value, files: &[String]) {
             .or_else(|| files.iter().find(|f| show_hidden_controls(f) == raw));
         if let Some(real) = real {
             *path = json!(real);
+        }
+    }
+}
+
+/// Puts the real paths in the prose of a review answer. `suggestion` is code, so it stays as it is.
+fn restore_prose_paths(answer: &mut Value, paths: &[String]) {
+    let restore = |item: &mut Value, keys: &[&str]| {
+        for key in keys {
+            if let Some(Value::String(text)) = item.get_mut(*key) {
+                *text = restore_shown_paths(text, paths);
+            }
+        }
+    };
+    restore(answer, &["summary"]);
+    for (list, keys) in [
+        ("findings", &["title", "detail"][..]),
+        ("linkedIssues", &["note"]),
+    ] {
+        for item in answer
+            .get_mut(list)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            restore(item, keys);
         }
     }
 }
