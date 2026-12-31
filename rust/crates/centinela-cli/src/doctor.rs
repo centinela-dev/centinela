@@ -9,9 +9,7 @@ use centinela_ai::providers::{
 };
 use centinela_core::checks::unsupported_pattern_warnings;
 use centinela_core::config::{parse_config_with_warn, resolve_config};
-use centinela_core::event_policy::{
-    policy_covers_workflow, strip_yaml_comments, workflow_event_types, workflow_events,
-};
+use centinela_core::event_policy::{policy_covers_workflow, strip_yaml_comments, workflow_events};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -95,158 +93,19 @@ struct WorkflowInspect {
     text: String,
 }
 
-fn extract_if_expressions(text: &str) -> Vec<String> {
-    let lines: Vec<&str> = text.split('\n').collect();
-    let mut exprs = Vec::new();
-    let mut i = 0usize;
-    while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim();
-        let lead = line.chars().take_while(|c| c.is_whitespace()).count();
-        let (key_indent, rest) = if let Some(after) = trimmed.strip_prefix("if")
-            && let Some(val) = after.trim_start().strip_prefix(':')
-        {
-            (lead, val.trim())
-        } else if let Some(after) = trimmed.strip_prefix("- if")
-            && let Some(val) = after.trim_start().strip_prefix(':')
-        {
-            (lead + 2, val.trim())
-        } else {
-            i += 1;
-            continue;
-        };
-
-        let is_block_scalar = matches!(rest.chars().next(), Some('>' | '|'))
-            && rest[1..]
-                .chars()
-                .all(|c| matches!(c, '-' | '+' | '1'..='9'));
-        let mut parts = Vec::new();
-        if !is_block_scalar && !rest.is_empty() {
-            parts.push(rest);
-        }
-        i += 1;
-        while i < lines.len() {
-            let next = lines[i];
-            let next_trimmed = next.trim();
-            if next_trimmed.is_empty() {
-                i += 1;
-                continue;
-            }
-            let next_lead = next.chars().take_while(|c| c.is_whitespace()).count();
-            if next_lead <= key_indent {
-                break;
-            }
-            parts.push(next_trimmed);
-            i += 1;
-        }
-        if !parts.is_empty() {
-            exprs.push(parts.join(" "));
-        }
-    }
-    exprs
-}
-
-fn split_call_two_args(after_open: &str) -> Option<(&str, &str)> {
-    let mut depth = 1usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut comma_idx = None;
-    let bytes = after_open.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_single {
-            if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
-            }
-        } else if in_double {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_double = false;
-            }
-        } else {
-            match b {
-                b'\'' => in_single = true,
-                b'"' => in_double = true,
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        let comma = comma_idx?;
-                        return Some((&after_open[..comma], &after_open[comma + 1..i]));
-                    }
-                }
-                b',' if depth == 1 && comma_idx.is_none() => {
-                    comma_idx = Some(i);
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-/// True when any `if:` expression filters `github.event.review.state` to `approved` without revocations.
-fn has_stale_review_state_filter(text: &str) -> bool {
-    static EQ_RHS: OnceLock<Regex> = OnceLock::new();
-    static EQ_LHS: OnceLock<Regex> = OnceLock::new();
-    static CONTAINS_START: OnceLock<Regex> = OnceLock::new();
-    static WORD_APPROVED: OnceLock<Regex> = OnceLock::new();
-    static WORD_CHANGES: OnceLock<Regex> = OnceLock::new();
-    static WORD_DISMISSED: OnceLock<Regex> = OnceLock::new();
-
-    let eq_rhs = EQ_RHS.get_or_init(|| {
-        Regex::new(r#"(?i)\bgithub\.event\.review\.state\s*==\s*['"]([a-z_]+)['"]"#).unwrap()
-    });
-    let eq_lhs = EQ_LHS.get_or_init(|| {
-        Regex::new(r#"(?i)['"]([a-z_]+)['"]\s*==\s*github\.event\.review\.state\b"#).unwrap()
-    });
-    let contains_start =
-        CONTAINS_START.get_or_init(|| Regex::new(r"(?i)\bcontains\s*\(").unwrap());
-    let has_approved = WORD_APPROVED.get_or_init(|| Regex::new(r"(?i)\bapproved\b").unwrap());
-    let has_changes =
-        WORD_CHANGES.get_or_init(|| Regex::new(r"(?i)\bchanges_requested\b").unwrap());
-    let has_dismissed =
-        WORD_DISMISSED.get_or_init(|| Regex::new(r"(?i)\bdismissed\b").unwrap());
-
-    for expr in extract_if_expressions(text) {
-        if !expr.to_ascii_lowercase().contains("github.event.review.state") {
-            continue;
-        }
-        let mut allowed = std::collections::HashSet::new();
-        for caps in eq_rhs.captures_iter(&expr).chain(eq_lhs.captures_iter(&expr)) {
-            allowed.insert(caps[1].to_ascii_lowercase());
-        }
-        for m in contains_start.find_iter(&expr) {
-            if let Some((arg1, arg2)) = split_call_two_args(&expr[m.end()..])
-                && arg2.trim().eq_ignore_ascii_case("github.event.review.state")
-            {
-                if has_approved.is_match(arg1) {
-                    allowed.insert("approved".to_owned());
-                }
-                if has_changes.is_match(arg1) {
-                    allowed.insert("changes_requested".to_owned());
-                }
-                if has_dismissed.is_match(arg1) {
-                    allowed.insert("dismissed".to_owned());
-                }
-            }
-        }
-        if allowed.contains("approved")
-            && (!allowed.contains("changes_requested") || !allowed.contains("dismissed"))
-        {
-            return true;
-        }
-    }
-    false
+/// True when the `pull_request_review` trigger lists its `types` and leaves out `dismissed`.
+fn review_trigger_omits_dismissed(text: &str) -> bool {
+    static KEY: OnceLock<Regex> = OnceLock::new();
+    let key = KEY.get_or_init(|| Regex::new(r#"^\s*['"]?pull_request_review['"]?\s*:"#).unwrap());
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let mut lines = text.lines().skip_while(|line| !key.is_match(line));
+    let Some(head) = lines.next() else {
+        return false;
+    };
+    let block: String = std::iter::once(head)
+        .chain(lines.take_while(|l| l.trim().is_empty() || indent(l) > indent(head)))
+        .collect();
+    block.contains("types") && !block.contains("dismissed")
 }
 
 fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<WorkflowInspect>) {
@@ -256,6 +115,7 @@ fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<Work
     static PRT_RE: OnceLock<Regex> = OnceLock::new();
     static AST_QUOTED_RE: OnceLock<Regex> = OnceLock::new();
     static AST_UNQUOTED_RE: OnceLock<Regex> = OnceLock::new();
+    static APPROVED_ONLY_RE: OnceLock<Regex> = OnceLock::new();
 
     let uses_reusable_re = USES_REUSABLE
         .get_or_init(|| Regex::new(r"(?:^|\s)uses\s*:\s*\S*reusable-centinela\.yml\b").unwrap());
@@ -268,6 +128,8 @@ fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<Work
         .get_or_init(|| Regex::new(r#"(?i)(?:^|\s)ast-grep\s*:\s*['"]true['"](?:\s|$)"#).unwrap());
     let ast_unquoted_re = AST_UNQUOTED_RE
         .get_or_init(|| Regex::new(r"(?i)(?:^|\s)ast-grep\s*:\s*true(?:\s|$)").unwrap());
+    let approved_only_re = APPROVED_ONLY_RE
+        .get_or_init(|| Regex::new(r"github\.event\.review\.state\s*==\s*'approved'").unwrap());
 
     let wf_dir = root.join(".github/workflows");
     let mut wf_path: Option<PathBuf> = None;
@@ -348,16 +210,14 @@ fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<Work
             );
         }
     }
-    if let Some(types) = workflow_event_types(&text, "pull_request_review")
-        && !types.iter().any(|t| t == "dismissed")
-    {
+    if review_trigger_omits_dismissed(&text) {
         warnings.push(
             "`pull_request_review` trigger omits `dismissed`; dismissing a maintainer approval will leave the status green (use `types: [submitted, dismissed]`)",
         );
     }
-    if !uses_reusable && has_stale_review_state_filter(&text) {
+    if approved_only_re.is_match(&text) && !text.contains("changes_requested") {
         warnings.push(
-            "job `if:` filters `github.event.review.state` to `approved` without `changes_requested`/`dismissed`; revoking an approval will leave the status green",
+            "job `if:` only accepts `approved` reviews; revoking an approval will leave the status green (also accept `changes_requested` and `dismissed`)",
         );
     }
 
