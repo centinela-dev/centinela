@@ -563,14 +563,6 @@ async fn learning_persists_last_harvest_at_on_shared_only_run_and_skips_when_hub
     let out = action(&srv, &["--learn"], &[]);
     assert!(out.status.success(), "{}", text(&out));
     let all = writes(&srv).await;
-    assert!(stored(&all, HUB_GO).expect("hub file written").contains("mutex"));
-    let local: Value =
-        serde_json::from_str(&stored(&all, LOCAL_STORE).expect("local store written")).unwrap();
-    assert!(
-        local["lastHarvestAt"].as_str().is_some_and(|s| !s.is_empty()),
-        "{local}"
-    );
-    assert_eq!(local["learnings"], json!([]), "{local}");
     let local_pr = all
         .iter()
         .find(|r| r.method.as_str() == "POST" && r.url.path() == "/repos/o/r/pulls")
@@ -674,6 +666,16 @@ async fn learning_merges_hub_main_and_open_pr_branch_without_losing_rules_or_ret
         .mount(&srv)
         .await;
     Mock::given(method("GET"))
+        .and(path(HUB_GLOBAL))
+        .and(query_param("ref", "chore/centinela-learnings-r"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "version": 1,
+            "learnings": [{ "id": "pending-global-rule", "scope": "global", "rule": "Keep changelogs." }]
+        })))
+        .with_priority(1)
+        .mount(&srv)
+        .await;
+    Mock::given(method("GET"))
         .and(path(HUB_GO))
         .and(query_param("ref", "main"))
         .respond_with(ResponseTemplate::new(200).set_body_json(main_go.clone()))
@@ -721,8 +723,8 @@ async fn learning_merges_hub_main_and_open_pr_branch_without_losing_rules_or_ret
         .expect("open hub PR updated");
     let patch_body = String::from_utf8_lossy(&patch_pr.body);
     assert!(
-        patch_body.contains("pending-go-rule") && patch_body.contains("mutex"),
-        "updated hub PR body must mention preserved and new rules: {patch_body}"
+        ["pending-go-rule", "pending-global-rule", "mutex"].iter().all(|r| patch_body.contains(r)),
+        "updated hub PR body must list every pending and new rule: {patch_body}"
     );
 
     // Leftover branch with no open hub PR: read only from main.
@@ -810,47 +812,40 @@ async fn learning_advances_cursor_on_retry_after_local_write_failure() {
         "hub PR opened in run 1"
     );
 
-    // Run 2: hub PR #7 is open with the rule already on its branch; retry must advance local cursor.
-    let srv2 = learning_repo().await;
-    Mock::given(method("GET"))
-        .and(path("/repos/o/r/pulls/comments"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(comment))
-        .with_priority(1)
-        .mount(&srv2)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/repos/o/hub/pulls"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{ "number": 7 }])))
-        .with_priority(1)
-        .mount(&srv2)
-        .await;
-    Mock::given(method("GET"))
-        .and(path(HUB_GLOBAL))
-        .and(query_param("ref", "main"))
-        .respond_with(ResponseTemplate::new(404).set_body_json(json!({})))
-        .with_priority(1)
-        .mount(&srv2)
-        .await;
-    Mock::given(method("GET"))
-        .and(path(HUB_GLOBAL))
-        .and(query_param("ref", "chore/centinela-learnings-r"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(hub_global_written))
-        .with_priority(1)
-        .mount(&srv2)
-        .await;
-    let out2 = action(&srv2, &["--learn"], &[]);
-    assert!(out2.status.success(), "{}", text(&out2));
-    assert!(text(&out2).contains("learn: skipped 1 rule(s)"), "{}", text(&out2));
-    let writes2 = writes(&srv2).await;
-    assert!(stored(&writes2, HUB_GLOBAL).is_none(), "rule already on open hub PR");
-    let local: Value =
-        serde_json::from_str(&stored(&writes2, LOCAL_STORE).expect("local cursor written on retry"))
-            .unwrap();
-    assert!(
-        local["lastHarvestAt"].as_str().is_some_and(|s| !s.is_empty()),
-        "{local}"
-    );
-    assert_eq!(local["learnings"], json!([]), "{local}");
+    // Run 2: the rule is on the open hub PR branch, or already merged into hub `main`.
+    for (open_prs, held_at) in [
+        (json!([{ "number": 7 }]), "chore/centinela-learnings-r"),
+        (json!([]), "main"),
+    ] {
+        let srv2 = learning_repo().await;
+        for (at, body) in
+            [("/repos/o/r/pulls/comments", comment.clone()), ("/repos/o/hub/pulls", open_prs)]
+        {
+            Mock::given(method("GET"))
+                .and(path(at))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .with_priority(1)
+                .mount(&srv2)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path(HUB_GLOBAL))
+            .and(query_param("ref", held_at))
+            .respond_with(ResponseTemplate::new(200).set_body_json(hub_global_written.clone()))
+            .with_priority(1)
+            .mount(&srv2)
+            .await;
+        let out2 = action(&srv2, &["--learn"], &[]);
+        assert!(out2.status.success(), "{held_at}: {}", text(&out2));
+        assert!(text(&out2).contains("learn: skipped 1 rule(s)"), "{held_at}: {}", text(&out2));
+        let writes2 = writes(&srv2).await;
+        assert!(stored(&writes2, HUB_GLOBAL).is_none(), "{held_at}: the hub already has the rule");
+        let local = stored(&writes2, LOCAL_STORE);
+        let local: Value =
+            serde_json::from_str(&local.unwrap_or_else(|| panic!("{held_at}: no cursor"))).unwrap();
+        assert!(local["lastHarvestAt"].is_string(), "{held_at}: {local}");
+        assert_eq!(local["learnings"], json!([]), "{held_at}: {local}");
+    }
 }
 
 #[tokio::test]

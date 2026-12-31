@@ -4697,15 +4697,8 @@ pub async fn run_learn(
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        let mut shared_pr_entries: Vec<Value> = preserved_shared_entries
-            .iter()
-            .filter(|item| {
-                item.get("targetKey")
-                    .and_then(Value::as_str)
-                    .is_some_and(|key| shared_updates.contains_key(key))
-            })
-            .cloned()
-            .collect();
+        // The body is replaced, so it lists every rule still pending on the branch.
+        let mut shared_pr_entries = preserved_shared_entries;
         if let Some(added_shared) = plan.get("addedShared").and_then(Value::as_array) {
             shared_pr_entries.extend(added_shared.iter().cloned());
         }
@@ -4750,10 +4743,12 @@ pub async fn run_learn(
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let branch = "chore/centinela-learnings";
+    // Rules the hub already holds count too: after a run that stopped between its hub PR and its
+    // local commit, every later run would otherwise read the same comments again.
     if added_local_len > 0
         || retirements_len > 0
         || shared_pr_opened
-        || (hub_pr_open && skipped_known > 0)
+        || (may_share && skipped_known > 0)
     {
         client
             .ensure_branch(Some(&options.repo), branch, base_branch)
