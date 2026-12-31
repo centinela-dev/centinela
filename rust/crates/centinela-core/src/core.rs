@@ -174,6 +174,9 @@ pub fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
+/// Marker left where a prompt boundary tag was removed.
+pub const REDACTED_TAG: &str = "[redacted-tag]";
+
 fn prompt_boundary_tag_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -228,12 +231,8 @@ pub fn sanitize_prompt_text(raw: &str) -> String {
             if !should_redact {
                 return m.as_str().to_owned();
             }
-            let newlines = m.as_str().bytes().filter(|&b| b == b'\n').count();
-            if newlines == 0 {
-                "[redacted-tag]".to_owned()
-            } else {
-                format!("[redacted-tag]{}", "\n".repeat(newlines))
-            }
+            let newlines = m.as_str().matches('\n').count();
+            format!("{REDACTED_TAG}{}", "\n".repeat(newlines))
         })
         .into_owned()
 }

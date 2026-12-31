@@ -14,7 +14,9 @@ use crate::providers::{
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use centinela_core::checks::PrFile;
-use centinela_core::core::{sanitize_prompt_text, sanitize_xml_attr, slice_utf16, utf16_len};
+use centinela_core::core::{
+    REDACTED_TAG, sanitize_prompt_text, sanitize_xml_attr, slice_utf16, utf16_len,
+};
 use centinela_core::glob::GlobMatcher;
 use centinela_core::hash::sha256_hex;
 use centinela_core::learnings::{inline_code, sanitize_prose};
@@ -1763,35 +1765,15 @@ fn build_verifier_evidence(
         let final_block = if used + block_len <= max_chars {
             block
         } else {
-            // Clip payloads inside the XML wrappers so closing tags stay intact.
-            let target = max_chars.saturating_sub(used).max(500);
-            let mut overhead = open_tag.chars().count() + close_tag.len() + 2;
-            if !patch_snippet.is_empty() {
-                overhead += "<patch>\n\n</patch>\n".len();
-            }
-            if !code_context.is_empty() {
-                overhead += "<code_context>\n\n</code_context>\n".len();
-            }
-            let inner_budget = target.saturating_sub(overhead);
+            // Clip the payloads, not the block, so the closing tags stay intact.
             let patch_chars = patch_snippet.chars().count();
             let ctx_chars = code_context.chars().count();
-            let (patch_cap, ctx_cap) = match (!patch_snippet.is_empty(), !code_context.is_empty()) {
-                (true, true) => {
-                    let half = inner_budget / 2;
-                    if patch_chars <= half {
-                        (patch_chars, inner_budget.saturating_sub(patch_chars))
-                    } else if ctx_chars <= half {
-                        (inner_budget.saturating_sub(ctx_chars), ctx_chars)
-                    } else {
-                        (half, inner_budget.saturating_sub(half))
-                    }
-                }
-                (true, false) => (inner_budget, 0),
-                (false, true) => (0, inner_budget),
-                (false, false) => (0, 0),
-            };
+            let overhead = block.chars().count() - patch_chars - ctx_chars;
+            let budget = max_chars.saturating_sub(overhead);
+            // Each payload gets half, plus whatever the other one leaves unused.
+            let patch_cap = patch_chars.min((budget / 2).max(budget.saturating_sub(ctx_chars)));
             let clipped_patch: String = patch_snippet.chars().take(patch_cap).collect();
-            let clipped_ctx: String = code_context.chars().take(ctx_cap).collect();
+            let clipped_ctx: String = code_context.chars().take(budget - patch_cap).collect();
             wrap_evidence(&clipped_patch, &clipped_ctx)
         };
         used += utf16_len(&final_block);
@@ -2281,7 +2263,7 @@ pub fn suggestion_block(f: &AiFinding) -> Option<String> {
     let code = f.suggestion.replace("\r\n", "\n");
     if code.trim().is_empty()
         || code.contains("```")
-        || code.contains("[redacted-tag]")
+        || code.contains(REDACTED_TAG)
         || code.split('\n').count() > MAX_SUGGESTION_LINES
     {
         return None;
@@ -2804,8 +2786,7 @@ pub fn render_ai_comment(input: &RenderAiCommentInput<'_>) -> String {
                     id: None,
                     title: Some(f.title.clone()),
                     detail: Some(f.detail.clone()),
-                    suggestion: (!f.suggestion.is_empty()
-                        && !f.suggestion.contains("[redacted-tag]"))
+                    suggestion: (!f.suggestion.is_empty() && !f.suggestion.contains(REDACTED_TAG))
                     .then(|| f.suggestion.clone()),
                 })
                 .collect();
@@ -3058,6 +3039,8 @@ mod tests {
         assert!(clipped.contains("</patch>"), "{clipped}");
         assert!(clipped.contains("</code_context>"), "{clipped}");
         assert!(clipped.contains("</file_evidence>"), "{clipped}");
+        let evidence_end = clipped.find("</file_evidence>").unwrap() + "</file_evidence>".len();
+        assert!(evidence_end <= 600, "{evidence_end}");
         assert!(!clipped.contains("</patch><project_rules>"));
         assert!(!clipped.contains("// </code_context>"));
 
