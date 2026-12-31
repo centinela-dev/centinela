@@ -1,7 +1,10 @@
-use centinela_github::client::{GitHubClient, with_thread_comments};
+use centinela_github::GitHubError;
+use centinela_github::client::{GitHubClient, RequestOptions, with_thread_comments};
 use centinela_github::cloud::{CloudReporter, cloud_target, run_reporters};
 use centinela_github::event_policy::check_event_policy;
 use centinela_github::oidc::{OidcEnv, actions_identity_token};
+use centinela_github::registry::{RegistryInfo, registry_info};
+use reqwest::Method;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -541,4 +544,300 @@ async fn enterprise_server_threads_use_the_graphql_endpoint_beside_rest() {
     let client = GitHubClient::with_base_url("tok", "o/r", "centinela", base).unwrap();
     assert_eq!(client.review_threads(7).await.unwrap().len(), 1);
     assert!(client.resolve_review_thread("T1").await.unwrap());
+}
+
+#[tokio::test]
+async fn paginate_rejects_off_origin_scheme_port_relative_and_userinfo_links() {
+    let server = MockServer::start().await;
+    let evil_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&evil_server)
+        .await;
+
+    let same_host_port = server.uri().trim_start_matches("http://").to_owned();
+    let cases = [
+        ("off-origin", "https://evil.example/page2".to_owned()),
+        ("scheme-mismatch", format!("https://{same_host_port}/page2")),
+        ("different-port", format!("{}/page2", evil_server.uri())),
+        ("scheme-relative", "//evil.example/page2".to_owned()),
+        (
+            "userinfo",
+            format!("http://{}:{}@{same_host_port}/page2", "user", "pass"),
+        ),
+    ];
+
+    let client = GitHubClient::with_base_url("gh-secret", "o/r", "centinela", server.uri()).unwrap();
+
+    for (idx, (label, bad_link)) in cases.iter().enumerate() {
+        let endpoint = format!("/repos/o/r/issues/{}/comments", idx + 1);
+        Mock::given(method("GET"))
+            .and(path(endpoint.as_str()))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("link", format!("<{bad_link}>; rel=\"next\""))
+                    .set_body_json(json!([{ "id": 1 }])),
+            )
+            .with_priority(1)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        let err = client
+            .paginate(&format!("/{{repo}}/issues/{}/comments", idx + 1), 100)
+            .await
+            .unwrap_err();
+        match err {
+            GitHubError::InvalidUrl(msg) => {
+                assert!(!msg.contains("pass"), "{label}: leaked userinfo in {msg}");
+            }
+            other => panic!("{label}: expected InvalidUrl, got {other:?}"),
+        }
+    }
+
+    assert!(
+        evil_server.received_requests().await.unwrap().is_empty(),
+        "evil_server must never receive any request"
+    );
+}
+
+#[tokio::test]
+async fn request_rejects_off_origin_and_downgrade_urls_before_io() {
+    let server = MockServer::start().await;
+    let evil_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&evil_server)
+        .await;
+
+    let client = GitHubClient::with_base_url("gh-secret", "o/r", "centinela", server.uri()).unwrap();
+    for bad in [
+        format!("{}/steal", evil_server.uri()),
+        "//evil.example/steal".to_owned(),
+        "@evil.example/steal".to_owned(),
+    ] {
+        let err = client
+            .request(Method::GET, &bad, RequestOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, GitHubError::InvalidUrl(_)),
+            "expected InvalidUrl for {bad}, got {err:?}"
+        );
+    }
+    assert!(evil_server.received_requests().await.unwrap().is_empty());
+
+    let prod = GitHubClient::new("gh-secret", "o/r", "centinela").unwrap();
+    let downgrade = prod
+        .request(
+            Method::GET,
+            "http://api.github.com/repos/o/r",
+            RequestOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(downgrade, GitHubError::InvalidUrl(_)),
+        "expected InvalidUrl for HTTPS->HTTP downgrade, got {downgrade:?}"
+    );
+}
+
+#[tokio::test]
+async fn request_follows_same_origin_redirects_and_stops_off_origin_or_loops() {
+    let server = MockServer::start().await;
+    let evil_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "stolen": true })))
+        .mount(&evil_server)
+        .await;
+
+    // 1. Same-origin 301 redirect succeeds.
+    Mock::given(method("GET"))
+        .and(path("/repos/o/old"))
+        .respond_with(ResponseTemplate::new(301).insert_header("location", "/repos/o/new"))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/new"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "renamed": true })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    // 2. Off-origin 302 redirect stops with 0 requests to evil_server.
+    Mock::given(method("GET"))
+        .and(path("/repos/o/evil-redirect"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/steal", evil_server.uri())),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    // 3. Same-origin 302 redirect carrying userinfo stops with 0 requests to target.
+    let same_host_port = server.uri().trim_start_matches("http://").to_owned();
+    Mock::given(method("GET"))
+        .and(path("/repos/o/userinfo-redirect"))
+        .respond_with(ResponseTemplate::new(302).insert_header(
+            "location",
+            format!("http://{}:{}@{same_host_port}/after", "user", "pass"),
+        ))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/after"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "reached": true })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    // 4. Same-origin redirect loop stops after 5 redirects (6 total requests).
+    Mock::given(method("GET"))
+        .and(path("/repos/o/loop"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", "/repos/o/loop"))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    let client = GitHubClient::with_base_url("gh-secret", "o/r", "centinela", server.uri()).unwrap();
+
+    let ok = client
+        .request(Method::GET, "/repos/o/old", RequestOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(ok.data["renamed"], true);
+
+    let off_origin = client
+        .request(
+            Method::GET,
+            "/repos/o/evil-redirect",
+            RequestOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(off_origin, GitHubError::Http { status: 302, .. }),
+        "expected 302 Http error, got {off_origin:?}"
+    );
+    assert!(evil_server.received_requests().await.unwrap().is_empty());
+
+    let userinfo = client
+        .request(
+            Method::GET,
+            "/repos/o/userinfo-redirect",
+            RequestOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(userinfo, GitHubError::Http { status: 302, .. }),
+        "expected 302 Http error for userinfo redirect, got {userinfo:?}"
+    );
+
+    let loop_err = client
+        .request(Method::GET, "/repos/o/loop", RequestOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(loop_err, GitHubError::Http { status: 302, .. }),
+        "expected 302 Http error on redirect loop, got {loop_err:?}"
+    );
+
+    let server_reqs = server.received_requests().await.unwrap();
+    assert!(
+        server_reqs.iter().all(|r| r.url.path() != "/after"),
+        "userinfo redirect target must not be requested"
+    );
+    let loop_hits = server_reqs
+        .iter()
+        .filter(|r| r.url.path() == "/repos/o/loop")
+        .count();
+    assert_eq!(loop_hits, 6, "expected 1 initial + 5 redirect attempts");
+}
+
+#[tokio::test]
+async fn registry_info_with_github_http_client_does_not_follow_redirects() {
+    let api_server = MockServer::start().await;
+    let registry_server = MockServer::start().await;
+    let target_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/demo-pkg"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/demo-pkg", target_server.uri())),
+        )
+        .with_priority(1)
+        .mount(&registry_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/demo-pkg"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "versions": { "1.0.0": { "license": "MIT" } },
+            "time": { "1.0.0": "2026-01-01T00:00:00Z" }
+        })))
+        .mount(&target_server)
+        .await;
+
+    let client =
+        GitHubClient::with_base_url("gh-secret", "o/r", "centinela", api_server.uri()).unwrap();
+    let info = registry_info(
+        client.http(),
+        &registry_server.uri(),
+        "demo-pkg",
+        "1.0.0",
+        1_767_312_000_000,
+    )
+    .await;
+    assert_eq!(info, RegistryInfo::default());
+    assert!(target_server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ghes_base_url_paginates_and_queries_graphql_cleanly() {
+    let srv = MockServer::start().await;
+    let page2 = format!("{}/api/v3/repos/o/r/pulls/7/files?per_page=100&page=2", srv.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/api/v3/repos/o/r/pulls/7/files"))
+        .and(query_param("per_page", "100"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("link", format!("<{page2}>; rel=\"next\""))
+                .set_body_json(json!([{ "filename": "one.rs" }])),
+        )
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/repos/o/r/pulls/7/files"))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{ "filename": "two.rs" }])))
+        .mount(&srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "repository": { "pullRequest": { "reviewThreads": { "nodes": [{
+                    "id": "T1", "isResolved": false,
+                    "root": { "nodes": [] }, "recent": { "nodes": [] }
+                }] } } }
+            }
+        })))
+        .mount(&srv)
+        .await;
+
+    let client =
+        GitHubClient::with_base_url("tok", "o/r", "centinela", format!("{}/api/v3", srv.uri()))
+            .unwrap();
+    let files = client.pull_files(7).await.unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0]["filename"], "one.rs");
+    assert_eq!(files[1]["filename"], "two.rs");
+    assert_eq!(client.review_threads(7).await.unwrap().len(), 1);
 }
