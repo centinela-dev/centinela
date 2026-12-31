@@ -1851,3 +1851,50 @@ async fn a_failed_review_keeps_the_previous_one_in_the_comment() {
     );
     assert_eq!(comment, expected);
 }
+
+#[tokio::test]
+async fn revoking_a_maintainer_review_withdraws_its_approval() {
+    let review = |state: &str| {
+        json!({
+            "user": { "login": "maint", "type": "User" },
+            "author_association": "OWNER",
+            "state": state,
+            "commit_id": "head1"
+        })
+    };
+    let (approved, changes) = (review("APPROVED"), review("CHANGES_REQUESTED"));
+    for (action, state, reviews, expected) in [
+        ("submitted", "approved", json!([approved]), "success"),
+        ("submitted", "changes_requested", json!([approved, changes]), "failure"),
+        ("dismissed", "dismissed", json!([review("DISMISSED")]), "failure"),
+    ] {
+        // The custom rule blocks this diff, so only the approval makes it pass.
+        let rule = json!({
+            "id": "no-export", "pattern": "export", "message": "No exports.", "severity": "blocking"
+        });
+        let srv = repo(json!({ "rules": { "custom": [rule] } })).await;
+        // The first route mounted wins over the empty review list of `mount_pr`.
+        route(&srv, "GET", "/repos/o/r/pulls/7/reviews", 200, reviews).await;
+        let commit = json!({ "tree": { "sha": "tree1" } });
+        route(&srv, "GET", "/repos/o/r/git/commits/head1", 200, commit).await;
+        let files = json!([changed("src/util.js", "export const y = 2;")]);
+        mount_pr(&srv, files, json!([])).await;
+        let payload = json!({
+            "action": action,
+            "review": { "state": state, "user": { "login": "maint", "type": "User" } },
+            "pull_request": {
+                "number": 7,
+                "base": { "sha": "base1", "ref": "trunk" },
+                "head": { "sha": "head1" }
+            }
+        });
+        let out = event(&srv, state, "pull_request_review", payload, &[]);
+        let sent = writes(&srv).await;
+        let status = sent
+            .iter()
+            .find(|r| r.url.path() == "/repos/o/r/statuses/head1")
+            .unwrap_or_else(|| panic!("{state}: no status: {}", text(&out)));
+        let body: Value = status.body_json().unwrap();
+        assert_eq!(body["state"], expected, "{state}: {body}");
+    }
+}
