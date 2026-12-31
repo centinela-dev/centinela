@@ -5,6 +5,7 @@ use centinela_core::checks::{
     TypoInfo, check_issue, check_pull_request_with_warn,
 };
 use centinela_core::config::{parse_config_with_warn, resolve_config_with_warn};
+use centinela_core::core::sanitize_prompt_text;
 use centinela_core::hygiene::{
     BranchPrInfo, CheckRunInfo, OpenPullInfo, check_branch_state, check_ci_failures,
     check_migration_collisions, check_pr_overlap,
@@ -193,6 +194,7 @@ fn evaluate_case(entry: &Value) -> CaseOutcome {
         add_found(format!("line:{}", sanitize_prose(text, 700)));
         add_found(format!("comment:{}", escape_prose(text, 700)));
         add_found(format!("code:{}", inline_code(text, 200)));
+        add_found(format!("prompt:{}", sanitize_prompt_text(text)));
     } else {
         let files: Vec<PrFile> = entry
             .get("files")

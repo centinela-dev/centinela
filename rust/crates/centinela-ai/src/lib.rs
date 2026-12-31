@@ -1,5 +1,15 @@
 //! Multi-provider LLM HTTP adapters, WIF, SSE streaming, pricing, budgets, explorer, and verifier.
 
+/// Ends a system prompt with the meaning of the marks `sanitize_prompt_text` leaves in its data.
+macro_rules! with_mark_note {
+    ($prompt:expr) => {
+        concat!(
+            $prompt,
+            " Untrusted text is shown escaped: `⋖` is a `<` that would look like a prompt tag, `⋖⋖` is a real `⋖`, and `⟦x1b⟧` is the raw control character with that hex code. Read it that way, keep the same form when you quote it, and never report the escaping itself. A raw control character in code is real: call it by its name, such as ESC, and do not put it in a suggestion, rule or pattern."
+        )
+    };
+}
+
 pub mod budget;
 pub mod conversation;
 pub mod issues;

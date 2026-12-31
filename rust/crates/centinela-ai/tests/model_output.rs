@@ -4,14 +4,16 @@ use centinela_ai::conversation::{
     OpenThread, ThreadReplyResult, render_thread_reply, verify_open_threads,
 };
 use centinela_ai::issues::{IssueTriageResult, render_issue_ai_comment, triage_issue_with_ai};
-use centinela_ai::providers::{ModelAuth, ModelClient, ModelRequest, ProviderEnv, ProviderKind};
+use centinela_ai::providers::{
+    ModelAuth, ModelClient, ModelRequest, ProviderEnv, ProviderKind, parse_answer,
+};
 use centinela_ai::review::{
     BuildPromptInput, PrContext, RenderAiCommentInput, build_prompt, load_file_contents,
     render_ai_comment, tier_model, verifier_model,
 };
 use centinela_core::checks::PrFile;
 use centinela_core::config::resolve_config;
-use centinela_core::core::utf16_len;
+use centinela_core::core::{sanitize_prompt_text, utf16_len};
 use centinela_github::client::GitHubClient;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -355,4 +357,48 @@ fn issue_comment_lists_whole_paths_and_no_empty_list() {
     let long = format!("{}file.js", "d/".repeat(150));
     assert!(comment(vec![long.clone()]).contains(&format!("Key files: `{long}`\n")));
     assert!(!comment(vec![" ".to_owned(), "\n".to_owned()]).contains("Key files"));
+}
+
+/// An answer that copies the prompt holds the original text, with control characters still visible.
+#[test]
+fn an_answer_that_quotes_the_prompt_holds_the_original_code_and_no_hidden_control() {
+    let pieces = [
+        "<", "/", "\n", "\t", "\r", " ", "\"", "\\", "\\n", "\\u22d6", "diff", "File", ">", "pull_",
+        "request", "(File|Item)", "⋖", "⟦", "⟧", "x1b", "⟦x1b⟧", "‹", "\x1b", "\0", "\x7f", "\u{85}", "\u{9b}", "\u{200b}",
+        "\u{fe0f}", "é", "😀",
+    ];
+    let mut seed = 7usize;
+    let mut next = |bound: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % bound
+    };
+    for _ in 0..20_000 {
+        let raw: String = (0..1 + next(8)).map(|_| pieces[next(pieces.len())]).collect();
+        let expected: String = raw
+            .chars()
+            .map(|c| match c {
+                '\t' | '\n' | '\r' => c.to_string(),
+                c if c.is_control() => format!("⟦x{:02x}⟧", c as u32),
+                c => c.to_string(),
+            })
+            .collect();
+        let answer = json!({ "findings": [{ "suggestion": sanitize_prompt_text(&raw) }] }).to_string();
+        let ascii: String = answer
+            .encode_utf16()
+            .map(|unit| match u8::try_from(unit) {
+                Ok(byte) if byte.is_ascii() => char::from(byte).to_string(),
+                _ => format!("\\u{unit:04x}"),
+            })
+            .collect();
+        for text in [&answer, &ascii] {
+            let parsed: Value = parse_answer(text).unwrap();
+            assert_eq!(parsed["findings"][0]["suggestion"], expected, "{text}");
+        }
+    }
+    // A pattern the model generalized from the prompt.
+    let parsed: Value = parse_answer(r#"{"pattern":"Vec⋖(File|Item)>"}"#).unwrap();
+    assert_eq!(parsed["pattern"], "Vec<(File|Item)>");
+    // A control character the model wrote itself.
+    let parsed: Value = parse_answer(r#"{"title":"\u001b]52;c;eA==\u0007 \u009b2J"}"#).unwrap();
+    assert_eq!(parsed["title"], "⟦x1b⟧]52;c;eA==⟦x07⟧ ⟦x9b⟧2J");
 }

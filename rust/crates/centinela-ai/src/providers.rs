@@ -2,10 +2,12 @@
 //! with header-only auth, real Anthropic SSE streaming, explicit timeouts, and provider-safe schemas.
 
 use centinela_core::config::{RETIRED_AI_PROVIDER, retired_provider_message};
+use centinela_core::core::restore_prompt_value;
 use centinela_github::client::encode_uri_component;
 use centinela_github::oidc::{DEFAULT_ANTHROPIC_AUDIENCE, OidcEnv, actions_identity_token};
 use futures_util::StreamExt;
 use regex::Regex;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -516,6 +518,11 @@ impl ModelResponse {
             .find(|b| b.get("type").and_then(Value::as_str) == Some("text"))
             .and_then(|b| b.get("text").and_then(Value::as_str))
     }
+}
+
+/// Parses a JSON answer and applies `restore_prompt_text` to its strings.
+pub fn parse_answer<T: DeserializeOwned>(text: &str) -> serde_json::Result<T> {
+    serde_json::from_value(restore_prompt_value(serde_json::from_str(text)?))
 }
 
 #[derive(Debug, Clone, Default)]
