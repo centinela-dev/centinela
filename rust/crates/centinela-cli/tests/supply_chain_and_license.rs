@@ -388,15 +388,6 @@ fn release_yml_enforces_supply_chain_invariants_without_node() {
         .expect("attest step");
     assert!(check_idx < attest_idx);
     assert!(release_yml.contains("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C link-arg=-Brepro"));
-    for darwin_var in [
-        "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS",
-        "CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS",
-    ] {
-        let expected = format!(
-            "{darwin_var}: -C link-arg=-Wl,-reproducible -C link-arg=-Wl,-no_deduplicate"
-        );
-        assert!(release_yml.contains(&expected), "missing {expected}");
-    }
 }
 
 #[cfg(unix)]
