@@ -691,7 +691,10 @@ pub fn approval_for(
     (previous_approved == Some(head_sha)).then(|| head_sha.to_owned())
 }
 
-pub fn native_review_approval_for(
+/// The head SHA when a maintainer review approves it. The association only picks the reviews to
+/// weigh: it also covers read-only access, so an approval counts only with a verified permission.
+async fn native_review_approval_for(
+    client: &GitHubClient,
     reviews: &[Value],
     head_sha: &str,
     config: &Value,
@@ -709,7 +712,7 @@ pub fn native_review_approval_for(
                 .collect()
         })
         .unwrap_or_default();
-    let mut latest: HashMap<String, String> = HashMap::new();
+    let mut latest: BTreeMap<String, (&str, Option<&str>)> = BTreeMap::new();
     for r in reviews {
         if r.pointer("/user/type").and_then(Value::as_str) == Some("Bot")
             || r.get("commit_id").and_then(Value::as_str) != Some(head_sha)
@@ -730,16 +733,25 @@ pub fn native_review_approval_for(
         if let Some(state) = r.get("state").and_then(Value::as_str)
             && matches!(state, "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED")
         {
-            latest.insert(login, state.to_owned());
+            latest.insert(login, (state, assoc));
         }
     }
-    if latest.values().any(|s| s == "CHANGES_REQUESTED") {
+    if latest.values().any(|(state, _)| *state == "CHANGES_REQUESTED") {
         return None;
     }
-    latest
-        .values()
-        .any(|s| s == "APPROVED")
-        .then(|| head_sha.to_owned())
+    let mut approvers: Vec<(&String, Option<&str>)> = latest
+        .iter()
+        .filter(|(_, (state, _))| *state == "APPROVED")
+        .map(|(login, (_, assoc))| (login, *assoc))
+        .collect();
+    // Reviewers known without a lookup go first, so one of them saves every request.
+    approvers.sort_by_key(|(login, assoc)| !is_known_maintainer(login, *assoc, config));
+    for (login, assoc) in approvers {
+        if is_verified_maintainer(client, Some(login), assoc, config).await {
+            return Some(head_sha.to_owned());
+        }
+    }
+    None
 }
 
 pub fn carry_approval(
@@ -832,33 +844,35 @@ pub fn reports_clean_issue(
     event_label == config.pointer("/issues/bugLabel").and_then(Value::as_str)
 }
 
+/// A maintainer by config or by owning the repository, which needs no permission lookup.
+fn is_known_maintainer(login: &str, association: Option<&str>, config: &Value) -> bool {
+    let listed = config
+        .get("maintainers")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|m| m.eq_ignore_ascii_case(login))
+        });
+    listed || association == Some("OWNER")
+}
+
 async fn is_verified_maintainer(
     client: &GitHubClient,
     login: Option<&str>,
     association: Option<&str>,
     config: &Value,
 ) -> bool {
-    let lower = login.unwrap_or("").to_ascii_lowercase();
-    if lower.is_empty() {
+    let login = login.unwrap_or("");
+    if login.is_empty() {
         return false;
     }
-    if config
-        .get("maintainers")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .any(|m| m.to_ascii_lowercase() == lower)
-        })
-    {
-        return true;
-    }
-    if association == Some("OWNER") {
+    if is_known_maintainer(login, association, config) {
         return true;
     }
     // Association alone also covers read-only collaborators, so a failed lookup fails closed.
     client
-        .collaborator_permission(login.unwrap_or(""))
+        .collaborator_permission(login)
         .await
         .ok()
         .flatten()
@@ -1714,7 +1728,7 @@ pub async fn triage_pull_request(
     let previous = existing_body.and_then(parse_marker);
     let pr_reviews = client.reviews(number).await.unwrap_or_default();
 
-    let mut approved_sha = approval_for(
+    let labeled_approval = approval_for(
         &labels,
         config,
         head_sha,
@@ -1722,8 +1736,11 @@ pub async fn triage_pull_request(
         options.action.as_deref(),
         options.event_head_sha.as_deref(),
         options.event_label.as_deref(),
-    )
-    .or_else(|| native_review_approval_for(&pr_reviews, head_sha, config));
+    );
+    let mut approved_sha = match labeled_approval {
+        Some(sha) => Some(sha),
+        None => native_review_approval_for(client, &pr_reviews, head_sha, config).await,
+    };
 
     let override_label = config
         .get("overrideLabel")
