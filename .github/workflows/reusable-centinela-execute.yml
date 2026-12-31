@@ -68,7 +68,7 @@ jobs:
           fi
       - name: Run autonomous implementation agent
         if: steps.perm.outputs.allowed == 'true'
-        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         with:
           anthropic_federation_rule_id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
           anthropic_organization_id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
@@ -137,20 +137,10 @@ jobs:
           COMMENT_BODY: ${{ github.event.comment.body }}
         run: |
           pr_json=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
-          parsed=$(printf '%s' "$pr_json" | node -e "
-            const p = JSON.parse(require('fs').readFileSync(0, 'utf8'));
-            const sameRepo = Boolean(p.head?.repo?.id) && p.head.repo.id === p.base?.repo?.id;
-            console.log(JSON.stringify({
-              state: String(p.state ?? ''),
-              sameRepo,
-              headSha: String(p.head?.sha ?? ''),
-              headRef: String(p.head?.ref ?? ''),
-            }));
-          ")
-          state=$(printf '%s' "$parsed" | node -e "console.log(JSON.parse(require('fs').readFileSync(0,'utf8')).state)")
-          same_repo=$(printf '%s' "$parsed" | node -e "console.log(JSON.parse(require('fs').readFileSync(0,'utf8')).sameRepo ? 'true' : 'false')")
-          head_sha=$(printf '%s' "$parsed" | node -e "console.log(JSON.parse(require('fs').readFileSync(0,'utf8')).headSha)")
-          head_ref=$(printf '%s' "$parsed" | node -e "console.log(JSON.parse(require('fs').readFileSync(0,'utf8')).headRef)")
+          state=$(jq -r '.state // ""' <<< "$pr_json")
+          same_repo=$(jq -r '.head.repo.id != null and .head.repo.id == .base.repo.id' <<< "$pr_json")
+          head_sha=$(jq -r '.head.sha // ""' <<< "$pr_json")
+          head_ref=$(jq -r '.head.ref // ""' <<< "$pr_json")
           if [ "$state" != "open" ]; then
             echo "allowed=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -160,7 +150,8 @@ jobs:
             echo "allowed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if ! printf '%s' "$head_sha" | grep -Eq '^[0-9a-f]{40}$' || ! printf '%s' "$head_ref" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]*$' || printf '%s' "$head_ref" | grep -Eq '\.\.|//|/$|\.lock$'; then
+          # [[ =~ ]] anchors the whole value; grep would accept any single line of it.
+          if ! [[ $head_sha =~ ^[0-9a-f]{40}$ && $head_ref =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || printf '%s' "$head_ref" | grep -Eq '\.\.|//|/$|\.lock$'; then
             gh pr comment "$PR_NUMBER" --body "Centinela Tier 2 (\`/centinela fix-nits\`) aborted: PR branch name or SHA failed safety validation."
             echo "allowed=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -190,7 +181,7 @@ jobs:
           persist-credentials: false
       - name: Run mechanical PR nit fixer
         if: steps.guard.outputs.allowed == 'true'
-        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         with:
           anthropic_federation_rule_id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
           anthropic_organization_id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
