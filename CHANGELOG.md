@@ -6,6 +6,7 @@ All notable changes to Centinela are documented in this file.
 
 ### Security
 - **Tier 2 execute workflow hardening (`.github/workflows/reusable-centinela-execute.yml`):** bumped `anthropics/claude-code-action` from `v1.0.290` to `v1.0.298` (`bbf0250c9672175517039bce8e01e0ec1dfc7b23`), replaced the five `node -e` PR-payload calls with `jq`, and made the `head.sha` and `head.ref` checks match the whole value instead of any one line.
+- **GitHub API origin pinning and same-origin redirects (`rust/crates/centinela-github`):** `GitHubClient` now validates `api_base`, pins `request()` and paginated `Link: rel="next"` URLs to `api_base`'s scheme and origin without embedded credentials, and restricts HTTP redirects to the same origin (up to 5 hops) so `Bearer` tokens are never sent off-origin or downgraded.
 
 ### Fixed
 - **Repeatable Intel macOS builds (`.github/workflows/release.yml`):** the `x86_64-apple-darwin` binary is now linked with the LLD of the pinned Rust toolchain. Apple's linker gave one of two digests at random, so a release could stop at the check of the digests pinned in `action.yml`.
