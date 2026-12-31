@@ -2,6 +2,11 @@
 
 All notable changes to Centinela are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Repeatable Intel macOS builds (`.github/workflows/release.yml`):** the `x86_64-apple-darwin` binary is now linked with the LLD of the pinned Rust toolchain. Apple's linker gave one of two digests at random, so a release could stop at the check of the digests pinned in `action.yml`.
+
 ## [2.1.0] - 2026-12-30
 
 ### Changed

@@ -388,6 +388,7 @@ fn release_yml_enforces_supply_chain_invariants_without_node() {
         .expect("attest step");
     assert!(check_idx < attest_idx);
     assert!(release_yml.contains("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C link-arg=-Brepro"));
+    assert!(release_yml.contains("CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS=\"-C link-arg=--ld-path=$lld\""));
 }
 
 #[cfg(unix)]
