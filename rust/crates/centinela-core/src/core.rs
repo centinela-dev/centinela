@@ -196,24 +196,44 @@ fn is_hidden_control(c: char) -> bool {
     c.is_control() && !matches!(c, '\t' | '\n' | '\r')
 }
 
-/// Whether `name`, read without its invisible characters or up to one of them, is a boundary tag.
-fn is_boundary_tag(name: &str) -> bool {
+/// Whether `name`, read without its invisible characters or up to one of them, is one of `tags`.
+fn is_tag_of(tags: &[&str], name: &str) -> bool {
     let mut visible = String::new();
     for c in name.chars() {
         if c.is_ascii_alphanumeric() || c == '_' {
             visible.push(c.to_ascii_lowercase());
-        } else if BOUNDARY_TAGS.contains(&visible.as_str()) {
+        } else if tags.contains(&visible.as_str()) {
             return true;
         }
     }
-    BOUNDARY_TAGS.contains(&visible.as_str())
+    tags.contains(&visible.as_str())
 }
 
 /// Writes each hidden control character in its visible form.
 pub fn show_hidden_controls(text: &str) -> String {
+    show_controls(text, is_hidden_control)
+}
+
+/// Writes a path in one line, with its line breaks and hidden controls in their visible form.
+pub fn show_one_line_path(path: &str) -> String {
+    show_controls(path, |c| {
+        is_hidden_control(c) || matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+    })
+}
+
+/// Joins prose into one line, so that it cannot start another one. Hidden controls stay for the
+/// caller to show, even the ones that count as whitespace.
+pub fn one_line(text: &str) -> String {
+    text.split(|c: char| c.is_whitespace() && !is_hidden_control(c))
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn show_controls(text: &str, hidden: impl Fn(char) -> bool) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if is_hidden_control(c) {
+        if hidden(c) {
             out.push_str(&format!("{CONTROL_OPEN}x{:02x}⟧", c as u32));
         } else {
             out.push(c);
@@ -228,8 +248,8 @@ pub fn has_prompt_mark(code: &str) -> bool {
     code.contains(|c| matches!(c, TAG_LT | CONTROL_OPEN) || is_hidden_control(c))
 }
 
-/// Swaps the `<` of every boundary tag, after doubling the marks the text already has.
-fn swap_boundary_tags(raw: &str) -> String {
+/// Swaps the `<` of every tag in `tags` for `lt`, however the tag is spelled or left open.
+pub fn swap_tags(raw: &str, tags: &[&str], lt: &str) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
     // `<`, any padding, and a name that may have invisible characters inside.
     let tag_re = RE.get_or_init(|| {
@@ -239,16 +259,20 @@ fn swap_boundary_tags(raw: &str) -> String {
         ))
         .expect("valid prompt tag regex")
     });
-    // Doubling the marks already in the text keeps them apart from the ones added below.
-    let doubled = raw.replace(TAG_LT, "⋖⋖");
-    let swapped = tag_re.replace_all(&doubled, |caps: &regex::Captures<'_>| {
-        if is_boundary_tag(&caps[1]) {
-            format!("{TAG_LT}{}", &caps[0][1..])
+    let swapped = tag_re.replace_all(raw, |caps: &regex::Captures<'_>| {
+        if is_tag_of(tags, &caps[1]) {
+            format!("{lt}{}", &caps[0][1..])
         } else {
             caps[0].to_owned()
         }
     });
     swapped.into_owned()
+}
+
+/// Swaps the `<` of every boundary tag, after doubling the marks the text already has.
+fn swap_boundary_tags(raw: &str) -> String {
+    // Doubling the marks already in the text keeps them apart from the ones added here.
+    swap_tags(&raw.replace(TAG_LT, "⋖⋖"), BOUNDARY_TAGS, "⋖")
 }
 
 /// Makes untrusted text unable to open or close a prompt section, and hidden control characters
