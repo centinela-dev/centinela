@@ -616,53 +616,191 @@ async fn answer(srv: &MockServer, at: &str, status: u16, body: Value) {
         .await;
 }
 
+const LOCAL_BRANCH: &str = "/repos/o/r/git/ref/heads/chore%2Fcentinela-learnings";
+const LOCAL_PULLS: &str = "/repos/o/r/pulls";
+const HUB_PULLS: &str = "/repos/o/hub/pulls";
+const GO_COMMENT: &str = "Always release the mutex before waiting on another worker.";
+
+/// `learning_repo` with a store of its own, whose hub already holds the rule of its only comment
+/// and one more.
+async fn repo_with_its_rules_in_the_hub(store: &Value) -> MockServer {
+    let srv = learning_repo().await;
+    let held = json!({
+        "id": centinela_core::learnings::learning_id(&format!("worker.go:{GO_COMMENT}")),
+        "scope": "global", "severity": "maintainer", "rule": GO_COMMENT, "paths": ["worker.go"]
+    });
+    let known = candidate("known-rule", "Close every client.", "");
+    answer(&srv, HUB_GLOBAL, 200, json!({ "learnings": [held, known] })).await;
+    Mock::given(method("GET"))
+        .and(path(LOCAL_STORE))
+        .respond_with(ResponseTemplate::new(200).set_body_json(store))
+        .with_priority(2)
+        .mount(&srv)
+        .await;
+    route(&srv, "GET", LOCAL_BRANCH, 404, json!({})).await;
+    let trunk = json!({ "object": { "sha": "trunk-sha" } });
+    route(&srv, "GET", "/repos/o/r/git/ref/heads/trunk", 200, trunk).await;
+    route(&srv, "PUT", LOCAL_STORE, 200, json!({})).await;
+    srv
+}
+
 #[tokio::test]
-async fn learning_saves_the_cursor_once_the_hub_holds_the_rules_and_no_pull_request_is_open() {
-    const LOCAL_PULLS: &str = "/repos/o/r/pulls";
-    const HUB_PULLS: &str = "/repos/o/hub/pulls";
-    let rule = "Always release the mutex before waiting on another worker.";
-    let held = json!({ "learnings": [{
-        "id": centinela_core::learnings::learning_id(&format!("worker.go:{rule}")),
-        "scope": "global", "severity": "maintainer", "rule": rule, "paths": ["worker.go"]
-    }] });
-    let kept = json!({ "version": 1, "learnings": [{ "id": "kept", "scope": "repo", "rule": "Kept." }] });
-    let open = json!([{ "number": 9 }]);
-    for (pulls, saved) in [
-        (None, true),
-        (Some((LOCAL_PULLS, "o:chore/centinela-learnings", 200)), false),
-        (Some((HUB_PULLS, "o:chore/centinela-learnings-r", 200)), false),
-        (Some((LOCAL_PULLS, "o:chore/centinela-learnings", 500)), false),
-        (Some((HUB_PULLS, "o:chore/centinela-learnings-r", 500)), false),
-    ] {
-        let srv = learning_repo_with_local_branch().await;
-        answer(&srv, HUB_GLOBAL, 200, held.clone()).await;
-        answer(&srv, LOCAL_STORE, 200, kept.clone()).await;
-        if let Some((at, head, status)) = pulls {
-            Mock::given(method("GET"))
-                .and(path(at))
-                .and(query_param("head", head))
-                .respond_with(ResponseTemplate::new(status).set_body_json(open.clone()))
-                .with_priority(1)
-                .mount(&srv)
-                .await;
+async fn learning_saves_only_the_cursor_once_the_hub_holds_the_rule_of_every_comment() {
+    // Fields this version does not know are kept.
+    let store = json!({ "version": 1, "owner": "platform", "learnings": [
+        { "id": "kept", "scope": "repo", "rule": "Kept.", "note": "from an audit" }
+    ] });
+    for level_branch in [false, true] {
+        let srv = repo_with_its_rules_in_the_hub(&store).await;
+        if level_branch {
+            answer(&srv, LOCAL_BRANCH, 200, json!({ "object": { "sha": "trunk-sha" } })).await;
         }
         let out = action(&srv, &["--learn"], &[]);
-        assert!(out.status.success(), "{pulls:?}: {}", text(&out));
-        assert!(text(&out).contains("+0 local, +0 shared"), "{pulls:?}: {}", text(&out));
-        assert_eq!(text(&out).contains("lastHarvestAt not saved"), !saved, "{}", text(&out));
+        assert!(out.status.success(), "{}", text(&out));
         let all = writes(&srv).await;
-        if !saved {
-            assert!(all.is_empty(), "{pulls:?}");
-            continue;
+        let mut saved: Value = serde_json::from_str(&stored(&all, LOCAL_STORE).unwrap()).unwrap();
+        let cursor = saved.as_object_mut().unwrap().remove("lastHarvestAt");
+        assert!(cursor.is_some_and(|c| c.is_string()), "{saved}");
+        assert_eq!(saved, store);
+        let created = all.iter().find(|r| r.url.path() == "/repos/o/r/git/refs");
+        assert_eq!(created.is_none(), level_branch);
+        if let Some(created) = created {
+            let body: Value = serde_json::from_slice(&created.body).unwrap();
+            assert_eq!(body["sha"], "trunk-sha");
         }
-        let store: Value = serde_json::from_str(&stored(&all, LOCAL_STORE).unwrap()).unwrap();
-        assert!(store["lastHarvestAt"].is_string(), "{store}");
-        assert_eq!(store["learnings"][0]["id"], "kept", "{store}");
         let pr = all.iter().find(|r| r.method.as_str() == "POST" && r.url.path() == LOCAL_PULLS);
         let pr = String::from_utf8_lossy(&pr.expect("learning PR opened").body).into_owned();
         assert!(pr.contains("Only `lastHarvestAt` changes"), "{pr}");
         assert!(!all.iter().any(|r| r.url.path().starts_with("/repos/o/hub")));
     }
+}
+
+#[tokio::test]
+async fn learning_leaves_the_cursor_and_succeeds_when_it_cannot_save_it_safely() {
+    let store = json!({ "version": 1, "learnings": [{ "id": "kept", "rule": "Kept." }] });
+    let merged = json!({ "version": 1, "learnings": [{ "id": "merged-meanwhile", "rule": "New." }] });
+    let open = json!([{ "number": 9 }]);
+    let local_head = Some(("head", "o:chore/centinela-learnings"));
+    let hub_head = Some(("head", "o:chore/centinela-learnings-r"));
+    let denied = json!({ "message": "GitHub Actions is not permitted to create pull requests." });
+    for (verb, at, query, status, body, reason) in [
+        ("GET", LOCAL_PULLS, local_head, 200, &open, "the learning pull request of o/r is open"),
+        ("GET", HUB_PULLS, hub_head, 200, &open, "the learning pull request of o/hub is open"),
+        ("GET", LOCAL_PULLS, local_head, 500, &denied, "could not read the pull requests of o/r"),
+        ("GET", HUB_PULLS, hub_head, 500, &denied, "could not read the pull requests of o/hub"),
+        ("GET", LOCAL_STORE, Some(("ref", "trunk-sha")), 200, &merged, "changed during the run"),
+        ("GET", LOCAL_BRANCH, None, 200, &json!({ "object": { "sha": "old" } }), "is not level with trunk"),
+        ("POST", "/repos/o/r/git/refs", None, 403, &denied, "403"),
+        ("PUT", LOCAL_STORE, None, 403, &denied, "403"),
+        ("POST", LOCAL_PULLS, None, 403, &denied, "403"),
+    ] {
+        let srv = repo_with_its_rules_in_the_hub(&store).await;
+        let mut mock = Mock::given(method(verb)).and(path(at));
+        if let Some((key, value)) = query {
+            mock = mock.and(query_param(key, value));
+        }
+        let reply = ResponseTemplate::new(status).set_body_json(body);
+        mock.respond_with(reply).with_priority(1).mount(&srv).await;
+        let out = action(&srv, &["--learn"], &[]);
+        assert!(out.status.success(), "{verb} {at} {status}: {}", text(&out));
+        let log = text(&out);
+        let line = log.lines().find(|l| l.contains("lastHarvestAt not saved")).unwrap_or(&log);
+        assert!(line.contains(reason), "{verb} {at} {status}: {log}");
+        if verb == "GET" {
+            assert!(writes(&srv).await.is_empty(), "{at} {status} must stop before any write");
+        }
+    }
+}
+
+/// Runs `--learn` with the model answering `reply` to the prompt that contains `prompt`.
+async fn learn_with_model(srv: &MockServer, prompt: &str, reply: &Value) -> Output {
+    let config = json!({
+        "learnings": { "shared": "o/hub/learnings@main" },
+        "ai": { "provider": "openai", "fastModel": "gpt-4.1-mini" }
+    });
+    answer(srv, "/repos/o/r/contents/.github/centinela.json", 200, config).await;
+    let model = json!({
+        "choices": [{ "message": { "content": reply.to_string() }, "finish_reason": "stop" }]
+    });
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(wiremock::matchers::body_string_contains(prompt))
+        .respond_with(ResponseTemplate::new(200).set_body_json(model))
+        .mount(srv)
+        .await;
+    let uri = srv.uri();
+    action(srv, &["--learn"], &[("OPENAI_API_KEY", "sk-test"), ("OPENAI_BASE_URL", uri.as_str())])
+}
+
+#[tokio::test]
+async fn learning_still_learns_from_a_comment_the_model_left_out_of_an_earlier_run() {
+    let comments: Vec<Value> = (1..=31)
+        .map(|n| {
+            json!({
+                "id": n, "path": "src/app.ts", "author_association": "OWNER",
+                "body": format!("Always scope query number {n} by tenantId before returning rows."),
+                "pull_request_url": "https://api.github.com/repos/o/r/pulls/18",
+                "user": { "login": "alice", "type": "User" }
+            })
+        })
+        .collect();
+    let known = candidate("known-rule", "Close every client.", "");
+    let left_out = candidate("scope-query-31", "Scope query number 31 by tenantId.", "");
+    // GitHub lists only the comments updated since the cursor.
+    let mut store = json!({ "version": 1, "learnings": [] });
+    for (reply, learned) in [
+        (json!({ "candidates": [known] }), false),
+        (json!({ "candidates": [known, left_out] }), true),
+    ] {
+        let unread = if store["lastHarvestAt"].is_string() { &[] } else { comments.as_slice() };
+        let srv = repo_with_its_rules_in_the_hub(&store).await;
+        answer(&srv, "/repos/o/r/pulls/comments", 200, json!(unread)).await;
+        let out = learn_with_model(&srv, "<maintainer_comments>", &reply).await;
+        assert!(out.status.success(), "{}", text(&out));
+        let all = writes(&srv).await;
+        if let Some(saved) = stored(&all, LOCAL_STORE) {
+            store = serde_json::from_str(&saved).unwrap();
+        }
+        assert_eq!(store.to_string().contains("scope-query-31"), learned, "{}", text(&out));
+        assert_eq!(store["lastHarvestAt"].is_string(), learned, "{store}");
+    }
+}
+
+#[tokio::test]
+async fn learning_does_not_save_the_cursor_for_regressions_alone() {
+    let day = 86_400_000;
+    let ago = |days: i64| {
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as i64;
+        centinela_core::time_util::epoch_ms_to_iso8601(now - days * day).unwrap()
+    };
+    let srv = repo_with_its_rules_in_the_hub(&json!({ "version": 1, "learnings": [] })).await;
+    answer(&srv, "/repos/o/r/pulls/comments", 200, json!([])).await;
+    let closed = json!([
+        { "number": 20, "title": "Revert \"Add query cache\" (#19)", "body": "Reverts #19",
+          "merged_at": ago(1), "merge_commit_sha": "1111111111" },
+        { "number": 19, "title": "Add query cache", "body": "", "merged_at": ago(2),
+          "merge_commit_sha": "2222222222" },
+    ]);
+    Mock::given(method("GET"))
+        .and(path(LOCAL_PULLS))
+        .and(query_param("state", "closed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(closed))
+        .with_priority(1)
+        .mount(&srv)
+        .await;
+    let files = json!([{ "filename": "src/cache.ts", "status": "modified", "patch": "@@ -1 +1 @@\n-bad\n+good" }]);
+    for number in [19, 20] {
+        answer(&srv, &format!("/repos/o/r/pulls/{number}/files"), 200, files.clone()).await;
+    }
+    let mut known = candidate("known-rule", "Close every client.", "");
+    known["regressedPr"] = json!(19);
+    known["sourcePr"] = json!(20);
+    let reply = json!({ "learnings": [known], "astGrepCandidates": [], "pathInstructionCandidates": [] });
+    let out = learn_with_model(&srv, "<regression", &reply).await;
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("skipped 1 rule(s)"), "{}", text(&out));
+    let sent: Vec<String> = writes(&srv).await.iter().map(|r| r.url.path().to_owned()).collect();
+    assert_eq!(sent, ["/chat/completions"]);
 }
 
 #[tokio::test]

@@ -1929,6 +1929,10 @@ pub fn plan_learning_updates(input: &Value) -> Value {
             .unwrap_or_default(),
     };
 
+    // The model may leave a comment out, so only one candidate per comment can account for all.
+    let one_per_comment = !matches!(obj.and_then(|o| o.get("candidates")), Some(Value::Array(_)));
+    let comment_count = comment_candidates.len();
+    let mut comments_in_hub = 0;
     let all_candidates = comment_candidates
         .into_iter()
         .chain(validated_regs.learnings);
@@ -1938,7 +1942,7 @@ pub fn plan_learning_updates(input: &Value) -> Value {
     let mut added_shared: Vec<Value> = Vec::new();
     let mut skipped_known = 0u64;
 
-    for (raw, prior_risk) in all_candidates {
+    for (index, (raw, prior_risk)) in all_candidates.enumerate() {
         let rule_str = raw.get("rule").and_then(Value::as_str).unwrap_or("");
         let id = raw
             .get("id")
@@ -2031,6 +2035,9 @@ pub fn plan_learning_updates(input: &Value) -> Value {
                 && stored_rules.iter().any(|rule| rule["hubStatus"].is_string() && matches(rule)))
         {
             skipped_known += 1;
+            if index < comment_count {
+                comments_in_hub += 1;
+            }
             continue;
         }
         let added = added_shared.iter().map(|added| &added["entry"]);
@@ -2109,6 +2116,9 @@ pub fn plan_learning_updates(input: &Value) -> Value {
     // A count only: an id may itself name something private.
     if skipped_known > 0 {
         plan["skippedKnown"] = json!(skipped_known);
+    }
+    if one_per_comment && comment_count > 0 && comments_in_hub == comment_count {
+        plan["commentsInHub"] = json!(true);
     }
     plan
 }
@@ -2896,6 +2906,32 @@ mod tests {
             { "id": "b", "rule": "Never write a hollow test.", "paths": ["b/**"] },
         ] }));
         assert_eq!(plan["addedShared"].as_array().unwrap().len(), 2, "{plan}");
+    }
+
+    #[test]
+    fn comments_count_as_in_the_hub_only_when_each_one_has_its_rule_there() {
+        let comment = |body: &str| json!({ "path": "src/app.ts", "body": body });
+        let rule = |body: &str| {
+            json!({
+                "id": learning_id(&format!("src/app.ts:{body}")), "scope": "global", "rule": body,
+                "severity": "maintainer", "paths": ["src/**"]
+            })
+        };
+        let (shared, local) = ("Never write a hollow test.", "Scope this query by tenantId.");
+        let in_hub = |comments: Value, candidates: Value| {
+            let plan = plan_learning_updates(&json!({
+                "currentLocal": { "learnings": [rule(local)] },
+                "currentShared": { "global.json": { "learnings": [rule(shared)] } },
+                "signals": { "maintainerComments": comments },
+                "candidates": candidates,
+            }));
+            assert_eq!((&plan["addedLocal"], &plan["addedShared"]), (&json!([]), &json!([])));
+            plan["commentsInHub"] == true
+        };
+        assert!(in_hub(json!([comment(shared)]), Value::Null));
+        assert!(!in_hub(json!([]), Value::Null));
+        assert!(!in_hub(json!([comment(shared), comment(local)]), Value::Null));
+        assert!(!in_hub(json!([comment(shared)]), json!([rule(shared)])));
     }
 
     #[test]

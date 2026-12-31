@@ -4306,23 +4306,84 @@ fn learn_language(config: &Value, requested: Option<&str>) -> &'static str {
     }
 }
 
-/// Whether a learning pull request from one of these `(repository, branch)` heads is open. One that
-/// cannot be checked counts as open.
-async fn rules_may_be_pending(
+/// Changes only `lastHarvestAt` in the repository's store, through its learning pull request, and
+/// returns the pull request's URL. `heads` are the `(repository, branch)` pairs of the hub and of
+/// this repository; `stored` is the store as the run read it. An error says why nothing was saved.
+async fn save_harvest_cursor(
     client: &GitHubClient,
-    heads: &[(&str, &str)],
-    log: &mut dyn FnMut(String),
-) -> bool {
+    heads: [(&str, &str); 2],
+    base_branch: &str,
+    local_path: &str,
+    stored: Option<&str>,
+    harvested_at: &str,
+    body: &str,
+) -> Result<Option<String>, String> {
+    // An open pull request may hold rules that a rewrite would drop.
     for (repo, head) in heads {
-        let reason = match client.open_pull(Some(repo), head).await {
-            Ok(None) => continue,
-            Ok(Some(_)) => format!("the learning pull request of {repo} is open"),
-            Err(e) => format!("could not read the pull requests of {repo}: {e}"),
-        };
-        log(format!("learn: lastHarvestAt not saved: {reason}"));
-        return true;
+        match client.open_pull(Some(repo), head).await {
+            Ok(None) => {}
+            Ok(Some(_)) => return Err(format!("the learning pull request of {repo} is open")),
+            Err(e) => return Err(format!("could not read the pull requests of {repo}: {e}")),
+        }
     }
-    false
+    let (repo, branch) = heads[1];
+    let base_sha = client
+        .branch_sha(Some(repo), base_branch)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("branch {base_branch} was not found"))?;
+    let existing = client
+        .branch_sha(Some(repo), branch)
+        .await
+        .map_err(|e| e.to_string())?;
+    if existing.as_ref().is_some_and(|sha| *sha != base_sha) {
+        return Err(format!(
+            "branch {branch} has no open pull request and is not level with {base_branch}; delete it"
+        ));
+    }
+    // Read at the commit the branch starts from, so a store merged during the run is never undone.
+    let current = client
+        .file_at(local_path, &base_sha)
+        .await
+        .map_err(|e| e.to_string())?;
+    if current.as_deref() != stored {
+        return Err(format!("{local_path} changed during the run"));
+    }
+    let mut store = stored
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .unwrap_or_else(|| parse_learnings_doc(None));
+    store["lastHarvestAt"] = json!(harvested_at);
+    let store = serde_json::to_string_pretty(&store).map_err(|e| e.to_string())?;
+    if existing.is_none() {
+        client
+            .create_branch(Some(repo), branch, &base_sha)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    client
+        .upsert_repo_file(
+            Some(repo),
+            local_path,
+            &format!("{store}\n"),
+            branch,
+            "chore(centinela): save the learning cursor",
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let pr = client
+        .open_or_update_pull(
+            Some(repo),
+            branch,
+            base_branch,
+            "chore(centinela): update learned rules",
+            body,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(pr
+        .get("html_url")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned))
 }
 
 /// Native self-learning pass.
@@ -4358,6 +4419,7 @@ pub async fn run_learn(
         client.file_at(local_path, base_branch),
         load_stack(client, base_branch, config),
     );
+    let stored = local_text.as_ref().ok().cloned().flatten();
     let current_local = learnings_to_update(local_path, local_text)?;
     // Without the stacks, the hub rules of each stack would be missing from the run.
     let (packs, tracked) = stack.map_err(|e| format!("could not read the repository tree: {e}"))?;
@@ -4563,7 +4625,7 @@ pub async fn run_learn(
         plan_input["currentShared"] = Value::Object(current_shared.clone());
         plan = plan_learning_updates(&plan_input);
     }
-    let mut body = render_learning_pr_body(&plan, &options.repo, ui_language, formality);
+    let body = render_learning_pr_body(&plan, &options.repo, ui_language, formality);
     if let Some(dropped) = plan.get("droppedPatterns").and_then(Value::as_array) {
         for item in dropped {
             let id = serde_json::to_string(item.get("id").unwrap_or(&Value::Null))
@@ -4573,9 +4635,8 @@ pub async fn run_learn(
             log(format!("learn: pattern of {id} not used: {reason}"));
         }
     }
-    let skipped_known = plan.get("skippedKnown").and_then(Value::as_u64).unwrap_or(0);
-    if skipped_known > 0 {
-        log(format!("learn: skipped {skipped_known} rule(s) the hub already holds"));
+    if let Some(skipped) = plan.get("skippedKnown").and_then(Value::as_u64) {
+        log(format!("learn: skipped {skipped} rule(s) the hub already holds"));
     }
     let arr_len = |k: &str| plan.get(k).and_then(Value::as_array).map_or(0, Vec::len);
     let scanned_prs = signals
@@ -4616,24 +4677,7 @@ pub async fn run_learn(
     let branch = "chore/centinela-learnings";
     let source_label = shared_source_label(&options.repo, is_private);
     let shared_branch = format!("chore/centinela-learnings-{source_label}");
-    // A run that only shares rules leaves the cursor alone. Once the hub holds them, a later run
-    // that adds nothing saves it, so that the same comments are not read again.
-    let adds_nothing = added_local_len + added_shared_len + retirements_len == 0;
-    let save_cursor = match &shared_ref {
-        Some(sr) if may_share && adds_nothing && skipped_known > 0 => {
-            let heads = [
-                (sr.repo.as_str(), shared_branch.as_str()),
-                (options.repo.as_str(), branch),
-            ];
-            !rules_may_be_pending(client, &heads, log).await
-        }
-        _ => false,
-    };
-    if save_cursor {
-        plan["cursorOnly"] = json!(true);
-        body = render_learning_pr_body(&plan, &options.repo, ui_language, formality);
-    }
-    if added_local_len > 0 || retirements_len > 0 || save_cursor {
+    if added_local_len > 0 || retirements_len > 0 {
         client
             .ensure_branch(Some(&options.repo), branch, base_branch)
             .await
@@ -4664,6 +4708,30 @@ pub async fn run_learn(
             .get("html_url")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
+    } else if let Some(ref sr) = shared_ref
+        && may_share
+        && added_shared_len == 0
+        && plan["commentsInHub"] == true
+        && let Some(harvested_at) = signals.get("harvestedAt").and_then(Value::as_str)
+    {
+        // A run that only shares rules leaves the cursor alone, so once the hub holds them all it
+        // is saved here. Nothing depends on it: a failure only means reading the comments again.
+        let mut cursor_plan = plan.clone();
+        cursor_plan["cursorOnly"] = json!(true);
+        let saved = save_harvest_cursor(
+            client,
+            [(&sr.repo, &shared_branch), (&options.repo, branch)],
+            base_branch,
+            local_path,
+            stored.as_deref(),
+            harvested_at,
+            &render_learning_pr_body(&cursor_plan, &options.repo, ui_language, formality),
+        )
+        .await;
+        match saved {
+            Ok(url) => local_pr_url = url,
+            Err(reason) => log(format!("learn: lastHarvestAt not saved: {reason}")),
+        }
     }
 
     if let Some(ref sr) = shared_ref

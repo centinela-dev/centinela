@@ -995,49 +995,55 @@ impl GitHubClient {
         .await
     }
 
-    pub async fn ensure_branch(
+    async fn branch_ref(
+        &self,
+        target: &str,
+        branch: &str,
+        allow: &[u16],
+    ) -> Result<Value, GitHubError> {
+        let url = format!(
+            "{}/repos/{target}/git/ref/heads/{}",
+            self.api_base,
+            encode_uri_component(branch)
+        );
+        let options = RequestOptions {
+            allow,
+            ..Default::default()
+        };
+        Ok(self.request(Method::GET, &url, options).await?.data)
+    }
+
+    /// The commit a branch points to, or `None` when it does not exist.
+    pub async fn branch_sha(
         &self,
         target_repo: Option<&str>,
         branch: &str,
-        from: &str,
+    ) -> Result<Option<String>, GitHubError> {
+        let target = match target_repo {
+            Some(r) => RepoRef::parse(r)?.full_name(),
+            None => self.repo.full_name(),
+        };
+        let found = self.branch_ref(&target, branch, &[404]).await?;
+        if found.is_null() {
+            return Ok(None);
+        }
+        let sha = found
+            .pointer("/object/sha")
+            .and_then(Value::as_str)
+            .ok_or_else(|| GitHubError::Decode("missing branch object.sha".to_owned()))?;
+        Ok(Some(sha.to_owned()))
+    }
+
+    pub async fn create_branch(
+        &self,
+        target_repo: Option<&str>,
+        branch: &str,
+        sha: &str,
     ) -> Result<Value, GitHubError> {
         let target = match target_repo {
             Some(r) => RepoRef::parse(r)?.full_name(),
             None => self.repo.full_name(),
         };
-        let existing = self
-            .request(
-                Method::GET,
-                &format!(
-                    "{}/repos/{target}/git/ref/heads/{}",
-                    self.api_base,
-                    encode_uri_component(branch)
-                ),
-                RequestOptions {
-                    allow: &[404],
-                    ..Default::default()
-                },
-            )
-            .await?;
-        if !existing.data.is_null() {
-            return Ok(existing.data);
-        }
-        let base = self
-            .request(
-                Method::GET,
-                &format!(
-                    "{}/repos/{target}/git/ref/heads/{}",
-                    self.api_base,
-                    encode_uri_component(from)
-                ),
-                RequestOptions::default(),
-            )
-            .await?;
-        let sha = base
-            .data
-            .pointer("/object/sha")
-            .and_then(Value::as_str)
-            .ok_or_else(|| GitHubError::Decode("missing base branch object.sha".to_owned()))?;
         Ok(self
             .request(
                 Method::POST,
@@ -1052,6 +1058,28 @@ impl GitHubClient {
             )
             .await?
             .data)
+    }
+
+    pub async fn ensure_branch(
+        &self,
+        target_repo: Option<&str>,
+        branch: &str,
+        from: &str,
+    ) -> Result<Value, GitHubError> {
+        let target = match target_repo {
+            Some(r) => RepoRef::parse(r)?.full_name(),
+            None => self.repo.full_name(),
+        };
+        let existing = self.branch_ref(&target, branch, &[404]).await?;
+        if !existing.is_null() {
+            return Ok(existing);
+        }
+        let base = self.branch_ref(&target, from, &[]).await?;
+        let sha = base
+            .pointer("/object/sha")
+            .and_then(Value::as_str)
+            .ok_or_else(|| GitHubError::Decode("missing base branch object.sha".to_owned()))?;
+        self.create_branch(Some(&target), branch, sha).await
     }
 
     /// The open pull request from `head`, a branch of the target repository itself.
