@@ -45,6 +45,7 @@ jobs:
       (startsWith(github.event.comment.body, '/centinela') ||
       contains(github.event.comment.body, '@centinela'))) ||
       (github.event_name == 'pull_request_review_comment' &&
+      github.event.comment.in_reply_to_id &&
       github.event.comment.user.type != 'Bot') ||
       (github.event_name == 'pull_request_review' &&
       contains(fromJSON('["approved", "changes_requested", "dismissed"]'), github.event.review.state) &&
@@ -58,8 +59,8 @@ jobs:
       github.event.label.name == 'centinela: learn'))))
     concurrency:
       group: centinela-${{ github.event.pull_request.number || github.event.issue.number }}
-      # A command, thread reply or request label waits for a running review instead of cancelling it.
-      cancel-in-progress: "${{ github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment' && github.event.label.name != 'centinela: ai-review' && github.event.label.name != 'centinela: triage' && github.event.label.name != 'centinela: learn' }}"
+      # A command, thread reply, submitted review or request label waits for a running review instead of cancelling it.
+      cancel-in-progress: "${{ github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment' && github.event_name != 'pull_request_review' && github.event.label.name != 'centinela: ai-review' && github.event.label.name != 'centinela: triage' && github.event.label.name != 'centinela: learn' }}"
     runs-on: ubuntu-latest
     timeout-minutes: 12
     permissions:

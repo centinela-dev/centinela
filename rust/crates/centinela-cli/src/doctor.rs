@@ -115,7 +115,7 @@ fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<Work
     static PRT_RE: OnceLock<Regex> = OnceLock::new();
     static AST_QUOTED_RE: OnceLock<Regex> = OnceLock::new();
     static AST_UNQUOTED_RE: OnceLock<Regex> = OnceLock::new();
-    static APPROVED_ONLY_RE: OnceLock<Regex> = OnceLock::new();
+    static APPROVED_STATE_RE: OnceLock<Regex> = OnceLock::new();
 
     let uses_reusable_re = USES_REUSABLE
         .get_or_init(|| Regex::new(r"(?:^|\s)uses\s*:\s*\S*reusable-centinela\.yml\b").unwrap());
@@ -128,8 +128,8 @@ fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<Work
         .get_or_init(|| Regex::new(r#"(?i)(?:^|\s)ast-grep\s*:\s*['"]true['"](?:\s|$)"#).unwrap());
     let ast_unquoted_re = AST_UNQUOTED_RE
         .get_or_init(|| Regex::new(r"(?i)(?:^|\s)ast-grep\s*:\s*true(?:\s|$)").unwrap());
-    let approved_only_re = APPROVED_ONLY_RE
-        .get_or_init(|| Regex::new(r"github\.event\.review\.state\s*==\s*'approved'").unwrap());
+    let approved_state_re =
+        APPROVED_STATE_RE.get_or_init(|| Regex::new(r#"['"]approved['"]"#).unwrap());
 
     let wf_dir = root.join(".github/workflows");
     let mut wf_path: Option<PathBuf> = None;
@@ -215,9 +215,14 @@ fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<Work
             "`pull_request_review` trigger omits `dismissed`; dismissing a maintainer approval will leave the status green (use `types: [submitted, dismissed]`)",
         );
     }
-    if approved_only_re.is_match(&text) && !text.contains("changes_requested") {
+    // Only the jobs, so that `dismissed` in the trigger does not count as part of the filter.
+    let jobs = text.split_once("\njobs:").map_or("", |(_, jobs)| jobs);
+    if jobs.contains("github.event.review.state")
+        && approved_state_re.is_match(jobs)
+        && !(jobs.contains("changes_requested") && jobs.contains("dismissed"))
+    {
         warnings.push(
-            "job `if:` only accepts `approved` reviews; revoking an approval will leave the status green (also accept `changes_requested` and `dismissed`)",
+            "job `if:` accepts `approved` reviews but not both `changes_requested` and `dismissed`; revoking an approval will leave the status green",
         );
     }
 

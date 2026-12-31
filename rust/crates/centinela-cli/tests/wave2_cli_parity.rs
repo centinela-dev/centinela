@@ -120,11 +120,18 @@ fn init_scaffolds_config_and_workflow_across_modes() {
 fn shipped_workflows_run_when_a_review_is_revoked() {
     let trigger = "pull_request_review:\n    types: [submitted, dismissed]";
     let filter = r#"contains(fromJSON('["approved", "changes_requested", "dismissed"]'), github.event.review.state)"#;
+    // A review waits for the running job, and its own inline comments must not replace it in the queue.
+    let waits = "cancel-in-progress: \"${{ github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment' && github.event_name != 'pull_request_review' && ";
+    let replies_only = "github.event_name == 'pull_request_review_comment' &&\n      github.event.comment.in_reply_to_id &&";
     for (rel, expected) in [
         (".github/workflows/centinela.yml", trigger),
         ("examples/centinela.yml", trigger),
         ("examples/centinela.yml", filter),
+        ("examples/centinela.yml", waits),
+        ("examples/centinela.yml", replies_only),
         (".github/workflows/reusable-centinela.yml", filter),
+        (".github/workflows/reusable-centinela.yml", waits),
+        (".github/workflows/reusable-centinela.yml", replies_only),
     ] {
         let shipped = fs::read_to_string(repo_root().join(rel)).unwrap();
         assert!(shipped.contains(expected), "{rel} lacks {expected}");
@@ -134,14 +141,18 @@ fn shipped_workflows_run_when_a_review_is_revoked() {
 #[test]
 fn doctor_warns_when_a_revoked_review_would_not_run() {
     let trigger = "trigger omits `dismissed`";
-    let filter = "only accepts `approved` reviews";
+    let filter = "accepts `approved` reviews but not both";
     let approved = "jobs:\n  review:\n    if: github.event.review.state == 'approved'\n";
     let all = "jobs:\n  review:\n    if: contains(fromJSON('[\"approved\", \"changes_requested\", \"dismissed\"]'), github.event.review.state)\n";
+    let no_dismissed = "jobs:\n  review:\n    if: github.event.review.state == 'approved' || github.event.review.state == 'changes_requested'\n";
+    let list = "jobs:\n  review:\n    if: contains(fromJSON('[\"approved\"]'), github.event.review.state)\n";
     for (review, jobs, expected) in [
         ("\n    types: [submitted]", "", vec![trigger]),
         ("\n    types:\n      - submitted # dismissed", "", vec![trigger]),
         (" { types: [submitted] }", approved, vec![trigger, filter]),
         ("\n    types: [submitted, dismissed]", approved, vec![filter]),
+        ("\n    types: [submitted, dismissed]", no_dismissed, vec![filter]),
+        ("\n    types: [submitted, dismissed]", list, vec![filter]),
         ("\n    types: [submitted, dismissed]", all, vec![]),
         // Without `types`, GitHub sends every review activity.
         ("", "", vec![]),
