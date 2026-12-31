@@ -108,6 +108,29 @@ pub fn suggest_custom_rules_from_markdown(markdown: &str) -> Vec<Value> {
     rules
 }
 
+/// The job both workflows share, up to its first secret.
+const REUSABLE_JOB: &str = r"jobs:
+  centinela:
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      statuses: write
+      checks: read
+      id-token: write
+    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v2
+    secrets:
+      CENTINELA_APP_PRIVATE_KEY: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
+";
+
+/// The workflow that updates the result after a review of a fork's pull request, whose own run
+/// gets a read-only token. It gets no AI credential.
+fn build_reviews_workflow() -> String {
+    format!(
+        "name: Centinela reviews\n\n# A review of a fork's pull request gets a read-only token, so this run updates its result.\non:\n  workflow_run:\n    workflows: [Centinela]\n    types: [completed]\n\npermissions: {{}}\n\n{REUSABLE_JOB}"
+    )
+}
+
 fn build_workflow(mode: &str, schedule: bool) -> String {
     let pr_event = if mode == "team" {
         "pull_request"
@@ -131,7 +154,7 @@ fn build_workflow(mode: &str, schedule: bool) -> String {
     );
 
     format!(
-        "{trigger_block}\n\njobs:\n  centinela:\n    permissions:\n      contents: write\n      issues: write\n      pull-requests: write\n      statuses: write\n      checks: read\n      id-token: write\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v2\n    secrets:\n      CENTINELA_APP_PRIVATE_KEY: ${{{{ secrets.CENTINELA_APP_PRIVATE_KEY }}}}\n      ANTHROPIC_API_KEY: ${{{{ secrets.ANTHROPIC_API_KEY }}}}\n      OPENAI_API_KEY: ${{{{ secrets.OPENAI_API_KEY }}}}\n      GEMINI_API_KEY: ${{{{ secrets.GEMINI_API_KEY }}}}\n"
+        "{trigger_block}\n\n{REUSABLE_JOB}      ANTHROPIC_API_KEY: ${{{{ secrets.ANTHROPIC_API_KEY }}}}\n      OPENAI_API_KEY: ${{{{ secrets.OPENAI_API_KEY }}}}\n      GEMINI_API_KEY: ${{{{ secrets.GEMINI_API_KEY }}}}\n"
     )
 }
 
@@ -152,6 +175,8 @@ pub struct InitPlan {
     pub packs: Vec<String>,
     pub config: Value,
     pub workflow: String,
+    /// Absent in `team` mode, which does not review pull requests from forks.
+    pub reviews_workflow: Option<String>,
 }
 
 pub fn scaffold_for_repo(opts: &InitOptions) -> Result<InitPlan, String> {
@@ -292,10 +317,12 @@ pub fn scaffold_for_repo(opts: &InitOptions) -> Result<InitPlan, String> {
     })?;
 
     let workflow = build_workflow(&opts.mode, opts.schedule);
+    let reviews_workflow = (opts.mode != "team").then(build_reviews_workflow);
     Ok(InitPlan {
         packs,
         config,
         workflow,
+        reviews_workflow,
     })
 }
 
@@ -364,6 +391,9 @@ pub fn run_init(args: &[String]) -> ExitCode {
         println!("Detected stack packs: {packs_str}");
         println!("\n--- .github/centinela.json ---\n{pretty_cfg}");
         println!("\n--- .github/workflows/centinela.yml ---\n{}", plan.workflow);
+        if let Some(reviews) = &plan.reviews_workflow {
+            println!("\n--- .github/workflows/centinela-reviews.yml ---\n{reviews}");
+        }
         if has_prt {
             println!("\n{}", event_policy_warning());
         }
@@ -382,12 +412,20 @@ pub fn run_init(args: &[String]) -> ExitCode {
             eprintln!("centinela init: {err}");
             return ExitCode::from(1);
         }
+        let mut wrote = ".github/centinela.json and .github/workflows/centinela.yml".to_owned();
+        if let Some(reviews) = &plan.reviews_workflow {
+            if let Err(err) = fs::write(wf_dir.join("centinela-reviews.yml"), reviews) {
+                eprintln!("centinela init: {err}");
+                return ExitCode::from(1);
+            }
+            wrote = format!("{wrote} and .github/workflows/centinela-reviews.yml");
+        }
         let packs_str = if plan.packs.is_empty() {
             "generic".to_owned()
         } else {
             plan.packs.join(", ")
         };
-        println!("Wrote .github/centinela.json and .github/workflows/centinela.yml ({packs_str})");
+        println!("Wrote {wrote} ({packs_str})");
         if has_prt {
             println!("\n{}", event_policy_warning());
         }

@@ -74,7 +74,7 @@ use centinela_core::template::{find_contributing, find_template, template_sectio
 use centinela_core::time_util::epoch_ms_to_iso8601;
 use centinela_core::walkthrough::build_walkthrough;
 use centinela_core::workflows::{WorkflowFile, is_workflow_or_action};
-use centinela_github::GitHubError;
+use centinela_github::{GitHubError, is_read_only_token_error};
 use centinela_github::client::GitHubClient;
 use centinela_github::cloud::CloudReporter;
 use centinela_github::oidc::OidcEnv;
@@ -95,6 +95,10 @@ const MAX_DEPENDENCIES: usize = 10;
 const MAX_LOCALE_GAPS: usize = 10;
 const BACKFILL_LIMIT: usize = 10;
 const BACKFILL_SCAN: usize = 50;
+/// Open pull requests, latest activity first, searched for the head of a finished review run.
+const REVIEW_RUN_SCAN: usize = 300;
+/// The action of a run that follows a finished review run, which GitHub names only `completed`.
+const REVIEW_FOLLOW_UP: &str = "review-follow-up";
 
 fn now_epoch_ms() -> i64 {
     SystemTime::now()
@@ -364,6 +368,23 @@ pub fn parse_target(
             command: None,
             conversation: None,
         });
+    }
+
+    if event_name == "workflow_run" {
+        let run = |key: &str| {
+            event
+                .pointer(&format!("/workflow_run/{key}"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        };
+        if run("event") != Some("pull_request_review") {
+            return Err("centinela: workflow_run only follows pull_request_review runs".to_owned());
+        }
+        let head_sha = run("head_sha").ok_or("centinela: the workflow_run event has no head SHA")?;
+        let mut target = base_manual("pr", None);
+        target.action = Some(REVIEW_FOLLOW_UP.to_owned());
+        target.event_head_sha = Some(head_sha.to_owned());
+        return Ok(target);
     }
 
     if event_name == "pull_request_review_comment" {
@@ -969,6 +990,10 @@ pub struct RunOptions {
 
 impl RunOptions {
     fn provider_env(&self) -> ProviderEnv {
+        // A follow-up only updates the result of a review: with no provider, no path can spend.
+        if self.action.as_deref() == Some(REVIEW_FOLLOW_UP) {
+            return ProviderEnv::from_map(&HashMap::new());
+        }
         ProviderEnv::from_map(&self.env)
     }
 
@@ -1592,6 +1617,59 @@ fn welcome_for(assoc: Option<&str>, config: &Value, tracked: &[String]) -> Optio
 }
 
 /// Native pull-request triage.
+fn event_is(env: &HashMap<String, String>, name: &str) -> bool {
+    env.get("GITHUB_EVENT_NAME").map(String::as_str) == Some(name)
+}
+
+/// Whether the head is in another repository, or in one that no longer exists.
+fn is_fork_pull(pr: &Value) -> bool {
+    let base = pr.pointer("/base/repo/full_name").and_then(Value::as_str);
+    let head = pr.pointer("/head/repo/full_name").and_then(Value::as_str);
+    base.is_some_and(|b| head.is_none_or(|h| !h.eq_ignore_ascii_case(b)))
+}
+
+/// The one open pull request at the head a finished review run was about. The payload is untrusted
+/// and lists no pull request for a fork, so only its SHA is used, compared with what the API says.
+async fn pull_of_review_run(
+    client: &GitHubClient,
+    head_sha: &str,
+    log: &mut dyn FnMut(String),
+) -> Result<Option<Value>, String> {
+    let mut open = client
+        .open_pulls(REVIEW_RUN_SCAN)
+        .await
+        .map_err(|e| e.to_string())?;
+    open.retain(|pr| {
+        pr.get("state").and_then(Value::as_str) == Some("open")
+            && pr.pointer("/head/sha").and_then(Value::as_str) == Some(head_sha)
+            && pr
+                .pointer("/base/repo/full_name")
+                .and_then(Value::as_str)
+                .is_some_and(|repo| repo.eq_ignore_ascii_case(&client.repo().full_name()))
+    });
+    if open.len() == 1 {
+        return Ok(open.pop());
+    }
+    log(match open.len() {
+        0 => "no open pull request has the reviewed commit as its head; nothing to do".to_owned(),
+        n => format!(
+            "::warning::centinela: {n} open pull requests have the reviewed commit as their head, so none was updated; comment /centinela recheck on the right one"
+        ),
+    });
+    Ok(None)
+}
+
+/// Whether a review run failed only because GitHub gave the fork's pull request a read-only token.
+async fn is_read_only_fork_review(options: &RunOptions, err: &str) -> bool {
+    event_is(&options.env, "pull_request_review")
+        && is_read_only_token_error(err)
+        && options
+            .client
+            .pull(options.number)
+            .await
+            .is_ok_and(|pr| is_fork_pull(&pr))
+}
+
 pub async fn triage_pull_request(
     options: &RunOptions,
     log: &mut dyn FnMut(String),
@@ -1617,12 +1695,8 @@ pub async fn triage_pull_request(
                 .collect()
         })
         .unwrap_or_default();
-    let base_repo = pr.pointer("/base/repo/full_name").and_then(Value::as_str);
-    let head_repo = pr.pointer("/head/repo/full_name").and_then(Value::as_str);
-    let is_fork_pr = base_repo.is_some()
-        && head_repo.is_none_or(|h| !h.eq_ignore_ascii_case(base_repo.unwrap_or("")));
-    if options.env.get("GITHUB_EVENT_NAME").map(String::as_str) == Some("pull_request")
-        && is_fork_pr
+    if event_is(&options.env, "pull_request")
+        && is_fork_pull(&pr)
         && !options.dry_run
         && !options.force
     {
@@ -4724,7 +4798,7 @@ pub fn run_action(args: &[String]) -> ExitCode {
     }
 
     let env = unicode_env();
-    let target = match parse_target(args, &env) {
+    let mut target = match parse_target(args, &env) {
         Ok(t) => t,
         Err(err) => {
             eprintln!("{err}");
@@ -4757,6 +4831,22 @@ pub fn run_action(args: &[String]) -> ExitCode {
     let outcome: Result<(), String> = rt.block_on(async {
         let init_client = GitHubClient::with_base_url(&token, &repo, "centinela", &api_base)
             .map_err(|e| e.to_string())?;
+        let mut default_branch = config_on_default_branch(
+            target.git_ref.as_deref(),
+            target.config_file.as_deref(),
+            &env,
+        );
+        if target.action.as_deref() == Some(REVIEW_FOLLOW_UP) {
+            let head_sha = target.event_head_sha.as_deref().unwrap_or("");
+            let mut log = |msg: String| println!("{msg}");
+            let Some(pr) = pull_of_review_run(&init_client, head_sha, &mut log).await? else {
+                return Ok(());
+            };
+            let base = |at: &str| pr.pointer(at).and_then(Value::as_str);
+            target.number = pr.get("number").and_then(Value::as_u64);
+            target.git_ref = base("/base/sha").map(ToOwned::to_owned);
+            default_branch = base("/base/repo/default_branch").map(|b| base("/base/ref") == Some(b));
+        }
         let config = load_config(
             &init_client,
             target.config_file.as_deref(),
@@ -4826,11 +4916,7 @@ pub fn run_action(args: &[String]) -> ExitCode {
             event_label: target.event_label.clone(),
             git_ref: target.git_ref.clone(),
             repo,
-            default_branch: config_on_default_branch(
-                target.git_ref.as_deref(),
-                target.config_file.as_deref(),
-                &env,
-            ),
+            default_branch,
             env,
             report_clean: true,
             author_is_maintainer: None,
@@ -4910,7 +4996,15 @@ pub fn run_action(args: &[String]) -> ExitCode {
             return Ok(());
         }
         if target.kind == "pr" {
-            triage_pull_request(&options, &mut log).await?;
+            if let Err(err) = triage_pull_request(&options, &mut log).await {
+                if !is_read_only_fork_review(&options, &err).await {
+                    return Err(err);
+                }
+                log(format!(
+                    "::notice::centinela: #{} is from a fork and this review run has a read-only token; the centinela-reviews.yml workflow updates the result, or comment /centinela recheck",
+                    options.number
+                ));
+            }
         } else {
             triage_issue(&options, false, &mut log).await?;
         }

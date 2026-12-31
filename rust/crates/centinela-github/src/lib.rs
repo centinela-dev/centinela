@@ -36,6 +36,14 @@ pub enum GitHubError {
     Cloud(String),
 }
 
+/// Whether a `GitHubError` message is a write GitHub refused because the token cannot make it. A
+/// 403 alone can also be a rate limit.
+pub fn is_read_only_token_error(message: &str) -> bool {
+    message.contains(" failed with 403: ")
+        && message.contains("Resource not accessible by integration")
+        && !message.starts_with("centinela: GET ")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoRef {
     pub owner: String,

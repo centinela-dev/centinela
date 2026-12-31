@@ -1,0 +1,21 @@
+name: Centinela reviews
+
+# A review of a fork's pull request gets a read-only token, so this run updates its result.
+on:
+  workflow_run:
+    workflows: [Centinela]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  centinela:
+    permissions:
+      # GitHub checks every grant the reusable workflow asks for, even in jobs that are skipped.
+      contents: write
+      issues: write
+      pull-requests: write
+      statuses: write
+      checks: read
+      id-token: write
+    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v2

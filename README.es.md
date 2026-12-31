@@ -80,7 +80,7 @@ Una vez al día también da una primera revisión a las contribuciones abiertas 
 
 ## Cómo se mantiene seguro
 
-- Se ejecuta con `pull_request_target`, `issues`, `issue_comment` y un `schedule` diario, y nunca descarga ni ejecuta el código contribuido. Lee la pull request solo mediante la API de GitHub.
+- Se ejecuta con `pull_request_target`, `issues`, `issue_comment`, las revisiones, `workflow_run` después de una revisión y un `schedule` diario, y nunca descarga ni ejecuta el código contribuido. Lee la pull request solo mediante la API de GitHub.
 - Lee su configuración desde la rama base, así que una pull request no puede cambiar sus propias reglas.
 - Si la API devuelve un diff incompleto, falla de forma segura y pide un mantenedor.
 - Revisa de nuevo solo cuando cambia algo que lee: un commit nuevo, el título, la descripción, las etiquetas de activación o aprobación, o sus reglas.
@@ -108,7 +108,7 @@ Use `--mode team` para repositorios privados o internos (genera un workflow más
 
 O configúrelo manualmente:
 
-1. Copie [examples/centinela.yml](./examples/centinela.yml) en `.github/workflows/centinela.yml` (o llame al workflow reusable [reusable-centinela.yml](./.github/workflows/reusable-centinela.yml)).
+1. Copie [examples/centinela.yml](./examples/centinela.yml) en `.github/workflows/centinela.yml` (o llame al workflow reusable [reusable-centinela.yml](./.github/workflows/reusable-centinela.yml)). Copie también [examples/centinela-reviews.yml](./examples/centinela-reviews.yml) en `.github/workflows/centinela-reviews.yml`: GitHub da un token de solo lectura a la revisión de una pull request de un fork, así que este segundo workflow actualiza el estado cuando se da o se retira una aprobación. Encuentra la pull request por su último commit, no usa IA y nunca lee nada que haya producido la primera ejecución. Sin él, comente `/centinela recheck` después de una revisión así.
 2. Agregue `.github/centinela.json` con lo propio de su proyecto. Todas las claves son opcionales; vea [Configuración](#configuración).
 3. Opcional, para publicar con el nombre y el avatar de Centinela: instale la GitHub App de Centinela en el repositorio y guarde sus credenciales.
 

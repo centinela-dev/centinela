@@ -53,6 +53,9 @@ jobs:
       (github.event_name == 'pull_request_review' &&
       contains(fromJSON('["approved", "changes_requested", "dismissed"]'), github.event.review.state) &&
       github.event.review.user.type != 'Bot') ||
+      (github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'pull_request_review' &&
+      github.event.workflow_run.conclusion != 'skipped') ||
       (((github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository) ||
       github.event_name == 'pull_request_target' ||
@@ -62,8 +65,8 @@ jobs:
       (github.event.action == 'labeled' &&
       contains(fromJSON('["centinela: ai-review", "centinela: triage", "centinela: learn"]'), github.event.label.name))))
     concurrency:
-      group: centinela-${{ github.event.pull_request.number || github.event.issue.number }}
-      cancel-in-progress: "${{ github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment' && github.event_name != 'pull_request_review' && !contains(fromJSON('[\"centinela: ai-review\", \"centinela: triage\", \"centinela: learn\"]'), github.event.label.name) }}"
+      group: centinela-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.head_sha }}
+      cancel-in-progress: "${{ github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment' && github.event_name != 'pull_request_review' && github.event_name != 'workflow_run' && !contains(fromJSON('[\"centinela: ai-review\", \"centinela: triage\", \"centinela: learn\"]'), github.event.label.name) }}"
     runs-on: ubuntu-latest
     timeout-minutes: 12
     permissions:

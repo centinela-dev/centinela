@@ -114,6 +114,21 @@ fn init_scaffolds_config_and_workflow_across_modes() {
     assert!(wf.contains("schedule:"));
     let trigger = "pull_request_review:\n    types: [submitted, dismissed]";
     assert!(wf.contains(trigger), "{wf}");
+    let reviews = write_dir.path().join(".github/workflows/centinela-reviews.yml");
+    let reviews = fs::read_to_string(reviews).unwrap();
+    assert!(reviews.contains("workflow_run:\n    workflows: [Centinela]"), "{reviews}");
+    // It never calls a model, so it gets no AI credential.
+    assert!(!reviews.contains("_API_KEY"), "{reviews}");
+    let shipped = repo_root().join(".github/workflows/centinela-reviews.yml");
+    let job = |text: &str| text.split_once("    secrets:").map_or(text, |(job, _)| job).to_owned();
+    let without_comments = |text: &str| -> Vec<String> {
+        let lines = job(text);
+        lines.lines().filter(|l| !l.trim().starts_with('#')).map(str::to_owned).collect()
+    };
+    assert_eq!(
+        without_comments(&reviews),
+        without_comments(&fs::read_to_string(shipped).unwrap())
+    );
 }
 
 #[test]
@@ -135,6 +150,85 @@ fn shipped_workflows_run_when_a_review_is_revoked() {
     ] {
         let shipped = fs::read_to_string(repo_root().join(rel)).unwrap();
         assert!(shipped.contains(expected), "{rel} lacks {expected}");
+    }
+}
+
+/// The `workflow` check of `centinela doctor` for a repository with these workflow files.
+fn workflow_check(files: &[(&str, &str)]) -> (String, String) {
+    let dir = TempDir::new("doc-follow-up");
+    fs::create_dir_all(dir.path().join(".github/workflows")).unwrap();
+    fs::write(dir.path().join(".github/centinela.json"), "{}\n").unwrap();
+    for (name, text) in files {
+        fs::write(dir.path().join(".github/workflows").join(name), text).unwrap();
+    }
+    let out = Command::new(bin_path())
+        .args(["doctor", "--dir", dir.path().to_str().unwrap(), "--offline", "--json"])
+        .output()
+        .expect("doctor");
+    let report: Value = serde_json::from_slice(&out.stdout).expect("doctor json");
+    let checks = report["checks"].as_array().unwrap();
+    let check = checks.iter().find(|c| c["name"] == "workflow").unwrap();
+    let field = |key: &str| check[key].as_str().unwrap().to_owned();
+    (field("status"), field("detail"))
+}
+
+#[test]
+fn the_shipped_workflows_update_the_status_after_a_fork_review() {
+    let read = |rel: &str| fs::read_to_string(repo_root().join(rel)).unwrap();
+    for (main, follow_up) in [
+        ("examples/centinela.yml", "examples/centinela-reviews.yml"),
+        (".github/workflows/centinela.yml", ".github/workflows/centinela-reviews.yml"),
+    ] {
+        let (main, follow_up) = (read(main), read(follow_up));
+        let both = [("centinela.yml", main.as_str()), ("centinela-reviews.yml", &follow_up)];
+        let (status, detail) = workflow_check(&both);
+        assert_eq!(status, "ok", "{detail}");
+        assert!(!follow_up.contains("actions/checkout"), "{follow_up}");
+        assert!(!follow_up.contains("download-artifact"), "{follow_up}");
+        // Listening to its own name could make it start itself.
+        assert!(follow_up.starts_with("name: Centinela reviews\n"), "{follow_up}");
+    }
+    let condition = "github.event.workflow_run.event == 'pull_request_review' &&\n      github.event.workflow_run.conclusion != 'skipped'";
+    let group = "github.event.workflow_run.head_sha }}";
+    for rel in ["examples/centinela-reviews.yml", ".github/workflows/reusable-centinela.yml"] {
+        let text = read(rel);
+        assert!(text.contains(condition) && text.contains(group), "{rel}");
+    }
+}
+
+#[test]
+fn doctor_warns_when_a_fork_review_would_not_update_the_status() {
+    let missing = "no workflow follows its runs";
+    let ast_grep = "would drop the ast-grep findings";
+    let main = |event: &str, name: &str, with: &str| {
+        format!(
+            "name: {name}\non:\n  {event}:\n  pull_request_review:\n    types: [submitted, dismissed]\njobs:\n  c:\n    permissions:\n      id-token: write\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v2\n{with}"
+        )
+    };
+    let follows = |names: &str, with: &str| {
+        format!(
+            "name: After\non:\n  workflow_run:\n    workflows: {names}\n    types: [completed]\njobs:\n  c:\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v2\n{with}"
+        )
+    };
+    let with = "    with:\n      ast-grep: 'true'\n";
+    let target = "pull_request_target";
+    let other = "name: Other\non:\n  workflow_run:\n    workflows: [Centinela]\njobs: {}\n".to_owned();
+    for (main, follow_up, expected) in [
+        (main(target, "Centinela", ""), None, Some(missing)),
+        (main(target, "Centinela", ""), Some(other), Some(missing)),
+        (main(target, "Centinela", ""), Some(follows("[Centinela Two]", "")), Some(missing)),
+        (main(target, "Centinela", ""), Some(follows("[CI, Centinela]", "")), None),
+        (main(target, "'PR checks'", ""), Some(follows("\n      - \"PR checks\"", "")), None),
+        (main(target, "Centinela", with), Some(follows("[Centinela]", "")), Some(ast_grep)),
+        (main(target, "Centinela", with), Some(follows("[Centinela]", with)), None),
+        // Pull requests from forks are not reviewed on `pull_request`.
+        (main("pull_request", "Centinela", ""), None, None),
+    ] {
+        let mut files = vec![("centinela.yml", main.as_str())];
+        files.extend(follow_up.as_deref().map(|text| ("after.yml", text)));
+        let (status, detail) = workflow_check(&files);
+        assert_eq!(status, if expected.is_some() { "warn" } else { "ok" }, "{files:?}\n{detail}");
+        assert!(detail.contains(expected.unwrap_or("")), "{files:?}\n{detail}");
     }
 }
 

@@ -2001,3 +2001,155 @@ async fn a_reviewer_is_looked_up_only_when_it_can_change_the_result() {
         assert_eq!((state.as_str(), asked), (expected, lookups.to_vec()), "{reviews}");
     }
 }
+
+const HEAD: &str = "head1";
+
+/// PR #7 from a fork, with a blocking diff and the given reviews. `pulls` is what the list of open
+/// pull requests returns, and AI is configured so that any use of it shows.
+async fn fork_pr_for_follow_up(reviews: Value, pulls: Value) -> MockServer {
+    let srv = repo(json!({ "rules": { "custom": [{
+        "id": "no-export", "pattern": "export", "message": "No exports.", "severity": "blocking"
+    }] } }))
+    .await;
+    route(&srv, "GET", "/repos/o/r/pulls/7/reviews", 200, reviews).await;
+    route(&srv, "GET", "/repos/o/r/pulls", 200, pulls).await;
+    let commit = json!({ "tree": { "sha": "tree1" } });
+    route(&srv, "GET", "/repos/o/r/git/commits/head1", 200, commit).await;
+    model_answers(&srv, false, 200, completion("stop", json!({ "content": "{}" }))).await;
+    srv
+}
+
+fn listed_pull(number: u64, sha: &str, repo: &str) -> Value {
+    json!({
+        "number": number,
+        "state": "open",
+        "head": { "sha": sha, "ref": "patch-1", "repo": { "full_name": "contrib/r" } },
+        "base": { "sha": "base1", "ref": "trunk", "repo": { "full_name": repo, "default_branch": "trunk" } }
+    })
+}
+
+/// What GitHub sends when a review run of a fork's pull request ends: no pull request is listed.
+fn finished_run(event: &str) -> Value {
+    json!({
+        "action": "completed",
+        "repository": { "default_branch": "trunk" },
+        "workflow_run": {
+            "event": event, "conclusion": "success", "head_sha": HEAD, "pull_requests": [],
+            "head_branch": "patch-1", "display_title": "#9 /centinela review"
+        }
+    })
+}
+
+fn follow_up(srv: &MockServer, test: &str, payload: Value) -> Output {
+    let envs = [("OPENAI_API_KEY", "k"), ("OPENAI_BASE_URL", &srv.uri())];
+    event(srv, test, "workflow_run", payload, &envs)
+}
+
+fn sent_state(sent: &[Request]) -> Option<String> {
+    let status = sent.iter().find(|r| r.url.path() == "/repos/o/r/statuses/head1")?;
+    status.body_json::<Value>().ok()?["state"].as_str().map(ToOwned::to_owned)
+}
+
+#[tokio::test]
+async fn a_finished_fork_review_updates_the_status_without_ai() {
+    let others = [listed_pull(8, "head2", "o/r"), listed_pull(7, HEAD, "o/r")];
+    for (state, line, expected) in [
+        ("DISMISSED", "export const y = 2;", "failure"),
+        ("CHANGES_REQUESTED", "export const y = 2;", "failure"),
+        ("APPROVED", "export const y = 2;", "success"),
+        // A clean diff is where an automatic AI review would start.
+        ("DISMISSED", "const y = 2;", "success"),
+    ] {
+        let reviews = json!([head_review("maint", "OWNER", state)]);
+        let srv = fork_pr_for_follow_up(reviews, json!(others)).await;
+        mount_pr(&srv, json!([changed("src/util.js", line)]), json!([])).await;
+        let out = follow_up(&srv, "follow-up", finished_run("pull_request_review"));
+        assert!(out.status.success(), "{}", text(&out));
+        assert_eq!(sent_state(&writes(&srv).await).as_deref(), Some(expected), "{state}");
+        assert_eq!(model_calls(&srv).await, 0, "{state}");
+        let config_refs: Vec<String> = srv
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().ends_with("/contents/.github/centinela.json"))
+            .map(|r| r.url.query().unwrap_or("").to_owned())
+            .collect();
+        assert_eq!(config_refs, ["ref=base1"], "{state}");
+    }
+}
+
+#[tokio::test]
+async fn a_finished_review_run_changes_nothing_without_exactly_one_pull_request() {
+    let mut closed = listed_pull(7, HEAD, "o/r");
+    closed["state"] = json!("closed");
+    for (case, event_name, pulls, ok) in [
+        ("none", "pull_request_review", json!([]), true),
+        ("moved", "pull_request_review", json!([listed_pull(7, "head2", "o/r")]), true),
+        ("closed", "pull_request_review", json!([closed]), true),
+        ("elsewhere", "pull_request_review", json!([listed_pull(7, HEAD, "x/r")]), true),
+        (
+            "several",
+            "pull_request_review",
+            json!([listed_pull(7, HEAD, "o/r"), listed_pull(8, HEAD, "o/r")]),
+            true,
+        ),
+        ("another event", "workflow_run", json!([listed_pull(7, HEAD, "o/r")]), false),
+    ] {
+        let srv = fork_pr_for_follow_up(json!([]), pulls).await;
+        mount_pr(&srv, json!([changed("src/util.js", "export const y = 2;")]), json!([])).await;
+        let out = follow_up(&srv, "no-follow-up", finished_run(event_name));
+        assert_eq!(out.status.success(), ok, "{case}: {}", text(&out));
+        assert!(writes(&srv).await.is_empty(), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_fork_review_ends_cleanly_only_when_its_token_cannot_write() {
+    let denied = "Resource not accessible by integration";
+    for (case, head_repo, status, message, ok, expected) in [
+        ("read-only", "contrib/r", 403, denied, true, None),
+        ("rate limit", "contrib/r", 403, "You have exceeded a secondary rate limit", false, None),
+        ("outage", "contrib/r", 500, denied, false, None),
+        ("same repository", "o/r", 403, denied, false, None),
+        ("write token", "contrib/r", 200, "", true, Some("failure")),
+    ] {
+        let srv = fork_pr_for_follow_up(
+            json!([head_review("maint", "OWNER", "DISMISSED")]),
+            json!([]),
+        )
+        .await;
+        let pull = json!({
+            "number": 7, "state": "open", "title": "fix(core): guard null input", "body": "",
+            "user": { "login": "contrib", "type": "User" }, "labels": [],
+            "base": { "sha": "base1", "ref": "trunk", "repo": { "full_name": "o/r" } },
+            "head": { "sha": HEAD, "repo": { "full_name": head_repo } }
+        });
+        route(&srv, "GET", "/repos/o/r/pulls/7", 200, pull).await;
+        for verb in ["POST", "PATCH", "DELETE"] {
+            let body = json!({ "id": 1, "message": message });
+            Mock::given(method(verb))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .with_priority(1)
+                .mount(&srv)
+                .await;
+        }
+        mount_pr(&srv, json!([changed("src/util.js", "export const y = 2;")]), json!([])).await;
+        let payload = json!({
+            "action": "dismissed",
+            "review": { "state": "dismissed", "user": { "login": "maint", "type": "User" } },
+            "pull_request": {
+                "number": 7,
+                "base": { "sha": "base1", "ref": "trunk" },
+                "head": { "sha": HEAD }
+            }
+        });
+        let out = event(&srv, "read-only-fork", "pull_request_review", payload, &[]);
+        let log = text(&out);
+        assert_eq!(out.status.success(), ok, "{case}: {log}");
+        assert_eq!(log.contains("read-only token"), case == "read-only", "{case}: {log}");
+        if status == 200 {
+            assert_eq!(sent_state(&writes(&srv).await).as_deref(), expected, "{case}");
+        }
+    }
+}

@@ -93,19 +93,41 @@ struct WorkflowInspect {
     text: String,
 }
 
-/// True when the `pull_request_review` trigger lists its `types` and leaves out `dismissed`.
-fn review_trigger_omits_dismissed(text: &str) -> bool {
-    static KEY: OnceLock<Regex> = OnceLock::new();
-    let key = KEY.get_or_init(|| Regex::new(r#"^\s*['"]?pull_request_review['"]?\s*:"#).unwrap());
-    let indent = |line: &str| line.len() - line.trim_start().len();
-    let mut lines = text.lines().skip_while(|line| !key.is_match(line));
-    let Some(head) = lines.next() else {
-        return false;
+/// The lines of one trigger, from its `event:` key to the next key at the same level.
+fn trigger_block(text: &str, event: &str) -> Option<String> {
+    let is_key = |line: &str| {
+        line.split_once(':')
+            .is_some_and(|(key, _)| key.trim().trim_matches(['\'', '"']) == event)
     };
-    let block: String = std::iter::once(head)
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let mut lines = text.lines().skip_while(|line| !is_key(line));
+    let head = lines.next()?;
+    let block: Vec<&str> = std::iter::once(head)
         .chain(lines.take_while(|l| l.trim().is_empty() || indent(l) > indent(head)))
         .collect();
-    block.contains("types") && !block.contains("dismissed")
+    Some(block.join("\n"))
+}
+
+/// True when the `pull_request_review` trigger lists its `types` and leaves out `dismissed`.
+fn review_trigger_omits_dismissed(text: &str) -> bool {
+    trigger_block(text, "pull_request_review")
+        .is_some_and(|block| block.contains("types") && !block.contains("dismissed"))
+}
+
+/// The text of the workflow that runs Centinela again after each run of the one named `name`.
+fn follow_up_workflow(wf_dir: &Path, name: &str) -> Option<String> {
+    let named = Regex::new(&format!(
+        r#"(?m)(?:[:\[,'"]|^\s*-)\s*{}\s*(?:$|[\],'"])"#,
+        regex::escape(name)
+    ))
+    .ok()?;
+    fs::read_dir(wf_dir).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        let is_yaml = path.extension().is_some_and(|ext| ext == "yml" || ext == "yaml");
+        let text = strip_yaml_comments(&fs::read_to_string(is_yaml.then_some(path)?).ok()?);
+        let block = trigger_block(&text, "workflow_run")?;
+        (named.is_match(&block) && text.contains("centinela-dev/centinela")).then_some(text)
+    })
 }
 
 fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<WorkflowInspect>) {
@@ -116,6 +138,7 @@ fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<Work
     static AST_QUOTED_RE: OnceLock<Regex> = OnceLock::new();
     static AST_UNQUOTED_RE: OnceLock<Regex> = OnceLock::new();
     static APPROVED_STATE_RE: OnceLock<Regex> = OnceLock::new();
+    static NAME_RE: OnceLock<Regex> = OnceLock::new();
 
     let uses_reusable_re = USES_REUSABLE
         .get_or_init(|| Regex::new(r"(?:^|\s)uses\s*:\s*\S*reusable-centinela\.yml\b").unwrap());
@@ -214,6 +237,23 @@ fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<Work
         warnings.push(
             "`pull_request_review` trigger omits `dismissed`; dismissing a maintainer approval will leave the status green (use `types: [submitted, dismissed]`)",
         );
+    }
+    let events = workflow_events(&text);
+    if ["pull_request_target", "pull_request_review"].iter().all(|e| events.iter().any(|x| x == e)) {
+        let name = NAME_RE
+            .get_or_init(|| Regex::new(r#"(?m)^name\s*:\s*['"]?(.*?)['"]?\s*$"#).unwrap())
+            .captures(&text)
+            .map_or(rel.as_str(), |caps| caps.get(1).map_or("", |m| m.as_str()));
+        let passes_ast_grep = |t: &str| ast_quoted_re.is_match(t) || ast_unquoted_re.is_match(t);
+        match follow_up_workflow(&wf_dir, name) {
+            None => warnings.push(
+                "no workflow follows its runs, so a review of a fork's pull request, which gets a read-only token, does not update the status (add examples/centinela-reviews.yml as .github/workflows/centinela-reviews.yml)",
+            ),
+            Some(follow_up) if passes_ast_grep(&text) && !passes_ast_grep(&follow_up) => warnings.push(
+                "passes `ast-grep: 'true'` but the workflow that follows its review runs does not, so a review of a fork's pull request would drop the ast-grep findings",
+            ),
+            Some(_) => {}
+        }
     }
     // Only the jobs, so that `dismissed` in the trigger does not count as part of the filter.
     let jobs = text.split_once("\njobs:").map_or("", |(_, jobs)| jobs);
