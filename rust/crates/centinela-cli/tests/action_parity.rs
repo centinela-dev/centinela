@@ -597,6 +597,102 @@ async fn learning_stops_when_the_repository_tree_cannot_be_read() {
     assert!(writes(&srv).await.is_empty());
 }
 
+/// `learning_repo` whose repository accepts a local learning pull request.
+async fn learning_repo_with_local_branch() -> MockServer {
+    let srv = learning_repo().await;
+    let branch = json!({ "object": { "sha": "base" } });
+    route(&srv, "GET", "/repos/o/r/git/ref/heads/chore%2Fcentinela-learnings", 200, branch).await;
+    route(&srv, "PUT", LOCAL_STORE, 200, json!({})).await;
+    srv
+}
+
+/// Answers this GET instead of what the fixture answers.
+async fn answer(srv: &MockServer, at: &str, status: u16, body: Value) {
+    Mock::given(method("GET"))
+        .and(path(at))
+        .respond_with(ResponseTemplate::new(status).set_body_json(body))
+        .with_priority(1)
+        .mount(srv)
+        .await;
+}
+
+#[tokio::test]
+async fn learning_saves_the_cursor_once_the_hub_holds_the_rules_and_no_pull_request_is_open() {
+    const LOCAL_PULLS: &str = "/repos/o/r/pulls";
+    const HUB_PULLS: &str = "/repos/o/hub/pulls";
+    let rule = "Always release the mutex before waiting on another worker.";
+    let held = json!({ "learnings": [{
+        "id": centinela_core::learnings::learning_id(&format!("worker.go:{rule}")),
+        "scope": "global", "severity": "maintainer", "rule": rule, "paths": ["worker.go"]
+    }] });
+    let kept = json!({ "version": 1, "learnings": [{ "id": "kept", "scope": "repo", "rule": "Kept." }] });
+    let open = json!([{ "number": 9 }]);
+    for (pulls, saved) in [
+        (None, true),
+        (Some((LOCAL_PULLS, "o:chore/centinela-learnings", 200)), false),
+        (Some((HUB_PULLS, "o:chore/centinela-learnings-r", 200)), false),
+        (Some((LOCAL_PULLS, "o:chore/centinela-learnings", 500)), false),
+        (Some((HUB_PULLS, "o:chore/centinela-learnings-r", 500)), false),
+    ] {
+        let srv = learning_repo_with_local_branch().await;
+        answer(&srv, HUB_GLOBAL, 200, held.clone()).await;
+        answer(&srv, LOCAL_STORE, 200, kept.clone()).await;
+        if let Some((at, head, status)) = pulls {
+            Mock::given(method("GET"))
+                .and(path(at))
+                .and(query_param("head", head))
+                .respond_with(ResponseTemplate::new(status).set_body_json(open.clone()))
+                .with_priority(1)
+                .mount(&srv)
+                .await;
+        }
+        let out = action(&srv, &["--learn"], &[]);
+        assert!(out.status.success(), "{pulls:?}: {}", text(&out));
+        assert!(text(&out).contains("+0 local, +0 shared"), "{pulls:?}: {}", text(&out));
+        assert_eq!(text(&out).contains("lastHarvestAt not saved"), !saved, "{}", text(&out));
+        let all = writes(&srv).await;
+        if !saved {
+            assert!(all.is_empty(), "{pulls:?}");
+            continue;
+        }
+        let store: Value = serde_json::from_str(&stored(&all, LOCAL_STORE).unwrap()).unwrap();
+        assert!(store["lastHarvestAt"].is_string(), "{store}");
+        assert_eq!(store["learnings"][0]["id"], "kept", "{store}");
+        let pr = all.iter().find(|r| r.method.as_str() == "POST" && r.url.path() == LOCAL_PULLS);
+        let pr = String::from_utf8_lossy(&pr.expect("learning PR opened").body).into_owned();
+        assert!(pr.contains("Only `lastHarvestAt` changes"), "{pr}");
+        assert!(!all.iter().any(|r| r.url.path().starts_with("/repos/o/hub")));
+    }
+}
+
+#[tokio::test]
+async fn learning_that_adds_local_and_shared_rules_still_saves_the_cursor() {
+    let comment = |id: u64, path: &str, body: &str| {
+        json!({
+            "id": id, "path": path, "body": body, "author_association": "OWNER",
+            "pull_request_url": "https://api.github.com/repos/o/r/pulls/18",
+            "user": { "login": "alice", "type": "User" }
+        })
+    };
+    let srv = learning_repo_with_local_branch().await;
+    let comments = json!([
+        comment(1, "worker.go", "Always release the mutex before waiting on another worker."),
+        comment(2, "src/app.ts", "Always scope this query by tenantId before returning rows."),
+    ]);
+    answer(&srv, "/repos/o/r/pulls/comments", 200, comments).await;
+    // Open pull requests are updated, not left alone.
+    answer(&srv, "/repos/o/r/pulls", 200, json!([{ "number": 9 }])).await;
+    answer(&srv, "/repos/o/hub/pulls", 200, json!([{ "number": 42 }])).await;
+    let out = action(&srv, &["--learn"], &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("+1 local, +1 shared"), "{}", text(&out));
+    let all = writes(&srv).await;
+    let store: Value = serde_json::from_str(&stored(&all, LOCAL_STORE).unwrap()).unwrap();
+    assert!(store["lastHarvestAt"].is_string(), "{store}");
+    assert_eq!(store["learnings"].as_array().unwrap().len(), 1, "{store}");
+    assert!(stored(&all, HUB_GO).expect("hub file written").contains("mutex"));
+}
+
 #[tokio::test]
 async fn learning_shares_nothing_when_the_repository_may_be_private() {
     let unknown = json!({ "default_branch": "trunk" });

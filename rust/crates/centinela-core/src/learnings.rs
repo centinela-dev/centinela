@@ -2170,6 +2170,17 @@ pub fn render_learning_pr_body(plan: &Value, repo: &str, language: &str, formali
         },
         String::new(),
     ];
+    if plan.get("cursorOnly").and_then(Value::as_bool) == Some(true) {
+        lines.push(
+            if es {
+                "Solo cambia `lastHarvestAt`: el hub compartido ya tiene las reglas de los comentarios leídos."
+            } else {
+                "Only `lastHarvestAt` changes: the shared hub already holds the rules of the comments read."
+            }
+            .into(),
+        );
+        lines.push(String::new());
+    }
 
     if let Some(arr) = plan.get("addedLocal").and_then(Value::as_array)
         && !arr.is_empty()
@@ -2451,7 +2462,9 @@ pub fn render_learn_command_reply(
     let ast_count = len_of("astGrepProposals");
     let path_count = len_of("pathInstructionProposals");
 
-    if local_count + shared_count + retired_count + reg_count + ast_count + path_count == 0 {
+    if local_count + shared_count + retired_count + reg_count + ast_count + path_count == 0
+        && local_pr_url.is_none()
+    {
         return if es {
             "No se encontraron nuevos aprendizajes ni regresiones post-merge en la ventana reciente."
         } else {
@@ -2883,6 +2896,13 @@ mod tests {
             { "id": "b", "rule": "Never write a hollow test.", "paths": ["b/**"] },
         ] }));
         assert_eq!(plan["addedShared"].as_array().unwrap().len(), 2, "{plan}");
+    }
+
+    #[test]
+    fn the_learn_reply_links_a_pull_request_that_only_saves_the_cursor() {
+        let reply = |url| render_learn_command_reply(&json!({}), "o/r", "en", "tu", url, None);
+        assert!(reply(Some("https://example.com/pull/9")).contains("https://example.com/pull/9"));
+        assert!(reply(None).starts_with("No new learnings"));
     }
 
     #[test]

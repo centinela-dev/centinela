@@ -9,6 +9,7 @@ All notable changes to Centinela are documented in this file.
 - **GitHub API origin pinning and same-origin redirects (`rust/crates/centinela-github`):** `GitHubClient` now validates `api_base`, pins `request()` and paginated `Link: rel="next"` URLs to `api_base`'s scheme and origin without embedded credentials, and restricts HTTP redirects to the same origin (up to 5 hops) so `Bearer` tokens are never sent off-origin or downgraded.
 
 ### Fixed
+- **Self-learning cursor after shared rules (`rust/crates/centinela-cli`, `rust/crates/centinela-core`, `rust/crates/centinela-github`):** a run that adds nothing and finds its rules already in the shared hub now saves `lastHarvestAt` through the repository's learning PR, so later runs do not read the same comments again. It waits while a learning PR of the repository is open there or in the hub, or when that cannot be checked.
 - **Learning runs without a readable tree (`rust/crates/centinela-cli`):** a learning run stops before any write when the repository tree cannot be read. Before, it went on with no stacks and did not read the hub rules of each stack.
 - **Repeatable Intel macOS builds (`.github/workflows/release.yml`):** the `x86_64-apple-darwin` binary is now linked with the LLD of the pinned Rust toolchain. Apple's linker gave one of two digests at random, so a release could stop at the check of the digests pinned in `action.yml`.
 

@@ -4306,6 +4306,25 @@ fn learn_language(config: &Value, requested: Option<&str>) -> &'static str {
     }
 }
 
+/// Whether a learning pull request from one of these `(repository, branch)` heads is open. One that
+/// cannot be checked counts as open.
+async fn rules_may_be_pending(
+    client: &GitHubClient,
+    heads: &[(&str, &str)],
+    log: &mut dyn FnMut(String),
+) -> bool {
+    for (repo, head) in heads {
+        let reason = match client.open_pull(Some(repo), head).await {
+            Ok(None) => continue,
+            Ok(Some(_)) => format!("the learning pull request of {repo} is open"),
+            Err(e) => format!("could not read the pull requests of {repo}: {e}"),
+        };
+        log(format!("learn: lastHarvestAt not saved: {reason}"));
+        return true;
+    }
+    false
+}
+
 /// Native self-learning pass.
 pub async fn run_learn(
     options: &RunOptions,
@@ -4544,7 +4563,7 @@ pub async fn run_learn(
         plan_input["currentShared"] = Value::Object(current_shared.clone());
         plan = plan_learning_updates(&plan_input);
     }
-    let body = render_learning_pr_body(&plan, &options.repo, ui_language, formality);
+    let mut body = render_learning_pr_body(&plan, &options.repo, ui_language, formality);
     if let Some(dropped) = plan.get("droppedPatterns").and_then(Value::as_array) {
         for item in dropped {
             let id = serde_json::to_string(item.get("id").unwrap_or(&Value::Null))
@@ -4554,8 +4573,9 @@ pub async fn run_learn(
             log(format!("learn: pattern of {id} not used: {reason}"));
         }
     }
-    if let Some(skipped) = plan.get("skippedKnown").and_then(Value::as_u64) {
-        log(format!("learn: skipped {skipped} rule(s) the hub already holds"));
+    let skipped_known = plan.get("skippedKnown").and_then(Value::as_u64).unwrap_or(0);
+    if skipped_known > 0 {
+        log(format!("learn: skipped {skipped_known} rule(s) the hub already holds"));
     }
     let arr_len = |k: &str| plan.get(k).and_then(Value::as_array).map_or(0, Vec::len);
     let scanned_prs = signals
@@ -4594,7 +4614,26 @@ pub async fn run_learn(
     let mut local_pr_url: Option<String> = None;
     let mut shared_pr_url: Option<String> = None;
     let branch = "chore/centinela-learnings";
-    if added_local_len > 0 || retirements_len > 0 {
+    let source_label = shared_source_label(&options.repo, is_private);
+    let shared_branch = format!("chore/centinela-learnings-{source_label}");
+    // A run that only shares rules leaves the cursor alone. Once the hub holds them, a later run
+    // that adds nothing saves it, so that the same comments are not read again.
+    let adds_nothing = added_local_len + added_shared_len + retirements_len == 0;
+    let save_cursor = match &shared_ref {
+        Some(sr) if may_share && adds_nothing && skipped_known > 0 => {
+            let heads = [
+                (sr.repo.as_str(), shared_branch.as_str()),
+                (options.repo.as_str(), branch),
+            ];
+            !rules_may_be_pending(client, &heads, log).await
+        }
+        _ => false,
+    };
+    if save_cursor {
+        plan["cursorOnly"] = json!(true);
+        body = render_learning_pr_body(&plan, &options.repo, ui_language, formality);
+    }
+    if added_local_len > 0 || retirements_len > 0 || save_cursor {
         client
             .ensure_branch(Some(&options.repo), branch, base_branch)
             .await
@@ -4631,8 +4670,6 @@ pub async fn run_learn(
         && let Some(shared_updates) = plan.get("sharedUpdates").and_then(Value::as_object)
         && !shared_updates.is_empty()
     {
-        let source_label = shared_source_label(&options.repo, is_private);
-        let shared_branch = format!("chore/centinela-learnings-{source_label}");
         let dir = shared_learnings_dir(sr);
         client
             .ensure_branch(Some(&sr.repo), &shared_branch, &sr.r#ref)

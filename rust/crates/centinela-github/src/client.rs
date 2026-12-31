@@ -1092,8 +1092,10 @@ impl GitHubClient {
             None => self.repo.full_name(),
         };
         let existing = self.open_pull(target_repo, head).await?;
-        if let Some(open_num) =
-            existing.as_ref().and_then(|p| p.get("number")).and_then(Value::as_u64)
+        if let Some(open_num) = existing
+            .as_ref()
+            .and_then(|p| p.get("number"))
+            .and_then(Value::as_u64)
         {
             return Ok(self
                 .request(
