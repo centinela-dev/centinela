@@ -1,0 +1,7 @@
+[advisories]
+yanked = "warn"
+unmaintained = "workspace"
+unsound = "all"
+ignore = [
+    # One ignore per line: { id = "RUSTSEC-...", reason = "..." },
+]
