@@ -337,7 +337,7 @@ fn action_yml_exposes_expected_inputs_and_runs_pure_rust_binary() {
 }
 
 #[test]
-fn release_yml_and_action_yml_pass_workflow_security_checks() {
+fn shipped_workflows_and_action_pass_security_checks() {
     let scan = |file: &str, content: &str| {
         let lines: Vec<String> = content.lines().map(|line| format!("+{line}")).collect();
         let patch = format!("@@ -0,0 +1,{} @@\n{}", lines.len(), lines.join("\n"));
@@ -349,9 +349,19 @@ fn release_yml_and_action_yml_pass_workflow_security_checks() {
         let workflow = WorkflowFile { file: file.to_owned(), content: Some(content.to_owned()) };
         check_workflows(&[changed], &[workflow], Some("centinela-dev"))
     };
-    for file in [".github/workflows/release.yml", "action.yml"] {
+    for file in [
+        ".github/workflows/release.yml",
+        ".github/workflows/reusable-centinela-execute.yml",
+        "action.yml",
+    ] {
         let content = fs::read_to_string(repo_root().join(file)).unwrap();
-        let findings = scan(file, &content);
+        let mut findings = scan(file, &content);
+        // fix-nits checks out the SHA its guard verified, which the scanner cannot prove.
+        findings.retain(|f| {
+            !(file.ends_with("execute.yml")
+                && f.id == "workflow-pr-target-checkout"
+                && f.params.get("via").and_then(|v| v.as_str()) == Some("computed"))
+        });
         assert!(findings.is_empty(), "{file}: {findings:?}");
         let bad = scan(file, &format!("{content}    - uses: someone/tool@main\n"));
         assert!(bad.iter().any(|f| f.id == "workflow-unpinned-action"), "{file} was not scanned");
@@ -490,4 +500,82 @@ fn release_workflow_steps_publish_only_from_matching_tag_and_flag_prereleases() 
     let edit_pos = rc_existing.iter().position(|s| s == "edit").unwrap();
     let upload_pos = rc_existing.iter().position(|s| s == "upload").unwrap();
     assert!(edit_pos < upload_pos);
+}
+
+#[cfg(unix)]
+#[test]
+fn reusable_execute_guard_parses_the_pr_payload_without_node() {
+    let workflow =
+        fs::read_to_string(repo_root().join(".github/workflows/reusable-centinela-execute.yml"))
+            .unwrap();
+    let script = step_script(&workflow, "Verify same-repo PR and the reviewed head SHA");
+    let stub = r#"
+gh() { if [ "$1" = "api" ]; then printf '%s' "$PR_JSON"; fi; }
+node() { return 127; }
+"#;
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let reviewed = format!("/centinela fix-nits {sha}");
+    let run_guard = |comment: &str, payload: &str| {
+        let dir = TempDir::new("exec-guard");
+        let output_path = dir.path().join("github_output");
+        fs::write(&output_path, "").unwrap();
+        let out = Command::new("bash")
+            .args(["-e", "-c", &format!("{stub}{script}")])
+            .env("GITHUB_REPOSITORY", "centinela-dev/centinela")
+            .env("GITHUB_OUTPUT", &output_path)
+            .env("PR_NUMBER", "42")
+            .env("COMMENT_BODY", comment)
+            .env("PR_JSON", payload)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            fs::read_to_string(&output_path).unwrap(),
+        )
+    };
+    let pr = |state: &str, head_repo: &str, head_sha: &str, head_ref: &str| {
+        serde_json::json!({
+            "state": state,
+            "head": { "repo": { "id": head_repo }, "sha": head_sha, "ref": head_ref },
+            "base": { "repo": { "id": "base" } }
+        })
+        .to_string()
+    };
+
+    let valid = pr("open", "base", sha, "fix/nits");
+    assert_eq!(
+        run_guard(&reviewed, &valid),
+        (
+            true,
+            format!("allowed=true\nhead_sha={sha}\nhead_ref=fix/nits\n")
+        )
+    );
+
+    let deleted_fork = serde_json::json!({
+        "state": "open",
+        "head": { "repo": null, "sha": sha, "ref": "fix/nits" },
+        "base": { "repo": { "id": "base" } }
+    });
+    let denied_output = (true, "allowed=false\n".to_owned());
+    assert_eq!(run_guard("/centinela fix-nits", &valid), denied_output);
+    let pushed_after_review = "f".repeat(40);
+    for denied in [
+        pr("open", "base", &pushed_after_review, "fix/nits"),
+        pr("closed", "base", sha, "fix/nits"),
+        pr("open", "fork", sha, "fix/nits"),
+        deleted_fork.to_string(),
+        pr("open", "base", &format!("{sha}\ninjected=1"), "fix/nits"),
+        pr("open", "base", sha, "fix/nits\ninjected=1"),
+    ] {
+        assert_eq!(run_guard(&reviewed, &denied), denied_output, "{denied}");
+    }
+
+    for broken in [
+        "{not json".to_owned(),
+        "[]".to_owned(),
+        format!("{valid} {{"),
+    ] {
+        let result = run_guard(&reviewed, &broken);
+        assert_eq!(result, (false, String::new()), "{broken}");
+    }
 }
