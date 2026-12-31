@@ -352,6 +352,7 @@ fn shipped_workflows_and_action_pass_security_checks() {
     for file in [
         ".github/workflows/release.yml",
         ".github/workflows/reusable-centinela-execute.yml",
+        ".github/workflows/rust-advisories.yml",
         "action.yml",
     ] {
         let content = fs::read_to_string(repo_root().join(file)).unwrap();
@@ -578,4 +579,202 @@ node() { return 127; }
         let result = run_guard(&reviewed, &broken);
         assert_eq!(result, (false, String::new()), "{broken}");
     }
+}
+
+fn validate_deny_ignore_entries(toml: &str) -> Result<(), String> {
+    let stripped: String = toml
+        .lines()
+        .map(|line| {
+            let mut in_quotes = false;
+            let mut escaped = false;
+            for (idx, ch) in line.char_indices() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                match ch {
+                    '\\' if in_quotes => escaped = true,
+                    '"' => in_quotes = !in_quotes,
+                    '#' if !in_quotes => return &line[..idx],
+                    _ => {}
+                }
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    if Regex::new(r"(?m)^\s*\[\[advisories\.ignore\]\]")
+        .unwrap()
+        .is_match(&stripped)
+    {
+        return Err("use inline ignore = [{ id = ..., reason = ... }] entries".to_owned());
+    }
+
+    let start_re = Regex::new(r"\bignore\s*=\s*\[").unwrap();
+    let Some(m) = start_re.find(&stripped) else {
+        return Ok(());
+    };
+    let rest = &stripped[m.end()..];
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut depth = 1usize;
+    let mut close_idx = None;
+    for (idx, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '[' if !in_quotes => depth += 1,
+            ']' if !in_quotes => {
+                depth -= 1;
+                if depth == 0 {
+                    close_idx = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(end) = close_idx else {
+        return Err("unterminated ignore array".to_owned());
+    };
+    let body = rest[..end].trim();
+    if body.is_empty() {
+        return Ok(());
+    }
+
+    // Require every ignore entry to be an inline table carrying both id and a non-empty reason.
+    let entry_re = Regex::new(r"(?s)\{([^}]*)\}").unwrap();
+    let id_re = Regex::new(r#"\bid\s*=\s*"([^"]+)""#).unwrap();
+    let reason_re = Regex::new(r#"\breason\s*=\s*"([^"]+)""#).unwrap();
+    let mut remainder = body.to_owned();
+    let mut count = 0usize;
+    for entry in entry_re.captures_iter(body) {
+        count += 1;
+        let inner = &entry[1];
+        let id = id_re
+            .captures(inner)
+            .and_then(|c| c.get(1))
+            .map_or("", |m| m.as_str().trim());
+        let reason = reason_re
+            .captures(inner)
+            .and_then(|c| c.get(1))
+            .map_or("", |m| m.as_str().trim());
+        if id.is_empty() || reason.is_empty() {
+            return Err(format!("ignore entry missing id or non-empty reason: {{{inner}}}"));
+        }
+        remainder = remainder.replacen(&entry[0], "", 1);
+    }
+    let leftover = remainder.replace([',', ' ', '\n', '\r', '\t'], "");
+    if count == 0 || !leftover.is_empty() {
+        return Err(format!("bare or malformed ignore entry without reason: {body}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn rust_advisories_workflow_and_deny_config_enforce_invariants() {
+    let root = repo_root();
+    let workflow = fs::read_to_string(root.join(".github/workflows/rust-advisories.yml")).unwrap();
+    let deny = fs::read_to_string(root.join("rust/deny.toml")).unwrap();
+
+    assert!(
+        Regex::new(r"(?m)^\s+CARGO_DENY_VERSION:\s+[0-9]+\.[0-9]+\.[0-9]+\s*$")
+            .unwrap()
+            .is_match(&workflow),
+        "rust-advisories.yml must pin CARGO_DENY_VERSION"
+    );
+    assert!(
+        Regex::new(r"(?m)^\s+CARGO_DENY_SHA256:\s+[0-9a-f]{64}\s*$")
+            .unwrap()
+            .is_match(&workflow),
+        "rust-advisories.yml must pin a 64-hex CARGO_DENY_SHA256"
+    );
+
+    let install_script = step_script(&workflow, "Install cargo-deny");
+    assert!(install_script.contains("sha256sum --check --strict"));
+    assert!(install_script.contains("--strip-components=1"));
+
+    let check_script = step_script(&workflow, "Check RustSec advisories");
+    assert!(check_script.contains("--manifest-path rust/Cargo.toml"));
+    assert!(check_script.contains("--config rust/deny.toml"));
+    assert!(check_script.contains("--locked check advisories"));
+
+    let on_section = workflow
+        .split("\npermissions:")
+        .next()
+        .expect("on section before permissions");
+    let (_, after_push) = on_section
+        .split_once("\n  push:\n")
+        .expect("push trigger");
+    let (push_block, pr_and_rest) = after_push
+        .split_once("\n  pull_request:\n")
+        .expect("pull_request trigger");
+    let (pr_block, _) = pr_and_rest
+        .split_once("\n  schedule:\n")
+        .expect("schedule trigger");
+
+    for path in [
+        "rust/Cargo.toml",
+        "rust/crates/*/Cargo.toml",
+        "rust/Cargo.lock",
+        "rust/deny.toml",
+        ".github/workflows/rust-advisories.yml",
+    ] {
+        assert!(push_block.contains(path), "push trigger must include path {path}");
+        assert!(pr_block.contains(path), "pull_request trigger must include path {path}");
+    }
+    assert!(
+        Regex::new(r"(?m)^  schedule:\n    - cron:\s+'[^']+'")
+            .unwrap()
+            .is_match(on_section),
+        "rust-advisories.yml must include a schedule cron trigger"
+    );
+    assert!(on_section.contains("workflow_dispatch:"));
+    assert!(workflow.contains("contents: read"));
+
+    assert!(deny.contains("[advisories]"));
+    assert!(
+        !Regex::new(r"(?m)^\s*version\s*=").unwrap().is_match(&deny),
+        "rust/deny.toml must not set deprecated version = 2"
+    );
+    assert!(
+        Regex::new(r#"(?m)^\s*yanked\s*=\s*"(warn|deny)""#)
+            .unwrap()
+            .is_match(&deny)
+    );
+    assert!(
+        Regex::new(r#"(?m)^\s*unmaintained\s*=\s*"(workspace|all)""#)
+            .unwrap()
+            .is_match(&deny)
+    );
+    assert!(
+        Regex::new(r#"(?m)^\s*unsound\s*=\s*"all""#)
+            .unwrap()
+            .is_match(&deny)
+    );
+    assert_eq!(validate_deny_ignore_entries(&deny), Ok(()));
+
+    // Confirm the ignore-reason validator rejects bare IDs and blank reasons.
+    assert!(
+        validate_deny_ignore_entries("ignore = [\"RUSTSEC-2026-0001\"]").is_err(),
+        "bare ignore ID must be rejected"
+    );
+    assert!(
+        validate_deny_ignore_entries(
+            "ignore = [{ id = \"RUSTSEC-2026-0001\", reason = \"   \" }]"
+        )
+        .is_err(),
+        "blank ignore reason must be rejected"
+    );
+    assert!(
+        validate_deny_ignore_entries(
+            "ignore = [{ id = \"RUSTSEC-2026-0001\", reason = \"mitigated [upstream]\" }]"
+        )
+        .is_ok()
+    );
 }

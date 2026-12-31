@@ -1,0 +1,7 @@
+[advisories]
+yanked = "warn"
+unmaintained = "workspace"
+unsound = "all"
+ignore = [
+    # Any ignored advisory must carry an explicit `id` and `reason`.
+]
