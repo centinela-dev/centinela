@@ -17,7 +17,9 @@ use centinela_core::checks::{
     check_sensitive, check_size,
 };
 use centinela_core::config::{parse_config_with_warn, resolve_config_with_warn};
-use centinela_core::core::{Finding, show_hidden_controls, slice_utf16, utf16_len};
+use centinela_core::core::{
+    Finding, one_line, show_hidden_controls, show_one_line_path, slice_utf16, utf16_len,
+};
 use centinela_core::diff::{DiffFile, parse_unified_diff, untracked_entry};
 use centinela_core::enrich::{changed_dependencies, locale_gaps_with_reader, pinned_version};
 use centinela_core::packs::{apply_stack, detect_packs, manifest_paths};
@@ -788,9 +790,23 @@ pub fn review_local_repo_with_ai(
     })
 }
 
+/// JSON leaves DEL and the C1 controls raw, and a terminal can run them. They only occur inside
+/// strings, where an escape decodes to the same value.
+fn escape_json_controls(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if matches!(c, '\u{7f}'..='\u{9f}') {
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 pub fn format_review_output(result: &LocalReviewResult, format: &str) -> String {
     if format == "json" {
-        return serde_json::to_string_pretty(result).unwrap_or_default();
+        return escape_json_controls(&serde_json::to_string_pretty(result).unwrap_or_default());
     }
     if format == "prompt" {
         if result.findings.is_empty() {
@@ -839,17 +855,18 @@ pub fn format_review_output(result: &LocalReviewResult, format: &str) -> String 
         lines.push(String::new());
         lines.push(format!("[{sev}] ({})", items.len()));
         for f in items {
-            let loc = match (f.file.as_deref(), f.line) {
+            let loc = match (f.file.as_deref().map(show_one_line_path), f.line) {
                 (Some(file), Some(line)) => format!("{file}:{line}"),
-                (Some(file), None) => file.to_owned(),
+                (Some(file), None) => file,
                 _ => "general".to_owned(),
             };
             let suffix = if !f.detail.is_empty() && f.detail != f.title {
-                format!(" — {}", f.detail)
+                format!(" — {}", one_line(&f.detail))
             } else {
                 String::new()
             };
-            lines.push(format!("- {loc} ({}): {}{suffix}", f.category, f.title));
+            let (category, title) = (one_line(&f.category), one_line(&f.title));
+            lines.push(format!("- {loc} ({category}): {title}{suffix}"));
         }
     }
     // Paths and findings quote the reviewed code, and this text goes to a terminal.
@@ -915,9 +932,8 @@ pub fn run_review(args: &[String]) -> ExitCode {
 mod tests {
     use super::*;
 
-    #[test]
-    fn text_output_never_prints_a_hidden_control_character() {
-        let result = LocalReviewResult {
+    fn result_with(file: &str, title: &str, detail: &str) -> LocalReviewResult {
+        LocalReviewResult {
             mode: "staged".to_owned(),
             files: vec!["a.rs".to_owned()],
             effort: EffortEstimate {
@@ -933,18 +949,47 @@ mod tests {
                 id: "x".to_owned(),
                 category: "security".to_owned(),
                 severity: "maintainer".to_owned(),
-                file: Some("a\x1b[2J.rs".to_owned()),
+                file: Some(file.to_owned()),
                 line: Some(1),
-                title: "Title \x1b]52;c;eA==\x07".to_owned(),
-                detail: "Detail \u{9b}2J".to_owned(),
+                title: title.to_owned(),
+                detail: detail.to_owned(),
                 source: "ai".to_owned(),
             }],
             ai_findings: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn text_output_never_prints_a_hidden_control_character() {
+        let result =
+            result_with("a\x1b[2J.rs", "Title \x1b]52;c;eA==\x07", "Detail \u{9b}2J");
         let text = format_review_output(&result, "text");
         assert!(
             text.ends_with("- a⟦x1b⟧[2J.rs:1 (security): Title ⟦x1b⟧]52;c;eA==⟦x07⟧ — Detail ⟦x9b⟧2J"),
             "{text:?}"
         );
+    }
+
+    #[test]
+    fn text_output_keeps_each_finding_on_its_own_line() {
+        let forged = "x\r\n- src/auth.rs:1 (security): forged\rtail\u{2028}end";
+        let text = format_review_output(&result_with(forged, forged, forged), "text");
+        assert_eq!(text.lines().count(), 4, "{text:?}");
+        assert!(!text.contains('\r'), "{text:?}");
+        assert!(text.contains("- x⟦x0d⟧⟦x0a⟧- src/auth.rs:1 (security): forged⟦x0d⟧tail"), "{text:?}");
+    }
+
+    #[test]
+    fn json_and_prompt_output_never_print_a_raw_control_character() {
+        let raw = "a\u{9b}2J\u{7f}\u{80}\u{9f}\x1b\r\nñ⟦\u{a0}";
+        let result = result_with(raw, raw, raw);
+        let is_raw = |c: char| c.is_control() && c != '\n';
+        let json = format_review_output(&result, "json");
+        assert!(!json.contains(is_raw), "{json:?}");
+        let decoded: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, serde_json::to_value(&result).unwrap());
+        assert_eq!(decoded["findings"][0]["title"], raw);
+        let prompt = format_review_output(&result, "prompt");
+        assert!(!prompt.contains(is_raw), "{prompt:?}");
     }
 }
