@@ -612,6 +612,10 @@ async fn redirects_are_followed_only_within_the_api_origin() {
     for (from, to) in [
         ("/renamed", "/current".to_owned()),
         ("/off-origin", format!("{}/current", other.uri())),
+        (
+            "/userinfo",
+            format!("http://user:pw@{}/current", server.address()),
+        ),
         ("/loop", "/loop".to_owned()),
     ] {
         Mock::given(method("GET"))
@@ -629,12 +633,15 @@ async fn redirects_are_followed_only_within_the_api_origin() {
     let client = GitHubClient::with_base_url("tok", "o/r", "centinela", server.uri()).unwrap();
     let get = |path: &'static str| client.request(Method::GET, path, RequestOptions::default());
     assert_eq!(get("/renamed").await.unwrap().data["id"], 1);
-    for stopped in ["/off-origin", "/loop"] {
+    for stopped in ["/off-origin", "/userinfo", "/loop"] {
         let err = get(stopped).await.unwrap_err();
         assert!(
             matches!(err, GitHubError::Http { status: 301, .. }),
             "{stopped}: {err:?}"
         );
     }
+    let requests = server.received_requests().await.unwrap();
+    let loop_hits = requests.iter().filter(|r| r.url.path() == "/loop").count();
+    assert_eq!(loop_hits, 6, "one request plus five redirects");
     assert!(other.received_requests().await.unwrap().is_empty());
 }
