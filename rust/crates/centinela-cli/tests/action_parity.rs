@@ -2311,3 +2311,133 @@ async fn a_label_accepted_or_added_again_during_the_run_stays() {
         assert_eq!(run.label_removed, removed, "{later:?}: {run:?}");
     }
 }
+
+/// A `dismissed` review on PR #7, which is a draft or paused and whose saved comment has an
+/// approval. Returns the status it wrote.
+async fn idle_run(
+    idle: &str,
+    saved: &str,
+    labels: &[&str],
+    reviews: Value,
+    live: Value,
+) -> Option<String> {
+    let mut pull = pull_seven(labels);
+    pull["head"]["sha"] = json!("abc1");
+    if idle == "draft" {
+        pull["draft"] = json!(true);
+    } else {
+        let paused = json!({ "name": "centinela: paused" });
+        pull["labels"].as_array_mut().unwrap().push(paused);
+    }
+    let first = [
+        ("GET", "pulls/7", 200, pull),
+        ("GET", "pulls/7/reviews", 200, reviews),
+        ("GET", "commits/abc1/statuses", if live.is_null() { 403 } else { 200 }, live),
+    ];
+    let run =
+        label_run_with(&first, "edited", "writer", labels, Some(saved), labeled_by(&["writer"]))
+            .await;
+    assert_eq!(run.comment, None, "{idle}");
+    run.state
+}
+
+#[tokio::test]
+async fn a_draft_or_paused_pull_request_loses_the_status_of_a_withdrawn_approval() {
+    let review = |state: &str| {
+        let mut review = head_review("writer", "MEMBER", state);
+        review["commit_id"] = json!("abc1");
+        review
+    };
+    let (approved, dismissed) = (json!([review("APPROVED")]), json!([review("DISMISSED")]));
+    let by_review = review_run((200, approved.clone()), "edited", None).await.comment.unwrap();
+    let by_label = label_run("labeled", "writer", &[APPROVED], None, labeled_by(&[])).await;
+    let by_label = by_label.comment.unwrap();
+    let plain = label_run("edited", "contrib", &[], None, labeled_by(&[])).await.comment.unwrap();
+    // The label was given to another commit, with other content or with the same.
+    let moved = by_label.replacen("approved=abc1", "approved=abc0", 1);
+    let other = moved.replacen("tree=7ee1", "tree=7ee2", 1);
+    assert!(other != moved && moved != by_label);
+    let status = |state: &str, text: &str| {
+        json!([
+            { "context": "ci", "state": "success", "description": "Approved by a maintainer" },
+            { "context": "centinela", "state": state, "description": text },
+            { "context": "centinela", "state": "success", "description": "Approved by a maintainer" },
+        ])
+    };
+    let green = status("success", "Approved by a maintainer");
+    let passed = status("success", "Automated checks passed");
+    let failed = status("failure", "1 item(s) to resolve before review");
+    let unread = Value::Null;
+    let label: &[&str] = &[APPROVED];
+    for idle in ["draft", "paused"] {
+        for (saved, labels, reviews, live, expected) in [
+            (&by_review, &[][..], &dismissed, &green, Some("pending")),
+            (&by_review, label, &dismissed, &green, Some("pending")),
+            (&by_label, &[][..], &dismissed, &green, Some("pending")),
+            (&by_review, &[][..], &approved, &green, None),
+            (&by_label, label, &dismissed, &green, None),
+            (&by_review, &[][..], &dismissed, &failed, None),
+            // The last review was of another commit, so its comment says nothing about this one.
+            (&plain, &[][..], &dismissed, &green, Some("pending")),
+            (&plain, &[][..], &approved, &green, None),
+            (&other, label, &dismissed, &green, Some("pending")),
+            (&moved, label, &dismissed, &green, None),
+            // No approval gave this green status.
+            (&by_review, &[][..], &dismissed, &passed, None),
+            (&by_review, &[][..], &dismissed, &unread, Some("pending")),
+            (&plain, &[][..], &dismissed, &unread, None),
+        ] {
+            let state = idle_run(idle, saved, labels, reviews.clone(), live.clone()).await;
+            assert_eq!(state.as_deref(), expected, "{idle} {labels:?} {reviews} {live}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_pull_request_merged_during_the_review_gets_no_status() {
+    let srv = repo(json!({})).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/pulls/7"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pull_seven(&[])))
+        .up_to_n_times(1)
+        .mount(&srv)
+        .await;
+    let mut merged = pull_seven(&[]);
+    merged["state"] = json!("closed");
+    route(&srv, "GET", "/repos/o/r/pulls/7", 200, merged).await;
+    mount_pr(&srv, json!([changed("src/util.js", "export const y = 2;")]), json!([])).await;
+    let payload = json!({
+        "action": "edited",
+        "pull_request": {
+            "number": 7,
+            "base": { "sha": "base1", "ref": "trunk" },
+            "head": { "sha": "head1" }
+        }
+    });
+    let out = event(&srv, "merged", "pull_request_target", payload, &[]);
+    assert!(out.status.success() && text(&out).contains("closed during the review"), "{}", text(&out));
+    let sent = writes(&srv).await;
+    let wrote = |at: &str| sent.iter().any(|r| r.url.path().ends_with(at));
+    assert!(!wrote("statuses/head1") && !wrote("issues/7/comments"), "{sent:?}");
+}
+
+#[tokio::test]
+async fn the_status_is_found_behind_many_from_other_tools() {
+    let srv = MockServer::start().await;
+    let at = "/repos/o/r/commits/abc1/statuses";
+    let others = vec![json!({ "context": "ci", "state": "success" }); 100];
+    let next = format!("<{}{at}?page=2>; rel=\"next\"", srv.uri());
+    Mock::given(method("GET"))
+        .and(path(at))
+        .respond_with(ResponseTemplate::new(200).set_body_json(others).insert_header("link", next))
+        .up_to_n_times(1)
+        .mount(&srv)
+        .await;
+    let own = json!([{ "context": "centinela", "state": "success", "description": "Passed" }]);
+    route(&srv, "GET", at, 200, own).await;
+    let client =
+        centinela_github::client::GitHubClient::with_base_url("t", "o/r", "centinela", srv.uri())
+            .unwrap();
+    let found = client.own_status("abc1").await.unwrap();
+    assert_eq!(found, Some(("success".to_owned(), "Passed".to_owned())));
+}

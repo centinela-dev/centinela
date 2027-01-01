@@ -1283,14 +1283,22 @@ impl GitHubClient {
         .await
     }
 
-    /// State of the newest status Centinela wrote on a commit. GitHub lists the newest first.
-    pub async fn status_state(&self, sha: &str) -> Result<Option<String>, GitHubError> {
-        let statuses = self.paginate(&format!("/{{repo}}/commits/{sha}/statuses"), 100).await?;
+    /// State and description of the newest status Centinela wrote on a commit. GitHub lists the
+    /// newest first and keeps the statuses of every other tool in the same list.
+    pub async fn own_status(&self, sha: &str) -> Result<Option<(String, String)>, GitHubError> {
+        let statuses = self.paginate(&format!("/{{repo}}/commits/{sha}/statuses"), 1000).await?;
+        let text = |s: &Value, key: &str| {
+            s.get(key).and_then(Value::as_str).unwrap_or_default().to_owned()
+        };
         Ok(statuses
             .iter()
             .find(|s| s.get("context").and_then(Value::as_str) == Some(self.status_context.as_str()))
-            .and_then(|s| s.get("state").and_then(Value::as_str))
-            .map(ToOwned::to_owned))
+            .map(|s| (text(s, "state"), text(s, "description"))))
+    }
+
+    /// State of the newest status Centinela wrote on a commit.
+    pub async fn status_state(&self, sha: &str) -> Result<Option<String>, GitHubError> {
+        Ok(self.own_status(sha).await?.map(|(state, _)| state))
     }
 
     pub async fn ensure_label(&self, name: &str, color: &str) -> Result<ApiResponse, GitHubError> {
