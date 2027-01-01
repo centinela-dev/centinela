@@ -754,10 +754,12 @@ fn saved_by_label(previous: &ParsedMarker, reviews: Option<&[Value]>) -> bool {
         || (previous.open.is_none() && reviews.is_some_and(|all| !all.iter().any(from_review)))
 }
 
+const APPROVED_STATUS: &str = "Approved by a maintainer";
+
 /// The status for a review with `open` items to resolve.
 fn status_for(approved: bool, open: usize) -> (&'static str, String) {
     match (approved, open) {
-        (true, _) => ("success", "Approved by a maintainer".to_owned()),
+        (true, _) => ("success", APPROVED_STATUS.to_owned()),
         (false, 0) => ("success", "Automated checks passed".to_owned()),
         _ => ("failure", format!("{open} item(s) to resolve before review")),
     }
@@ -780,11 +782,13 @@ async fn withdraw_idle_approval(
         .and_then(|c| c.get("body").and_then(Value::as_str))
         .and_then(parse_marker)
         .filter(|m| m.approved.is_some());
-    let Some(saved) = saved else {
-        return Ok(());
+    // The comment describes the last commit reviewed, which may not be this one, so the status of
+    // this commit decides. When it cannot be read, a saved approval may have made it green.
+    let given_by_approval = match client.own_status(head_sha).await {
+        Ok(status) => status.is_some_and(|(s, text)| s == "success" && text == APPROVED_STATUS),
+        Err(_) => saved.is_some(),
     };
-    // An unread status may be green, so it counts as one.
-    if client.status_state(head_sha).await.is_ok_and(|s| s.as_deref() != Some("success")) {
+    if !given_by_approval {
         return Ok(());
     }
     let reviews = client.reviews(number).await.ok();
@@ -793,9 +797,16 @@ async fn withdraw_idle_approval(
         .get("overrideLabel")
         .and_then(Value::as_str)
         .unwrap_or("centinela: approved");
-    let holds = (labels.iter().any(|l| l == label)
-        && saved_by_label(&saved, reviews.as_deref())
-        && label_from_maintainer(options, label).await)
+    let by_label = saved.filter(|m| {
+        labels.iter().any(|l| l == label) && saved_by_label(m, reviews.as_deref())
+    });
+    let label_covers_head = match &by_label {
+        Some(m) if m.approved.as_deref() == Some(head_sha) => true,
+        // The label also follows a commit with the same content.
+        Some(m) if m.tree.is_some() => client.commit_tree(head_sha).await.ok() == m.tree,
+        _ => false,
+    };
+    let holds = (label_covers_head && label_from_maintainer(options, label).await)
         || native_review_approval_for(
             client,
             reviews.as_deref().unwrap_or_default(),
