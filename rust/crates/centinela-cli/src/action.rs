@@ -71,11 +71,11 @@ use centinela_core::render::{
 };
 use centinela_core::run_event::{ModelCallUsage, build_run_event, summarize_usage};
 use centinela_core::template::{find_contributing, find_template, template_sections};
-use centinela_core::time_util::epoch_ms_to_iso8601;
+use centinela_core::time_util::{epoch_ms_to_iso8601, parse_iso8601_ms};
 use centinela_core::walkthrough::build_walkthrough;
 use centinela_core::workflows::{WorkflowFile, is_workflow_or_action};
 use centinela_github::GitHubError;
-use centinela_github::client::{GitHubClient, TIMELINE_LIMIT};
+use centinela_github::client::GitHubClient;
 use centinela_github::cloud::CloudReporter;
 use centinela_github::oidc::OidcEnv;
 use centinela_github::registry::{NPM_REGISTRY, RegistryInfo, registry_info};
@@ -712,19 +712,35 @@ async fn label_from_maintainer(options: &RunOptions, label: &str) -> bool {
     let login = if added_now {
         options.event_sender.clone()
     } else {
-        // A cut timeline may miss a later change of the label, so it proves nothing.
-        let timeline = options.client.timeline(options.number).await.unwrap_or_default();
-        timeline
-            .iter()
-            .rfind(|e| {
-                e.get("event").and_then(Value::as_str) == Some("labeled")
-                    && e.pointer("/label/name").and_then(Value::as_str) == Some(label)
-            })
-            .filter(|_| timeline.len() < TIMELINE_LIMIT)
+        let entry = options.client.last_labeled(options.number, label).await.ok().flatten();
+        entry
+            .as_ref()
             .and_then(|e| e.pointer("/actor/login").and_then(Value::as_str))
             .map(ToOwned::to_owned)
     };
     is_verified_maintainer(&options.client, login.as_deref(), None, &options.config).await
+}
+
+/// Removes a label that does not count, unless another run accepted it or someone added it again
+/// since this run started.
+async fn drop_unused_label(options: &RunOptions, label: &str, since: i64) -> Result<(), String> {
+    let (client, number) = (&options.client, options.number);
+    let comments = client.comments(number).await.map_err(|e| e.to_string())?;
+    let accepted = own_comment(&comments, options.bot_login.as_deref())
+        .and_then(|c| c.get("body").and_then(Value::as_str))
+        .and_then(parse_marker)
+        .is_some_and(|m| m.approved.is_some() && m.by_label);
+    let entry = client.last_labeled(number, label).await.ok().flatten();
+    // GitHub gives whole seconds.
+    let added_again = entry
+        .as_ref()
+        .and_then(|e| e.get("created_at").and_then(Value::as_str))
+        .and_then(parse_iso8601_ms)
+        .is_some_and(|added| added >= since - since.rem_euclid(1000));
+    if accepted || added_again {
+        return Ok(());
+    }
+    client.remove_label(number, label).await.map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Whether the label gave the saved approval. Markers of older versions do not say it, so there the
@@ -1878,10 +1894,7 @@ pub async fn triage_pull_request(
                 .map_err(|e| e.to_string())?;
         }
         if drop_label && !options.dry_run {
-            client
-                .remove_label(number, override_label)
-                .await
-                .map_err(|e| e.to_string())?;
+            drop_unused_label(options, override_label, started_at).await?;
         }
         log(format!("#{number} unchanged since the last review"));
         return Ok(None);
@@ -2497,10 +2510,7 @@ pub async fn triage_pull_request(
 
     // Last, because removing it can start a run that cancels this one.
     if drop_label {
-        client
-            .remove_label(number, override_label)
-            .await
-            .map_err(|e| e.to_string())?;
+        drop_unused_label(options, override_label, started_at).await?;
     }
 
     Ok(Some((findings, result)))

@@ -2034,7 +2034,8 @@ async fn label_run(
     label_run_with(&[], action, sender, labels, saved, timeline).await
 }
 
-/// `label_run` where each route of `first` wins over the usual one.
+/// `label_run` where each route of `first` wins over the usual one. A `LATER` route answers the
+/// comments from the second read on, as if another run had written one.
 async fn label_run_with(
     first: &[(&str, &str, u16, Value)],
     action: &str,
@@ -2049,18 +2050,27 @@ async fn label_run_with(
         "id": "no-export", "pattern": "export", "message": "No exports.", "severity": "blocking"
     });
     let srv = repo(json!({ "maintainers": ["Listed"], "rules": { "custom": [rule] } })).await;
-    for (verb, at, status, body) in first {
+    for (verb, at, status, body) in first.iter().filter(|route| route.0 != "LATER") {
         route(&srv, verb, &format!("/repos/o/r/{at}"), *status, body.clone()).await;
     }
     // The saved approval is read back only when it is a hexadecimal SHA.
     let mut pull = pull_seven(labels);
     pull["head"]["sha"] = json!("abc1");
     route(&srv, "GET", "/repos/o/r/pulls/7", 200, pull).await;
-    if let Some(body) = saved {
-        let own = json!([{
-            "id": 70, "user": { "login": "bot[bot]", "type": "Bot" }, "body": body
-        }]);
-        route(&srv, "GET", "/repos/o/r/issues/7/comments", 200, own).await;
+    let own = |body: &str| {
+        json!([{ "id": 70, "user": { "login": "bot[bot]", "type": "Bot" }, "body": body }])
+    };
+    // The run replaces the comment it read, so only the first read finds it.
+    let comments = saved.map_or_else(|| json!([]), own);
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/issues/7/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(comments))
+        .up_to_n_times(1)
+        .mount(&srv)
+        .await;
+    for (_, at, status, body) in first.iter().filter(|route| route.0 == "LATER") {
+        let body = own(body.as_str().unwrap());
+        route(&srv, "GET", &format!("/repos/o/r/{at}"), *status, body).await;
     }
     route(&srv, "GET", "/repos/o/r/issues/7/timeline", timeline.0, timeline.1).await;
     let commit = json!({ "tree": { "sha": "7ee1" } });
@@ -2132,7 +2142,8 @@ async fn the_approval_label_counts_only_from_a_verified_maintainer() {
         let rejected = expected == "failure";
         assert_eq!(run.state.as_deref(), Some(expected), "{sender}: {run:?}");
         assert_eq!((run.explains(), run.label_removed), (rejected, rejected), "{sender}: {run:?}");
-        assert_eq!(run.timeline_reads, 0, "{sender}");
+        // Only a removal asks it, to see that nobody added the label again.
+        assert_eq!(run.timeline_reads, usize::from(rejected), "{sender}");
     }
 }
 
@@ -2146,14 +2157,14 @@ async fn a_saved_approval_lasts_while_a_maintainer_added_the_label() {
     // The same content on a new commit.
     let carried = saved.replacen("approved=abc1", "approved=abc0", 1);
     assert_ne!(saved, carried);
-    let mut cut = labeled_by(&["writer"]);
-    cut.1.as_array_mut().unwrap().resize(1000, json!({ "event": "commented" }));
+    let mut long = labeled_by(&["writer"]);
+    long.1.as_array_mut().unwrap().resize(1000, json!({ "event": "commented" }));
     for (timeline, expected) in [
         (labeled_by(&["triager", "writer"]), "success"),
         (labeled_by(&["writer", "triager"]), "failure"),
         (labeled_by(&["unknown"]), "failure"),
         (labeled_by(&[]), "failure"),
-        (cut, "failure"),
+        (long, "success"),
         ((500, json!({})), "failure"),
     ] {
         for body in [&saved, &carried] {
@@ -2185,7 +2196,8 @@ async fn the_comment_keeps_saying_why_the_label_did_not_count() {
     // Added again, or still there because the first run was cancelled before removing it.
     for (action, sender) in [("labeled", "triager"), ("edited", "contrib")] {
         let again = label_run(action, sender, &[APPROVED], Some(&body), labeled_by(&[])).await;
-        assert_eq!(again, LabelRun { label_removed: true, ..unchanged.clone() }, "{action}");
+        let removed = LabelRun { label_removed: true, timeline_reads: 1, ..unchanged.clone() };
+        assert_eq!(again, removed, "{action}");
     }
     let approved = label_run("labeled", "writer", &[APPROVED], Some(&body), labeled_by(&[])).await;
     assert_eq!(approved.state.as_deref(), Some("success"));
@@ -2272,5 +2284,30 @@ async fn an_older_marker_keeps_its_approval_only_when_no_review_can_have_given_i
         review["commit_id"] = json!("abc1");
         let after = review_run((status, json!([review])), "edited", Some(&marker)).await;
         assert_eq!(after.state.as_deref(), Some(expected), "{status} {state}");
+    }
+}
+
+#[tokio::test]
+async fn a_label_accepted_or_added_again_during_the_run_stays() {
+    let first = label_run("labeled", "writer", &[APPROVED], None, labeled_by(&[])).await;
+    let by_label = json!(first.comment.unwrap());
+    let by_review = json!(by_label.as_str().unwrap().replacen(" label=1", "", 1));
+    let added = |at: &str| {
+        let (status, mut events) = labeled_by(&["writer"]);
+        events[0]["created_at"] = json!(at);
+        (status, events)
+    };
+    let (before, during) = (|| added("2020-01-01T00:00:00Z"), || added("2999-01-01T00:00:00Z"));
+    // The label is old at the start, so the run means to remove it.
+    for (later, timeline, removed) in [
+        (None, before(), true),
+        (Some(by_review), before(), true),
+        (Some(by_label), before(), false),
+        (None, during(), false),
+    ] {
+        let routes: Vec<_> =
+            later.iter().map(|body| ("LATER", "issues/7/comments", 200, body.clone())).collect();
+        let run = label_run_with(&routes, "edited", "contrib", &[APPROVED], None, timeline).await;
+        assert_eq!(run.label_removed, removed, "{later:?}: {run:?}");
     }
 }

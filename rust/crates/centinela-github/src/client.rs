@@ -13,8 +13,8 @@ use url::{Origin, Url};
 
 pub const DEFAULT_API_BASE: &str = "https://api.github.com";
 const MAX_REDIRECTS: usize = 5;
-/// A timeline this long may be cut: GitHub lists the oldest entries first.
-pub const TIMELINE_LIMIT: usize = 1000;
+/// Pages read back from the end of a timeline, 100 entries each.
+const MAX_TIMELINE_PAGES: usize = 100;
 
 /// Percent-encodes a string matching JavaScript's `encodeURIComponent`.
 pub fn encode_uri_component(input: &str) -> String {
@@ -51,9 +51,15 @@ fn encode_path_segments(path: &str) -> String {
         .join("/")
 }
 
-fn next_link_re() -> &'static Regex {
+/// The URL of `rel` in the `Link` header of a page.
+fn link_to(res: &ApiResponse, rel: &str) -> Option<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"<([^>]+)>;\s*rel="next""#).expect("valid link regex"))
+    let re = RE.get_or_init(|| {
+        Regex::new(r#"<([^>]+)>;\s*rel="([a-z]+)""#).expect("valid link regex")
+    });
+    re.captures_iter(res.link.as_deref()?)
+        .find(|c| &c[2] == rel)
+        .map(|c| c[1].to_owned())
 }
 
 /// Joins a thread's root comment with its latest replies so reply checks see recent notes
@@ -309,12 +315,7 @@ impl GitHubClient {
             if let Some(arr) = res.data.as_array() {
                 items.extend(arr.iter().cloned());
             }
-            next = res
-                .link
-                .as_deref()
-                .and_then(|l| next_link_re().captures(l))
-                .and_then(|c| c.get(1))
-                .map(|m| m.as_str().to_owned());
+            next = link_to(&res, "next");
         }
         Ok(items)
     }
@@ -1148,8 +1149,43 @@ impl GitHubClient {
     }
 
     pub async fn timeline(&self, number: u64) -> Result<Vec<Value>, GitHubError> {
-        self.paginate(&format!("/{{repo}}/issues/{number}/timeline"), TIMELINE_LIMIT)
+        self.paginate(&format!("/{{repo}}/issues/{number}/timeline"), 1000)
             .await
+    }
+
+    /// The newest entry that added `label`. GitHub lists the oldest entries first, so this reads
+    /// from the last page back. `None` when no page it read has one.
+    pub async fn last_labeled(&self, number: u64, label: &str) -> Result<Option<Value>, GitHubError> {
+        let mut url = format!("/{{repo}}/issues/{number}/timeline?per_page=100");
+        let mut at_end = false;
+        for _ in 0..MAX_TIMELINE_PAGES {
+            let res = self.request(Method::GET, &url, RequestOptions::default()).await?;
+            if !at_end {
+                if let Some(last) = link_to(&res, "last") {
+                    url = last;
+                    at_end = true;
+                    continue;
+                }
+                if link_to(&res, "next").is_some() {
+                    return Err(GitHubError::Decode("timeline without a last page".to_owned()));
+                }
+            }
+            at_end = true;
+            let found = res.data.as_array().and_then(|entries| {
+                entries.iter().rfind(|e| {
+                    e.get("event").and_then(Value::as_str) == Some("labeled")
+                        && e.pointer("/label/name").and_then(Value::as_str) == Some(label)
+                })
+            });
+            if let Some(entry) = found {
+                return Ok(Some(entry.clone()));
+            }
+            let Some(previous) = link_to(&res, "prev") else {
+                break;
+            };
+            url = previous;
+        }
+        Ok(None)
     }
 
     pub async fn waiting_on(&self, label: &str) -> Result<Vec<Value>, GitHubError> {
