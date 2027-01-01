@@ -1,5 +1,6 @@
 //! Native `centinela check-config [path]` command.
 
+use crate::review::terminal_line;
 use centinela_core::config::parse_config_with_warn;
 use serde_json::Value;
 use std::fs;
@@ -73,13 +74,13 @@ pub fn run_check_config(args: &[String]) -> ExitCode {
     let config = match parse_config_with_warn(&text, &mut |msg| warnings.push(msg)) {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("{err}");
+            eprintln!("{}", terminal_line(&err));
             return ExitCode::from(1);
         }
     };
 
     for warning in warnings {
-        println!("{warning}");
+        println!("{}", terminal_line(&warning));
     }
     let mode = config.get("mode").and_then(Value::as_str).unwrap_or("");
     let provider = config

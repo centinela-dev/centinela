@@ -3,7 +3,7 @@
 use crate::args::parse_args;
 use crate::git;
 use crate::process::{Captured, capture, unicode_env};
-use crate::review::ConfigInput;
+use crate::review::{ConfigInput, escape_json_controls, terminal_line};
 use centinela_ai::providers::{
     ProviderEnv, invalid_provider_setting, resolve_provider, retired_provider_setting,
 };
@@ -798,7 +798,7 @@ pub fn diagnose_repo(
 
 pub fn format_doctor_report(report: &DoctorReport, as_json: bool) -> String {
     if as_json {
-        return serde_json::to_string_pretty(report).unwrap_or_default();
+        return escape_json_controls(&serde_json::to_string_pretty(report).unwrap_or_default());
     }
     let mut lines = vec![format!("centinela doctor v{}", report.version)];
     for c in &report.checks {
@@ -808,7 +808,7 @@ pub fn format_doctor_report(report: &DoctorReport, as_json: bool) -> String {
             "fail" => "FAIL",
             other => other,
         };
-        lines.push(format!("[{icon}] {}: {}", c.name, c.detail));
+        lines.push(format!("[{icon}] {}: {}", c.name, terminal_line(&c.detail)));
     }
     let fails = report.checks.iter().filter(|c| c.status == "fail").count();
     let warns = report.checks.iter().filter(|c| c.status == "warn").count();

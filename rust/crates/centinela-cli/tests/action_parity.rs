@@ -1087,24 +1087,28 @@ async fn the_ai_triage_label_runs_ai_and_is_removed_even_when_the_model_fails() 
 }
 
 /// Pull request #7 with the given changed files and base tree, and nothing else on it.
-async fn mount_pr(srv: &MockServer, files: Value, tree: Value) {
-    let pr = json!({
+fn pull_seven(labels: &[&str]) -> Value {
+    let labels: Vec<Value> = labels.iter().map(|name| json!({ "name": name })).collect();
+    json!({
         "number": 7,
         "state": "open",
         "title": "fix(core): guard null input",
         "body": "",
         "author_association": "CONTRIBUTOR",
         "user": { "login": "contrib", "type": "User" },
-        "labels": [],
+        "labels": labels,
         "changed_files": 1,
         "commits": 1,
         "base": { "sha": "base1", "ref": "trunk", "repo": { "full_name": "o/r" } },
         "head": { "sha": "head1", "repo": { "full_name": "contrib/r" } }
-    });
+    })
+}
+
+async fn mount_pr(srv: &MockServer, files: Value, tree: Value) {
     let commits =
         json!([{ "sha": "head1", "commit": { "message": "fix(core): guard null input" } }]);
     for (at, body) in [
-        ("pulls/7", pr),
+        ("pulls/7", pull_seven(&[])),
         (
             "collaborators/contrib/permission",
             json!({ "permission": "read" }),
@@ -1896,5 +1900,414 @@ async fn revoking_a_maintainer_review_withdraws_its_approval() {
             .unwrap_or_else(|| panic!("{state}: no status: {}", text(&out)));
         let body: Value = status.body_json().unwrap();
         assert_eq!(body["state"], expected, "{state}: {body}");
+    }
+}
+
+/// Runs a `pull_request_review` event on PR #7, whose diff only an approval makes pass. Returns
+/// the status it set and how many times it asked for each reviewer's permission.
+async fn status_after_reviews(
+    test: &str,
+    config: Value,
+    reviews: Value,
+    permissions: &[(&str, u16, &str)],
+) -> (String, Vec<usize>) {
+    let mut config = config;
+    config["rules"] = json!({ "custom": [{
+        "id": "no-export", "pattern": "export", "message": "No exports.", "severity": "blocking"
+    }] });
+    let srv = repo(config).await;
+    route(&srv, "GET", "/repos/o/r/pulls/7/reviews", 200, reviews).await;
+    let commit = json!({ "tree": { "sha": "tree1" } });
+    route(&srv, "GET", "/repos/o/r/git/commits/head1", 200, commit).await;
+    let lookup = |login: &str| format!("/repos/o/r/collaborators/{login}/permission");
+    for (login, status, permission) in permissions {
+        let body = json!({ "permission": permission });
+        route(&srv, "GET", &lookup(login), *status, body).await;
+    }
+    let files = json!([changed("src/util.js", "export const y = 2;")]);
+    mount_pr(&srv, files, json!([])).await;
+    let payload = json!({
+        "action": "submitted",
+        "review": { "state": "approved", "user": { "login": "rev", "type": "User" } },
+        "pull_request": {
+            "number": 7,
+            "base": { "sha": "base1", "ref": "trunk" },
+            "head": { "sha": "head1" }
+        }
+    });
+    let out = event(&srv, test, "pull_request_review", payload, &[]);
+    let all = srv.received_requests().await.unwrap();
+    let status = all
+        .iter()
+        .find(|r| r.url.path() == "/repos/o/r/statuses/head1")
+        .unwrap_or_else(|| panic!("no status: {}", text(&out)));
+    let state = status.body_json::<Value>().unwrap()["state"].as_str().unwrap().to_owned();
+    let asked = permissions
+        .iter()
+        .map(|(login, ..)| all.iter().filter(|r| r.url.path() == lookup(login)).count())
+        .collect();
+    (state, asked)
+}
+
+fn head_review(login: &str, association: &str, state: &str) -> Value {
+    json!({
+        "user": { "login": login, "type": "User" },
+        "author_association": association,
+        "state": state,
+        "commit_id": "head1"
+    })
+}
+
+#[tokio::test]
+async fn an_approval_counts_only_with_a_verified_permission() {
+    for (association, status, permission, expected) in [
+        ("MEMBER", 200, "read", "failure"),
+        ("COLLABORATOR", 200, "read", "failure"),
+        ("MEMBER", 200, "none", "failure"),
+        ("COLLABORATOR", 403, "write", "failure"),
+        ("COLLABORATOR", 500, "write", "failure"),
+        ("COLLABORATOR", 200, "write", "success"),
+        ("MEMBER", 200, "admin", "success"),
+    ] {
+        let twice = json!([
+            head_review("rev", association, "APPROVED"),
+            head_review("rev", association, "APPROVED"),
+        ]);
+        let permissions = [("rev", status, permission)];
+        let (state, asked) =
+            status_after_reviews("verified", json!({}), twice, &permissions).await;
+        assert_eq!(state, expected, "{association} {status} {permission}");
+        assert_eq!(asked, [1], "{association} {status} {permission}");
+    }
+}
+
+#[tokio::test]
+async fn a_reviewer_is_looked_up_only_when_it_can_change_the_result() {
+    let approved = |login: &str| head_review(login, "MEMBER", "APPROVED");
+    let changes = head_review("other", "MEMBER", "CHANGES_REQUESTED");
+    let old = json!({
+        "user": { "login": "rev", "type": "User" }, "author_association": "MEMBER",
+        "state": "APPROVED", "commit_id": "older"
+    });
+    let listed = json!({ "maintainers": ["Zoe"] });
+    for (config, reviews, expected, lookups) in [
+        (json!({}), json!([approved("rev"), changes]), "failure", [0, 0]),
+        (json!({}), json!([head_review("rev", "MEMBER", "DISMISSED")]), "failure", [0, 0]),
+        (json!({}), json!([old]), "failure", [0, 0]),
+        (json!({}), json!([head_review("rev", "NONE", "APPROVED")]), "failure", [0, 0]),
+        (listed, json!([approved("rev"), head_review("zoe", "NONE", "APPROVED")]), "success", [0, 0]),
+        (json!({}), json!([approved("rev"), head_review("zoe", "OWNER", "APPROVED")]), "success", [0, 0]),
+        (json!({}), json!([approved("rev"), approved("zoe")]), "success", [1, 1]),
+    ] {
+        let permissions = [("rev", 200, "read"), ("zoe", 200, "write")];
+        let (state, asked) =
+            status_after_reviews("lookups", config, reviews.clone(), &permissions).await;
+        assert_eq!((state.as_str(), asked), (expected, lookups.to_vec()), "{reviews}");
+    }
+}
+
+const APPROVED: &str = "triage: approved";
+
+/// What a run on PR #7 did. Only an approval makes its diff pass.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct LabelRun {
+    state: Option<String>,
+    comment: Option<String>,
+    label_removed: bool,
+    timeline_reads: usize,
+}
+
+impl LabelRun {
+    fn explains(&self) -> bool {
+        self.comment.as_deref().is_some_and(|c| c.contains("did not count as an approval"))
+    }
+}
+
+/// Runs `action` by `sender` on PR #7. `saved` is the body of the comment Centinela already has.
+async fn label_run(
+    action: &str,
+    sender: &str,
+    labels: &[&str],
+    saved: Option<&str>,
+    timeline: (u16, Value),
+) -> LabelRun {
+    label_run_with(&[], action, sender, labels, saved, timeline).await
+}
+
+/// `label_run` where each route of `first` wins over the usual one. A `LATER` route answers the
+/// comments from the second read on, as if another run had written one.
+async fn label_run_with(
+    first: &[(&str, &str, u16, Value)],
+    action: &str,
+    sender: &str,
+    labels: &[&str],
+    saved: Option<&str>,
+    timeline: (u16, Value),
+) -> LabelRun {
+    // Dropping a mock server blocks forever once a test has used its tokio budget without a pause.
+    tokio::task::yield_now().await;
+    let rule = json!({
+        "id": "no-export", "pattern": "export", "message": "No exports.", "severity": "blocking"
+    });
+    let srv = repo(json!({ "maintainers": ["Listed"], "rules": { "custom": [rule] } })).await;
+    for (verb, at, status, body) in first.iter().filter(|route| route.0 != "LATER") {
+        route(&srv, verb, &format!("/repos/o/r/{at}"), *status, body.clone()).await;
+    }
+    // The saved approval is read back only when it is a hexadecimal SHA.
+    let mut pull = pull_seven(labels);
+    pull["head"]["sha"] = json!("abc1");
+    route(&srv, "GET", "/repos/o/r/pulls/7", 200, pull).await;
+    let own = |body: &str| {
+        json!([{ "id": 70, "user": { "login": "bot[bot]", "type": "Bot" }, "body": body }])
+    };
+    // The run replaces the comment it read, so only the first read finds it.
+    let comments = saved.map_or_else(|| json!([]), own);
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/issues/7/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(comments))
+        .up_to_n_times(1)
+        .mount(&srv)
+        .await;
+    for (_, at, status, body) in first.iter().filter(|route| route.0 == "LATER") {
+        let body = own(body.as_str().unwrap());
+        route(&srv, "GET", &format!("/repos/o/r/{at}"), *status, body).await;
+    }
+    route(&srv, "GET", "/repos/o/r/issues/7/timeline", timeline.0, timeline.1).await;
+    let commit = json!({ "tree": { "sha": "7ee1" } });
+    route(&srv, "GET", "/repos/o/r/git/commits/abc1", 200, commit).await;
+    for (login, status, permission) in
+        [("triager", 200, "read"), ("writer", 200, "write"), ("unknown", 500, "write")]
+    {
+        let at = format!("/repos/o/r/collaborators/{login}/permission");
+        route(&srv, "GET", &at, status, json!({ "permission": permission })).await;
+    }
+    let files = json!([changed("src/util.js", "export const y = 2;")]);
+    mount_pr(&srv, files, json!([])).await;
+    let mut payload = json!({
+        "action": action,
+        "sender": { "login": sender },
+        "pull_request": {
+            "number": 7,
+            "base": { "sha": "base1", "ref": "trunk" },
+            "head": { "sha": "abc1" }
+        }
+    });
+    if action.ends_with("labeled") {
+        payload["label"] = json!({ "name": APPROVED });
+    }
+    let mut kind = "pull_request_target";
+    if action.starts_with("/centinela") {
+        kind = "issue_comment";
+        payload = command_event(action, "CONTRIBUTOR");
+        payload["issue"]["number"] = json!(7);
+        payload["comment"]["user"]["login"] = json!(sender);
+    }
+    // Several tests run this at once, and each payload file needs its own name.
+    let name = format!("label-run-{}", srv.address().port());
+    event(&srv, &name, kind, payload, &[]);
+    let all = srv.received_requests().await.unwrap();
+    let mut run = LabelRun::default();
+    for r in &all {
+        let sent = |key: &str| Some(r.body_json::<Value>().ok()?[key].as_str()?.to_owned());
+        match (r.method.as_str(), r.url.path()) {
+            ("POST", "/repos/o/r/statuses/abc1") => run.state = sent("state"),
+            ("POST", "/repos/o/r/issues/7/comments")
+            | ("PATCH", "/repos/o/r/issues/comments/70") => run.comment = sent("body"),
+            ("DELETE", at) if at.ends_with("approved") => run.label_removed = true,
+            ("GET", "/repos/o/r/issues/7/timeline") => run.timeline_reads += 1,
+            _ => {}
+        }
+    }
+    run
+}
+
+fn labeled_by(logins: &[&str]) -> (u16, Value) {
+    let events = logins.iter().map(|login| {
+        json!({ "event": "labeled", "label": { "name": APPROVED }, "actor": { "login": login } })
+    });
+    (200, events.collect())
+}
+
+#[tokio::test]
+async fn the_approval_label_counts_only_from_a_verified_maintainer() {
+    for (sender, expected) in [
+        ("triager", "failure"),
+        ("unknown", "failure"),
+        ("", "failure"),
+        ("writer", "success"),
+        ("listed", "success"),
+    ] {
+        // The timeline names a maintainer: the event that adds the label must not ask it.
+        let run = label_run("labeled", sender, &[APPROVED], None, labeled_by(&["writer"])).await;
+        let rejected = expected == "failure";
+        assert_eq!(run.state.as_deref(), Some(expected), "{sender}: {run:?}");
+        assert_eq!((run.explains(), run.label_removed), (rejected, rejected), "{sender}: {run:?}");
+        // Only a removal asks it, to see that nobody added the label again.
+        assert_eq!(run.timeline_reads, usize::from(rejected), "{sender}");
+    }
+}
+
+#[tokio::test]
+async fn a_saved_approval_lasts_while_a_maintainer_added_the_label() {
+    let first = label_run("labeled", "writer", &[APPROVED], None, labeled_by(&[])).await;
+    let body = first.comment.unwrap();
+    // Another key, as after an edited title, so the run does not stop at "unchanged".
+    let key = centinela_core::core::read_marker(&body).unwrap();
+    let saved = body.replacen(&key, &"0".repeat(32), 1);
+    // The same content on a new commit.
+    let carried = saved.replacen("approved=abc1", "approved=abc0", 1);
+    assert_ne!(saved, carried);
+    let mut long = labeled_by(&["writer"]);
+    long.1.as_array_mut().unwrap().resize(1000, json!({ "event": "commented" }));
+    for (timeline, expected) in [
+        (labeled_by(&["triager", "writer"]), "success"),
+        (labeled_by(&["writer", "triager"]), "failure"),
+        (labeled_by(&["unknown"]), "failure"),
+        (labeled_by(&[]), "failure"),
+        (long, "success"),
+        ((500, json!({})), "failure"),
+    ] {
+        for body in [&saved, &carried] {
+            let run =
+                label_run("edited", "contrib", &[APPROVED], Some(body), timeline.clone()).await;
+            let rejected = expected == "failure";
+            assert_eq!(run.state.as_deref(), Some(expected), "{run:?}");
+            assert_eq!((run.explains(), run.label_removed), (rejected, rejected), "{run:?}");
+        }
+    }
+    // Without a saved approval the label was added for other content, whoever added it.
+    let stale = label_run("edited", "contrib", &[APPROVED], None, labeled_by(&["writer"])).await;
+    assert_eq!(stale.state.as_deref(), Some("failure"));
+    assert!(stale.label_removed && !stale.explains(), "{stale:?}");
+}
+
+#[tokio::test]
+async fn the_comment_keeps_saying_why_the_label_did_not_count() {
+    let first = label_run("labeled", "triager", &[APPROVED], None, labeled_by(&[])).await;
+    let body = first.comment.unwrap();
+    // Removing the label starts another run when Centinela uses an App.
+    let unchanged = LabelRun { state: Some("failure".to_owned()), ..LabelRun::default() };
+    let after = label_run("unlabeled", "app[bot]", &[], Some(&body), labeled_by(&[])).await;
+    assert_eq!(after, unchanged);
+    // The author may ask for another review, which writes the comment again.
+    let recheck =
+        label_run("/centinela recheck", "contrib", &[], Some(&body), labeled_by(&[])).await;
+    assert!(recheck.explains(), "{recheck:?}");
+    // Added again, or still there because the first run was cancelled before removing it.
+    for (action, sender) in [("labeled", "triager"), ("edited", "contrib")] {
+        let again = label_run(action, sender, &[APPROVED], Some(&body), labeled_by(&[])).await;
+        let removed = LabelRun { label_removed: true, timeline_reads: 1, ..unchanged.clone() };
+        assert_eq!(again, removed, "{action}");
+    }
+    let approved = label_run("labeled", "writer", &[APPROVED], Some(&body), labeled_by(&[])).await;
+    assert_eq!(approved.state.as_deref(), Some("success"));
+    assert!(!approved.explains() && !approved.label_removed, "{approved:?}");
+}
+
+#[tokio::test]
+async fn a_status_that_could_not_be_written_is_written_by_the_next_run() {
+    let refused = [("POST", "statuses/abc1", 422, json!({}))];
+    let none = || labeled_by(&[]);
+    let first = label_run("labeled", "writer", &[APPROVED], None, none()).await;
+    let approved = first.comment.unwrap();
+    // A failing status goes first: the comment must not say the work is done without it.
+    let broken =
+        label_run_with(&refused, "labeled", "triager", &[APPROVED], Some(&approved), none()).await;
+    assert_eq!((broken.state.as_deref(), &broken.comment), (Some("failure"), &None));
+    let next =
+        label_run("edited", "contrib", &[APPROVED], Some(&approved), labeled_by(&["triager"])).await;
+    assert_eq!(next.state.as_deref(), Some("failure"), "{next:?}");
+    assert!(next.explains() && next.label_removed, "{next:?}");
+
+    // A passing one goes after the comment, and the next run writes it although nothing changed.
+    let broken = label_run_with(&refused, "labeled", "writer", &[APPROVED], None, none()).await;
+    let body = broken.comment.unwrap();
+    let writer = || labeled_by(&["writer"]);
+    for (live, written) in [
+        (json!([]), true),
+        (json!([{ "context": "centinela", "state": "failure" }]), true),
+        (json!([{ "context": "ci", "state": "success" }]), true),
+        (json!([{ "context": "centinela", "state": "success" }]), false),
+    ] {
+        let statuses = [("GET", "commits/abc1/statuses", 200, live.clone())];
+        let next =
+            label_run_with(&statuses, "edited", "contrib", &[APPROVED], Some(&body), writer()).await;
+        assert_eq!(next.state.as_deref(), written.then_some("success"), "{live}");
+        assert_eq!(next.comment, None, "{live}");
+    }
+}
+
+/// A run on PR #7 with the label of a maintainer on it, whoever gave the saved approval.
+async fn review_run(reviews: (u16, Value), action: &str, saved: Option<&str>) -> LabelRun {
+    let reviews = [("GET", "pulls/7/reviews", reviews.0, reviews.1)];
+    let timeline = labeled_by(&["writer"]);
+    label_run_with(&reviews, action, "writer", &[APPROVED], saved, timeline).await
+}
+
+#[tokio::test]
+async fn the_label_does_not_keep_an_approval_that_came_from_a_review() {
+    let review = |state: &str| {
+        let mut review = head_review("writer", "MEMBER", state);
+        review["commit_id"] = json!("abc1");
+        review
+    };
+    let approved = (200, json!([review("APPROVED")]));
+    let dismissed = (200, json!([review("DISMISSED")]));
+    let changes = (200, json!([review("APPROVED"), review("CHANGES_REQUESTED")]));
+    let first = review_run(approved.clone(), "edited", None).await;
+    assert_eq!(first.state.as_deref(), Some("success"));
+    let by_review = first.comment.unwrap();
+    // Adding the label on the same content makes the approval its own.
+    let labeled = review_run(approved, "labeled", Some(&by_review)).await;
+    let by_label = labeled.comment.unwrap();
+    for reviews in [&dismissed, &changes] {
+        // The label was there since before the review, for example since the draft.
+        let after = review_run(reviews.clone(), "edited", Some(&by_review)).await;
+        assert_eq!(after.state.as_deref(), Some("failure"), "{reviews:?}");
+        assert!(after.label_removed && !after.explains(), "{after:?}");
+        let after = review_run(reviews.clone(), "edited", Some(&by_label)).await;
+        assert_eq!(after.state.as_deref(), Some("success"), "{reviews:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_older_marker_keeps_its_approval_only_when_no_review_can_have_given_it() {
+    let first = label_run("labeled", "writer", &[APPROVED], None, labeled_by(&[])).await;
+    let marker = first.comment.unwrap().replacen(" label=1 open=0", "", 1);
+    assert!(marker.contains("approved=abc1 tree=7ee1 seen="), "{marker}");
+    for (status, state, expected) in [
+        (200, "COMMENTED", "success"),
+        (200, "DISMISSED", "failure"),
+        (500, "COMMENTED", "failure"),
+    ] {
+        let mut review = head_review("writer", "MEMBER", state);
+        review["commit_id"] = json!("abc1");
+        let after = review_run((status, json!([review])), "edited", Some(&marker)).await;
+        assert_eq!(after.state.as_deref(), Some(expected), "{status} {state}");
+    }
+}
+
+#[tokio::test]
+async fn a_label_accepted_or_added_again_during_the_run_stays() {
+    let first = label_run("labeled", "writer", &[APPROVED], None, labeled_by(&[])).await;
+    let by_label = json!(first.comment.unwrap());
+    let by_review = json!(by_label.as_str().unwrap().replacen(" label=1", "", 1));
+    let added = |at: &str| {
+        let (status, mut events) = labeled_by(&["writer"]);
+        events[0]["created_at"] = json!(at);
+        (status, events)
+    };
+    let (before, during) = (|| added("2020-01-01T00:00:00Z"), || added("2999-01-01T00:00:00Z"));
+    // The label is old at the start, so the run means to remove it.
+    for (later, timeline, removed) in [
+        (None, before(), true),
+        (Some(by_review), before(), true),
+        (Some(by_label), before(), false),
+        (None, during(), false),
+    ] {
+        let routes: Vec<_> =
+            later.iter().map(|body| ("LATER", "issues/7/comments", 200, body.clone())).collect();
+        let run = label_run_with(&routes, "edited", "contrib", &[APPROVED], None, timeline).await;
+        assert_eq!(run.label_removed, removed, "{later:?}: {run:?}");
     }
 }

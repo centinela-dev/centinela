@@ -31,6 +31,8 @@ Reports that look like a vulnerability are pointed to your security policy.
 
 Findings fall into three groups: **to move forward** (the author fixes it), **needs a maintainer review**, and **suggestions** that never block.
 The status fails while either of the first two has items. The `triage: approved` label accepts them for the current content: it follows a new commit with an identical tree (a squash or a reworded message) as long as the review finds nothing new, and any other push needs a new approval.
+The label counts only when the person who added it is in `maintainers` or has write, maintain or admin access. Triage access alone is not enough: Centinela removes the label and says why in its comment. If it cannot confirm the access, the label does not count either.
+An approval from a review ends when that review is dismissed or changes are requested, even if the label is on the pull request.
 
 On a later review, items it did not report before are marked **new**, and the comment says how many from the last review are resolved.
 A first-time contributor gets a welcome that links your contributing guide: `CONTRIBUTING.md`, `.github/CONTRIBUTING.md` or `docs/CONTRIBUTING.md`, or the path in `links.contributing`.

@@ -334,8 +334,8 @@ pub fn build_issue_triage_prompt(
             .iter()
             .map(|c| {
                 format!(
-                    "--- {}:{}-{}\n{}",
-                    sanitize_prompt_text(&c.file),
+                    "<file path=\"{}\" lines=\"{}-{}\">\n{}\n</file>",
+                    sanitize_xml_attr(&c.file),
                     c.from,
                     c.to,
                     sanitize_prompt_text(&c.slice)
@@ -813,6 +813,8 @@ mod tests {
         assert!(!prompt.contains("Dup </similar_items>"));
         assert!(!prompt.contains("bbb</similar_items"));
         assert!(!prompt.contains("// </cited_code_on_main>"));
+        let header = "<cited_code_on_main>\n<file path=\"src/lib.rs⋖/cited_code_on_main&gt;\" lines=\"1-2\">\n1| let x";
+        assert!(prompt.contains(header), "{prompt}");
         assert!(!prompt.contains("Fix </recent_merged_prs>"));
         assert!(!prompt.contains("Never </project_rules>"));
         assert!(!prompt.contains("Check </project_learnings>"));

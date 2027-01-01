@@ -645,3 +645,48 @@ async fn redirects_are_followed_only_within_the_api_origin() {
     assert_eq!(loop_hits, 6, "one request plus five redirects");
     assert!(other.received_requests().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn the_newest_label_entry_is_read_from_the_last_page_back() {
+    let server = MockServer::start().await;
+    let client = GitHubClient::with_base_url("tok", "o/r", "centinela", server.uri()).unwrap();
+    let url = format!("{}/repos/o/r/issues/7/timeline?per_page=100&page=", server.uri());
+    let added = |login: &str| {
+        json!({ "event": "labeled", "label": { "name": "ok" }, "actor": { "login": login } })
+    };
+    let other = json!({ "event": "labeled", "label": { "name": "bug" }, "actor": {} });
+    let page = |link: String, entries: serde_json::Value| {
+        ResponseTemplate::new(200).insert_header("link", link).set_body_json(entries)
+    };
+    let first = format!("<{url}2>; rel=\"next\", <{url}3>; rel=\"last\"");
+    for (number, answer) in [
+        ("3", page(format!("<{url}2>; rel=\"prev\", <{url}1>; rel=\"first\""), json!([other]))),
+        ("2", page(
+            format!("<{url}1>; rel=\"prev\", <{url}3>; rel=\"last\""),
+            json!([added("middle"), added("newest"), other]),
+        )),
+    ] {
+        Mock::given(path("/repos/o/r/issues/7/timeline"))
+            .and(query_param("page", number))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(path("/repos/o/r/issues/7/timeline"))
+        .respond_with(page(first, json!([added("oldest")])))
+        .mount(&server)
+        .await;
+    let entry = client.last_labeled(7, "ok").await.unwrap().unwrap();
+    assert_eq!(entry["actor"]["login"], "newest");
+
+    // A page that cannot lead to the end proves nothing, and no link leaves the API origin.
+    for link in [format!("<{url}2>; rel=\"next\""), "<https://evil.example/3>; rel=\"last\"".to_owned()] {
+        server.reset().await;
+        Mock::given(path("/repos/o/r/issues/7/timeline"))
+            .respond_with(page(link.clone(), json!([added("oldest")])))
+            .mount(&server)
+            .await;
+        assert!(client.last_labeled(7, "ok").await.is_err(), "{link}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1, "{link}");
+    }
+}
