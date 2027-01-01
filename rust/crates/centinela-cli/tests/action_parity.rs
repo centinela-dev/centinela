@@ -2447,9 +2447,20 @@ fn states(sent: &[Request]) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn the_follow_up_reviews_the_pull_request_with_the_config_of_its_base() {
+async fn the_follow_up_reviews_the_pull_request_with_the_config_of_its_base_branch() {
     for (state, expected) in [("APPROVED", "success"), ("DISMISSED", "failure")] {
-        let srv = fork_pr(json!([head_review("maint", "OWNER", state)]), &[]).await;
+        // The first read of the pull request fails, and its branch name needs encoding.
+        let mut pull = pull_seven(&[]);
+        pull["base"]["ref"] = json!("release/1#1");
+        let first = [("GET", "pulls/7", 200, pull)];
+        let srv = fork_pr(json!([head_review("maint", "OWNER", state)]), &first).await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/pulls/7"))
+            .respond_with(ResponseTemplate::new(502))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&srv)
+            .await;
         let number = [("CENTINELA_PULL_REQUEST", "7")];
         let out = event(&srv, &format!("follow-{state}"), "workflow_run", json!({}), &number);
         assert!(out.status.success(), "{}", text(&out));
@@ -2459,7 +2470,7 @@ async fn the_follow_up_reviews_the_pull_request_with_the_config_of_its_base() {
         let all = srv.received_requests().await.unwrap();
         let config =
             all.iter().find(|r| r.url.path().ends_with(".github/centinela.json")).unwrap();
-        assert_eq!(config.url.query(), Some("ref=base1"));
+        assert_eq!(config.url.query(), Some("ref=release%2F1%231"));
     }
     for bad in ["0", "7x", "-1"] {
         let srv = fork_pr(json!([]), &[]).await;
@@ -2581,4 +2592,20 @@ async fn the_status_is_found_behind_many_from_other_tools() {
             .unwrap();
     let found = client.own_status("abc1").await.unwrap();
     assert_eq!(found, Some(("success".to_owned(), "Passed".to_owned())));
+}
+
+#[tokio::test]
+async fn a_label_that_cannot_be_removed_does_not_change_the_status() {
+    let mut pull = pull_seven(&[APPROVED]);
+    pull["head"]["repo"]["full_name"] = json!("o/r");
+    let first = [
+        ("GET", "pulls/7", 200, pull),
+        ("DELETE", "issues/7/labels/triage%3A%20approved", 500, json!({})),
+    ];
+    let srv = fork_pr(json!([head_review("maint", "OWNER", "DISMISSED")]), &first).await;
+    let payload = review_event(json!({ "full_name": "o/r" }));
+    let out = event(&srv, "label-stays", "pull_request_review", payload, &[]);
+    assert!(text(&out).contains("could not remove the label"), "{}", text(&out));
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(states(&writes(&srv).await), ["failure"], "the status is written once");
 }

@@ -758,7 +758,7 @@ impl GitHubClient {
         let res = self
             .request(
                 Method::GET,
-                &format!("/{{repo}}/contents/{encoded}?ref={git_ref}"),
+                &format!("/{{repo}}/contents/{encoded}?ref={}", encode_uri_component(git_ref)),
                 RequestOptions {
                     accept: Some("application/vnd.github.raw+json"),
                     allow: &[404],

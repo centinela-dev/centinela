@@ -167,6 +167,17 @@ fn follow_up_number(env: &HashMap<String, String>) -> Result<Option<u64>, String
     }
 }
 
+/// Nothing can be written before this read, so a short API failure must not end the run.
+async fn follow_up_pull(client: &GitHubClient, number: u64) -> Result<Value, String> {
+    for wait in [1, 4] {
+        if let Ok(pr) = client.pull(number).await {
+            return Ok(pr);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+    }
+    client.pull(number).await.map_err(|e| e.to_string())
+}
+
 /// Whether this run is for a review of a pull request from a fork, which gets a read-only token.
 fn is_fork_review(env: &HashMap<String, String>) -> bool {
     if env.get("GITHUB_EVENT_NAME").map(String::as_str) != Some("pull_request_review") {
@@ -810,6 +821,18 @@ async fn drop_unused_label(options: &RunOptions, label: &str, since: i64) -> Res
         return Ok(());
     }
     client.remove_label(number, label).await.map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// `drop_unused_label` once the status is written: an error must not replace a correct status.
+async fn clean_up_label(
+    options: &RunOptions,
+    label: &str,
+    since: i64,
+    log: &mut dyn FnMut(String),
+) {
+    if let Err(err) = drop_unused_label(options, label, since).await {
+        log(format!("::warning::centinela: could not remove the label {label}: {err}"));
+    }
 }
 
 /// Whether the label gave the saved approval. Markers of older versions do not say it, so there the
@@ -2028,7 +2051,7 @@ pub async fn triage_pull_request(
                 .map_err(|e| e.to_string())?;
         }
         if drop_label && !options.dry_run {
-            drop_unused_label(options, override_label, started_at).await?;
+            clean_up_label(options, override_label, started_at, log).await;
         }
         log(format!("#{number} unchanged since the last review"));
         return Ok(None);
@@ -2649,7 +2672,7 @@ pub async fn triage_pull_request(
 
     // Last, because removing it can start a run that cancels this one.
     if drop_label {
-        drop_unused_label(options, override_label, started_at).await?;
+        clean_up_label(options, override_label, started_at, log).await;
     }
 
     Ok(Some((findings, result)))
@@ -5012,11 +5035,12 @@ pub fn run_action(args: &[String]) -> ExitCode {
         }
         let mut follow_up_on_default = None;
         if let Some(number) = follow_up_number(&env)? {
-            let pr = init_client.pull(number).await.map_err(|e| e.to_string())?;
+            let pr = follow_up_pull(&init_client, number).await?;
             let text = |at: &str| pr.pointer(at).and_then(Value::as_str).map(ToOwned::to_owned);
-            // Without it the config would come from another branch.
+            // The tip of the base branch, as `/centinela recheck` reads it: `base.sha` stays at an
+            // older commit, and its config would undo what a recheck decided.
             target.git_ref =
-                Some(text("/base/sha").ok_or_else(|| format!("#{number} has no base commit"))?);
+                Some(text("/base/ref").ok_or_else(|| format!("#{number} has no base branch"))?);
             target.event_head_sha = text("/head/sha");
             follow_up_on_default = Some(text("/base/ref") == text("/base/repo/default_branch"));
         }
