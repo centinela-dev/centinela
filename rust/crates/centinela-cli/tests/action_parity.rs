@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use wiremock::matchers::{body_partial_json, method, path, query_param};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use wiremock::matchers::{body_partial_json, method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 async fn route(srv: &MockServer, verb: &str, at: &str, status: u16, body: Value) {
@@ -2262,7 +2262,7 @@ async fn two_pulls_with_one_head(first: Value, second: Value) -> MockServer {
 fn all_states(sent: &[Request]) -> Vec<(String, String)> {
     let field = |body: &Value, key: &str| body[key].as_str().unwrap().to_owned();
     sent.iter()
-        .filter(|r| r.url.path() == "/repos/o/r/statuses/head1")
+        .filter(|r| r.url.path().starts_with("/repos/o/r/statuses/"))
         .map(|r| r.body_json::<Value>().unwrap())
         .map(|body| (field(&body, "state"), field(&body, "description")))
         .collect()
@@ -2270,12 +2270,6 @@ fn all_states(sent: &[Request]) -> Vec<(String, String)> {
 
 #[tokio::test]
 async fn pull_requests_with_the_same_commit_share_the_strictest_status() {
-    let edited = |number: u64, base: &str| {
-        json!({
-            "action": "edited",
-            "pull_request": { "number": number, "base": { "sha": base }, "head": { "sha": HEAD } }
-        })
-    };
     let (first, second) = (fork_pull(7, "base1", &[]), fork_pull(8, "base2", &[]));
     // The follow-up updates both, and no write is a success even for a moment.
     let srv = two_pulls_with_one_head(first.clone(), second.clone()).await;
@@ -2286,10 +2280,7 @@ async fn pull_requests_with_the_same_commit_share_the_strictest_status() {
     assert_eq!(states.len(), 2, "{states:?}");
     assert!(states.iter().all(|(state, _)| state == "failure"), "{states:?}");
     assert!(states.iter().any(|(_, text)| text.contains("Held back by #7")), "{states:?}");
-    for number in [7, 8] {
-        let at = format!("/repos/o/r/issues/{number}/comments");
-        assert!(sent.iter().any(|r| r.url.path() == at), "{number}");
-    }
+    assert_eq!(sent.len(), 2, "a follow-up writes only the status");
     // A later event of the second one cannot turn the commit green either.
     let srv = two_pulls_with_one_head(first.clone(), second.clone()).await;
     event(&srv, "same-head-edit", "pull_request_target", edited(8, "base2"), &[]);
@@ -2338,8 +2329,8 @@ async fn an_approval_label_that_changes_during_the_run_is_read_again() {
     for (first, then, expected) in [
         (&approved, &approved, Some("success")),
         (&approved, &plain, Some("failure")),
-        // The run of the new label writes its own result.
-        (&plain, &approved, None),
+        // The run of the new label may be waiting, so the label stays for it.
+        (&plain, &approved, Some("failure")),
     ] {
         let srv = two_pulls_with_one_head(plain.clone(), elsewhere.clone()).await;
         route_once(&srv, "/repos/o/r/pulls/7", first.clone(), then.clone()).await;
@@ -2349,7 +2340,9 @@ async fn an_approval_label_that_changes_during_the_run_is_read_again() {
             "pull_request": { "number": 7, "base": { "sha": "base1" }, "head": { "sha": HEAD } }
         });
         let out = event(&srv, "label-changes", "pull_request_target", payload, &[]);
-        let states = all_states(&writes(&srv).await);
+        let sent = writes(&srv).await;
+        assert!(!sent.iter().any(|r| r.method.as_str() == "DELETE"), "{}", text(&out));
+        let states = all_states(&sent);
         let state = states.first().map(|(state, _)| state.as_str());
         assert_eq!(state, expected, "{}", text(&out));
         assert!(states.len() < 2, "{states:?}");
@@ -2469,27 +2462,302 @@ async fn a_follow_up_without_ast_grep_does_not_report_success() {
     }
 }
 
-#[tokio::test]
-async fn a_reopened_pull_request_writes_its_status_again() {
+/// The live status of the head commit.
+async fn live_status(srv: &MockServer, state: &str, description: &str) {
+    let status = json!({ "context": "centinela", "state": state, "description": description });
+    let at = "/repos/o/r/commits/head1/status";
+    route(srv, "GET", at, 200, json!({ "statuses": [status] })).await;
+}
+
+/// The comment of a run on PR #7 that found a blocking item nobody approved.
+async fn saved_comment(files: &Value) -> Value {
     let srv = fork_pr_for_follow_up(json!([]), json!([])).await;
-    mount_pr(&srv, json!([changed("src/util.js", "export const y = 2;")]), json!([])).await;
-    let first = action(&srv, &["--pr", "7"], &[]);
+    mount_pr(&srv, files.clone(), json!([])).await;
+    let out = action(&srv, &["--pr", "7"], &[]);
+    let sent: Value = serde_json::from_str(&comment_on(&srv, &out).await).unwrap();
+    json!([{ "id": 77, "user": { "type": "Bot", "login": "bot[bot]" }, "body": sent["body"] }])
+}
+
+#[tokio::test]
+async fn neither_the_saved_key_nor_a_pause_keeps_an_old_status() {
+    let files = json!([changed("src/util.js", "export const y = 2;")]);
+    let saved = saved_comment(&files).await;
+    let pull_event = |action: &str| {
+        json!({
+            "action": action,
+            "review": { "state": "dismissed", "user": { "login": "maint", "type": "User" } },
+            "pull_request": { "number": 7, "base": { "sha": "base1" }, "head": { "sha": HEAD } }
+        })
+    };
+    let items = "1 item(s) to resolve before review";
+    let approved = ("success", "Approved by a maintainer");
+    let (review, edit) = ("pull_request_review", "pull_request_target");
+    for (name, action, paused, vote, live, expected) in [
+        ("workflow_run", "", false, "DISMISSED", Some(approved), Some("failure")),
+        (review, "dismissed", false, "DISMISSED", Some(approved), Some("failure")),
+        (edit, "edited", false, "DISMISSED", Some(approved), Some("failure")),
+        (edit, "edited", false, "DISMISSED", None, Some("failure")),
+        (edit, "edited", false, "DISMISSED", Some(("failure", items)), None),
+        (review, "dismissed", true, "DISMISSED", Some(approved), Some("failure")),
+        ("workflow_run", "", true, "DISMISSED", Some(approved), Some("failure")),
+        (review, "submitted", true, "APPROVED", Some(("failure", items)), Some("success")),
+        (edit, "synchronize", true, "DISMISSED", None, None),
+    ] {
+        let case = format!("{name} {action} paused={paused} {vote} {live:?}");
+        let mut pull = fork_pull(7, "base1", if paused { &["centinela: paused"] } else { &[] });
+        // As in the pull request of the saved comment.
+        pull["body"] = json!("");
+        let votes = json!([head_review("maint", "OWNER", vote)]);
+        let srv = fork_pr_for_follow_up(votes, json!([pull])).await;
+        route(&srv, "GET", "/repos/o/r/pulls/7", 200, pull).await;
+        route(&srv, "GET", "/repos/o/r/issues/7/comments", 200, saved.clone()).await;
+        if let Some((state, description)) = live {
+            live_status(&srv, state, description).await;
+        }
+        mount_pr(&srv, files.clone(), json!([])).await;
+        let out = if name == "workflow_run" {
+            follow_up(&srv, "saved-key", finished_run("pull_request_review"))
+        } else {
+            event(&srv, "saved-key", name, pull_event(action), &[])
+        };
+        assert!(out.status.success(), "{case}: {}", text(&out));
+        let sent = writes(&srv).await;
+        let state = all_states(&sent).pop().map(|(state, _)| state);
+        assert_eq!(state.as_deref(), expected, "{case}: {}", text(&out));
+        let statuses = sent.iter().filter(|r| r.url.path().contains("/statuses/")).count();
+        assert_eq!(sent.len(), statuses, "{case}: only the status changes");
+    }
+}
+
+#[tokio::test]
+async fn a_success_waits_for_the_comment_and_a_failure_does_not() {
+    for (vote, expected) in [("APPROVED", None), ("DISMISSED", Some("failure"))] {
+        for at in ["/repos/o/r/issues/7/comments", "/repos/o/r/issues/7/labels"] {
+            let votes = json!([head_review("maint", "OWNER", vote)]);
+            let srv = fork_pr_for_follow_up(votes, json!([])).await;
+            Mock::given(method("POST"))
+                .and(path(at))
+                .respond_with(ResponseTemplate::new(500))
+                .with_priority(1)
+                .mount(&srv)
+                .await;
+            let files = json!([changed("src/util.js", "export const y = 2;")]);
+            mount_pr(&srv, files, json!([])).await;
+            let out = action(&srv, &["--pr", "7"], &[]);
+            assert!(!out.status.success(), "{vote} {at}");
+            let state = all_states(&writes(&srv).await).pop().map(|(state, _)| state);
+            assert_eq!(state.as_deref(), expected, "{vote} {at}");
+        }
+    }
+}
+
+/// Serves `before` at a path until a status with this state is written, and `after` from then on.
+/// A null is an outage.
+async fn route_until_status(srv: &MockServer, at: &str, state: &str, before: Value, after: Value) {
+    let written = Arc::new(AtomicBool::new(false));
+    let (seen, state) = (written.clone(), state.to_owned());
+    Mock::given(method("POST"))
+        .and(path_regex("^/repos/o/r/statuses/"))
+        .and(move |r: &Request| {
+            let body = r.body_json::<Value>().unwrap();
+            seen.fetch_or(body["state"] == state.as_str(), Ordering::SeqCst);
+            false
+        })
+        .respond_with(ResponseTemplate::new(200))
+        .with_priority(1)
+        .mount(srv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(at))
+        .respond_with(move |_: &Request| {
+            let body = if written.load(Ordering::SeqCst) { &after } else { &before };
+            ResponseTemplate::new(if body.is_null() { 500 } else { 200 }).set_body_json(body)
+        })
+        .with_priority(1)
+        .mount(srv)
+        .await;
+}
+
+fn edited(number: u64, base: &str) -> Value {
+    json!({
+        "action": "edited",
+        "pull_request": { "number": number, "base": { "sha": base }, "head": { "sha": HEAD } }
+    })
+}
+
+#[tokio::test]
+async fn a_success_is_taken_back_when_it_stops_being_true_while_it_is_written() {
+    let vote = |state: &str| json!([head_review("maint", "OWNER", state)]);
+    let (first, second) = (fork_pull(7, "base1", &[]), fork_pull(8, "base2", &[]));
+    let both = json!([second, first]);
+    for (case, at, before, after) in [
+        ("other review", "/repos/o/r/pulls/7/reviews", vote("APPROVED"), vote("DISMISSED")),
+        ("own review", "/repos/o/r/pulls/8/reviews", vote("APPROVED"), vote("DISMISSED")),
+        ("new pull request", "/repos/o/r/pulls", json!([second]), both),
+    ] {
+        let srv = two_pulls_with_one_head(first.clone(), second.clone()).await;
+        route_until_status(&srv, at, "success", before, after).await;
+        if case == "own review" {
+            route_first(&srv, "/repos/o/r/pulls/7/reviews", vote("APPROVED")).await;
+        }
+        let out = event(&srv, "taken-back", "pull_request_target", edited(8, "base2"), &[]);
+        let states: Vec<String> =
+            all_states(&writes(&srv).await).into_iter().map(|(state, _)| state).collect();
+        assert_eq!(states, ["success", "failure"], "{case}: {}", text(&out));
+    }
+}
+
+async fn route_first(srv: &MockServer, at: &str, body: Value) {
+    Mock::given(method("GET"))
+        .and(path(at))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .with_priority(1)
+        .mount(srv)
+        .await;
+}
+
+#[tokio::test]
+async fn a_success_that_cannot_be_confirmed_does_not_stay() {
+    let approval = head_review("maint", "OWNER", "APPROVED");
+    for case in ["keeps changing", "unreadable"] {
+        let (first, second) = (fork_pull(7, "base2", &[]), fork_pull(8, "base2", &[]));
+        let srv = two_pulls_with_one_head(first, second).await;
+        let votes = json!([approval]);
+        if case == "unreadable" {
+            route_until_status(&srv, "/repos/o/r/pulls/7/reviews", "success", votes, json!(null)).await;
+        } else {
+            // One more approval after each success: always approved, and never the same.
+            let count = Arc::new(AtomicUsize::new(1));
+            let seen = count.clone();
+            Mock::given(method("POST"))
+                .and(path("/repos/o/r/statuses/head1"))
+                .and(move |_: &Request| seen.fetch_add(1, Ordering::SeqCst) == usize::MAX)
+                .respond_with(ResponseTemplate::new(200))
+                .with_priority(1)
+                .mount(&srv)
+                .await;
+            let approval = approval.clone();
+            Mock::given(method("GET"))
+                .and(path("/repos/o/r/pulls/7/reviews"))
+                .respond_with(move |_: &Request| {
+                    let all = vec![approval.clone(); count.load(Ordering::SeqCst)];
+                    ResponseTemplate::new(200).set_body_json(all)
+                })
+                .with_priority(1)
+                .mount(&srv)
+                .await;
+        }
+        let out = event(&srv, "unconfirmed", "pull_request_target", edited(8, "base2"), &[]);
+        assert!(!out.status.success(), "{case}: {}", text(&out));
+        let states = all_states(&writes(&srv).await);
+        let written = if case == "unreadable" { 2 } else { 4 };
+        assert_eq!(states.len(), written, "{case}: {states:?}");
+        assert_eq!(states[0].0, "success", "{case}: {states:?}");
+        assert_eq!(states.last().unwrap().0, "failure", "{case}: {states:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_follow_up_does_not_undo_an_approval_label_saved_while_it_runs() {
+    // A saved approval is a hex SHA, unlike the other test commits.
+    let head = "beef1";
+    let mut pull = fork_pull(7, "base1", &["triage: approved"]);
+    pull["head"]["sha"] = json!(head);
+    let mut elsewhere = fork_pull(8, "base2", &[]);
+    elsewhere["head"]["sha"] = json!("head2");
+    let srv = two_pulls_with_one_head(pull, elsewhere).await;
+    let commit = json!({ "tree": { "sha": "abc1" } });
+    route(&srv, "GET", "/repos/o/r/git/commits/beef1", 200, commit).await;
+    let saved = json!([{
+        "id": 77, "user": { "type": "Bot", "login": "bot[bot]" },
+        "body": "<!-- centinela key=01d approved=beef1 tree=abc1 seen= -->\nReviewed."
+    }]);
+    let comments = "/repos/o/r/issues/7/comments";
+    route_until_status(&srv, comments, "failure", json!([]), saved).await;
+    let mut payload = finished_run("pull_request_review");
+    payload["workflow_run"]["head_sha"] = json!(head);
+    let out = follow_up(&srv, "label-overlap", payload);
+    assert!(out.status.success(), "{}", text(&out));
     let sent = writes(&srv).await;
-    let comment = sent
-        .iter()
-        .find(|r| r.url.path().ends_with("/issues/7/comments"))
-        .unwrap_or_else(|| panic!("{}", text(&first)));
-    let body = comment.body_json::<Value>().unwrap()["body"].clone();
-    for (action_name, writes_again) in [("reopened", true), ("ready_for_review", true), ("edited", false)] {
-        let srv = fork_pr_for_follow_up(json!([]), json!([])).await;
-        let bot = json!({ "type": "Bot", "login": "bot[bot]" });
-        let saved = json!([{ "id": 77, "user": bot, "body": body }]);
-        route(&srv, "GET", "/repos/o/r/issues/7/comments", 200, saved).await;
-        mount_pr(&srv, json!([changed("src/util.js", "export const y = 2;")]), json!([])).await;
-        let payload = json!({ "action": action_name, "pull_request": {
-            "number": 7, "base": { "sha": "base1" }, "head": { "sha": HEAD }
-        } });
-        event(&srv, "reopened", "pull_request_target", payload, &[]);
-        assert_eq!(sent_state(&writes(&srv).await).is_some(), writes_again, "{action_name}");
+    let states: Vec<String> = all_states(&sent).into_iter().map(|(state, _)| state).collect();
+    assert_eq!(states, ["failure", "success"], "{}", text(&out));
+    assert_eq!(sent.len(), 2, "a follow-up writes only the status");
+}
+
+#[tokio::test]
+async fn a_pull_request_that_cannot_be_checked_holds_back_only_the_status() {
+    let config = "/repos/o/r/contents/.github/centinela.json";
+    for (broken, number, name) in [
+        ("base1", 7, "workflow_run"),
+        ("base2", 8, "workflow_run"),
+        ("base1", 7, "pull_request_target"),
+    ] {
+        let (first, second) = (fork_pull(7, "base1", &[]), fork_pull(8, "base2", &[]));
+        let srv = two_pulls_with_one_head(first, second).await;
+        Mock::given(method("GET"))
+            .and(path(config))
+            .and(query_param("ref", broken))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{ broken"))
+            .with_priority(1)
+            .mount(&srv)
+            .await;
+        let out = if name == "workflow_run" {
+            follow_up(&srv, "unchecked", finished_run("pull_request_review"))
+        } else {
+            event(&srv, "unchecked", name, edited(8, "base2"), &[])
+        };
+        let case = format!("{name} {broken}: {}", text(&out));
+        assert!(!out.status.success() && text(&out).contains(&format!("#{number}")), "{case}");
+        let sent = writes(&srv).await;
+        let states = all_states(&sent);
+        assert!(states.iter().all(|(state, _)| state == "failure"), "{case} {states:?}");
+        assert_eq!(states.len(), if name == "workflow_run" { 2 } else { 1 }, "{case}");
+        let named = format!("Could not check #{number}");
+        assert!(states.iter().any(|(_, text)| text.starts_with(&named)), "{case} {states:?}");
+        let commented = sent.iter().any(|r| r.url.path().ends_with("/issues/8/comments"));
+        assert_eq!(commented, name != "workflow_run", "{case}");
+    }
+}
+
+#[tokio::test]
+async fn many_pull_requests_with_one_commit_do_not_pass_and_cost_little() {
+    let (first, second) = (fork_pull(7, "base2", &[]), fork_pull(8, "base2", &[]));
+    let srv = two_pulls_with_one_head(first, second).await;
+    let copies: Vec<Value> = (8..30).map(|number| fork_pull(number, "base2", &[])).collect();
+    route_first(&srv, "/repos/o/r/pulls", json!(copies)).await;
+    event(&srv, "copies", "pull_request_target", edited(8, "base2"), &[]);
+    let states = all_states(&writes(&srv).await);
+    assert_eq!(states[0].0, "failure", "{states:?}");
+    assert!(states[0].1.contains("21 more open pull requests"), "{states:?}");
+    assert!(srv.received_requests().await.unwrap().len() < 60);
+}
+
+#[tokio::test]
+async fn a_review_that_cannot_be_evaluated_does_not_leave_the_old_status() {
+    for (name, action, expected) in [
+        ("pull_request_review", "dismissed", Some("failure")),
+        ("workflow_run", "", Some("failure")),
+        ("pull_request_target", "edited", None),
+    ] {
+        let (first, mut second) = (fork_pull(7, "base1", &[]), fork_pull(8, "base2", &[]));
+        second["head"]["sha"] = json!("head2");
+        let srv = two_pulls_with_one_head(first, second).await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/pulls/7/files"))
+            .respond_with(ResponseTemplate::new(500))
+            .with_priority(1)
+            .mount(&srv)
+            .await;
+        let mut payload = edited(7, "base1");
+        payload["action"] = json!(action);
+        payload["review"] = json!({ "state": "dismissed", "user": { "login": "maint" } });
+        let out = if name == "workflow_run" {
+            follow_up(&srv, "unevaluated", finished_run("pull_request_review"))
+        } else {
+            event(&srv, "unevaluated", name, payload, &[])
+        };
+        assert!(!out.status.success(), "{name}: {}", text(&out));
+        let state = all_states(&writes(&srv).await).pop().map(|(state, _)| state);
+        assert_eq!(state.as_deref(), expected, "{name}: {}", text(&out));
     }
 }

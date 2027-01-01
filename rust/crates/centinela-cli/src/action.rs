@@ -99,11 +99,13 @@ const BACKFILL_LIMIT: usize = 10;
 const BACKFILL_SCAN: usize = 50;
 /// Open pull requests, latest activity first, searched for the ones that share a head commit.
 const SAME_HEAD_SCAN: usize = 300;
+/// Other pull requests with the same head that one run evaluates.
+const SAME_HEAD_LIMIT: usize = 5;
 /// The action of a run that follows a finished review run, which GitHub names only `completed`.
 const REVIEW_FOLLOW_UP: &str = "review-follow-up";
 /// The action of a dry run that only asks for the result of another pull request.
 const SAME_HEAD_CHECK: &str = "same-head-check";
-/// How often a review starts again because its approval changed while it ran.
+/// How often a review runs when what it read changes before the end.
 const TRIAGE_ATTEMPTS: usize = 3;
 const FOLLOW_UP_WORKFLOW: &str = ".github/workflows/centinela-reviews.yml";
 
@@ -1690,60 +1692,217 @@ async fn options_for_pull(options: &RunOptions, pr: &Value) -> Result<RunOptions
     })
 }
 
+/// A pull request a result depends on, and what was read from it to decide that result.
+struct Evaluated {
+    options: RunOptions,
+    seen: Value,
+    /// Head commits with a saved approval this run knows of. None when it read no approval.
+    saved: Option<Vec<String>>,
+}
+
+/// The state of one triage, kept while it starts again.
+#[derive(Default)]
+struct Triage {
+    head_sha: Option<String>,
+    /// The reviewed pull request first, then the others with the same head.
+    evaluated: Vec<Evaluated>,
+    same_head: Vec<u64>,
+    /// Something changed since it was read, so the result must be decided again.
+    stale: bool,
+    moved: bool,
+    retry: bool,
+    /// A success was written and not confirmed yet.
+    unconfirmed: bool,
+    /// The status matches the live state.
+    settled: bool,
+    error: Option<String>,
+}
+
+fn seen_of(pr: &Value, config: &Value, reviews: &[Value]) -> Value {
+    let label = |key: &str| config.get(key).and_then(Value::as_str).unwrap_or("");
+    json!({
+        "head": pr.pointer("/head/sha"),
+        "base": pr.pointer("/base/sha"),
+        "state": pr.get("state"),
+        "draft": pr.get("draft"),
+        "title": pr.get("title"),
+        "body": pr.get("body"),
+        "approvalLabel": has_label(pr, label("overrideLabel")),
+        "optInLabel": has_label(pr, label("optInLabel")),
+        "votes": review_votes(reviews),
+    })
+}
+
+fn saved_approval(comments: &[Value], bot_login: Option<&str>) -> Option<String> {
+    own_comment(comments, bot_login)?.get("body")?.as_str().and_then(parse_marker)?.approved
+}
+
+impl Triage {
+    /// Reads again what the result was decided from. True when it must be decided again.
+    async fn changed(&mut self) -> Result<bool, String> {
+        for (at, item) in self.evaluated.iter().enumerate() {
+            let (client, number) = (&item.options.client, item.options.number);
+            let pr = client.pull(number).await.map_err(|e| e.to_string())?;
+            let mut reviews = Vec::new();
+            let mut new_approval = false;
+            if let Some(known) = &item.saved {
+                reviews = client.reviews(number).await.map_err(|e| e.to_string())?;
+                let comments = client.comments(number).await.map_err(|e| e.to_string())?;
+                new_approval = saved_approval(&comments, item.options.bot_login.as_deref())
+                    .is_some_and(|sha| !known.contains(&sha));
+            }
+            let now = seen_of(&pr, &item.options.config, &reviews);
+            self.moved = at == 0 && now["head"] != item.seen["head"];
+            self.stale = self.moved || new_approval || now != item.seen;
+            if self.stale {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Writes the status, unless it must be decided again.
+    async fn write(
+        &mut self,
+        client: &GitHubClient,
+        head_sha: &str,
+        state: &str,
+        description: &str,
+    ) -> Result<bool, String> {
+        if self.changed().await? {
+            return Ok(false);
+        }
+        self.unconfirmed |= state == "success";
+        client
+            .set_status(head_sha, state, description)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.unconfirmed = state == "success";
+        Ok(true)
+    }
+
+    /// Checks a status after it was written. Whoever withdraws an approval later starts a run that
+    /// reads this status; whoever did it before is seen here.
+    async fn confirm(&mut self, client: &GitHubClient, head_sha: &str) -> Result<bool, String> {
+        if self.unconfirmed {
+            let open = open_pulls_at(client, head_sha).await?;
+            let mut numbers = open.iter().filter_map(|pr| pr.get("number").and_then(Value::as_u64));
+            self.stale = numbers.any(|number| !self.same_head.contains(&number));
+        }
+        if self.stale || self.changed().await? {
+            return Ok(false);
+        }
+        self.unconfirmed = false;
+        self.settled = true;
+        Ok(true)
+    }
+
+    /// Updates only the status, when it differs from the live one. A paused pull request gets no
+    /// first status.
+    async fn refresh(
+        &mut self,
+        client: &GitHubClient,
+        head_sha: &str,
+        (state, description): (&str, &str),
+        paused: bool,
+    ) -> Result<(), String> {
+        let live = client.status(head_sha).await.map_err(|e| e.to_string())?;
+        let same = live.as_ref().is_some_and(|(s, d)| s == state && d == description);
+        if same || (paused && live.is_none()) {
+            self.unconfirmed = false;
+            self.settled = true;
+            return Ok(());
+        }
+        if self.write(client, head_sha, state, description).await? {
+            self.confirm(client, head_sha).await?;
+        }
+        Ok(())
+    }
+}
+
 /// The status to write for a head commit. Every open pull request with that head shares it, so a
-/// success gives way to the first of the others that has no success.
+/// success gives way to the first of the others that has no success or cannot be checked.
 async fn shared_status(
     options: &RunOptions,
+    run: &mut Triage,
     head_sha: &str,
     state: &'static str,
     description: String,
-) -> Result<(&'static str, String), String> {
+) -> (&'static str, String) {
+    run.same_head = vec![options.number];
     if state != "success" {
-        return Ok((state, description));
+        return (state, description);
     }
-    for pr in open_pulls_at(&options.client, head_sha).await? {
-        if pr.get("number").and_then(Value::as_u64) == Some(options.number) {
-            continue;
+    let mut others = match open_pulls_at(&options.client, head_sha).await {
+        Ok(open) => open,
+        Err(err) => {
+            run.error = Some(err);
+            return ("failure", "Could not list the pull requests with the same commit".to_owned());
         }
-        let mut other = options_for_pull(options, &pr).await?;
-        if other.config.get("statusContext") != options.config.get("statusContext") {
-            continue;
-        }
-        other.dry_run = true;
-        other.recheck = true;
-        other.force = false;
-        if options.action.as_deref() != Some(REVIEW_FOLLOW_UP) {
-            other.action = Some(SAME_HEAD_CHECK.to_owned());
-        }
-        let result = Box::pin(triage_pull_request(&other, &mut |_| {})).await?;
-        if let Some((_, result)) = result
-            && result.state != "success"
-        {
-            let held = format!("Held back by #{}, which has the same commit", other.number);
-            return Ok((result.state, held));
+    };
+    others.retain(|pr| pr.get("number").and_then(Value::as_u64) != Some(options.number));
+    run.same_head.extend(others.iter().filter_map(|pr| pr.get("number").and_then(Value::as_u64)));
+    if others.len() > SAME_HEAD_LIMIT {
+        let text = format!("{} more open pull requests have the same commit", others.len());
+        return ("failure", text);
+    }
+    for pr in &others {
+        let number = pr.get("number").and_then(Value::as_u64).unwrap_or(0);
+        match same_head_state(options, run, pr).await {
+            Ok("success") => {}
+            Ok(held) => {
+                return (held, format!("Held back by #{number}, which has the same commit"));
+            }
+            Err(err) => {
+                run.error = Some(format!("centinela: could not check #{number}: {err}"));
+                return ("failure", format!("Could not check #{number}, which has the same commit"));
+            }
         }
     }
-    Ok((state, description))
+    (state, description)
+}
+
+/// The result of another pull request with the same head, decided without writing anything.
+async fn same_head_state(
+    options: &RunOptions,
+    run: &mut Triage,
+    pr: &Value,
+) -> Result<&'static str, String> {
+    let mut other = options_for_pull(options, pr).await?;
+    if other.config.get("statusContext") != options.config.get("statusContext") {
+        return Ok("success");
+    }
+    other.dry_run = true;
+    other.recheck = true;
+    other.force = false;
+    if options.action.as_deref() != Some(REVIEW_FOLLOW_UP) {
+        other.action = Some(SAME_HEAD_CHECK.to_owned());
+    }
+    let mut inner = Triage::default();
+    let result = Box::pin(triage_once(&other, &mut inner, &mut |_| {})).await?;
+    run.evaluated.append(&mut inner.evaluated);
+    Ok(result.map_or("success", |(_, result)| result.state))
 }
 
 async fn set_skipped_status(
     options: &RunOptions,
-    head_sha: &str,
-    state: &'static str,
-    description: String,
+    run: &mut Triage,
+    (state, description): (&'static str, String),
+    paused: bool,
     log: &mut dyn FnMut(String),
-) {
-    let written = match shared_status(options, head_sha, state, description).await {
-        Ok((state, description)) => options
-            .client
-            .set_status(head_sha, state, &description)
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string()),
-        Err(err) => Err(err),
-    };
-    if let Err(err) = written {
+) -> Result<(), String> {
+    let client = &options.client;
+    let head_sha = run.head_sha.clone().unwrap_or_default();
+    let (state, description) = shared_status(options, run, &head_sha, state, description).await;
+    if let Err(err) = run.refresh(client, &head_sha, (state, &description), paused).await {
         log(format!("could not set the skipped status: {err}"));
+        if run.unconfirmed {
+            return Err(err);
+        }
+    }
+    match run.error.take() {
+        Some(err) if !run.stale => Err(err),
+        _ => Ok(()),
     }
 }
 
@@ -1783,6 +1942,24 @@ async fn end_fork_review(
     ))
 }
 
+/// Updates the result of one pull request after a review. One that cannot be read does not pass.
+async fn follow_up_pull(
+    options: &RunOptions,
+    pr: &Value,
+    log: &mut dyn FnMut(String),
+) -> Result<(), String> {
+    let err = match options_for_pull(options, pr).await {
+        Ok(other) => return triage_pull_request(&other, log).await.map(|_| ()),
+        Err(err) => err,
+    };
+    let number = pr.get("number").and_then(Value::as_u64).unwrap_or(0);
+    let head_sha = options.event_head_sha.as_deref().unwrap_or("");
+    let text = format!("Could not check #{number}; comment /centinela recheck");
+    let written = options.client.set_status(head_sha, "failure", &text).await;
+    written.map_err(|e| e.to_string())?;
+    Err(format!("centinela: could not check #{number}: {err}"))
+}
+
 /// Whether a review run failed only because GitHub gave the fork's pull request a read-only token.
 async fn is_read_only_fork_review(options: &RunOptions, err: &str) -> bool {
     event_is(&options.env, "pull_request_review")
@@ -1794,25 +1971,50 @@ async fn is_read_only_fork_review(options: &RunOptions, err: &str) -> bool {
             .is_ok_and(|pr| is_fork_pull(&pr))
 }
 
-/// Reviews a pull request, again when its approval changed before the result was written.
+/// Reviews a pull request, again when what it was decided from changed before the end.
 pub async fn triage_pull_request(
     options: &RunOptions,
     log: &mut dyn FnMut(String),
 ) -> Result<Option<(Vec<Finding>, TriageOutcome)>, String> {
+    let number = options.number;
+    let mut run = Triage::default();
+    let mut result = Err(format!("centinela: #{number} kept changing during its review"));
     for _ in 0..TRIAGE_ATTEMPTS {
-        let mut stale = false;
-        let result = triage_once(options, &mut stale, log).await?;
-        if !stale {
-            return Ok(result);
+        (run.evaluated, run.stale, run.error) = (Vec::new(), false, None);
+        let attempt = triage_once(options, &mut run, log).await;
+        if attempt.is_err() || !run.stale {
+            result = attempt;
+            break;
         }
-        log(format!("#{} its approval changed during the review; starting again", options.number));
+        if run.moved {
+            log(format!("#{number} moved to a new head; leaving it to the next run"));
+            result = Ok(None);
+            break;
+        }
+        log(format!("#{number} changed during the review; starting again"));
+        run.retry = true;
     }
-    Err(format!("centinela: the approval of #{} kept changing; nothing was written", options.number))
+    // A success that was not confirmed, or that a withdrawn approval may have left, must not stay.
+    let decides = event_is(&options.env, "pull_request_review")
+        || matches!(options.action.as_deref(), Some(REVIEW_FOLLOW_UP | "labeled" | "unlabeled"));
+    let undecided = decides
+        && !run.settled
+        && result.as_ref().is_err_and(|err| !is_read_only_token_error(err));
+    let head_sha = run.head_sha.as_deref().or(options.event_head_sha.as_deref());
+    if !options.dry_run
+        && (run.unconfirmed || undecided)
+        && let Some(head_sha) = head_sha
+    {
+        let text = format!("Could not check #{number}; comment /centinela recheck");
+        let written = options.client.set_status(head_sha, "failure", &text).await;
+        result = result.and_then(|ok| written.map(|_| ok).map_err(|e| e.to_string()));
+    }
+    result
 }
 
 async fn triage_once(
     options: &RunOptions,
-    stale: &mut bool,
+    run: &mut Triage,
     log: &mut dyn FnMut(String),
 ) -> Result<Option<(Vec<Finding>, TriageOutcome)>, String> {
     let started_at = now_epoch_ms();
@@ -1846,13 +2048,18 @@ async fn triage_once(
         ));
         return Ok(None);
     }
-    if let Some(paused) = config.pointer("/labels/paused/name").and_then(Value::as_str)
-        && labels.iter().any(|l| l == paused)
-        && !options.force
+    // A pause stops the comment, the labels and AI, but an approval can still be withdrawn.
+    let paused = !options.force
         && !options.recheck
-    {
-        log(format!("#{number} paused by maintainer ({paused})"));
-        return Ok(None);
+        && config
+            .pointer("/labels/paused/name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| labels.iter().any(|l| l == name));
+    if paused {
+        log(format!("#{number} paused by maintainer; only its status is kept up to date"));
+        if options.dry_run {
+            return Ok(None);
+        }
     }
 
     let head_sha = pr
@@ -1870,6 +2077,12 @@ async fn triage_once(
     let author = pr.pointer("/user/login").and_then(Value::as_str).unwrap_or("");
     let assoc = pr.get("author_association").and_then(Value::as_str);
     let draft = pr.get("draft").and_then(Value::as_bool) == Some(true);
+    run.head_sha = Some(head_sha.to_owned());
+    run.evaluated = vec![Evaluated {
+        options: options.clone(),
+        seen: seen_of(&pr, config, &[]),
+        saved: None,
+    }];
 
     if draft && !options.force {
         log(format!("#{number} skipped: draft"));
@@ -1888,7 +2101,7 @@ async fn triage_once(
     if is_automation && !options.force {
         if !options.dry_run {
             let desc = "Skipped: automation author".to_owned();
-            set_skipped_status(options, head_sha, "success", desc, log).await;
+            set_skipped_status(options, run, ("success", desc), paused, log).await?;
         }
         log(format!("#{number} skipped: automation author"));
         return Ok(None);
@@ -1921,7 +2134,7 @@ async fn triage_once(
                 format!("Skipped: {skip}")
             };
             let state = if awaiting { "pending" } else { "success" };
-            set_skipped_status(options, head_sha, state, desc, log).await;
+            set_skipped_status(options, run, (state, desc), paused, log).await?;
         }
         log(format!("#{number} skipped: {skip}"));
         return Ok(None);
@@ -1943,6 +2156,8 @@ async fn triage_once(
     });
     let previous = existing_body.and_then(parse_marker);
     let pr_reviews = client.reviews(number).await.unwrap_or_default();
+    run.evaluated[0].seen = seen_of(&pr, config, &pr_reviews);
+    run.evaluated[0].saved = Some(previous.iter().filter_map(|p| p.approved.clone()).collect());
 
     let labeled_approval = approval_for(
         &labels,
@@ -1953,6 +2168,8 @@ async fn triage_once(
         options.event_head_sha.as_deref(),
         options.event_label.as_deref(),
     );
+    let new_label_approval = labeled_approval.is_some()
+        && previous.as_ref().and_then(|p| p.approved.as_deref()) != Some(head_sha);
     let mut approved_sha = match labeled_approval {
         Some(sha) => Some(sha),
         None => native_review_approval_for(client, &pr_reviews, head_sha, config).await,
@@ -1981,11 +2198,12 @@ async fn triage_once(
     let carrying = carry
         && tree.is_some()
         && previous.as_ref().and_then(|p| p.tree.as_deref()) == tree.as_deref();
-    // A follow-up can run before the run of a label just added, so it never removes that label.
     let follow_up = options.action.as_deref() == Some(REVIEW_FOLLOW_UP);
-    let mut keeps_label = labeled;
-    if labeled && approved_sha.is_none() && !carrying && !options.dry_run && !follow_up {
-        keeps_label = false;
+    // The run of a label just added may still be waiting, so only a run that started after it, in
+    // the same queue, removes that label.
+    let may_remove_label = !options.dry_run && !follow_up && !paused && !run.retry;
+    if labeled && approved_sha.is_none() && !carrying && may_remove_label {
+        run.evaluated[0].seen["approvalLabel"] = json!(false);
         client
             .remove_label(number, override_label)
             .await
@@ -2019,16 +2237,18 @@ async fn triage_once(
         &key_labels,
     )
     .map_err(|e| e.to_string())?;
-    // While it was closed or a draft, another pull request could set the status of this commit.
-    let returned = matches!(options.action.as_deref(), Some("reopened" | "ready_for_review"));
-    if existing_body.and_then(read_marker).as_deref() == Some(key.as_str())
+    let unchanged = existing_body.and_then(read_marker).as_deref() == Some(key.as_str())
         && !options.force
-        && !options.recheck
-        && !returned
-    {
+        && !options.recheck;
+    if unchanged {
         log(format!("#{number} unchanged since the last review"));
-        return Ok(None);
+        if options.dry_run {
+            return Ok(None);
+        }
     }
+    // The saved key and a pause never decide the status. A label approval counts later only when
+    // the comment holds it, so that one is saved even during a pause.
+    let status_only = follow_up || unchanged || (paused && !new_label_approval);
 
     let raw_files = client.pull_files(number).await.map_err(|e| e.to_string())?;
     let raw_commits = client.pull_commits(number).await.map_err(|e| e.to_string())?;
@@ -2207,8 +2427,8 @@ async fn triage_once(
     if carrying {
         if carry_approval(previous.as_ref(), tree.as_deref(), &findings) {
             approved_sha = Some(head_sha.to_owned());
-        } else if !options.dry_run && !follow_up {
-            keeps_label = false;
+        } else if may_remove_label {
+            run.evaluated[0].seen["approvalLabel"] = json!(false);
             client
                 .remove_label(number, override_label)
                 .await
@@ -2226,7 +2446,11 @@ async fn triage_once(
         result.state = "failure";
     }
     let language = resolve_ui_language(title, pr_body, &effective);
-    let prov_env = options.provider_env();
+    let prov_env = if status_only || paused {
+        ProviderEnv::from_map(&HashMap::new())
+    } else {
+        options.provider_env()
+    };
     let cfg_provider = effective.pointer("/ai/provider").and_then(Value::as_str);
 
     // Open thread verification: auto-resolve addressed suggestions; leave maintainer threads open.
@@ -2516,6 +2740,19 @@ async fn triage_once(
         return Ok(Some((findings, result)));
     }
 
+    let (state, description) =
+        shared_status(options, run, head_sha, result.state, description).await;
+    if status_only {
+        run.refresh(client, head_sha, (state, &description), paused).await?;
+        if incomplete {
+            log("::warning::centinela: pass `ast-grep: 'true'` in the follow-up workflow too".to_owned());
+        }
+        return match run.error.take() {
+            Some(err) if !run.stale => Err(err),
+            _ => Ok(Some((findings, result))),
+        };
+    }
+
     let mut wanted: HashSet<String> = HashSet::new();
     wanted.insert(format!("size/{}", size.label));
     let waiting_name = config
@@ -2570,35 +2807,15 @@ async fn triage_once(
         }
     }
 
-    let (state, description) = shared_status(options, head_sha, result.state, description).await?;
-    // Re-check head SHA right before mutating GitHub state so stale results never bind to a newer push.
-    let current = client.pull(number).await.map_err(|e| e.to_string())?;
-    if current.pointer("/head/sha").and_then(Value::as_str) != Some(head_sha) {
-        log(format!(
-            "#{number} moved to a new head; leaving it to the next run"
-        ));
-        return Ok(None);
-    }
-    // Runs of the same pull request can overlap, and an old approval must not outlive its withdrawal.
-    let has_label_now = has_label(&current, override_label);
-    if !labeled && has_label_now {
-        log(format!("#{number} got the {override_label} label; leaving it to the run of that label"));
-        return Ok(None);
-    }
-    let latest_reviews = client.reviews(number).await.unwrap_or_default();
-    let lost_label = keeps_label && !has_label_now;
-    if lost_label || review_votes(&latest_reviews) != review_votes(&pr_reviews) {
-        *stale = true;
-        return Ok(None);
-    }
-
-    // The comment holds the review key, which stops the next run, so it is saved last.
-    client
-        .set_status(head_sha, state, &description)
-        .await
-        .map_err(|e| e.to_string())?;
-    if incomplete {
-        log(format!("::warning::centinela: #{number} only its status was updated: pass `ast-grep: 'true'` in the follow-up workflow too"));
+    // A failure goes first, so an error below cannot keep an old success. A success goes last, when
+    // the comment already holds the approval that other runs read.
+    let passes = state == "success";
+    let current = if passes {
+        !run.changed().await?
+    } else {
+        run.write(client, head_sha, state, &description).await?
+    };
+    if !current {
         return Ok(None);
     }
     let mut managed: Vec<String> = config
@@ -2616,6 +2833,15 @@ async fn triage_once(
         .upsert_comment(number, existing_id, &body)
         .await
         .map_err(|e| e.to_string())?;
+    if let Some(known) = &mut run.evaluated[0].saved {
+        known.extend(approved_sha.clone());
+    }
+    if passes && !run.write(client, head_sha, state, &description).await? {
+        return Ok(None);
+    }
+    if !run.confirm(client, head_sha).await? {
+        return Ok(None);
+    }
     log(format!(
         "#{number} reviewed: {} ({} findings)",
         result.state,
@@ -2659,7 +2885,10 @@ async fn triage_once(
         }
     }
 
-    Ok(Some((findings, result)))
+    match run.error.take() {
+        Some(err) => Err(err),
+        None => Ok(Some((findings, result))),
+    }
 }
 
 /// Replaces an over-limit estimate with the provider's exact count when it has one.
@@ -4975,7 +5204,7 @@ pub fn run_action(args: &[String]) -> ExitCode {
     }
 
     let env = unicode_env();
-    let mut target = match parse_target(args, &env) {
+    let target = match parse_target(args, &env) {
         Ok(t) => t,
         Err(err) => {
             eprintln!("{err}");
@@ -5008,7 +5237,7 @@ pub fn run_action(args: &[String]) -> ExitCode {
     let outcome: Result<(), String> = rt.block_on(async {
         let init_client = GitHubClient::with_base_url(&token, &repo, "centinela", &api_base)
             .map_err(|e| e.to_string())?;
-        let mut default_branch = config_on_default_branch(
+        let default_branch = config_on_default_branch(
             target.git_ref.as_deref(),
             target.config_file.as_deref(),
             &env,
@@ -5028,19 +5257,22 @@ pub fn run_action(args: &[String]) -> ExitCode {
                 println!("no open pull request from a fork has the reviewed commit; nothing to do");
                 return Ok(());
             }
-            let pr = same_head.remove(0);
-            let base = |at: &str| pr.pointer(at).and_then(Value::as_str);
-            target.number = pr.get("number").and_then(Value::as_u64);
-            target.git_ref = base("/base/sha").map(ToOwned::to_owned);
-            default_branch = base("/base/repo/default_branch").map(|b| base("/base/ref") == Some(b));
+            // The oldest ones first: copies opened later must not push them out of the limit.
+            same_head.sort_by_key(|pr| pr.get("number").and_then(Value::as_u64));
+            same_head.truncate(SAME_HEAD_LIMIT + 1);
         }
-        let config = load_config(
-            &init_client,
-            target.config_file.as_deref(),
-            target.git_ref.as_deref(),
-            &mut |w| println!("{w}"),
-        )
-        .await?;
+        let config = if same_head.is_empty() {
+            load_config(
+                &init_client,
+                target.config_file.as_deref(),
+                target.git_ref.as_deref(),
+                &mut |w| println!("{w}"),
+            )
+            .await?
+        } else {
+            // Each one loads the config of its own base commit below.
+            resolve_config(&json!({}))?
+        };
 
         let prov_env = ProviderEnv::from_map(&env);
         let cfg_provider = config.pointer("/ai/provider").and_then(Value::as_str);
@@ -5183,12 +5415,12 @@ pub fn run_action(args: &[String]) -> ExitCode {
             return Ok(());
         }
         if target.kind == "pr" {
-            let mut result = triage_pull_request(&options, &mut log).await.map(|_| ());
+            let mut result = Ok(());
+            if same_head.is_empty() {
+                result = triage_pull_request(&options, &mut log).await.map(|_| ());
+            }
             for pr in &same_head {
-                let next = match options_for_pull(&options, pr).await {
-                    Ok(other) => triage_pull_request(&other, &mut log).await.map(|_| ()),
-                    Err(err) => Err(err),
-                };
+                let next = follow_up_pull(&options, pr, &mut log).await;
                 result = result.and(next);
             }
             if let Err(err) = result {

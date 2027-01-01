@@ -115,14 +115,17 @@ fn review_trigger_omits_dismissed(text: &str) -> bool {
 }
 
 /// Whether a workflow, without its comments, runs Centinela after each run of the one named `name`.
+/// A branch filter is compared with the branch of the fork, so it can leave some runs out.
 pub fn follows_workflow(text: &str, name: &str) -> bool {
     let named = Regex::new(&format!(
         r#"(?m)(?:[:\[,'"]|^\s*-)\s*{}\s*(?:$|[\],'"])"#,
         regex::escape(name)
     ));
+    let filter = Regex::new(r#"branches(-ignore)?['"]?\s*:"#);
     !name.is_empty()
         && text.contains("centinela-dev/centinela")
         && trigger_block(text, "workflow_run")
+            .filter(|block| filter.is_ok_and(|re| !re.is_match(block)))
             .is_some_and(|block| named.is_ok_and(|re| re.is_match(&block)))
 }
 
@@ -253,7 +256,7 @@ fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<Work
         let passes_ast_grep = |t: &str| ast_quoted_re.is_match(t) || ast_unquoted_re.is_match(t);
         match follow_up_workflow(&wf_dir, name) {
             None => warnings.push(
-                "no workflow follows its runs, so a review of a fork's pull request, which gets a read-only token, does not update the status (add examples/centinela-reviews.yml as .github/workflows/centinela-reviews.yml)",
+                "no workflow follows its runs, or only with a `branches` filter, so a review of a fork's pull request, which gets a read-only token, does not update the status (add examples/centinela-reviews.yml as .github/workflows/centinela-reviews.yml)",
             ),
             Some(follow_up) if passes_ast_grep(&text) && !passes_ast_grep(&follow_up) => warnings.push(
                 "passes `ast-grep: 'true'` but the workflow that follows its review runs does not, so a review of a fork's pull request gets a failing status until `/centinela recheck`",

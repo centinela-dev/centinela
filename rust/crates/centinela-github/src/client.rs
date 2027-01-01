@@ -1250,6 +1250,29 @@ impl GitHubClient {
         .await
     }
 
+    /// The state and description a commit has now under this client's status context.
+    pub async fn status(&self, sha: &str) -> Result<Option<(String, String)>, GitHubError> {
+        let res = self
+            .request(
+                Method::GET,
+                &format!("/{{repo}}/commits/{sha}/status?per_page=100"),
+                RequestOptions {
+                    allow: &[404],
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let field = |s: &Value, key: &str| {
+            s.get(key).and_then(Value::as_str).unwrap_or("").to_owned()
+        };
+        Ok(res
+            .data
+            .get("statuses")
+            .and_then(Value::as_array)
+            .and_then(|all| all.iter().find(|s| field(s, "context") == self.status_context))
+            .map(|s| (field(s, "state"), field(s, "description"))))
+    }
+
     pub async fn ensure_label(&self, name: &str, color: &str) -> Result<ApiResponse, GitHubError> {
         self.request(
             Method::POST,

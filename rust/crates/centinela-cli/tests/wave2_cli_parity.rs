@@ -120,6 +120,7 @@ fn init_scaffolds_config_and_workflow_across_modes() {
     // It never calls a model, so it gets no AI credential.
     assert!(!reviews.contains("_API_KEY"), "{reviews}");
     let shipped = repo_root().join(".github/workflows/centinela-reviews.yml");
+    assert!(reviews.contains("ast-grep: 'true'"), "{reviews}");
     let job = |text: &str| text.split_once("    secrets:").map_or(text, |(job, _)| job).to_owned();
     let without_comments = |text: &str| -> Vec<String> {
         let lines = job(text);
@@ -185,6 +186,7 @@ fn the_shipped_workflows_update_the_status_after_a_fork_review() {
         assert_eq!(status, "ok", "{detail}");
         assert!(!follow_up.contains("actions/checkout"), "{follow_up}");
         assert!(!follow_up.contains("download-artifact"), "{follow_up}");
+        assert!(follow_up.contains("ast-grep: 'true'"), "{follow_up}");
         // Listening to its own name could make it start itself.
         assert!(follow_up.starts_with("name: Centinela reviews\n"), "{follow_up}");
     }
@@ -221,6 +223,9 @@ fn doctor_warns_when_a_fork_review_would_not_update_the_status() {
         (main(target, "'PR checks'", ""), Some(follows("\n      - \"PR checks\"", "")), None),
         (main(target, "Centinela", with), Some(follows("[Centinela]", "")), Some(ast_grep)),
         (main(target, "Centinela", with), Some(follows("[Centinela]", with)), None),
+        // GitHub compares a branch filter with the branch of the fork.
+        (main(target, "Centinela", ""), Some(follows("[Centinela]\n    branches: [main]", "")), Some(missing)),
+        (main(target, "Centinela", ""), Some(follows("[Centinela]\n    branches-ignore: [x]", "")), Some(missing)),
         // Pull requests from forks are not reviewed on `pull_request`.
         (main("pull_request", "Centinela", ""), None, None),
     ] {

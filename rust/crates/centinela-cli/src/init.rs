@@ -126,8 +126,10 @@ const REUSABLE_JOB: &str = r"jobs:
 /// The workflow that updates the result after a review of a fork's pull request, whose own run
 /// gets a read-only token. It gets no AI credential.
 fn build_reviews_workflow() -> String {
+    // Without ast-grep it could not tell what the first run found with `rules.astGrep`.
+    let job = REUSABLE_JOB.replace("    secrets:", "    with:\n      ast-grep: 'true'\n    secrets:");
     format!(
-        "name: Centinela reviews\n\n# A review of a fork's pull request gets a read-only token, so this run updates its result.\non:\n  workflow_run:\n    workflows: [Centinela]\n    types: [completed]\n\npermissions: {{}}\n\n{REUSABLE_JOB}"
+        "name: Centinela reviews\n\n# A review of a fork's pull request gets a read-only token, so this run updates its result.\non:\n  workflow_run:\n    workflows: [Centinela]\n    types: [completed]\n\npermissions: {{}}\n\n{job}"
     )
 }
 

@@ -1,7 +1,7 @@
 name: Centinela reviews
 
 # Copy to .github/workflows/centinela-reviews.yml, next to centinela.yml. A review of a fork's
-# pull request gets a read-only token, so this run updates the status after it, with no AI.
+# pull request gets a read-only token, so this run updates the status after it, and nothing else.
 # It has a write token: never add a checkout of PR code or read artifacts of the first run here.
 on:
   workflow_run:
@@ -24,14 +24,14 @@ jobs:
     permissions:
       contents: read
       checks: read
-      issues: write
-      pull-requests: write
+      issues: read
+      pull-requests: read
       statuses: write
     steps:
-      # Pass the same `typos` and `ast-grep` inputs as centinela.yml. With `rules.astGrep` and no
-      # ast-grep here, the status fails until `/centinela recheck`.
       - uses: centinela-dev/centinela@v2
         with:
+          # With `rules.astGrep` and no ast-grep, a review would make the status fail.
+          ast-grep: 'true'
           shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
           app-client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}
           app-private-key: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
