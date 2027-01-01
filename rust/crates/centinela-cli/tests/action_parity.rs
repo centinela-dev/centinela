@@ -2009,7 +2009,7 @@ async fn a_reviewer_is_looked_up_only_when_it_can_change_the_result() {
 const APPROVED: &str = "triage: approved";
 
 /// What a run on PR #7 did. Only an approval makes its diff pass.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 struct LabelRun {
     state: Option<String>,
     comment: Option<String>,
@@ -2031,10 +2031,27 @@ async fn label_run(
     saved: Option<&str>,
     timeline: (u16, Value),
 ) -> LabelRun {
+    label_run_with(&[], action, sender, labels, saved, timeline).await
+}
+
+/// `label_run` where each route of `first` wins over the usual one.
+async fn label_run_with(
+    first: &[(&str, &str, u16, Value)],
+    action: &str,
+    sender: &str,
+    labels: &[&str],
+    saved: Option<&str>,
+    timeline: (u16, Value),
+) -> LabelRun {
+    // Dropping a mock server blocks forever once a test has used its tokio budget without a pause.
+    tokio::task::yield_now().await;
     let rule = json!({
         "id": "no-export", "pattern": "export", "message": "No exports.", "severity": "blocking"
     });
     let srv = repo(json!({ "maintainers": ["Listed"], "rules": { "custom": [rule] } })).await;
+    for (verb, at, status, body) in first {
+        route(&srv, verb, &format!("/repos/o/r/{at}"), *status, body.clone()).await;
+    }
     // The saved approval is read back only when it is a hexadecimal SHA.
     let mut pull = pull_seven(labels);
     pull["head"]["sha"] = json!("abc1");
@@ -2068,9 +2085,16 @@ async fn label_run(
     if action.ends_with("labeled") {
         payload["label"] = json!({ "name": APPROVED });
     }
+    let mut kind = "pull_request_target";
+    if action.starts_with("/centinela") {
+        kind = "issue_comment";
+        payload = command_event(action, "CONTRIBUTOR");
+        payload["issue"]["number"] = json!(7);
+        payload["comment"]["user"]["login"] = json!(sender);
+    }
     // Several tests run this at once, and each payload file needs its own name.
     let name = format!("label-run-{}", srv.address().port());
-    event(&srv, &name, "pull_request_target", payload, &[]);
+    event(&srv, &name, kind, payload, &[]);
     let all = srv.received_requests().await.unwrap();
     let mut run = LabelRun::default();
     for r in &all {
@@ -2151,14 +2175,102 @@ async fn the_comment_keeps_saying_why_the_label_did_not_count() {
     let first = label_run("labeled", "triager", &[APPROVED], None, labeled_by(&[])).await;
     let body = first.comment.unwrap();
     // Removing the label starts another run when Centinela uses an App.
+    let unchanged = LabelRun { state: Some("failure".to_owned()), ..LabelRun::default() };
     let after = label_run("unlabeled", "app[bot]", &[], Some(&body), labeled_by(&[])).await;
-    assert_eq!(after, LabelRun::default());
+    assert_eq!(after, unchanged);
+    // The author may ask for another review, which writes the comment again.
+    let recheck =
+        label_run("/centinela recheck", "contrib", &[], Some(&body), labeled_by(&[])).await;
+    assert!(recheck.explains(), "{recheck:?}");
     // Added again, or still there because the first run was cancelled before removing it.
     for (action, sender) in [("labeled", "triager"), ("edited", "contrib")] {
         let again = label_run(action, sender, &[APPROVED], Some(&body), labeled_by(&[])).await;
-        assert_eq!(again, LabelRun { label_removed: true, ..LabelRun::default() }, "{action}");
+        assert_eq!(again, LabelRun { label_removed: true, ..unchanged.clone() }, "{action}");
     }
     let approved = label_run("labeled", "writer", &[APPROVED], Some(&body), labeled_by(&[])).await;
     assert_eq!(approved.state.as_deref(), Some("success"));
     assert!(!approved.explains() && !approved.label_removed, "{approved:?}");
+}
+
+#[tokio::test]
+async fn a_status_that_could_not_be_written_is_written_by_the_next_run() {
+    let refused = [("POST", "statuses/abc1", 422, json!({}))];
+    let none = || labeled_by(&[]);
+    let first = label_run("labeled", "writer", &[APPROVED], None, none()).await;
+    let approved = first.comment.unwrap();
+    // A failing status goes first: the comment must not say the work is done without it.
+    let broken =
+        label_run_with(&refused, "labeled", "triager", &[APPROVED], Some(&approved), none()).await;
+    assert_eq!((broken.state.as_deref(), &broken.comment), (Some("failure"), &None));
+    let next =
+        label_run("edited", "contrib", &[APPROVED], Some(&approved), labeled_by(&["triager"])).await;
+    assert_eq!(next.state.as_deref(), Some("failure"), "{next:?}");
+    assert!(next.explains() && next.label_removed, "{next:?}");
+
+    // A passing one goes after the comment, and the next run writes it although nothing changed.
+    let broken = label_run_with(&refused, "labeled", "writer", &[APPROVED], None, none()).await;
+    let body = broken.comment.unwrap();
+    let writer = || labeled_by(&["writer"]);
+    for (live, written) in [
+        (json!([]), true),
+        (json!([{ "context": "centinela", "state": "failure" }]), true),
+        (json!([{ "context": "ci", "state": "success" }]), true),
+        (json!([{ "context": "centinela", "state": "success" }]), false),
+    ] {
+        let statuses = [("GET", "commits/abc1/statuses", 200, live.clone())];
+        let next =
+            label_run_with(&statuses, "edited", "contrib", &[APPROVED], Some(&body), writer()).await;
+        assert_eq!(next.state.as_deref(), written.then_some("success"), "{live}");
+        assert_eq!(next.comment, None, "{live}");
+    }
+}
+
+/// A run on PR #7 with the label of a maintainer on it, whoever gave the saved approval.
+async fn review_run(reviews: (u16, Value), action: &str, saved: Option<&str>) -> LabelRun {
+    let reviews = [("GET", "pulls/7/reviews", reviews.0, reviews.1)];
+    let timeline = labeled_by(&["writer"]);
+    label_run_with(&reviews, action, "writer", &[APPROVED], saved, timeline).await
+}
+
+#[tokio::test]
+async fn the_label_does_not_keep_an_approval_that_came_from_a_review() {
+    let review = |state: &str| {
+        let mut review = head_review("writer", "MEMBER", state);
+        review["commit_id"] = json!("abc1");
+        review
+    };
+    let approved = (200, json!([review("APPROVED")]));
+    let dismissed = (200, json!([review("DISMISSED")]));
+    let changes = (200, json!([review("APPROVED"), review("CHANGES_REQUESTED")]));
+    let first = review_run(approved.clone(), "edited", None).await;
+    assert_eq!(first.state.as_deref(), Some("success"));
+    let by_review = first.comment.unwrap();
+    // Adding the label on the same content makes the approval its own.
+    let labeled = review_run(approved, "labeled", Some(&by_review)).await;
+    let by_label = labeled.comment.unwrap();
+    for reviews in [&dismissed, &changes] {
+        // The label was there since before the review, for example since the draft.
+        let after = review_run(reviews.clone(), "edited", Some(&by_review)).await;
+        assert_eq!(after.state.as_deref(), Some("failure"), "{reviews:?}");
+        assert!(after.label_removed && !after.explains(), "{after:?}");
+        let after = review_run(reviews.clone(), "edited", Some(&by_label)).await;
+        assert_eq!(after.state.as_deref(), Some("success"), "{reviews:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_older_marker_keeps_its_approval_only_when_no_review_can_have_given_it() {
+    let first = label_run("labeled", "writer", &[APPROVED], None, labeled_by(&[])).await;
+    let marker = first.comment.unwrap().replacen(" label=1 open=0", "", 1);
+    assert!(marker.contains("approved=abc1 tree=7ee1 seen="), "{marker}");
+    for (status, state, expected) in [
+        (200, "COMMENTED", "success"),
+        (200, "DISMISSED", "failure"),
+        (500, "COMMENTED", "failure"),
+    ] {
+        let mut review = head_review("writer", "MEMBER", state);
+        review["commit_id"] = json!("abc1");
+        let after = review_run((status, json!([review])), "edited", Some(&marker)).await;
+        assert_eq!(after.state.as_deref(), Some(expected), "{status} {state}");
+    }
 }

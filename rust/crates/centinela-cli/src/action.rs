@@ -727,6 +727,26 @@ async fn label_from_maintainer(options: &RunOptions, label: &str) -> bool {
     is_verified_maintainer(&options.client, login.as_deref(), None, &options.config).await
 }
 
+/// Whether the label gave the saved approval. Markers of older versions do not say it, so there the
+/// approval is the label's only when no review can have given it.
+fn saved_by_label(previous: &ParsedMarker, reviews: Option<&[Value]>) -> bool {
+    let from_review = |r: &Value| {
+        r.get("commit_id").and_then(Value::as_str) == previous.approved.as_deref()
+            && matches!(r.get("state").and_then(Value::as_str), Some("APPROVED" | "DISMISSED"))
+    };
+    previous.by_label
+        || (previous.open.is_none() && reviews.is_some_and(|all| !all.iter().any(from_review)))
+}
+
+/// The status for a review with `open` items to resolve.
+fn status_for(approved: bool, open: usize) -> (&'static str, String) {
+    match (approved, open) {
+        (true, _) => ("success", "Approved by a maintainer".to_owned()),
+        (false, 0) => ("success", "Automated checks passed".to_owned()),
+        _ => ("failure", format!("{open} item(s) to resolve before review")),
+    }
+}
+
 /// The head SHA when a maintainer review approves it. The association only picks the reviews to
 /// weigh: it also covers read-only access, so an approval counts only with a verified permission.
 async fn native_review_approval_for(
@@ -1763,13 +1783,16 @@ pub async fn triage_pull_request(
                 .is_some_and(|b| b.starts_with(AI_MARKER))
     });
     let previous = existing_body.and_then(parse_marker);
-    let pr_reviews = client.reviews(number).await.unwrap_or_default();
+    let reviews = client.reviews(number).await.ok();
+    let pr_reviews = reviews.as_deref().unwrap_or_default();
+    // Only an approval the label gave can outlive a review that is withdrawn.
+    let saved_approval = previous.as_ref().filter(|p| saved_by_label(p, reviews.as_deref()));
 
     let mut labeled_approval = approval_for(
         &labels,
         config,
         head_sha,
-        previous.as_ref().and_then(|p| p.approved.as_deref()),
+        saved_approval.and_then(|p| p.approved.as_deref()),
         options.action.as_deref(),
         options.event_head_sha.as_deref(),
         options.event_label.as_deref(),
@@ -1779,19 +1802,18 @@ pub async fn triage_pull_request(
         .and_then(Value::as_str)
         .unwrap_or("centinela: approved");
     let labeled = labels.iter().any(|l| l == override_label);
-    let saved = labeled
-        && previous
-            .as_ref()
-            .is_some_and(|p| p.approved.is_some() && p.tree.is_some());
-    // A saved approval may come from a review withdrawn since, so the label is checked every time.
+    let saved =
+        labeled && saved_approval.is_some_and(|p| p.approved.is_some() && p.tree.is_some());
+    // Someone else may have added the label again since, so it is checked every time.
     let label_rejected = (labeled_approval.is_some() || saved)
         && !label_from_maintainer(options, override_label).await;
     if label_rejected {
         labeled_approval = None;
     }
+    let mut approved_by_label = labeled_approval.is_some();
     let mut approved_sha = match labeled_approval {
         Some(sha) => Some(sha),
-        None => native_review_approval_for(client, &pr_reviews, head_sha, config).await,
+        None => native_review_approval_for(client, pr_reviews, head_sha, config).await,
     };
     let carry = saved && !label_rejected && approved_sha.is_none();
     let tree = if approved_sha.is_some() || carry {
@@ -1807,12 +1829,7 @@ pub async fn triage_pull_request(
     let carrying = carry
         && tree.is_some()
         && previous.as_ref().and_then(|p| p.tree.as_deref()) == tree.as_deref();
-    if labeled && !label_rejected && approved_sha.is_none() && !carrying && !options.dry_run {
-        client
-            .remove_label(number, override_label)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
+    let mut drop_label = label_rejected || (labeled && approved_sha.is_none() && !carrying);
 
     let opt_in = config
         .get("optInLabel")
@@ -1825,7 +1842,8 @@ pub async fn triage_pull_request(
         .collect();
     key_labels.push(
         approved_sha
-            .clone()
+            .as_ref()
+            .map(|sha| if approved_by_label { sha.clone() } else { format!("review:{sha}") })
             .or_else(|| carrying.then(|| format!("tree:{}", tree.as_deref().unwrap_or(""))))
             .unwrap_or_default(),
     );
@@ -1840,11 +1858,26 @@ pub async fn triage_pull_request(
     key_labels.push("label-rejected".to_owned());
     let rejected_key = key_for(&key_labels)?;
     let saved_key = existing_body.and_then(read_marker);
-    // Once the label is gone, the comment keeps saying why until the content changes.
-    let explained = saved_key.as_ref() == Some(&rejected_key);
-    let key = if label_rejected { rejected_key } else { plain_key };
-    if (explained || saved_key.as_ref() == Some(&key)) && !options.force && !options.recheck {
-        if label_rejected && !options.dry_run {
+    // Once the label is gone, the comment keeps saying why until the content or approval changes.
+    let show_rejected = label_rejected || saved_key.as_ref() == Some(&rejected_key);
+    let key = if show_rejected { rejected_key } else { plain_key };
+    let saved_open = previous.as_ref().and_then(|p| p.open);
+    if let Some(open) = saved_open
+        && saved_key.as_ref() == Some(&key)
+        && !options.force
+        && !options.recheck
+    {
+        // The run that saved this comment may have stopped before it wrote the status.
+        let (state, description) = status_for(approved_sha.is_some(), open);
+        if !options.dry_run
+            && client.status_state(head_sha).await.ok().flatten().as_deref() != Some(state)
+        {
+            client
+                .set_status(head_sha, state, &description)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        if drop_label && !options.dry_run {
             client
                 .remove_label(number, override_label)
                 .await
@@ -2029,11 +2062,9 @@ pub async fn triage_pull_request(
     if carrying {
         if carry_approval(previous.as_ref(), tree.as_deref(), &findings) {
             approved_sha = Some(head_sha.to_owned());
-        } else if !options.dry_run {
-            client
-                .remove_label(number, override_label)
-                .await
-                .map_err(|e| e.to_string())?;
+            approved_by_label = true;
+        } else {
+            drop_label = true;
         }
     }
 
@@ -2255,7 +2286,7 @@ pub async fn triage_pull_request(
             .map(read_ai_run_timestamps)
             .unwrap_or_default();
         let quota = check_auto_review_quota(
-            &pr_reviews,
+            pr_reviews,
             &runs,
             options.bot_login.as_deref(),
             now,
@@ -2287,6 +2318,12 @@ pub async fn triage_pull_request(
         }
     }
 
+    let open_items = if result.state == "failure" {
+        findings.iter().filter(|f| f.severity != "suggestion").count()
+    } else {
+        0
+    };
+    let (_, description) = status_for(approved, open_items);
     let walkthrough = build_walkthrough(&files, &effective, language);
     let body = render_comment(&RenderCommentInput {
         kind: "pr".to_owned(),
@@ -2299,7 +2336,9 @@ pub async fn triage_pull_request(
         rules_version: options.version.clone(),
         approved,
         approved_sha: approved_sha.clone(),
-        label_rejected,
+        label_rejected: show_rejected,
+        approved_by_label,
+        open_items: Some(open_items),
         tree: approved.then_some(tree).flatten(),
         seen: compared.seen,
         resolved: compared.resolved,
@@ -2311,17 +2350,6 @@ pub async fn triage_pull_request(
         stack: packs,
         ai_budget_notice,
     });
-
-    let non_sugg = findings.iter().filter(|f| f.severity != "suggestion").count();
-    let description = if result.state == "success" {
-        if approved {
-            "Approved by a maintainer".to_owned()
-        } else {
-            "Automated checks passed".to_owned()
-        }
-    } else {
-        format!("{non_sugg} item(s) to resolve before review")
-    };
 
     if options.dry_run {
         log(format!(
@@ -2394,6 +2422,15 @@ pub async fn triage_pull_request(
         return Ok(None);
     }
 
+    // A failing status goes before the comment and a passing one after it, so a run that stops in
+    // between never leaves a status that is too good.
+    let failing = result.state == "failure";
+    if failing {
+        client
+            .set_status(head_sha, result.state, &description)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     client
         .upsert_comment(number, existing_id, &body)
         .await
@@ -2409,10 +2446,12 @@ pub async fn triage_pull_request(
         managed.push(r.to_owned());
     }
     sync_labels(client, number, &labels, &wanted, &managed).await?;
-    client
-        .set_status(head_sha, result.state, &description)
-        .await
-        .map_err(|e| e.to_string())?;
+    if !failing {
+        client
+            .set_status(head_sha, result.state, &description)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     log(format!(
         "#{number} reviewed: {} ({} findings)",
         result.state,
@@ -2457,7 +2496,7 @@ pub async fn triage_pull_request(
     }
 
     // Last, because removing it can start a run that cancels this one.
-    if label_rejected {
+    if drop_label {
         client
             .remove_label(number, override_label)
             .await
@@ -3345,6 +3384,8 @@ pub async fn triage_issue(
             approved: false,
             approved_sha: None,
             label_rejected: false,
+            approved_by_label: false,
+            open_items: None,
             tree: None,
             seen: compared.seen,
             resolved: compared.resolved,

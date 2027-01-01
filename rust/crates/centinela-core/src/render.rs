@@ -1041,6 +1041,10 @@ pub struct RenderCommentInput {
     /// The approval label was there, but not from a verified maintainer.
     #[serde(default)]
     pub label_rejected: bool,
+    #[serde(default)]
+    pub approved_by_label: bool,
+    /// Items that make the status fail, kept so a later run can write the same status again.
+    pub open_items: Option<usize>,
     pub tree: Option<String>,
     #[serde(default)]
     pub seen: Vec<String>,
@@ -1096,7 +1100,9 @@ pub fn render_comment(input: &RenderCommentInput) -> String {
                 &input.key,
                 input.approved_sha.as_deref(),
                 input.tree.as_deref(),
-                &input.seen
+                &input.seen,
+                input.approved_by_label,
+                input.open_items,
             )
         ),
         optional: false,

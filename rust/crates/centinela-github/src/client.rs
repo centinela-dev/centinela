@@ -1247,6 +1247,16 @@ impl GitHubClient {
         .await
     }
 
+    /// State of the newest status Centinela wrote on a commit. GitHub lists the newest first.
+    pub async fn status_state(&self, sha: &str) -> Result<Option<String>, GitHubError> {
+        let statuses = self.paginate(&format!("/{{repo}}/commits/{sha}/statuses"), 100).await?;
+        Ok(statuses
+            .iter()
+            .find(|s| s.get("context").and_then(Value::as_str) == Some(self.status_context.as_str()))
+            .and_then(|s| s.get("state").and_then(Value::as_str))
+            .map(ToOwned::to_owned))
+    }
+
     pub async fn ensure_label(&self, name: &str, color: &str) -> Result<ApiResponse, GitHubError> {
         self.request(
             Method::POST,

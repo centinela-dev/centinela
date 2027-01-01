@@ -67,6 +67,10 @@ pub struct ParsedMarker {
     pub approved: Option<String>,
     pub tree: Option<String>,
     pub seen: Option<Vec<String>>,
+    /// The approval came from the label, not from a review.
+    pub by_label: bool,
+    /// Items that made the status fail. Markers of older versions do not have it.
+    pub open: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -523,6 +527,8 @@ pub fn marker_for(
     approved: Option<&str>,
     tree: Option<&str>,
     seen: &[String],
+    by_label: bool,
+    open: Option<usize>,
 ) -> String {
     let mut fields = vec![format!("key={key}")];
     if let Some(app) = approved.filter(|s| !s.is_empty()) {
@@ -530,6 +536,12 @@ pub fn marker_for(
         if let Some(tr) = tree.filter(|s| !s.is_empty()) {
             fields.push(format!("tree={tr}"));
         }
+        if by_label {
+            fields.push("label=1".to_owned());
+        }
+    }
+    if let Some(open) = open {
+        fields.push(format!("open={open}"));
     }
     fields.push(format!("seen={}", seen.join(",")));
     format!("<!-- {MARKER} {} -->", fields.join(" "))
@@ -571,6 +583,8 @@ pub fn parse_marker(text: &str) -> Option<ParsedMarker> {
         approved,
         tree,
         seen,
+        by_label: fields.get("label") == Some(&"1"),
+        open: fields.get("open").and_then(|v| v.parse().ok()),
     })
 }
 
@@ -660,12 +674,15 @@ mod tests {
 
     #[test]
     fn marker_round_trips() {
-        let m = marker_for("abcd1234", Some("feedface"), Some("12345678"), &["aa11".into(), "bb22".into()]);
+        let m = marker_for("abcd1234", Some("feedface"), Some("12345678"), &["aa11".into(), "bb22".into()], true, Some(12));
         let parsed = parse_marker(&m).expect("parsed marker");
         assert_eq!(parsed.key, "abcd1234");
         assert_eq!(parsed.approved.as_deref(), Some("feedface"));
         assert_eq!(parsed.tree.as_deref(), Some("12345678"));
         assert_eq!(parsed.seen, Some(vec!["aa11".into(), "bb22".into()]));
+        assert_eq!((parsed.by_label, parsed.open), (true, Some(12)));
+        let old = parse_marker("<!-- centinela key=ab approved=cd seen= -->").expect("old marker");
+        assert_eq!((old.by_label, old.open), (false, None));
     }
 
     #[test]
