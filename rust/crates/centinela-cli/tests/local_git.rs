@@ -266,7 +266,7 @@ fn repository_text_never_reaches_the_terminal_with_raw_controls() {
     let dir = repo.to_str().unwrap();
     // The first config is an error, and the second one only a warning.
     for text in [
-        r#"{"k\u001b[2J\u009b\u007f\n[OK  ] forged": 1}"#,
+        r#"{"k\u001b[2J\u009b\u007f\r\n[OK  ] forged": 1}"#,
         r#"{"rules": {"custom": [{"id": "a", "severity": "suggestion", "message": "b", "pattern": "(?=a)\u001b\\[2J\u009b\u007f"}]}}"#,
     ] {
         fs::write(&config, text).unwrap();
@@ -274,11 +274,16 @@ fn repository_text_never_reaches_the_terminal_with_raw_controls() {
             &["review", "--dir", dir][..],
             &["doctor", "--dir", dir, "--offline"],
             &["doctor", "--dir", dir, "--offline", "--json"],
+            &["check-config", config.to_str().unwrap()],
         ] {
             let out = centinela(args, "");
-            assert!(out.contains("[2J"), "{args:?} {text}: {out:?}");
-            assert!(!out.contains(['\u{1b}', '\u{9b}', '\u{7f}']), "{args:?} {text}: {out:?}");
-            assert!(args[0] == "review" || !out.contains("\n[OK  ] forged"), "{args:?}: {out:?}");
+            // `check-config` does not compile the rules, so it has no warning for the second one.
+            let quiet = args[0] == "check-config" && text.contains("rules");
+            assert!(quiet || out.contains("[2J"), "{args:?} {text}: {out:?}");
+            let raw = ['\u{1b}', '\u{9b}', '\u{7f}', '\r'];
+            assert!(!out.contains(raw), "{args:?} {text}: {out:?}");
+            assert!(!out.contains("\n[OK  ] forged"), "{args:?}: {out:?}");
+            assert!(!out.contains("\n    (?=a)"), "{args:?}: {out:?}");
         }
     }
 }

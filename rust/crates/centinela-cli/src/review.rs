@@ -744,13 +744,13 @@ pub fn review_local_repo_with_ai(
                     // The review is already paid for: keep it.
                     Err(err) => eprintln!(
                         "centinela review --ai: verifier failed, keeping every finding: {}",
-                        show_hidden_controls(&err.to_string())
+                        terminal_line(&err.to_string())
                     ),
                     Ok(audit) => {
                         if let Some(err) = audit.error {
                             eprintln!(
                                 "centinela review --ai: verifier answer was unusable ({}), keeping every finding",
-                                show_hidden_controls(err)
+                                terminal_line(err)
                             );
                         }
                         verified = audit.findings;
@@ -790,6 +790,11 @@ pub fn review_local_repo_with_ai(
         findings,
         ai_findings,
     })
+}
+
+/// One line that is safe to print, whatever repository text it holds.
+pub(crate) fn terminal_line(text: &str) -> String {
+    show_hidden_controls(&one_line(text))
 }
 
 /// JSON leaves DEL and the C1 controls raw, and a terminal can run them. They only occur inside
@@ -912,11 +917,11 @@ pub fn run_review(args: &[String]) -> ExitCode {
         base,
         ConfigInput::Path(parsed.value("config")),
         parsed.flag("ai"),
-        &mut |w| eprintln!("{}", show_hidden_controls(&w)),
+        &mut |w| eprintln!("{}", terminal_line(&w)),
     ) {
         Ok(r) => r,
         Err(err) => {
-            eprintln!("{}", show_hidden_controls(&err));
+            eprintln!("{}", terminal_line(&err));
             return ExitCode::from(1);
         }
     };
