@@ -3,12 +3,13 @@
 use crate::args::parse_args;
 use crate::git;
 use crate::process::{Captured, capture, unicode_env};
-use crate::review::ConfigInput;
+use crate::review::{ConfigInput, escape_json_controls};
 use centinela_ai::providers::{
     ProviderEnv, invalid_provider_setting, resolve_provider, retired_provider_setting,
 };
 use centinela_core::checks::unsupported_pattern_warnings;
 use centinela_core::config::{parse_config_with_warn, resolve_config};
+use centinela_core::core::{one_line, show_hidden_controls};
 use centinela_core::event_policy::{policy_covers_workflow, strip_yaml_comments, workflow_events};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -798,7 +799,7 @@ pub fn diagnose_repo(
 
 pub fn format_doctor_report(report: &DoctorReport, as_json: bool) -> String {
     if as_json {
-        return serde_json::to_string_pretty(report).unwrap_or_default();
+        return escape_json_controls(&serde_json::to_string_pretty(report).unwrap_or_default());
     }
     let mut lines = vec![format!("centinela doctor v{}", report.version)];
     for c in &report.checks {
@@ -808,7 +809,7 @@ pub fn format_doctor_report(report: &DoctorReport, as_json: bool) -> String {
             "fail" => "FAIL",
             other => other,
         };
-        lines.push(format!("[{icon}] {}: {}", c.name, c.detail));
+        lines.push(format!("[{icon}] {}: {}", c.name, show_hidden_controls(&one_line(&c.detail))));
     }
     let fails = report.checks.iter().filter(|c| c.status == "fail").count();
     let warns = report.checks.iter().filter(|c| c.status == "warn").count();

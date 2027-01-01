@@ -743,12 +743,14 @@ pub fn review_local_repo_with_ai(
                 match audit {
                     // The review is already paid for: keep it.
                     Err(err) => eprintln!(
-                        "centinela review --ai: verifier failed, keeping every finding: {err}"
+                        "centinela review --ai: verifier failed, keeping every finding: {}",
+                        show_hidden_controls(&err.to_string())
                     ),
                     Ok(audit) => {
                         if let Some(err) = audit.error {
                             eprintln!(
-                                "centinela review --ai: verifier answer was unusable ({err}), keeping every finding"
+                                "centinela review --ai: verifier answer was unusable ({}), keeping every finding",
+                                show_hidden_controls(err)
                             );
                         }
                         verified = audit.findings;
@@ -792,7 +794,7 @@ pub fn review_local_repo_with_ai(
 
 /// JSON leaves DEL and the C1 controls raw, and a terminal can run them. They only occur inside
 /// strings, where an escape decodes to the same value.
-fn escape_json_controls(json: &str) -> String {
+pub(crate) fn escape_json_controls(json: &str) -> String {
     let mut out = String::with_capacity(json.len());
     for c in json.chars() {
         if matches!(c, '\u{7f}'..='\u{9f}') {
@@ -910,11 +912,11 @@ pub fn run_review(args: &[String]) -> ExitCode {
         base,
         ConfigInput::Path(parsed.value("config")),
         parsed.flag("ai"),
-        &mut |w| eprintln!("{w}"),
+        &mut |w| eprintln!("{}", show_hidden_controls(&w)),
     ) {
         Ok(r) => r,
         Err(err) => {
-            eprintln!("{err}");
+            eprintln!("{}", show_hidden_controls(&err));
             return ExitCode::from(1);
         }
     };

@@ -256,3 +256,29 @@ fn linked_worktree_and_subdirectory_still_review() {
         assert!(review.contains("sub/a.js"), "{review}");
     }
 }
+
+#[test]
+fn repository_text_never_reaches_the_terminal_with_raw_controls() {
+    let temp = Temp::new("controls");
+    let repo = temp.repo();
+    fs::create_dir_all(repo.join(".github")).unwrap();
+    let config = repo.join(".github/centinela.json");
+    let dir = repo.to_str().unwrap();
+    // The first config is an error, and the second one only a warning.
+    for text in [
+        r#"{"k\u001b[2J\u009b\u007f\n[OK  ] forged": 1}"#,
+        r#"{"rules": {"custom": [{"id": "a", "severity": "suggestion", "message": "b", "pattern": "(?=a)\u001b\\[2J\u009b\u007f"}]}}"#,
+    ] {
+        fs::write(&config, text).unwrap();
+        for args in [
+            &["review", "--dir", dir][..],
+            &["doctor", "--dir", dir, "--offline"],
+            &["doctor", "--dir", dir, "--offline", "--json"],
+        ] {
+            let out = centinela(args, "");
+            assert!(out.contains("[2J"), "{args:?} {text}: {out:?}");
+            assert!(!out.contains(['\u{1b}', '\u{9b}', '\u{7f}']), "{args:?} {text}: {out:?}");
+            assert!(args[0] == "review" || !out.contains("\n[OK  ] forged"), "{args:?}: {out:?}");
+        }
+    }
+}
