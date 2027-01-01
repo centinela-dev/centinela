@@ -13,6 +13,8 @@ use url::{Origin, Url};
 
 pub const DEFAULT_API_BASE: &str = "https://api.github.com";
 const MAX_REDIRECTS: usize = 5;
+/// A timeline this long may be cut: GitHub lists the oldest entries first.
+pub const TIMELINE_LIMIT: usize = 1000;
 
 /// Percent-encodes a string matching JavaScript's `encodeURIComponent`.
 pub fn encode_uri_component(input: &str) -> String {
@@ -1146,7 +1148,7 @@ impl GitHubClient {
     }
 
     pub async fn timeline(&self, number: u64) -> Result<Vec<Value>, GitHubError> {
-        self.paginate(&format!("/{{repo}}/issues/{number}/timeline"), 1000)
+        self.paginate(&format!("/{{repo}}/issues/{number}/timeline"), TIMELINE_LIMIT)
             .await
     }
 

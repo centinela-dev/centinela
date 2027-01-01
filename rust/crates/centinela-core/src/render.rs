@@ -1038,6 +1038,9 @@ pub struct RenderCommentInput {
     #[serde(default)]
     pub approved: bool,
     pub approved_sha: Option<String>,
+    /// The approval label was there, but not from a verified maintainer.
+    #[serde(default)]
+    pub label_rejected: bool,
     pub tree: Option<String>,
     #[serde(default)]
     pub seen: Vec<String>,
@@ -1186,6 +1189,24 @@ pub fn render_comment(input: &RenderCommentInput) -> String {
                 "> Un mantenedor aprobó los puntos pendientes.".into()
             } else {
                 "> A maintainer approved the open items.".into()
+            },
+            optional: false,
+            keep_priority: 0,
+        });
+    }
+
+    if input.label_rejected {
+        let label = input
+            .config
+            .get("overrideLabel")
+            .and_then(Value::as_str)
+            .unwrap_or("centinela: approved");
+        sections.push(BudgetSection {
+            key: "label-rejected".into(),
+            text: if es {
+                format!("> La etiqueta `{label}` no contó como aprobación y se retiró: no se pudo confirmar que quien la agregó tenga permiso de escritura en este repositorio. Un mantenedor puede agregarla de nuevo o aprobar la pull request con una revisión.")
+            } else {
+                format!("> The `{label}` label did not count as an approval and was removed: write access to this repository could not be confirmed for the person who added it. A maintainer can add it again or approve the pull request with a review.")
             },
             optional: false,
             keep_priority: 0,
@@ -1406,6 +1427,24 @@ mod tests {
     #[test]
     fn tu_formality_has_zero_coverage_gaps() {
         assert!(tu_coverage_gaps().is_empty());
+    }
+
+    #[test]
+    fn a_rejected_approval_label_is_explained_in_both_languages() {
+        for (language, text) in [
+            ("en", "> The `ok to merge` label did not count as an approval and was removed"),
+            ("es", "> La etiqueta `ok to merge` no contó como aprobación y se retiró"),
+        ] {
+            for rejected in [true, false] {
+                let input = serde_json::from_value(serde_json::json!({
+                    "kind": "pr", "repo": "o/r", "config": { "overrideLabel": "ok to merge" },
+                    "author": "a", "language": language, "key": "abc", "rulesVersion": "1",
+                    "labelRejected": rejected
+                }))
+                .unwrap();
+                assert_eq!(render_comment(&input).contains(text), rejected, "{language}");
+            }
+        }
     }
 
     #[test]

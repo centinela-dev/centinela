@@ -1087,24 +1087,28 @@ async fn the_ai_triage_label_runs_ai_and_is_removed_even_when_the_model_fails() 
 }
 
 /// Pull request #7 with the given changed files and base tree, and nothing else on it.
-async fn mount_pr(srv: &MockServer, files: Value, tree: Value) {
-    let pr = json!({
+fn pull_seven(labels: &[&str]) -> Value {
+    let labels: Vec<Value> = labels.iter().map(|name| json!({ "name": name })).collect();
+    json!({
         "number": 7,
         "state": "open",
         "title": "fix(core): guard null input",
         "body": "",
         "author_association": "CONTRIBUTOR",
         "user": { "login": "contrib", "type": "User" },
-        "labels": [],
+        "labels": labels,
         "changed_files": 1,
         "commits": 1,
         "base": { "sha": "base1", "ref": "trunk", "repo": { "full_name": "o/r" } },
         "head": { "sha": "head1", "repo": { "full_name": "contrib/r" } }
-    });
+    })
+}
+
+async fn mount_pr(srv: &MockServer, files: Value, tree: Value) {
     let commits =
         json!([{ "sha": "head1", "commit": { "message": "fix(core): guard null input" } }]);
     for (at, body) in [
-        ("pulls/7", pr),
+        ("pulls/7", pull_seven(&[])),
         (
             "collaborators/contrib/permission",
             json!({ "permission": "read" }),
@@ -2000,4 +2004,161 @@ async fn a_reviewer_is_looked_up_only_when_it_can_change_the_result() {
             status_after_reviews("lookups", config, reviews.clone(), &permissions).await;
         assert_eq!((state.as_str(), asked), (expected, lookups.to_vec()), "{reviews}");
     }
+}
+
+const APPROVED: &str = "triage: approved";
+
+/// What a run on PR #7 did. Only an approval makes its diff pass.
+#[derive(Debug, Default, PartialEq)]
+struct LabelRun {
+    state: Option<String>,
+    comment: Option<String>,
+    label_removed: bool,
+    timeline_reads: usize,
+}
+
+impl LabelRun {
+    fn explains(&self) -> bool {
+        self.comment.as_deref().is_some_and(|c| c.contains("did not count as an approval"))
+    }
+}
+
+/// Runs `action` by `sender` on PR #7. `saved` is the body of the comment Centinela already has.
+async fn label_run(
+    action: &str,
+    sender: &str,
+    labels: &[&str],
+    saved: Option<&str>,
+    timeline: (u16, Value),
+) -> LabelRun {
+    let rule = json!({
+        "id": "no-export", "pattern": "export", "message": "No exports.", "severity": "blocking"
+    });
+    let srv = repo(json!({ "maintainers": ["Listed"], "rules": { "custom": [rule] } })).await;
+    // The saved approval is read back only when it is a hexadecimal SHA.
+    let mut pull = pull_seven(labels);
+    pull["head"]["sha"] = json!("abc1");
+    route(&srv, "GET", "/repos/o/r/pulls/7", 200, pull).await;
+    if let Some(body) = saved {
+        let own = json!([{
+            "id": 70, "user": { "login": "bot[bot]", "type": "Bot" }, "body": body
+        }]);
+        route(&srv, "GET", "/repos/o/r/issues/7/comments", 200, own).await;
+    }
+    route(&srv, "GET", "/repos/o/r/issues/7/timeline", timeline.0, timeline.1).await;
+    let commit = json!({ "tree": { "sha": "7ee1" } });
+    route(&srv, "GET", "/repos/o/r/git/commits/abc1", 200, commit).await;
+    for (login, status, permission) in
+        [("triager", 200, "read"), ("writer", 200, "write"), ("unknown", 500, "write")]
+    {
+        let at = format!("/repos/o/r/collaborators/{login}/permission");
+        route(&srv, "GET", &at, status, json!({ "permission": permission })).await;
+    }
+    let files = json!([changed("src/util.js", "export const y = 2;")]);
+    mount_pr(&srv, files, json!([])).await;
+    let mut payload = json!({
+        "action": action,
+        "sender": { "login": sender },
+        "pull_request": {
+            "number": 7,
+            "base": { "sha": "base1", "ref": "trunk" },
+            "head": { "sha": "abc1" }
+        }
+    });
+    if action.ends_with("labeled") {
+        payload["label"] = json!({ "name": APPROVED });
+    }
+    // Several tests run this at once, and each payload file needs its own name.
+    let name = format!("label-run-{}", srv.address().port());
+    event(&srv, &name, "pull_request_target", payload, &[]);
+    let all = srv.received_requests().await.unwrap();
+    let mut run = LabelRun::default();
+    for r in &all {
+        let sent = |key: &str| Some(r.body_json::<Value>().ok()?[key].as_str()?.to_owned());
+        match (r.method.as_str(), r.url.path()) {
+            ("POST", "/repos/o/r/statuses/abc1") => run.state = sent("state"),
+            ("POST", "/repos/o/r/issues/7/comments")
+            | ("PATCH", "/repos/o/r/issues/comments/70") => run.comment = sent("body"),
+            ("DELETE", at) if at.ends_with("approved") => run.label_removed = true,
+            ("GET", "/repos/o/r/issues/7/timeline") => run.timeline_reads += 1,
+            _ => {}
+        }
+    }
+    run
+}
+
+fn labeled_by(logins: &[&str]) -> (u16, Value) {
+    let events = logins.iter().map(|login| {
+        json!({ "event": "labeled", "label": { "name": APPROVED }, "actor": { "login": login } })
+    });
+    (200, events.collect())
+}
+
+#[tokio::test]
+async fn the_approval_label_counts_only_from_a_verified_maintainer() {
+    for (sender, expected) in [
+        ("triager", "failure"),
+        ("unknown", "failure"),
+        ("", "failure"),
+        ("writer", "success"),
+        ("listed", "success"),
+    ] {
+        // The timeline names a maintainer: the event that adds the label must not ask it.
+        let run = label_run("labeled", sender, &[APPROVED], None, labeled_by(&["writer"])).await;
+        let rejected = expected == "failure";
+        assert_eq!(run.state.as_deref(), Some(expected), "{sender}: {run:?}");
+        assert_eq!((run.explains(), run.label_removed), (rejected, rejected), "{sender}: {run:?}");
+        assert_eq!(run.timeline_reads, 0, "{sender}");
+    }
+}
+
+#[tokio::test]
+async fn a_saved_approval_lasts_while_a_maintainer_added_the_label() {
+    let first = label_run("labeled", "writer", &[APPROVED], None, labeled_by(&[])).await;
+    let body = first.comment.unwrap();
+    // Another key, as after an edited title, so the run does not stop at "unchanged".
+    let key = centinela_core::core::read_marker(&body).unwrap();
+    let saved = body.replacen(&key, &"0".repeat(32), 1);
+    // The same content on a new commit.
+    let carried = saved.replacen("approved=abc1", "approved=abc0", 1);
+    assert_ne!(saved, carried);
+    let mut cut = labeled_by(&["writer"]);
+    cut.1.as_array_mut().unwrap().resize(1000, json!({ "event": "commented" }));
+    for (timeline, expected) in [
+        (labeled_by(&["triager", "writer"]), "success"),
+        (labeled_by(&["writer", "triager"]), "failure"),
+        (labeled_by(&["unknown"]), "failure"),
+        (labeled_by(&[]), "failure"),
+        (cut, "failure"),
+        ((500, json!({})), "failure"),
+    ] {
+        for body in [&saved, &carried] {
+            let run =
+                label_run("edited", "contrib", &[APPROVED], Some(body), timeline.clone()).await;
+            let rejected = expected == "failure";
+            assert_eq!(run.state.as_deref(), Some(expected), "{run:?}");
+            assert_eq!((run.explains(), run.label_removed), (rejected, rejected), "{run:?}");
+        }
+    }
+    // Without a saved approval the label was added for other content, whoever added it.
+    let stale = label_run("edited", "contrib", &[APPROVED], None, labeled_by(&["writer"])).await;
+    assert_eq!(stale.state.as_deref(), Some("failure"));
+    assert!(stale.label_removed && !stale.explains(), "{stale:?}");
+}
+
+#[tokio::test]
+async fn the_comment_keeps_saying_why_the_label_did_not_count() {
+    let first = label_run("labeled", "triager", &[APPROVED], None, labeled_by(&[])).await;
+    let body = first.comment.unwrap();
+    // Removing the label starts another run when Centinela uses an App.
+    let after = label_run("unlabeled", "app[bot]", &[], Some(&body), labeled_by(&[])).await;
+    assert_eq!(after, LabelRun::default());
+    // Added again, or still there because the first run was cancelled before removing it.
+    for (action, sender) in [("labeled", "triager"), ("edited", "contrib")] {
+        let again = label_run(action, sender, &[APPROVED], Some(&body), labeled_by(&[])).await;
+        assert_eq!(again, LabelRun { label_removed: true, ..LabelRun::default() }, "{action}");
+    }
+    let approved = label_run("labeled", "writer", &[APPROVED], Some(&body), labeled_by(&[])).await;
+    assert_eq!(approved.state.as_deref(), Some("success"));
+    assert!(!approved.explains() && !approved.label_removed, "{approved:?}");
 }

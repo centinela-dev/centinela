@@ -75,7 +75,7 @@ use centinela_core::time_util::epoch_ms_to_iso8601;
 use centinela_core::walkthrough::build_walkthrough;
 use centinela_core::workflows::{WorkflowFile, is_workflow_or_action};
 use centinela_github::GitHubError;
-use centinela_github::client::GitHubClient;
+use centinela_github::client::{GitHubClient, TIMELINE_LIMIT};
 use centinela_github::cloud::CloudReporter;
 use centinela_github::oidc::OidcEnv;
 use centinela_github::registry::{NPM_REGISTRY, RegistryInfo, registry_info};
@@ -138,6 +138,7 @@ pub struct ActionTarget {
     pub action: Option<String>,
     pub event_head_sha: Option<String>,
     pub event_label: Option<String>,
+    pub event_sender: Option<String>,
     pub command: Option<CommandTarget>,
     pub conversation: Option<ConversationTarget>,
 }
@@ -171,6 +172,7 @@ pub fn parse_target(
         action: None,
         event_head_sha: None,
         event_label: None,
+        event_sender: None,
         command: None,
         conversation: None,
     };
@@ -264,6 +266,7 @@ pub fn parse_target(
                 action: None,
                 event_head_sha: None,
                 event_label: None,
+                event_sender: None,
                 command: None,
                 conversation: None,
             });
@@ -281,6 +284,7 @@ pub fn parse_target(
                 action: None,
                 event_head_sha: None,
                 event_label: None,
+                event_sender: None,
                 command: Some(CommandTarget {
                     name: "review".to_owned(),
                     manual: true,
@@ -311,6 +315,7 @@ pub fn parse_target(
                 action: None,
                 event_head_sha: None,
                 event_label: None,
+                event_sender: None,
                 command: Some(CommandTarget {
                     name: "triage".to_owned(),
                     manual: true,
@@ -338,6 +343,7 @@ pub fn parse_target(
             action: None,
             event_head_sha: None,
             event_label: None,
+            event_sender: None,
             command: None,
             conversation: None,
         });
@@ -361,6 +367,7 @@ pub fn parse_target(
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
             event_label: None,
+            event_sender: None,
             command: None,
             conversation: None,
         });
@@ -383,6 +390,7 @@ pub fn parse_target(
             action: event.get("action").and_then(Value::as_str).map(ToOwned::to_owned),
             event_head_sha: None,
             event_label: None,
+            event_sender: None,
             command: None,
             conversation: Some(ConversationTarget {
                 is_review_comment: true,
@@ -444,6 +452,7 @@ pub fn parse_target(
             action: event.get("action").and_then(Value::as_str).map(ToOwned::to_owned),
             event_head_sha: None,
             event_label: None,
+            event_sender: None,
             command,
             conversation,
         });
@@ -473,6 +482,10 @@ pub fn parse_target(
             .map(ToOwned::to_owned),
         event_label: event
             .pointer("/label/name")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        event_sender: event
+            .pointer("/sender/login")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned),
         command: None,
@@ -689,6 +702,29 @@ pub fn approval_for(
         return Some(head_sha.to_owned());
     }
     (previous_approved == Some(head_sha)).then(|| head_sha.to_owned())
+}
+
+/// Whether a verified maintainer added the label now on the pull request. The event that adds it
+/// names its sender; on any other event only the timeline tells who did.
+async fn label_from_maintainer(options: &RunOptions, label: &str) -> bool {
+    let added_now =
+        options.action.as_deref() == Some("labeled") && options.event_label.as_deref() == Some(label);
+    let login = if added_now {
+        options.event_sender.clone()
+    } else {
+        // A cut timeline may miss a later change of the label, so it proves nothing.
+        let timeline = options.client.timeline(options.number).await.unwrap_or_default();
+        timeline
+            .iter()
+            .rfind(|e| {
+                e.get("event").and_then(Value::as_str) == Some("labeled")
+                    && e.pointer("/label/name").and_then(Value::as_str) == Some(label)
+            })
+            .filter(|_| timeline.len() < TIMELINE_LIMIT)
+            .and_then(|e| e.pointer("/actor/login").and_then(Value::as_str))
+            .map(ToOwned::to_owned)
+    };
+    is_verified_maintainer(&options.client, login.as_deref(), None, &options.config).await
 }
 
 /// The head SHA when a maintainer review approves it. The association only picks the reviews to
@@ -956,6 +992,7 @@ pub struct RunOptions {
     pub action: Option<String>,
     pub event_head_sha: Option<String>,
     pub event_label: Option<String>,
+    pub event_sender: Option<String>,
     pub git_ref: Option<String>,
     pub repo: String,
     pub env: HashMap<String, String>,
@@ -1728,7 +1765,7 @@ pub async fn triage_pull_request(
     let previous = existing_body.and_then(parse_marker);
     let pr_reviews = client.reviews(number).await.unwrap_or_default();
 
-    let labeled_approval = approval_for(
+    let mut labeled_approval = approval_for(
         &labels,
         config,
         head_sha,
@@ -1737,21 +1774,26 @@ pub async fn triage_pull_request(
         options.event_head_sha.as_deref(),
         options.event_label.as_deref(),
     );
-    let mut approved_sha = match labeled_approval {
-        Some(sha) => Some(sha),
-        None => native_review_approval_for(client, &pr_reviews, head_sha, config).await,
-    };
-
     let override_label = config
         .get("overrideLabel")
         .and_then(Value::as_str)
         .unwrap_or("centinela: approved");
     let labeled = labels.iter().any(|l| l == override_label);
-    let carry = labeled
-        && approved_sha.is_none()
+    let saved = labeled
         && previous
             .as_ref()
             .is_some_and(|p| p.approved.is_some() && p.tree.is_some());
+    // A saved approval may come from a review withdrawn since, so the label is checked every time.
+    let label_rejected = (labeled_approval.is_some() || saved)
+        && !label_from_maintainer(options, override_label).await;
+    if label_rejected {
+        labeled_approval = None;
+    }
+    let mut approved_sha = match labeled_approval {
+        Some(sha) => Some(sha),
+        None => native_review_approval_for(client, &pr_reviews, head_sha, config).await,
+    };
+    let carry = saved && !label_rejected && approved_sha.is_none();
     let tree = if approved_sha.is_some() || carry {
         Some(
             client
@@ -1765,7 +1807,7 @@ pub async fn triage_pull_request(
     let carrying = carry
         && tree.is_some()
         && previous.as_ref().and_then(|p| p.tree.as_deref()) == tree.as_deref();
-    if labeled && approved_sha.is_none() && !carrying && !options.dry_run {
+    if labeled && !label_rejected && approved_sha.is_none() && !carrying && !options.dry_run {
         client
             .remove_label(number, override_label)
             .await
@@ -1790,19 +1832,24 @@ pub async fn triage_pull_request(
 
     let title = pr.get("title").and_then(Value::as_str).unwrap_or("");
     let pr_body = pr.get("body").and_then(Value::as_str).unwrap_or("");
-    let key = review_key(
-        &options.version,
-        "pr",
-        head_sha,
-        Some(title),
-        Some(pr_body),
-        &key_labels,
-    )
-    .map_err(|e| e.to_string())?;
-    if existing_body.and_then(read_marker).as_deref() == Some(key.as_str())
-        && !options.force
-        && !options.recheck
-    {
+    let key_for = |labels: &[String]| {
+        review_key(&options.version, "pr", head_sha, Some(title), Some(pr_body), labels)
+            .map_err(|e| e.to_string())
+    };
+    let plain_key = key_for(&key_labels)?;
+    key_labels.push("label-rejected".to_owned());
+    let rejected_key = key_for(&key_labels)?;
+    let saved_key = existing_body.and_then(read_marker);
+    // Once the label is gone, the comment keeps saying why until the content changes.
+    let explained = saved_key.as_ref() == Some(&rejected_key);
+    let key = if label_rejected { rejected_key } else { plain_key };
+    if (explained || saved_key.as_ref() == Some(&key)) && !options.force && !options.recheck {
+        if label_rejected && !options.dry_run {
+            client
+                .remove_label(number, override_label)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         log(format!("#{number} unchanged since the last review"));
         return Ok(None);
     }
@@ -2252,6 +2299,7 @@ pub async fn triage_pull_request(
         rules_version: options.version.clone(),
         approved,
         approved_sha: approved_sha.clone(),
+        label_rejected,
         tree: approved.then_some(tree).flatten(),
         seen: compared.seen,
         resolved: compared.resolved,
@@ -2406,6 +2454,14 @@ pub async fn triage_pull_request(
         if let Err(err) = run_ai_review(&auto_options, false, false, tier, true, log).await {
             log(format!("auto AI review ({tier}) failed: {err}"));
         }
+    }
+
+    // Last, because removing it can start a run that cancels this one.
+    if label_rejected {
+        client
+            .remove_label(number, override_label)
+            .await
+            .map_err(|e| e.to_string())?;
     }
 
     Ok(Some((findings, result)))
@@ -3288,6 +3344,7 @@ pub async fn triage_issue(
             rules_version: options.version.clone(),
             approved: false,
             approved_sha: None,
+            label_rejected: false,
             tree: None,
             seen: compared.seen,
             resolved: compared.resolved,
@@ -4824,6 +4881,7 @@ pub fn run_action(args: &[String]) -> ExitCode {
             action: target.action.clone(),
             event_head_sha: target.event_head_sha.clone(),
             event_label: target.event_label.clone(),
+            event_sender: target.event_sender.clone(),
             git_ref: target.git_ref.clone(),
             repo,
             default_branch: config_on_default_branch(
