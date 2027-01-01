@@ -215,6 +215,24 @@ fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<Work
             "`pull_request_review` trigger omits `dismissed`; dismissing a maintainer approval will leave the status green (use `types: [submitted, dismissed]`)",
         );
     }
+    let events = workflow_events(&text);
+    if ["pull_request_target", "pull_request_review"].iter().all(|e| events.iter().any(|x| x == e)) {
+        let follow_up = fs::read_to_string(wf_dir.join("centinela-reviews.yml")).unwrap_or_default();
+        let follow_up = strip_yaml_comments(&follow_up);
+        let name = text
+            .lines()
+            .find_map(|l| l.strip_prefix("name:"))
+            .map_or(rel.as_str(), |n| n.trim().trim_matches(['\'', '"']));
+        if !workflow_events(&follow_up).iter().any(|e| e == "workflow_run") {
+            warnings.push(
+                "no centinela-reviews.yml next to it; a review of a fork's pull request gets a read-only token and cannot update the status (copy examples/centinela-reviews.yml)",
+            );
+        } else if !follow_up.contains(name) {
+            warnings.push(
+                "centinela-reviews.yml does not name this workflow in `workflow_run.workflows`, so it never runs after it",
+            );
+        }
+    }
     // Only the jobs, so that `dismissed` in the trigger does not count as part of the filter.
     let jobs = text.split_once("\njobs:").map_or("", |(_, jobs)| jobs);
     if jobs.contains("github.event.review.state")

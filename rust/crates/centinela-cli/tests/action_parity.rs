@@ -2402,3 +2402,137 @@ async fn a_pull_request_merged_during_the_review_gets_no_status() {
     let wrote = |at: &str| sent.iter().any(|r| r.url.path().ends_with(at));
     assert!(!wrote("statuses/head1") && !wrote("issues/7/comments"), "{sent:?}");
 }
+
+/// A repository with PR #7 from a fork, whose diff only an approval makes pass. `first` routes win.
+async fn fork_pr(reviews: Value, first: &[(&str, &str, u16, Value)]) -> MockServer {
+    // As in `label_run_with`: several servers in one test need a pause to be dropped.
+    tokio::task::yield_now().await;
+    let rule = json!({
+        "id": "no-export", "pattern": "export", "message": "No exports.", "severity": "blocking"
+    });
+    let srv = repo(json!({ "rules": { "custom": [rule] } })).await;
+    for (verb, at, status, body) in first {
+        route(&srv, verb, &format!("/repos/o/r/{at}"), *status, body.clone()).await;
+    }
+    route(&srv, "GET", "/repos/o/r/pulls/7/reviews", 200, reviews).await;
+    let commit = json!({ "tree": { "sha": "tree1" } });
+    route(&srv, "GET", "/repos/o/r/git/commits/head1", 200, commit).await;
+    mount_pr(&srv, json!([changed("src/util.js", "export const y = 2;")]), json!([])).await;
+    srv
+}
+
+fn states(sent: &[Request]) -> Vec<String> {
+    sent.iter()
+        .filter(|r| r.url.path() == "/repos/o/r/statuses/head1")
+        .map(|r| r.body_json::<Value>().unwrap()["state"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn the_follow_up_reviews_the_pull_request_with_the_config_of_its_base() {
+    for (state, expected) in [("APPROVED", "success"), ("DISMISSED", "failure")] {
+        let srv = fork_pr(json!([head_review("maint", "OWNER", state)]), &[]).await;
+        let number = [("CENTINELA_PULL_REQUEST", "7")];
+        let out = event(&srv, &format!("follow-{state}"), "workflow_run", json!({}), &number);
+        assert!(out.status.success(), "{}", text(&out));
+        let sent = writes(&srv).await;
+        assert_eq!(states(&sent), [expected]);
+        assert!(sent.iter().any(|r| r.url.path() == "/repos/o/r/issues/7/comments"));
+        let all = srv.received_requests().await.unwrap();
+        let config =
+            all.iter().find(|r| r.url.path().ends_with(".github/centinela.json")).unwrap();
+        assert_eq!(config.url.query(), Some("ref=base1"));
+    }
+    for bad in ["0", "7x", "-1"] {
+        let srv = fork_pr(json!([]), &[]).await;
+        let out =
+            event(&srv, "follow-bad", "workflow_run", json!({}), &[("CENTINELA_PULL_REQUEST", bad)]);
+        assert!(!out.status.success() && text(&out).contains("invalid pull-request"), "{bad}");
+        assert!(writes(&srv).await.is_empty(), "{bad}");
+    }
+}
+
+fn review_event(head_repo: Value) -> Value {
+    json!({
+        "action": "dismissed",
+        "review": { "state": "dismissed", "user": { "login": "maint", "type": "User" } },
+        "pull_request": {
+            "number": 7,
+            "base": { "sha": "base1", "ref": "trunk", "repo": { "full_name": "o/r" } },
+            "head": { "sha": "head1", "repo": head_repo }
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_fork_review_is_left_to_the_follow_up_only_when_it_exists() {
+    let at = "contents/.github/workflows/centinela-reviews.yml";
+    let follows = "on:\n  workflow_run:\n    workflows: [Centinela]\n";
+    let other = "on:\n  push:\n";
+    let refused = json!({ "message": "Resource not accessible by integration" });
+    let fork = json!({ "full_name": "contrib/r" });
+    let own = json!({ "full_name": "O/r" });
+    for (case, head_repo, file, left) in [
+        ("fork", &fork, Some(follows), true),
+        ("deleted-fork", &Value::Null, Some(follows), true),
+        ("no-file", &fork, None, false),
+        ("other-trigger", &fork, Some(other), false),
+        ("same-repo", &own, Some(follows), false),
+    ] {
+        let first = [("POST", "statuses/head1", 403, refused.clone())];
+        let srv = fork_pr(json!([head_review("maint", "OWNER", "DISMISSED")]), &first).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/o/r/{at}")))
+            .respond_with(match file {
+                Some(text) => ResponseTemplate::new(200).set_body_string(text),
+                None => ResponseTemplate::new(404),
+            })
+            .mount(&srv)
+            .await;
+        let payload = review_event(head_repo.clone());
+        let out = event(&srv, &format!("left-{case}"), "pull_request_review", payload, &[]);
+        assert_eq!(out.status.success(), left, "{case}: {}", text(&out));
+        assert_eq!(writes(&srv).await.is_empty(), left, "{case}");
+        let names_it = text(&out).contains("Add .github/workflows/centinela-reviews.yml");
+        assert_eq!(names_it, !left && case != "same-repo", "{case}: {}", text(&out));
+    }
+}
+
+#[tokio::test]
+async fn a_review_run_that_cannot_finish_does_not_keep_the_old_status() {
+    let mut closed = pull_seven(&[]);
+    closed["state"] = json!("closed");
+    let mut moved = pull_seven(&[]);
+    moved["head"]["sha"] = json!("head2");
+    let number = [("CENTINELA_PULL_REQUEST", "7")];
+    for (case, kind, later, envs, expected) in [
+        ("review", "pull_request_review", None, &[][..], &["failure"][..]),
+        ("follow-up", "workflow_run", None, &number, &["failure"]),
+        ("daily", "schedule", None, &number, &[]),
+        ("edit", "pull_request_target", None, &[], &[]),
+        ("closed", "pull_request_review", Some(closed), &[], &[]),
+        ("moved", "pull_request_review", Some(moved), &[], &[]),
+    ] {
+        let broken = [("GET", "pulls/7/files", 422, json!({}))];
+        let srv = fork_pr(json!([head_review("maint", "OWNER", "DISMISSED")]), &broken).await;
+        if let Some(later) = later {
+            Mock::given(method("GET"))
+                .and(path("/repos/o/r/pulls/7"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(pull_seven(&[])))
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(&srv)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/repos/o/r/pulls/7"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(later))
+                .with_priority(2)
+                .mount(&srv)
+                .await;
+        }
+        let payload = review_event(json!({ "full_name": "o/r" }));
+        let out = event(&srv, &format!("stop-{case}"), kind, payload, envs);
+        assert!(!out.status.success(), "{case}: {}", text(&out));
+        assert_eq!(states(&writes(&srv).await), expected, "{case}: {}", text(&out));
+    }
+}

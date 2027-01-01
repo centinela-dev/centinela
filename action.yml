@@ -27,6 +27,10 @@ inputs:
     description: Token used when no GitHub App is configured.
     required: false
     default: ${{ github.token }}
+  pull-request:
+    description: Number of a pull request to review again instead of reading the event. Used by reusable-centinela-reviews.yml.
+    required: false
+    default: ''
   typos:
     description: Check added lines for typos with crate-ci/typos.
     required: false
@@ -272,9 +276,10 @@ runs:
       shell: bash
       run: echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
 
+    # A review of a fork's pull request gets no secrets; the CLI leaves it to centinela-reviews.yml.
     - name: Mint Centinela app token
       id: app
-      if: ${{ inputs.app-client-id != '' }}
+      if: ${{ inputs.app-client-id != '' && !(inputs.app-private-key == '' && github.event_name == 'pull_request_review' && github.event.pull_request.head.repo.full_name != github.repository) }}
       uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
       with:
         client-id: ${{ inputs.app-client-id }}
@@ -290,6 +295,7 @@ runs:
       shell: bash
       env:
         CENTINELA_BIN: ${{ steps.centinela.outputs.bin }}
+        CENTINELA_PULL_REQUEST: ${{ inputs.pull-request }}
         GITHUB_TOKEN: ${{ steps.app.outputs.token || inputs.github-token }}
         CENTINELA_BOT_LOGIN: ${{ steps.app.outputs.app-slug && format('{0}[bot]', steps.app.outputs.app-slug) || 'github-actions[bot]' }}
         CENTINELA_REQUIRE_TYPOS: ${{ steps.typos.outputs.installed == 'true' && '1' || '0' }}

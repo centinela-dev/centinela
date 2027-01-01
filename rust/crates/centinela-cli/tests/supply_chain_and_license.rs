@@ -312,6 +312,7 @@ fn action_yml_exposes_expected_inputs_and_runs_pure_rust_binary() {
         "github-token",
         "openai-api-key",
         "openai-base-url",
+        "pull-request",
         "run-events-file",
         "shared-memory-repo",
         "typos",

@@ -1,0 +1,26 @@
+name: Centinela reviews
+
+# Copy to .github/workflows/centinela-reviews.yml, next to centinela.yml. GitHub gives a read-only
+# token to a review of a fork's pull request, so this workflow reviews it again and updates it.
+on:
+  workflow_run:
+    # The `name:` of centinela.yml. Do not add a `branches` filter: it compares the fork's branch.
+    workflows: [Centinela]
+    types: [completed]
+  # Covers forks that change centinela.yml, whose reviews may start no run.
+  schedule:
+    - cron: '53 9 * * *'
+
+permissions: {}
+
+jobs:
+  centinela:
+    permissions:
+      contents: read
+      checks: read
+      issues: write
+      pull-requests: write
+      statuses: write
+    uses: centinela-dev/centinela/.github/workflows/reusable-centinela-reviews.yml@v2
+    secrets:
+      CENTINELA_APP_PRIVATE_KEY: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}

@@ -91,7 +91,7 @@ Once a day it also gives a first review to open contributions it never saw, such
 
 ## How it stays safe
 
-- It runs on `pull_request_target`, `issues`, `issue_comment` and a daily `schedule`, and never checks out or executes contributed code. It reads the pull request only through the GitHub API.
+- It runs on `pull_request_target`, `issues`, `issue_comment`, reviews, `workflow_run` after a review and a daily `schedule`, and never checks out or executes contributed code. It reads the pull request only through the GitHub API.
 - It reads its config from the base branch, so a pull request cannot change its own rules.
 - When the API returns a truncated diff it fails closed and asks for a maintainer.
 - It reviews an item again only when something it reads changes: a new commit, the title, the description, the opt-in or approval labels, or its rules.
@@ -119,7 +119,7 @@ Use `--mode team` for private/internal repositories (generates a safer `pull_req
 
 Or set it up manually:
 
-1. Copy [examples/centinela.yml](./examples/centinela.yml) to `.github/workflows/centinela.yml` (or call [reusable-centinela.yml](./.github/workflows/reusable-centinela.yml)).
+1. Copy [examples/centinela.yml](./examples/centinela.yml) to `.github/workflows/centinela.yml` (or call [reusable-centinela.yml](./.github/workflows/reusable-centinela.yml)). Copy [examples/centinela-reviews.yml](./examples/centinela-reviews.yml) next to it too: GitHub gives a read-only token to a review of a fork's pull request, so this workflow reviews the pull request again when an approval is given or withdrawn, and once a day. It uses no AI; comment `/centinela review` if an approval unblocks one. Without it those review runs fail and name the missing file.
 2. Add `.github/centinela.json` with what is specific to your project. Every key is optional; see [Configuration](#configuration).
 3. Optional, to post with the Centinela name and avatar: install the Centinela GitHub App on the repository and set its credentials.
 

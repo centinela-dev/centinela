@@ -86,6 +86,9 @@ fn init_scaffolds_config_and_workflow_across_modes() {
         assert!(stdout.contains("\"formality\": \"tu\""), "{stdout}");
         assert!(stdout.contains("\"output\": \"es\""), "{stdout}");
         assert!(stdout.contains("reusable-centinela.yml@v2"), "{stdout}");
+        // Team mode does not review pull requests from forks.
+        let reviews = stdout.contains("reusable-centinela-reviews.yml@v2");
+        assert_eq!(reviews, mode != "team", "{stdout}");
     }
 
     // Verify `--write` writes valid config and workflow files on disk.
@@ -114,6 +117,67 @@ fn init_scaffolds_config_and_workflow_across_modes() {
     assert!(wf.contains("schedule:"));
     let trigger = "pull_request_review:\n    types: [submitted, dismissed]";
     assert!(wf.contains(trigger), "{wf}");
+    let reviews = write_dir.path().join(".github/workflows/centinela-reviews.yml");
+    let example = repo_root().join("examples/centinela-reviews.yml");
+    assert_eq!(fs::read_to_string(reviews).unwrap(), fs::read_to_string(example).unwrap());
+}
+
+#[test]
+fn the_follow_up_workflow_waits_for_other_runs_and_gets_no_ai_credential() {
+    let read = |rel: &str| fs::read_to_string(repo_root().join(rel)).unwrap();
+    let reusable = read(".github/workflows/reusable-centinela-reviews.yml");
+    for expected in [
+        "group: centinela-${{ matrix.number }}\n      cancel-in-progress: false",
+        "pull-request: ${{ matrix.number }}",
+        "github.event.workflow_run.event == 'pull_request_review'",
+    ] {
+        assert!(reusable.contains(expected), "lacks {expected}");
+    }
+    // Untrusted code and text stay out: no checkout, artifact or expression inside the script.
+    let script = reusable.split_once("run: |").unwrap().1.split_once("\n  review:").unwrap().0;
+    assert!(!script.contains("${{"), "{script}");
+    for text in [&reusable, &read("examples/centinela-reviews.yml")] {
+        for banned in ["id-token", "API_KEY", "contents: write", "actions/checkout", "artifact@"] {
+            assert!(!text.contains(banned), "{banned}");
+        }
+    }
+    let action = read("action.yml");
+    assert!(action.contains("CENTINELA_PULL_REQUEST: ${{ inputs.pull-request }}"));
+}
+
+#[test]
+fn doctor_warns_when_fork_reviews_have_no_follow_up() {
+    let missing = "no centinela-reviews.yml";
+    let unnamed = "does not name this workflow";
+    let prt = "name: Centinela\non:\n  pull_request_target:\n  pull_request_review:\n";
+    let follows = "on:\n  workflow_run:\n    workflows: [Centinela]\n";
+    for (workflow, follow_up, expected) in [
+        (prt, None, Some(missing)),
+        (prt, Some("on:\n  push:\n"), Some(missing)),
+        (prt, Some("on:\n  workflow_run:\n    workflows: [CI] # Centinela\n"), Some(unnamed)),
+        (prt, Some(follows), None),
+        ("on:\n  pull_request:\n  pull_request_review:\n", None, None),
+    ] {
+        let dir = TempDir::new("doc-fork-reviews");
+        let workflows = dir.path().join(".github/workflows");
+        fs::create_dir_all(&workflows).unwrap();
+        fs::write(dir.path().join(".github/centinela.json"), "{}\n").unwrap();
+        fs::write(workflows.join("centinela.yml"), workflow).unwrap();
+        if let Some(text) = follow_up {
+            fs::write(workflows.join("centinela-reviews.yml"), text).unwrap();
+        }
+        let out = Command::new(bin_path())
+            .args(["doctor", "--dir", dir.path().to_str().unwrap(), "--offline", "--json"])
+            .output()
+            .expect("doctor");
+        let report: Value = serde_json::from_slice(&out.stdout).expect("doctor json");
+        let checks = report["checks"].as_array().unwrap();
+        let detail =
+            checks.iter().find(|c| c["name"] == "workflow").unwrap()["detail"].as_str().unwrap();
+        for warning in [missing, unnamed] {
+            assert_eq!(detail.contains(warning), expected == Some(warning), "{detail}");
+        }
+    }
 }
 
 #[test]

@@ -108,6 +108,9 @@ pub fn suggest_custom_rules_from_markdown(markdown: &str) -> Vec<Value> {
     rules
 }
 
+/// The workflow that reviews a fork's pull request again, since its own review runs cannot write.
+const REVIEWS_WORKFLOW: &str = include_str!("../../../../examples/centinela-reviews.yml");
+
 fn build_workflow(mode: &str, schedule: bool) -> String {
     let pr_event = if mode == "team" {
         "pull_request"
@@ -152,6 +155,8 @@ pub struct InitPlan {
     pub packs: Vec<String>,
     pub config: Value,
     pub workflow: String,
+    /// Absent in `team` mode, which does not review pull requests from forks.
+    pub reviews_workflow: Option<&'static str>,
 }
 
 pub fn scaffold_for_repo(opts: &InitOptions) -> Result<InitPlan, String> {
@@ -296,6 +301,7 @@ pub fn scaffold_for_repo(opts: &InitOptions) -> Result<InitPlan, String> {
         packs,
         config,
         workflow,
+        reviews_workflow: (opts.mode != "team").then_some(REVIEWS_WORKFLOW),
     })
 }
 
@@ -364,6 +370,9 @@ pub fn run_init(args: &[String]) -> ExitCode {
         println!("Detected stack packs: {packs_str}");
         println!("\n--- .github/centinela.json ---\n{pretty_cfg}");
         println!("\n--- .github/workflows/centinela.yml ---\n{}", plan.workflow);
+        if let Some(reviews) = plan.reviews_workflow {
+            println!("\n--- .github/workflows/centinela-reviews.yml ---\n{reviews}");
+        }
         if has_prt {
             println!("\n{}", event_policy_warning());
         }
@@ -382,12 +391,20 @@ pub fn run_init(args: &[String]) -> ExitCode {
             eprintln!("centinela init: {err}");
             return ExitCode::from(1);
         }
+        let mut wrote = ".github/centinela.json and .github/workflows/centinela.yml".to_owned();
+        if let Some(reviews) = plan.reviews_workflow {
+            if let Err(err) = fs::write(wf_dir.join("centinela-reviews.yml"), reviews) {
+                eprintln!("centinela init: {err}");
+                return ExitCode::from(1);
+            }
+            wrote.push_str(" and .github/workflows/centinela-reviews.yml");
+        }
         let packs_str = if plan.packs.is_empty() {
             "generic".to_owned()
         } else {
             plan.packs.join(", ")
         };
-        println!("Wrote .github/centinela.json and .github/workflows/centinela.yml ({packs_str})");
+        println!("Wrote {wrote} ({packs_str})");
         if has_prt {
             println!("\n{}", event_policy_warning());
         }
