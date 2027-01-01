@@ -2490,14 +2490,21 @@ async fn a_fork_review_is_left_to_the_follow_up_only_when_it_exists() {
     let refused = json!({ "message": "Resource not accessible by integration" });
     let fork = json!({ "full_name": "contrib/r" });
     let own = json!({ "full_name": "O/r" });
-    for (case, head_repo, file, left) in [
-        ("fork", &fork, Some(follows), true),
-        ("deleted-fork", &Value::Null, Some(follows), true),
-        ("no-file", &fork, None, false),
-        ("other-trigger", &fork, Some(other), false),
-        ("same-repo", &own, Some(follows), false),
+    let active = json!({ "state": "active" });
+    let disabled = json!({ "state": "disabled_inactivity" });
+    for (case, head_repo, file, state, left) in [
+        ("fork", &fork, Some(follows), (200, &active), true),
+        ("deleted-fork", &Value::Null, Some(follows), (200, &active), true),
+        ("no-file", &fork, None, (404, &refused), false),
+        ("other-trigger", &fork, Some(other), (200, &active), false),
+        ("disabled", &fork, Some(follows), (200, &disabled), false),
+        ("unread-state", &fork, Some(follows), (403, &refused), true),
+        ("same-repo", &own, Some(follows), (200, &active), false),
     ] {
-        let first = [("POST", "statuses/head1", 403, refused.clone())];
+        let first = [
+            ("POST", "statuses/head1", 403, refused.clone()),
+            ("GET", "actions/workflows/centinela-reviews.yml", state.0, state.1.clone()),
+        ];
         let srv = fork_pr(json!([head_review("maint", "OWNER", "DISMISSED")]), &first).await;
         Mock::given(method("GET"))
             .and(path(format!("/repos/o/r/{at}")))
@@ -2511,7 +2518,7 @@ async fn a_fork_review_is_left_to_the_follow_up_only_when_it_exists() {
         let out = event(&srv, &format!("left-{case}"), "pull_request_review", payload, &[]);
         assert_eq!(out.status.success(), left, "{case}: {}", text(&out));
         assert_eq!(writes(&srv).await.is_empty(), left, "{case}");
-        let names_it = text(&out).contains("Add .github/workflows/centinela-reviews.yml");
+        let names_it = text(&out).contains("Add or enable .github/workflows/centinela-reviews.yml");
         assert_eq!(names_it, !left && case != "same-repo", "{case}: {}", text(&out));
     }
 }
@@ -2554,6 +2561,7 @@ async fn a_review_run_that_cannot_finish_does_not_keep_the_old_status() {
         assert_eq!(states(&writes(&srv).await), expected, "{case}: {}", text(&out));
     }
 }
+
 #[tokio::test]
 async fn the_status_is_found_behind_many_from_other_tools() {
     let srv = MockServer::start().await;

@@ -26,7 +26,11 @@ permissions: {}
 jobs:
   find:
     name: Find fork pull requests
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request_review'
+    # The first run is skipped when the review is only a comment.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event == 'pull_request_review' &&
+      github.event.workflow_run.conclusion != 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -57,11 +61,15 @@ jobs:
             }
         run: |
           set -euo pipefail
-          found=$(gh api graphql --paginate -F owner="$OWNER" -F name="$NAME" -f query="$QUERY" \
-            | jq -sc --arg sha "$HEAD_SHA" '[.[].data.repository.pullRequests.nodes[]
+          for wait in 5 20 0; do
+            pages=$(gh api graphql --paginate -f owner="$OWNER" -f name="$NAME" -f query="$QUERY") && break
+            if [ "$wait" = 0 ]; then exit 1; fi
+            sleep "$wait"
+          done
+          found=$(jq -sc --arg sha "$HEAD_SHA" '[.[].data.repository.pullRequests.nodes[]
               | select(.isCrossRepository)
               | select(if $sha == "" then .reviews.totalCount > 0 else .headRefOid == $sha end)
-              | .number]')
+              | .number]' <<<"$pages")
           if [ "$(jq length <<<"$found")" -gt 50 ]; then
             echo "::warning::Only the 50 pull requests with the latest activity are reviewed again."
           fi
@@ -77,9 +85,10 @@ jobs:
       matrix:
         number: ${{ fromJSON(needs.find.outputs.numbers) }}
     # The group of centinela.yml, so two runs never write on one pull request at the same time.
+    # `queue: max` waits next to a waiting command instead of taking its place.
     concurrency:
       group: centinela-${{ matrix.number }}
-      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 12
     permissions:

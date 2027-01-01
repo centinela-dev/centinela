@@ -48,7 +48,7 @@ use centinela_core::core::{
     Finding, ParsedMarker, compare_findings, is_first_timer, parse_marker, read_marker,
 };
 use centinela_core::enrich::{changed_dependencies, locale_gaps_with_reader, pinned_version};
-use centinela_core::event_policy::workflow_events;
+use centinela_core::event_policy::follows_workflow;
 use centinela_core::hash::review_key;
 use centinela_core::hygiene::{
     BranchPrInfo, CheckRunInfo, OpenPullInfo, check_branch_state, check_ci_failures,
@@ -187,12 +187,18 @@ fn is_fork_review(env: &HashMap<String, String>) -> bool {
     repo("base").is_some_and(|base| repo("head") != Some(base))
 }
 
-/// Whether the default branch has the workflow that reviews a fork's pull request again.
-async fn has_follow_up(client: &GitHubClient) -> Result<bool, String> {
+/// Whether the default branch has an active workflow that reviews a fork's pull request again after
+/// this run. GitHub disables a workflow with a schedule after 60 days without activity.
+async fn has_follow_up(client: &GitHubClient, workflow: &str) -> Result<bool, String> {
     let repository = client.repository().await.map_err(|e| e.to_string())?;
     let branch = repository.get("default_branch").and_then(Value::as_str).unwrap_or("main");
     let text = client.file_at(FOLLOW_UP_PATH, branch).await.map_err(|e| e.to_string())?;
-    Ok(text.is_some_and(|t| workflow_events(&t).iter().any(|e| e == "workflow_run")))
+    if !text.is_some_and(|t| follows_workflow(&t, workflow)) {
+        return Ok(false);
+    }
+    let file = FOLLOW_UP_PATH.rsplit('/').next().unwrap_or_default();
+    let state = client.workflow_state(file).await.map_err(|e| e.to_string())?;
+    Ok(state.is_none_or(|s| s == "active"))
 }
 
 /// A review run that stops with an error may leave the green status of an approval that is gone.
@@ -4999,7 +5005,8 @@ pub fn run_action(args: &[String]) -> ExitCode {
         let init_client = GitHubClient::with_base_url(&token, &repo, "centinela", &api_base)
             .map_err(|e| e.to_string())?;
         let fork_review = is_fork_review(&env) && follow_up_number(&env)?.is_none();
-        if fork_review && has_follow_up(&init_client).await? {
+        let workflow = env.get("GITHUB_WORKFLOW").map_or("Centinela", String::as_str);
+        if fork_review && has_follow_up(&init_client, workflow).await? {
             println!("review of a fork's pull request: {FOLLOW_UP_PATH} updates it after this run");
             return Ok(());
         }
@@ -5177,7 +5184,7 @@ pub fn run_action(args: &[String]) -> ExitCode {
                     fail_status(&options, &mut log).await;
                 }
                 return Err(if fork_review {
-                    format!("{err}\nGitHub gives a read-only token to a review of a fork's pull request. Add {FOLLOW_UP_PATH} (see examples/centinela-reviews.yml) to update it, or comment /centinela recheck")
+                    format!("{err}\nGitHub gives a read-only token to a review of a fork's pull request. Add or enable {FOLLOW_UP_PATH} (see examples/centinela-reviews.yml) to update it, or comment /centinela recheck")
                 } else {
                     err
                 });

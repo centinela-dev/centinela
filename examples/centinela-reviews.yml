@@ -7,7 +7,7 @@ on:
     # The `name:` of centinela.yml. Do not add a `branches` filter: it compares the fork's branch.
     workflows: [Centinela]
     types: [completed]
-  # Covers forks that change centinela.yml, whose reviews may start no run.
+  # Covers reviews that start no run, for example when a fork changes centinela.yml.
   schedule:
     - cron: '53 9 * * *'
 

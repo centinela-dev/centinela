@@ -585,6 +585,15 @@ impl GitHubClient {
             .data)
     }
 
+    /// State of a workflow file, such as `active` or `disabled_inactivity`. `None` when the token
+    /// cannot read it.
+    pub async fn workflow_state(&self, file: &str) -> Result<Option<String>, GitHubError> {
+        let options = RequestOptions { allow: &[403, 404], ..Default::default() };
+        let at = format!("/{{repo}}/actions/workflows/{file}");
+        let data = self.request(Method::GET, &at, options).await?.data;
+        Ok(data.get("state").and_then(Value::as_str).map(ToOwned::to_owned))
+    }
+
     pub async fn compare(&self, base: &str, head: &str) -> Result<Option<Value>, GitHubError> {
         let res = self
             .request(

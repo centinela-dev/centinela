@@ -127,7 +127,7 @@ fn the_follow_up_workflow_waits_for_other_runs_and_gets_no_ai_credential() {
     let read = |rel: &str| fs::read_to_string(repo_root().join(rel)).unwrap();
     let reusable = read(".github/workflows/reusable-centinela-reviews.yml");
     for expected in [
-        "group: centinela-${{ matrix.number }}\n      cancel-in-progress: false",
+        "group: centinela-${{ matrix.number }}\n      queue: max\n",
         "pull-request: ${{ matrix.number }}",
         "github.event.workflow_run.event == 'pull_request_review'",
     ] {
@@ -151,10 +151,15 @@ fn doctor_warns_when_fork_reviews_have_no_follow_up() {
     let unnamed = "does not name this workflow";
     let prt = "name: Centinela\non:\n  pull_request_target:\n  pull_request_review:\n";
     let follows = "on:\n  workflow_run:\n    workflows: [Centinela]\n";
+    let example = fs::read_to_string(repo_root().join("examples/centinela-reviews.yml")).unwrap();
+    let other_name = example.replacen("workflows: [Centinela]", "workflows: [CI]", 1);
+    assert_ne!(example, other_name);
     for (workflow, follow_up, expected) in [
         (prt, None, Some(missing)),
         (prt, Some("on:\n  push:\n"), Some(missing)),
         (prt, Some("on:\n  workflow_run:\n    workflows: [CI] # Centinela\n"), Some(unnamed)),
+        (prt, Some(other_name.as_str()), Some(unnamed)),
+        (prt, Some(example.as_str()), None),
         (prt, Some(follows), None),
         ("on:\n  pull_request:\n  pull_request_review:\n", None, None),
     ] {
