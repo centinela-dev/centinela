@@ -100,6 +100,44 @@ pub fn workflow_events(text: &str) -> Vec<String> {
     events
 }
 
+/// Whether a workflow runs after every run of the one named `name`. GitHub compares a `branches`
+/// filter with the branch of the fork, so a filter can leave some runs out.
+pub fn follows_workflow(text: &str, name: &str) -> bool {
+    let stripped = strip_yaml_comments(text);
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let is_key = |line: &str, key: &str| {
+        line.split_once(':').is_some_and(|(k, _)| unquote(k.trim()) == key)
+    };
+    let block = |lines: &[&str], key: &str| -> Option<Vec<String>> {
+        let at = lines.iter().position(|l| is_key(l, key))?;
+        let mut found = vec![lines[at].split_once(':')?.1.to_owned()];
+        let inside = |l: &&&str| {
+            l.trim().is_empty()
+                || indent(l) > indent(lines[at])
+                || (indent(l) == indent(lines[at]) && l.trim().starts_with('-'))
+        };
+        found.extend(lines[at + 1..].iter().take_while(inside).map(|l| (*l).to_owned()));
+        Some(found)
+    };
+    let lines: Vec<&str> = stripped.lines().collect();
+    let Some(trigger) = block(&lines, "workflow_run") else {
+        return false;
+    };
+    let trigger: Vec<&str> = trigger.iter().map(String::as_str).collect();
+    if ["branches", "branches-ignore"].iter().any(|key| trigger.iter().any(|l| is_key(l, key))) {
+        return false;
+    }
+    block(&trigger, "workflows").is_some_and(|names| {
+        names.iter().any(|line| {
+            let line = line.trim();
+            let line = line.strip_prefix('-').unwrap_or(line).trim();
+            let line = line.strip_prefix('[').unwrap_or(line);
+            let line = line.strip_suffix(']').unwrap_or(line);
+            line.split(',').any(|item| unquote(item.trim()) == name)
+        })
+    })
+}
+
 #[derive(Debug, Clone)]
 enum PosixToken {
     Lit(char),
@@ -382,6 +420,29 @@ mod tests {
             workflow_events("on:\n  schedule:\n  - cron: '0 9 * * *'\n  issues:\n"),
             vec!["schedule", "issues"]
         );
+    }
+
+    #[test]
+    fn follows_workflow_reads_only_the_names_of_the_trigger() {
+        for (trigger, expected) in [
+            ("    workflows: [Centinela]\n    types: [completed]\n", true),
+            ("    workflows: [CI, \"Centinela\"]\n", true),
+            ("    workflows:\n      - CI\n      - 'Centinela'\n", true),
+            ("    workflows:\n    - Centinela\n    types: [completed]\n", true),
+            ("    workflows: Centinela\n", true),
+            ("    workflows: [CI]\n", false),
+            ("    workflows: [CI] # Centinela\n", false),
+            ("    workflows: [Centinela reviews]\n", false),
+            ("    workflows: [Centinela]\n    branches: [main]\n", false),
+            ("    workflows: [Centinela]\n    branches-ignore:\n      - dev\n", false),
+            ("    types: [completed]\n", false),
+        ] {
+            let text = format!(
+                "name: Centinela\non:\n  workflow_run:\n{trigger}  schedule:\n    - cron: '1 1 * * *'\njobs:\n  Centinela:\n    uses: centinela-dev/centinela/x.yml@v2\n"
+            );
+            assert_eq!(follows_workflow(&text, "Centinela"), expected, "{trigger}");
+        }
+        assert!(!follows_workflow("name: Centinela\non:\n  push:\n", "Centinela"));
     }
 
     #[test]

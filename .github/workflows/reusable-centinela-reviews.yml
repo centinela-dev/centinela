@@ -1,0 +1,108 @@
+name: Centinela Reviews Reusable
+
+# A review of a fork's pull request gets a read-only token, so its own run cannot write. This one
+# reviews that pull request again with a write token. It only runs the Centinela binary: never add a
+# checkout of PR code, or read artifacts of the first run, here.
+on:
+  workflow_call:
+    inputs:
+      typos:
+        description: Same value as in centinela.yml, so both runs find the same.
+        required: false
+        type: string
+        default: 'true'
+      ast-grep:
+        description: Install SHA256-verified ast-grep, needed when the config has rules.astGrep.
+        required: false
+        type: string
+        default: 'true'
+    secrets:
+      CENTINELA_APP_PRIVATE_KEY:
+        description: Private key of the Centinela GitHub App, to post with its name.
+        required: false
+
+permissions: {}
+
+jobs:
+  find:
+    name: Find fork pull requests
+    # The first run is skipped when the review is only a comment.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event == 'pull_request_review' &&
+      github.event.workflow_run.conclusion != 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      numbers: ${{ steps.find.outputs.numbers }}
+    steps:
+      - id: find
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Empty on a schedule, which takes every fork pull request with a review that decides.
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          OWNER: ${{ github.repository_owner }}
+          NAME: ${{ github.event.repository.name }}
+          QUERY: >-
+            query($owner: String!, $name: String!, $endCursor: String) {
+              repository(owner: $owner, name: $name) {
+                pullRequests(states: OPEN, first: 100, after: $endCursor,
+                  orderBy: { field: UPDATED_AT, direction: DESC }) {
+                  nodes {
+                    number headRefOid isCrossRepository
+                    reviews(first: 1, states: [APPROVED, CHANGES_REQUESTED, DISMISSED]) { totalCount }
+                  }
+                  pageInfo { hasNextPage endCursor }
+                }
+              }
+            }
+        run: |
+          set -euo pipefail
+          for wait in 5 20 0; do
+            pages=$(gh api graphql --paginate -f owner="$OWNER" -f name="$NAME" -f query="$QUERY") && break
+            if [ "$wait" = 0 ]; then exit 1; fi
+            sleep "$wait"
+          done
+          found=$(jq -sc --arg sha "$HEAD_SHA" '[.[].data.repository.pullRequests.nodes[]
+              | select(.isCrossRepository)
+              | select(if $sha == "" then .reviews.totalCount > 0 else .headRefOid == $sha end)
+              | .number]' <<<"$pages")
+          if [ "$(jq length <<<"$found")" -gt 50 ]; then
+            echo "::warning::Only the 50 pull requests with the latest activity are reviewed again."
+          fi
+          echo "numbers=$(jq -c '.[:50]' <<<"$found")" >> "$GITHUB_OUTPUT"
+
+  review:
+    name: Centinela
+    needs: find
+    if: needs.find.outputs.numbers != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        number: ${{ fromJSON(needs.find.outputs.numbers) }}
+    # The group of centinela.yml, so two runs never write on one pull request at the same time.
+    # `queue: max` waits next to a waiting command instead of taking its place.
+    concurrency:
+      group: centinela-${{ matrix.number }}
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      checks: read
+      issues: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - uses: centinela-dev/centinela@v2
+        with:
+          pull-request: ${{ matrix.number }}
+          typos: ${{ inputs.typos }}
+          ast-grep: ${{ inputs.ast-grep }}
+          shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
+          app-client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}
+          app-private-key: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}

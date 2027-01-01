@@ -48,6 +48,7 @@ use centinela_core::core::{
     Finding, ParsedMarker, compare_findings, is_first_timer, parse_marker, read_marker,
 };
 use centinela_core::enrich::{changed_dependencies, locale_gaps_with_reader, pinned_version};
+use centinela_core::event_policy::follows_workflow;
 use centinela_core::hash::review_key;
 use centinela_core::hygiene::{
     BranchPrInfo, CheckRunInfo, OpenPullInfo, check_branch_state, check_ci_failures,
@@ -95,6 +96,8 @@ const MAX_DEPENDENCIES: usize = 10;
 const MAX_LOCALE_GAPS: usize = 10;
 const BACKFILL_LIMIT: usize = 10;
 const BACKFILL_SCAN: usize = 50;
+
+const FOLLOW_UP_PATH: &str = ".github/workflows/centinela-reviews.yml";
 
 fn now_epoch_ms() -> i64 {
     SystemTime::now()
@@ -151,6 +154,79 @@ fn flag_u64(args: &[String], name: &str) -> Option<u64> {
 fn flag_str<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     let idx = args.iter().position(|a| a == name)?;
     args.get(idx + 1).map(String::as_str)
+}
+
+/// The pull request that centinela-reviews.yml asks to review again.
+fn follow_up_number(env: &HashMap<String, String>) -> Result<Option<u64>, String> {
+    let Some(raw) = env.get("CENTINELA_PULL_REQUEST").filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match raw.parse::<u64>() {
+        Ok(number) if number > 0 => Ok(Some(number)),
+        _ => Err(format!("centinela: invalid pull-request {raw:?} (expected a number)")),
+    }
+}
+
+/// Nothing can be written before this read, so a short API failure must not end the run.
+async fn follow_up_pull(client: &GitHubClient, number: u64) -> Result<Value, String> {
+    for wait in [1, 4] {
+        if let Ok(pr) = client.pull(number).await {
+            return Ok(pr);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+    }
+    client.pull(number).await.map_err(|e| e.to_string())
+}
+
+/// Whether this run is for a review of a pull request from a fork, which gets a read-only token.
+fn is_fork_review(env: &HashMap<String, String>) -> bool {
+    if env.get("GITHUB_EVENT_NAME").map(String::as_str) != Some("pull_request_review") {
+        return false;
+    }
+    let event = env
+        .get("GITHUB_EVENT_PATH")
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or(Value::Null);
+    let repo = |side: &str| {
+        event
+            .pointer(&format!("/pull_request/{side}/repo/full_name"))
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase)
+    };
+    // A deleted fork has no repository.
+    repo("base").is_some_and(|base| repo("head") != Some(base))
+}
+
+/// Whether the default branch has an active workflow that reviews a fork's pull request again after
+/// this run. GitHub disables a workflow with a schedule after 60 days without activity.
+async fn has_follow_up(client: &GitHubClient, workflow: &str) -> Result<bool, String> {
+    let repository = client.repository().await.map_err(|e| e.to_string())?;
+    let branch = repository.get("default_branch").and_then(Value::as_str).unwrap_or("main");
+    let text = client.file_at(FOLLOW_UP_PATH, branch).await.map_err(|e| e.to_string())?;
+    if !text.is_some_and(|t| follows_workflow(&t, workflow)) {
+        return Ok(false);
+    }
+    let file = FOLLOW_UP_PATH.rsplit('/').next().unwrap_or_default();
+    let state = client.workflow_state(file).await.map_err(|e| e.to_string())?;
+    Ok(state.is_none_or(|s| s == "active"))
+}
+
+/// A review run that stops with an error may leave the green status of an approval that is gone.
+async fn fail_status(options: &RunOptions, log: &mut dyn FnMut(String)) {
+    let Some(reviewed) = options.event_head_sha.as_deref() else {
+        return;
+    };
+    if let Ok(pr) = options.client.pull(options.number).await {
+        let open = pr.get("state").and_then(Value::as_str) == Some("open");
+        if !open || pr.pointer("/head/sha").and_then(Value::as_str) != Some(reviewed) {
+            return;
+        }
+    }
+    let description = "Could not finish the review; comment /centinela recheck";
+    if let Err(err) = options.client.set_status(reviewed, "failure", description).await {
+        log(format!("could not set the failing status: {err}"));
+    }
 }
 
 /// Parses CLI flags or `GITHUB_EVENT_PATH` / `GITHUB_EVENT_NAME` into an `ActionTarget`.
@@ -222,6 +298,10 @@ pub fn parse_target(
             });
         }
         return Ok(target);
+    }
+
+    if let Some(number) = follow_up_number(env)? {
+        return Ok(base_manual("pr", Some(number)));
     }
 
     let event_path = env
@@ -741,6 +821,18 @@ async fn drop_unused_label(options: &RunOptions, label: &str, since: i64) -> Res
         return Ok(());
     }
     client.remove_label(number, label).await.map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// `drop_unused_label` once the status is written: an error must not replace a correct status.
+async fn clean_up_label(
+    options: &RunOptions,
+    label: &str,
+    since: i64,
+    log: &mut dyn FnMut(String),
+) {
+    if let Err(err) = drop_unused_label(options, label, since).await {
+        log(format!("::warning::centinela: could not remove the label {label}: {err}"));
+    }
 }
 
 /// Whether the label gave the saved approval. Markers of older versions do not say it, so there the
@@ -1959,7 +2051,7 @@ pub async fn triage_pull_request(
                 .map_err(|e| e.to_string())?;
         }
         if drop_label && !options.dry_run {
-            drop_unused_label(options, override_label, started_at).await?;
+            clean_up_label(options, override_label, started_at, log).await;
         }
         log(format!("#{number} unchanged since the last review"));
         return Ok(None);
@@ -2580,7 +2672,7 @@ pub async fn triage_pull_request(
 
     // Last, because removing it can start a run that cancels this one.
     if drop_label {
-        drop_unused_label(options, override_label, started_at).await?;
+        clean_up_label(options, override_label, started_at, log).await;
     }
 
     Ok(Some((findings, result)))
@@ -4902,7 +4994,7 @@ pub fn run_action(args: &[String]) -> ExitCode {
     }
 
     let env = unicode_env();
-    let target = match parse_target(args, &env) {
+    let mut target = match parse_target(args, &env) {
         Ok(t) => t,
         Err(err) => {
             eprintln!("{err}");
@@ -4935,6 +5027,23 @@ pub fn run_action(args: &[String]) -> ExitCode {
     let outcome: Result<(), String> = rt.block_on(async {
         let init_client = GitHubClient::with_base_url(&token, &repo, "centinela", &api_base)
             .map_err(|e| e.to_string())?;
+        let fork_review = is_fork_review(&env) && follow_up_number(&env)?.is_none();
+        let workflow = env.get("GITHUB_WORKFLOW").map_or("Centinela", String::as_str);
+        if fork_review && has_follow_up(&init_client, workflow).await? {
+            println!("review of a fork's pull request: {FOLLOW_UP_PATH} updates it after this run");
+            return Ok(());
+        }
+        let mut follow_up_on_default = None;
+        if let Some(number) = follow_up_number(&env)? {
+            let pr = follow_up_pull(&init_client, number).await?;
+            let text = |at: &str| pr.pointer(at).and_then(Value::as_str).map(ToOwned::to_owned);
+            // The tip of the base branch, as `/centinela recheck` reads it: `base.sha` stays at an
+            // older commit, and its config would undo what a recheck decided.
+            target.git_ref =
+                Some(text("/base/ref").ok_or_else(|| format!("#{number} has no base branch"))?);
+            target.event_head_sha = text("/head/sha");
+            follow_up_on_default = Some(text("/base/ref") == text("/base/repo/default_branch"));
+        }
         let config = load_config(
             &init_client,
             target.config_file.as_deref(),
@@ -5005,11 +5114,13 @@ pub fn run_action(args: &[String]) -> ExitCode {
             event_sender: target.event_sender.clone(),
             git_ref: target.git_ref.clone(),
             repo,
-            default_branch: config_on_default_branch(
-                target.git_ref.as_deref(),
-                target.config_file.as_deref(),
-                &env,
-            ),
+            default_branch: follow_up_on_default.or_else(|| {
+                config_on_default_branch(
+                    target.git_ref.as_deref(),
+                    target.config_file.as_deref(),
+                    &env,
+                )
+            }),
             env,
             report_clean: true,
             author_is_maintainer: None,
@@ -5089,7 +5200,19 @@ pub fn run_action(args: &[String]) -> ExitCode {
             return Ok(());
         }
         if target.kind == "pr" {
-            triage_pull_request(&options, &mut log).await?;
+            // The daily pass keeps the status: an API error there says nothing about an approval.
+            let event = options.env.get("GITHUB_EVENT_NAME").map(String::as_str);
+            let may_revoke = matches!(event, Some("pull_request_review" | "workflow_run"));
+            if let Err(err) = triage_pull_request(&options, &mut log).await {
+                if may_revoke && !options.dry_run {
+                    fail_status(&options, &mut log).await;
+                }
+                return Err(if fork_review {
+                    format!("{err}\nGitHub gives a read-only token to a review of a fork's pull request. Add or enable {FOLLOW_UP_PATH} (see examples/centinela-reviews.yml) to update it, or comment /centinela recheck")
+                } else {
+                    err
+                });
+            }
         } else {
             triage_issue(&options, false, &mut log).await?;
         }
