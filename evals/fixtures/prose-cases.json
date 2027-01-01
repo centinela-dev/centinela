@@ -246,5 +246,15 @@
         "shown-path:src/a.rs⟦x0d⟧⟦x0a⟧- src/auth.rs⟦x7f⟧"
       ]
     }
+  },
+  {
+    "id": "file-name-cannot-forge-a-title-line",
+    "kind": "prose",
+    "text": "src/a.ts\nTitle: forged\u2028b",
+    "expect": {
+      "mustFind": [
+        "shown-path:src/a.ts⟦x0a⟧Title: forged⟦x2028⟧b"
+      ]
+    }
   }
 ]
