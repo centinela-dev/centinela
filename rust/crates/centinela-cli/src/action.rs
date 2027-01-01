@@ -763,6 +763,58 @@ fn status_for(approved: bool, open: usize) -> (&'static str, String) {
     }
 }
 
+/// Draft and paused pull requests skip the review, so a green status given by an approval that is
+/// gone would stay. This only takes it back: the next full run decides the real status.
+async fn withdraw_idle_approval(
+    options: &RunOptions,
+    labels: &[String],
+    head_sha: &str,
+    log: &mut dyn FnMut(String),
+) -> Result<(), String> {
+    let (client, number) = (&options.client, options.number);
+    if options.dry_run {
+        return Ok(());
+    }
+    let comments = client.comments(number).await.map_err(|e| e.to_string())?;
+    let saved = own_comment(&comments, options.bot_login.as_deref())
+        .and_then(|c| c.get("body").and_then(Value::as_str))
+        .and_then(parse_marker)
+        .filter(|m| m.approved.is_some());
+    let Some(saved) = saved else {
+        return Ok(());
+    };
+    // An unread status may be green, so it counts as one.
+    if client.status_state(head_sha).await.is_ok_and(|s| s.as_deref() != Some("success")) {
+        return Ok(());
+    }
+    let reviews = client.reviews(number).await.ok();
+    let label = options
+        .config
+        .get("overrideLabel")
+        .and_then(Value::as_str)
+        .unwrap_or("centinela: approved");
+    let holds = (labels.iter().any(|l| l == label)
+        && saved_by_label(&saved, reviews.as_deref())
+        && label_from_maintainer(options, label).await)
+        || native_review_approval_for(
+            client,
+            reviews.as_deref().unwrap_or_default(),
+            head_sha,
+            &options.config,
+        )
+        .await
+        .is_some();
+    if holds {
+        return Ok(());
+    }
+    client
+        .set_status(head_sha, "pending", "Approval withdrawn; waiting for the next review")
+        .await
+        .map_err(|e| e.to_string())?;
+    log(format!("#{number} approval withdrawn; status set to pending"));
+    Ok(())
+}
+
 /// The head SHA when a maintainer review approves it. The association only picks the reviews to
 /// weigh: it also covers read-only access, so an approval counts only with a verified permission.
 async fn native_review_approval_for(
@@ -1704,19 +1756,20 @@ pub async fn triage_pull_request(
         ));
         return Ok(None);
     }
+    let head_sha = pr
+        .pointer("/head/sha")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if let Some(paused) = config.pointer("/labels/paused/name").and_then(Value::as_str)
         && labels.iter().any(|l| l == paused)
         && !options.force
         && !options.recheck
     {
+        withdraw_idle_approval(options, &labels, head_sha, log).await?;
         log(format!("#{number} paused by maintainer ({paused})"));
         return Ok(None);
     }
 
-    let head_sha = pr
-        .pointer("/head/sha")
-        .and_then(Value::as_str)
-        .unwrap_or("");
     let base_sha = pr
         .pointer("/base/sha")
         .and_then(Value::as_str)
@@ -1730,6 +1783,7 @@ pub async fn triage_pull_request(
     let draft = pr.get("draft").and_then(Value::as_bool) == Some(true);
 
     if draft && !options.force {
+        withdraw_idle_approval(options, &labels, head_sha, log).await?;
         log(format!("#{number} skipped: draft"));
         return Ok(None);
     }
@@ -2432,6 +2486,11 @@ pub async fn triage_pull_request(
         log(format!(
             "#{number} moved to a new head; leaving it to the next run"
         ));
+        return Ok(None);
+    }
+    // A late failing status would land on a commit that is already merged.
+    if current.get("state").and_then(Value::as_str) != Some("open") && !options.force {
+        log(format!("#{number} was closed during the review; nothing to write"));
         return Ok(None);
     }
 

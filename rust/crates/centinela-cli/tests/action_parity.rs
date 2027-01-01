@@ -2311,3 +2311,94 @@ async fn a_label_accepted_or_added_again_during_the_run_stays() {
         assert_eq!(run.label_removed, removed, "{later:?}: {run:?}");
     }
 }
+
+/// A `dismissed` review on PR #7, which is a draft or paused and whose saved comment has an
+/// approval. Returns the status it wrote.
+async fn idle_run(
+    idle: &str,
+    saved: &str,
+    labels: &[&str],
+    reviews: Value,
+    live: &str,
+) -> Option<String> {
+    let mut pull = pull_seven(labels);
+    pull["head"]["sha"] = json!("abc1");
+    if idle == "draft" {
+        pull["draft"] = json!(true);
+    } else {
+        let paused = json!({ "name": "centinela: paused" });
+        pull["labels"].as_array_mut().unwrap().push(paused);
+    }
+    let first = [
+        ("GET", "pulls/7", 200, pull),
+        ("GET", "pulls/7/reviews", 200, reviews),
+        (
+            "GET",
+            "commits/abc1/statuses",
+            200,
+            json!([{ "context": "centinela", "state": live }]),
+        ),
+    ];
+    let run =
+        label_run_with(&first, "edited", "writer", labels, Some(saved), labeled_by(&["writer"]))
+            .await;
+    assert_eq!(run.comment, None, "{idle}");
+    run.state
+}
+
+#[tokio::test]
+async fn a_draft_or_paused_pull_request_loses_the_status_of_a_withdrawn_approval() {
+    let review = |state: &str| {
+        let mut review = head_review("writer", "MEMBER", state);
+        review["commit_id"] = json!("abc1");
+        review
+    };
+    let (approved, dismissed) = (json!([review("APPROVED")]), json!([review("DISMISSED")]));
+    let by_review = review_run((200, approved.clone()), "edited", None).await.comment.unwrap();
+    let by_label = label_run("labeled", "writer", &[APPROVED], None, labeled_by(&[])).await;
+    let by_label = by_label.comment.unwrap();
+    let plain = label_run("edited", "contrib", &[], None, labeled_by(&[])).await.comment.unwrap();
+    let label: &[&str] = &[APPROVED];
+    for idle in ["draft", "paused"] {
+        for (saved, labels, reviews, live, expected) in [
+            (&by_review, &[][..], &dismissed, "success", Some("pending")),
+            (&by_review, label, &dismissed, "success", Some("pending")),
+            (&by_label, &[][..], &dismissed, "success", Some("pending")),
+            (&by_review, &[][..], &approved, "success", None),
+            (&by_label, label, &dismissed, "success", None),
+            (&by_review, &[][..], &dismissed, "failure", None),
+            (&plain, &[][..], &dismissed, "success", None),
+        ] {
+            let state = idle_run(idle, saved, labels, reviews.clone(), live).await;
+            assert_eq!(state.as_deref(), expected, "{idle} {labels:?} {reviews} {live}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_pull_request_merged_during_the_review_gets_no_status() {
+    let srv = repo(json!({})).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/pulls/7"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pull_seven(&[])))
+        .up_to_n_times(1)
+        .mount(&srv)
+        .await;
+    let mut merged = pull_seven(&[]);
+    merged["state"] = json!("closed");
+    route(&srv, "GET", "/repos/o/r/pulls/7", 200, merged).await;
+    mount_pr(&srv, json!([changed("src/util.js", "export const y = 2;")]), json!([])).await;
+    let payload = json!({
+        "action": "edited",
+        "pull_request": {
+            "number": 7,
+            "base": { "sha": "base1", "ref": "trunk" },
+            "head": { "sha": "head1" }
+        }
+    });
+    let out = event(&srv, "merged", "pull_request_target", payload, &[]);
+    assert!(out.status.success() && text(&out).contains("closed during the review"), "{}", text(&out));
+    let sent = writes(&srv).await;
+    let wrote = |at: &str| sent.iter().any(|r| r.url.path().ends_with(at));
+    assert!(!wrote("statuses/head1") && !wrote("issues/7/comments"), "{sent:?}");
+}
