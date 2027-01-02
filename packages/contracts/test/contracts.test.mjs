@@ -141,6 +141,21 @@ test('estimateCostUsd charges the long-context rate only above the threshold', (
   assert.equal(cost(300_000), '2.700000');
 });
 
+test('estimateCostUsd returns 0 for historical github-models run events', () => {
+  const est = estimateCostUsd({
+    model: 'gpt-4o',
+    provider: 'github-models',
+    usage: { input: 1_000_000, output: 500_000, cacheRead: 250_000, cacheWrite: 100_000 },
+  });
+  assert.deepEqual(est, {
+    usd: 0,
+    input: 1_000_000,
+    output: 500_000,
+    cacheRead: 250_000,
+    cacheWrite: 100_000,
+  });
+});
+
 test('package.json exports map has dedicated declaration files for subpaths', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(pkg.exports['./run-event'].types, './src/run-event.d.ts');

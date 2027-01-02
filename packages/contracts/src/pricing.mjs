@@ -5,7 +5,6 @@ const DEFAULT_CACHE_READ_MULTIPLIERS = {
   anthropic: 0.1,
   openai: 0.5,
   gemini: 0.25,
-  'github-models': 0.5,
 };
 
 /** USD per 1M tokens (input / output) aligned with the Centinela core pricing table. */
@@ -93,6 +92,7 @@ export function estimateCostUsd({ model = '', usage = null, provider = null, now
   const output = Number(usage.output ?? usage.output_tokens ?? 0) || 0;
   const cacheRead = Number(usage.cacheRead ?? usage.cache_read_input_tokens ?? 0) || 0;
   const cacheWrite = Number(usage.cacheWrite ?? usage.cache_creation_input_tokens ?? 0) || 0;
+  // Historical v1 run events.
   if (provider === 'github-models') {
     return { usd: 0, input, output, cacheRead, cacheWrite };
   }
