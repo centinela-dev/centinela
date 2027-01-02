@@ -92,7 +92,7 @@ export function estimateCostUsd({ model = '', usage = null, provider = null, now
   const output = Number(usage.output ?? usage.output_tokens ?? 0) || 0;
   const cacheRead = Number(usage.cacheRead ?? usage.cache_read_input_tokens ?? 0) || 0;
   const cacheWrite = Number(usage.cacheWrite ?? usage.cache_creation_input_tokens ?? 0) || 0;
-  // Historical v1 run events (centinela-cloud).
+  // Historical v1 run events.
   if (provider === 'github-models') {
     return { usd: 0, input, output, cacheRead, cacheWrite };
   }
