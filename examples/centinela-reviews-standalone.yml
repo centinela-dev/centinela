@@ -92,8 +92,8 @@ jobs:
       - uses: centinela-dev/centinela@v2
         with:
           pull-request: ${{ matrix.number }}
-          typos: 'true'
-          ast-grep: 'true'
+          # `typos` and `ast-grep` must match centinela.yml, so both runs find the same.
+          # If you set one there, set the same value here.
           shared-memory-repo: ${{ vars.CENTINELA_MEMORY_REPO }}
           app-client-id: ${{ vars.CENTINELA_APP_CLIENT_ID }}
           app-private-key: ${{ secrets.CENTINELA_APP_PRIVATE_KEY }}
