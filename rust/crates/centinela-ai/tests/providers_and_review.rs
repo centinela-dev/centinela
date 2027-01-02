@@ -295,7 +295,7 @@ async fn multi_provider_http_adapters_use_header_auth_sse_and_strict_schemas() {
     assert_eq!(invalid_provider_setting(&bad_env).as_deref(), Some("bogus"));
     assert!(resolve_provider(&bad_env, None).is_none());
     assert_eq!(
-        resolve_model_for_provider(Some("claude-opus-5-6"), Some(ProviderKind::Gemini), None),
+        resolve_model_for_provider(Some("claude-opus-5-5"), Some(ProviderKind::Gemini), None),
         "gemini-helium"
     );
 }

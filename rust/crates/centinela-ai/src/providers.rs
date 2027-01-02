@@ -113,7 +113,7 @@ pub fn provider_capabilities(provider: ProviderKind) -> ProviderCapabilities {
             supports_effort: true,
             supports_tools: true,
             cache_read_multiplier: 0.1,
-            default_model: "claude-opus-5-6",
+            default_model: "claude-opus-5-5",
             default_fast_model: "claude-sonnet-5-6",
         },
         ProviderKind::OpenAi => ProviderCapabilities {

@@ -404,7 +404,7 @@ fn default_models_are_live_and_priced() {
     for (provider, deep, fast) in [
         (
             ProviderKind::Anthropic,
-            ("claude-opus-5-6", 4.0, 20.0, 0.2),
+            ("claude-opus-5-5", 4.0, 20.0, 0.2),
             ("claude-sonnet-5-6", 2.0, 10.0, 0.1),
         ),
         (ProviderKind::OpenAi, ("gpt-6.2-sol", 2.0, 10.0, 0.1), ("gpt-6-luna", 0.1, 0.5, 0.01)),
