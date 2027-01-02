@@ -277,7 +277,7 @@ jobs:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
 
-For `pull_request_target` workflows, pin a full commit SHA instead of `@v2` to review every update yourself.
+This reusable workflow runs `centinela-dev/centinela@v2`, so pinning it to a SHA does not freeze updates. To review every update of a `pull_request_target` workflow yourself, use [examples/centinela.yml](./examples/centinela.yml) and pin its `centinela-dev/centinela` steps to a full commit SHA.
 Pass only the secrets you use: `CENTINELA_APP_PRIVATE_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY`. Avoid `secrets: inherit`, which is meant to hand over every secret in the repository.
 
 Each line follows [`schema/run-event.schema.json`](./schema/run-event.schema.json): repository and pull request numbers, outcome, counts per group, rule ids, a repository-scoped fingerprint per finding, the labels Centinela set, engine version, whether the config came from the default branch, tokens and estimated cost.

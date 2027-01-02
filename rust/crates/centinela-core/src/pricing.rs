@@ -257,7 +257,7 @@ pub fn estimate_cost_usd(
     let cache_read = clean_num(usage.cache_read.or(usage.cache_read_input_tokens));
     let cache_write = clean_num(usage.cache_write.or(usage.cache_creation_input_tokens));
 
-    // Historical v1 run events (centinela-cloud).
+    // Historical v1 run events.
     if provider == Some("github-models") {
         return Some(CostEstimate {
             usd: Some(0.0),
