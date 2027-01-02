@@ -21,6 +21,7 @@ use centinela_github::client::GitHubClient;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
+use std::time::Duration;
 use wiremock::matchers::{body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -300,22 +301,45 @@ async fn multi_provider_http_adapters_use_header_auth_sse_and_strict_schemas() {
 }
 
 #[tokio::test]
-async fn anthropic_output_that_misses_its_schema_is_discarded() {
-    let srv = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "stop_reason": "schema_enforcement_failed",
+async fn anthropic_output_that_misses_its_schema_is_resent_once() {
+    let reply = |stop_reason: &str| {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "stop_reason": stop_reason,
             "content": [{ "type": "text", "text": "{\"findings\":[]}" }],
             "usage": { "input_tokens": 42, "output_tokens": 3 }
-        })))
+        }))
+    };
+    let miss = || reply("schema_enforcement_failed");
+    let srv = MockServer::start().await;
+    let replies = vec![miss(), reply("end_turn"), miss(), miss(), miss()];
+    Mock::given(method("POST"))
+        .respond_with(SeqResponder::new(replies, ResponseTemplate::new(500)))
         .mount(&srv)
         .await;
     let auth = ModelAuth::ApiKey("anth-secret".to_owned());
     let client = ModelClient::new(ProviderKind::Anthropic, srv.uri(), auth);
 
-    let resp = client.create(&ModelRequest::default()).await.unwrap();
+    // The resend succeeds, misses again, then fails outright.
+    for (text, billed) in [(Some("{\"findings\":[]}"), 6), (None, 6), (None, 3)] {
+        let resp = client.create(&ModelRequest::default()).await.unwrap();
+        assert_eq!(resp.first_text(), text);
+        assert_eq!(resp.usage.output_tokens, billed);
+    }
+    assert_eq!(srv.received_requests().await.unwrap().len(), 6);
 
-    assert_eq!(resp.first_text(), None);
+    // The resend only gets what is left of the request timeout.
+    let slow = MockServer::start().await;
+    let late = |stop_reason| reply(stop_reason).set_delay(Duration::from_secs(2));
+    let replies = vec![late("schema_enforcement_failed"), late("end_turn")];
+    Mock::given(method("POST"))
+        .respond_with(SeqResponder::new(replies, ResponseTemplate::new(500)))
+        .mount(&slow)
+        .await;
+    let auth = ModelAuth::ApiKey("anth-secret".to_owned());
+    let client = ModelClient::new(ProviderKind::Anthropic, slow.uri(), auth)
+        .with_timeout(Duration::from_secs(3));
+    let resp = client.create(&ModelRequest::default()).await.unwrap();
+    assert_eq!(resp.stop_reason, "schema_enforcement_failed");
     assert_eq!(resp.usage.output_tokens, 3);
 }
 
@@ -466,6 +490,24 @@ async fn explorer_verifier_budgets_and_ai_comment_render_contracts() {
     let sent = String::from_utf8_lossy(&sent[1].body).into_owned();
     assert!(sent.contains("check() {} // ⋖/pull_request>"), "{sent}");
     assert!(sent.contains("`⋖⋖` is a real `⋖`"), "{sent}");
+
+    // Haiku 4.5 rejects the effort parameter.
+    let haiku_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "stop_reason": "end_turn", "content": [] })),
+        )
+        .mount(&haiku_srv)
+        .await;
+    let auth = ModelAuth::ApiKey("k".to_owned());
+    let haiku = ModelClient::new(ProviderKind::Anthropic, haiku_srv.uri(), auth);
+    let haiku_cfg = resolve_config(&json!({ "ai": { "fastModel": "claude-haiku-4-5" } })).unwrap();
+    explore_context(&haiku, &prompt, &gh, &pr, &[], &haiku_cfg, "deep").await;
+    let sent = haiku_srv.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
+    assert_eq!(body["model"], "claude-haiku-4-5");
+    assert!(body.get("output_config").is_none(), "{body}");
 
     let raw_findings = valid_findings(
         &json!({

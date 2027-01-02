@@ -12,11 +12,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub const ANTHROPIC_API: &str = "https://api.anthropic.com/v1";
 pub const OPENAI_API: &str = "https://api.openai.com/v1";
+const SCHEMA_ENFORCEMENT_FAILED: &str = "schema_enforcement_failed";
 pub const GEMINI_API: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const REQUEST_TIMEOUT_SECS: u64 = 8 * 60;
 const OAUTH_BETA: &str = "oauth-2025-04-20";
@@ -508,6 +509,15 @@ pub struct TokenUsage {
     pub output_tokens: u64,
     pub cache_read_input_tokens: u64,
     pub cache_creation_input_tokens: u64,
+}
+
+impl TokenUsage {
+    fn add(&mut self, other: &Self) {
+        self.input_tokens += other.input_tokens;
+        self.output_tokens += other.output_tokens;
+        self.cache_read_input_tokens += other.cache_read_input_tokens;
+        self.cache_creation_input_tokens += other.cache_creation_input_tokens;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1261,8 +1271,39 @@ impl ModelClient {
             payload.insert("fallbacks".to_owned(), json!(fallbacks));
         }
 
+        let body = Value::Object(payload);
+        let started = Instant::now();
+        let mut response = self
+            .send_anthropic_messages(&body, &req.betas, stream, self.timeout)
+            .await?;
+        // One resend can succeed; it shares the request timeout and both calls are billed.
+        if response.stop_reason == SCHEMA_ENFORCEMENT_FAILED {
+            let left = self.timeout.saturating_sub(started.elapsed());
+            let retry = self
+                .send_anthropic_messages(&body, &req.betas, stream, left)
+                .await;
+            if let Ok(mut retry) = retry {
+                retry.usage.add(&response.usage);
+                response = retry;
+            }
+        }
+        // Output that misses its schema must not be parsed.
+        if response.stop_reason == SCHEMA_ENFORCEMENT_FAILED {
+            response.content.clear();
+        }
+        Ok(response)
+    }
+
+    async fn send_anthropic_messages(
+        &self,
+        body: &Value,
+        betas: &[String],
+        stream: bool,
+        timeout: Duration,
+    ) -> Result<ModelResponse, AiError> {
         let resp = self
-            .build_anthropic_post("/messages", &Value::Object(payload), &req.betas)
+            .build_anthropic_post("/messages", body, betas)
+            .timeout(timeout)
             .send()
             .await
             .map_err(|e| AiError::Transport(e.to_string()))?;
@@ -1273,20 +1314,15 @@ impl ModelClient {
                 "centinela: Anthropic API /messages failed with {status}: {text}"
             )));
         }
-        let mut response = if stream {
-            parse_anthropic_sse_response(resp).await?
+        if stream {
+            parse_anthropic_sse_response(resp).await
         } else {
             let data: Value = resp
                 .json()
                 .await
                 .map_err(|e| AiError::Decode(e.to_string()))?;
-            parse_anthropic_json_response(data)
-        };
-        // Output that misses its schema must not be parsed, but is still billed.
-        if response.stop_reason == "schema_enforcement_failed" {
-            response.content.clear();
+            Ok(parse_anthropic_json_response(data))
         }
-        Ok(response)
     }
 
     pub fn uses_responses_api(&self) -> bool {

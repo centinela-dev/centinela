@@ -517,7 +517,7 @@ async fn every_parallel_tool_call_gets_a_result() {
     let skipped = |r: &&Value| r["content"].as_str().unwrap().starts_with("Skipped");
     assert_eq!(results.iter().filter(skipped).count(), 2);
     assert_eq!(explored.steps, 4);
-    assert!(sent[0].get("output_config").is_none(), "Anthropic keeps its default effort");
+    assert_eq!(sent[0]["output_config"]["effort"], "high", "Claude keeps exploring at high");
 
     // The failed second call keeps what the first one cost.
     assert_eq!(explored.usages.len(), 1);
