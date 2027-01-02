@@ -208,6 +208,43 @@ fn shipped_workflows_run_when_a_review_is_revoked() {
 }
 
 #[test]
+fn waiting_reviews_are_not_replaced_by_later_commands() {
+    for rel in ["examples/centinela.yml", ".github/workflows/reusable-centinela.yml"] {
+        let shipped = fs::read_to_string(repo_root().join(rel)).unwrap();
+        let (_, rest) = shipped.split_once("cancel-in-progress: \"${{ ").unwrap();
+        let (cancels, _) = rest.split_once(" }}\"").unwrap();
+        // GitHub rejects `queue: max` on a run that cancels the running one.
+        let queue = format!("\n      queue: \"${{{{ ({cancels}) && 'single' || 'max' }}}}\"\n");
+        assert!(shipped.contains(&queue), "{rel} lacks {queue}");
+    }
+}
+
+#[test]
+fn doctor_warns_when_a_command_can_replace_a_waiting_review() {
+    let warning = "`concurrency` has no `queue`";
+    let example = fs::read_to_string(repo_root().join("examples/centinela.yml")).unwrap();
+    let old: String =
+        example.lines().filter(|l| !l.trim_start().starts_with("queue:")).map(|l| format!("{l}\n")).collect();
+    assert_ne!(example, old);
+    let reusable = "on:\n  pull_request_review:\njobs:\n  centinela:\n    uses: centinela-dev/centinela/.github/workflows/reusable-centinela.yml@v2\n";
+    for (workflow, warns) in [(example.as_str(), false), (old.as_str(), true), (reusable, false)] {
+        let dir = TempDir::new("doc-queue");
+        fs::create_dir_all(dir.path().join(".github/workflows")).unwrap();
+        fs::write(dir.path().join(".github/centinela.json"), "{}\n").unwrap();
+        fs::write(dir.path().join(".github/workflows/centinela.yml"), workflow).unwrap();
+        let out = Command::new(bin_path())
+            .args(["doctor", "--dir", dir.path().to_str().unwrap(), "--offline", "--json"])
+            .output()
+            .expect("doctor");
+        let report: Value = serde_json::from_slice(&out.stdout).expect("doctor json");
+        let checks = report["checks"].as_array().unwrap();
+        let detail =
+            checks.iter().find(|c| c["name"] == "workflow").unwrap()["detail"].as_str().unwrap();
+        assert_eq!(detail.contains(warning), warns, "{detail}");
+    }
+}
+
+#[test]
 fn doctor_warns_when_a_revoked_review_would_not_run() {
     let trigger = "trigger omits `dismissed`";
     let filter = "accepts `approved` reviews but not both";

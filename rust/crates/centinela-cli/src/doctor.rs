@@ -242,6 +242,14 @@ fn check_workflow_file(root: &Path, config: &Value) -> (DoctorCheck, Option<Work
             "job `if:` accepts `approved` reviews but not both `changes_requested` and `dismissed`; revoking an approval will leave the status green",
         );
     }
+    if events.iter().any(|e| e == "pull_request_review")
+        && jobs.contains("cancel-in-progress:")
+        && !jobs.contains("queue:")
+    {
+        warnings.push(
+            "`concurrency` has no `queue`; a comment can cancel a waiting review and leave the status of a withdrawn approval green (copy the `queue` line of examples/centinela.yml)",
+        );
+    }
 
     let wf = WorkflowInspect {
         rel: rel.clone(),
