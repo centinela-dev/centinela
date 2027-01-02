@@ -638,6 +638,33 @@ fn the_worst_case_estimate_covers_cache_writes_and_reasoning() {
     assert!((verified - expected).abs() < 2e-6, "{verified} vs {expected}");
 }
 
+#[test]
+fn the_worst_case_estimate_covers_gemini_4_cache_writes_from_the_cutoff() {
+    let estimate = |model: &str, now_ms: i64| {
+        let config = resolve_config(&json!({ "ai": { "verify": false, "model": model } })).unwrap();
+        estimate_max_review_cost_usd(&EstimateReviewCostInput {
+            prompt_tokens: 100_000,
+            config: &config,
+            provider: Some(ProviderKind::Gemini),
+            responses_api: false,
+            tier: "deep",
+            agentic: false,
+            max_input_tokens: 180_000,
+            now_ms,
+        })
+        .unwrap()
+    };
+    // 2027-01-12T00:00:00Z: input goes from 1x to 1.25x the $1.50 rate, plus 64k output at $7.50.
+    let cutoff = 1_799_712_000_000;
+    for model in ["gemini-helium", "gemini-4-helium"] {
+        assert!((estimate(model, cutoff - 1) - (0.15 + 0.48)).abs() < 1e-9, "{model}");
+        assert!((estimate(model, cutoff) - (0.1875 + 0.48)).abs() < 1e-9, "{model}");
+    }
+    // Gemini 3 keeps free cache writes.
+    let older = |now_ms| estimate("gemini-3.8-flash", now_ms);
+    assert!((older(cutoff) - older(cutoff - 1)).abs() < 1e-9);
+}
+
 #[tokio::test]
 async fn a_redirect_never_carries_the_key_or_the_diff_to_another_host() {
     let elsewhere = MockServer::start().await;

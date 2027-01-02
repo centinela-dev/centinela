@@ -7,9 +7,6 @@ use std::sync::OnceLock;
 /// UTC timestamp (milliseconds) for 2027-01-01T00:00:00Z when `gemini-3.8-flash` rates double.
 pub const GEMINI_3_8_FLASH_DOUBLING_MS: i64 = 1_798_761_600_000;
 
-/// UTC timestamp (milliseconds) for 2027-01-12T00:00:00Z when Gemini Helium cache writes bill at 1.25x.
-pub const GEMINI_HELIUM_CACHE_WRITE_MS: i64 = 1_799_712_000_000;
-
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct RawUsage {
     pub input: Option<f64>,
@@ -47,7 +44,6 @@ struct ScheduledRate {
     input: f64,
     output: f64,
     cache_read: f64,
-    cache_write: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -55,7 +51,6 @@ struct RateSpec {
     input: f64,
     output: f64,
     cache_read: f64,
-    cache_write: Option<f64>,
     long: Option<LongContextRate>,
     schedule: &'static [ScheduledRate],
 }
@@ -70,16 +65,6 @@ const GEMINI_3_8_SCHEDULE: &[ScheduledRate] = &[ScheduledRate {
     input: 1.5,
     output: 7.5,
     cache_read: 0.1,
-    cache_write: None,
-}];
-
-// Conservative guard: documented 1.25x Gemini 4 cache-write surcharge starts 2027-01-12 UTC.
-const GEMINI_HELIUM_SCHEDULE: &[ScheduledRate] = &[ScheduledRate {
-    effective_from_ms: GEMINI_HELIUM_CACHE_WRITE_MS,
-    input: 1.5,
-    output: 7.5,
-    cache_read: 0.05,
-    cache_write: Some(1.25),
 }];
 
 fn pricing_table() -> &'static [CompiledRate] {
@@ -88,102 +73,39 @@ fn pricing_table() -> &'static [CompiledRate] {
         let defs: &[(&str, RateSpec)] = &[
             (
                 r"(?i)(?:fable|mythos)-5[-.]2",
-                RateSpec {
-                    input: 8.0,
-                    output: 40.0,
-                    cache_read: 0.025,
-                    cache_write: None,
-                    long: None,
-                    schedule: &[],
-                },
+                RateSpec { input: 8.0, output: 40.0, cache_read: 0.025, long: None, schedule: &[] },
             ),
             (
                 r"(?i)(?:fable|mythos)-5[-.]1",
-                RateSpec {
-                    input: 10.0,
-                    output: 50.0,
-                    cache_read: 0.025,
-                    cache_write: None,
-                    long: None,
-                    schedule: &[],
-                },
+                RateSpec { input: 10.0, output: 50.0, cache_read: 0.025, long: None, schedule: &[] },
             ),
             (
                 r"(?i)(?:fable|mythos)-5",
-                RateSpec {
-                    input: 10.0,
-                    output: 50.0,
-                    cache_read: 0.1,
-                    cache_write: None,
-                    long: None,
-                    schedule: &[],
-                },
+                RateSpec { input: 10.0, output: 50.0, cache_read: 0.1, long: None, schedule: &[] },
             ),
             (
                 r"(?i)opus-5[-.][56]",
-                RateSpec {
-                    input: 4.0,
-                    output: 20.0,
-                    cache_read: 0.05,
-                    cache_write: None,
-                    long: None,
-                    schedule: &[],
-                },
+                RateSpec { input: 4.0, output: 20.0, cache_read: 0.05, long: None, schedule: &[] },
             ),
             (
                 r"(?i)opus-4(?:[-.]1|-0|-20\d{6}|[@:]|$)|3-opus",
-                RateSpec {
-                    input: 15.0,
-                    output: 75.0,
-                    cache_read: 0.1,
-                    cache_write: None,
-                    long: None,
-                    schedule: &[],
-                },
+                RateSpec { input: 15.0, output: 75.0, cache_read: 0.1, long: None, schedule: &[] },
             ),
             (
                 r"(?i)opus",
-                RateSpec {
-                    input: 5.0,
-                    output: 25.0,
-                    cache_read: 0.1,
-                    cache_write: None,
-                    long: None,
-                    schedule: &[],
-                },
+                RateSpec { input: 5.0, output: 25.0, cache_read: 0.1, long: None, schedule: &[] },
             ),
             (
                 r"(?i)sonnet-5[-.][56]",
-                RateSpec {
-                    input: 2.0,
-                    output: 10.0,
-                    cache_read: 0.05,
-                    cache_write: None,
-                    long: None,
-                    schedule: &[],
-                },
+                RateSpec { input: 2.0, output: 10.0, cache_read: 0.05, long: None, schedule: &[] },
             ),
             (
                 r"(?i)sonnet-5",
-                RateSpec {
-                    input: 2.0,
-                    output: 10.0,
-                    cache_read: 0.1,
-                    cache_write: None,
-                    long: None,
-                    schedule: &[],
-                },
+                RateSpec { input: 2.0, output: 10.0, cache_read: 0.1, long: None, schedule: &[] },
             ),
             (
                 r"(?i)sonnet",
-                RateSpec {
-                    input: 3.0,
-                    output: 15.0,
-                    cache_read: 0.1,
-                    cache_write: None,
-                    long: None,
-                    schedule: &[],
-                },
+                RateSpec { input: 3.0, output: 15.0, cache_read: 0.1, long: None, schedule: &[] },
             ),
             (
                 r"(?i)haiku-5[-.]5",
@@ -191,21 +113,13 @@ fn pricing_table() -> &'static [CompiledRate] {
                     input: 0.1,
                     output: 0.5,
                     cache_read: 0.1,
-                    cache_write: None,
                     long: Some(LongContextRate { over: 100_000.0, input: 0.5, output: 2.5 }),
                     schedule: &[],
                 },
             ),
             (
                 r"(?i)haiku",
-                RateSpec {
-                    input: 1.0,
-                    output: 5.0,
-                    cache_read: 0.1,
-                    cache_write: None,
-                    long: None,
-                    schedule: &[],
-                },
+                RateSpec { input: 1.0, output: 5.0, cache_read: 0.1, long: None, schedule: &[] },
             ),
             (
                 r"(?i)gpt-6[-.][12]-sol",
@@ -213,7 +127,6 @@ fn pricing_table() -> &'static [CompiledRate] {
                     input: 2.0,
                     output: 10.0,
                     cache_read: 0.05,
-                    cache_write: None,
                     long: Some(LongContextRate { over: 272_000.0, input: 4.0, output: 15.0 }),
                     schedule: &[],
                 },
@@ -224,7 +137,6 @@ fn pricing_table() -> &'static [CompiledRate] {
                     input: 2.0,
                     output: 10.0,
                     cache_read: 0.1,
-                    cache_write: None,
                     long: Some(LongContextRate { over: 272_000.0, input: 4.0, output: 15.0 }),
                     schedule: &[],
                 },
@@ -235,7 +147,6 @@ fn pricing_table() -> &'static [CompiledRate] {
                     input: 1.0,
                     output: 5.0,
                     cache_read: 0.05,
-                    cache_write: None,
                     long: Some(LongContextRate { over: 272_000.0, input: 2.0, output: 7.5 }),
                     schedule: &[],
                 },
@@ -246,7 +157,6 @@ fn pricing_table() -> &'static [CompiledRate] {
                     input: 0.1,
                     output: 0.5,
                     cache_read: 0.1,
-                    cache_write: None,
                     long: Some(LongContextRate { over: 272_000.0, input: 0.2, output: 0.75 }),
                     schedule: &[],
                 },
@@ -257,7 +167,6 @@ fn pricing_table() -> &'static [CompiledRate] {
                     input: 30.0,
                     output: 180.0,
                     cache_read: 1.0,
-                    cache_write: None,
                     long: Some(LongContextRate { over: 272_000.0, input: 60.0, output: 270.0 }),
                     schedule: &[],
                 },
@@ -268,54 +177,25 @@ fn pricing_table() -> &'static [CompiledRate] {
                     input: 5.0,
                     output: 30.0,
                     cache_read: 0.1,
-                    cache_write: None,
                     long: Some(LongContextRate { over: 272_000.0, input: 10.0, output: 45.0 }),
                     schedule: &[],
                 },
             ),
             (
                 r"(?i)gpt-4\.1-mini",
-                RateSpec {
-                    input: 0.4,
-                    output: 1.6,
-                    cache_read: 0.25,
-                    cache_write: None,
-                    long: None,
-                    schedule: &[],
-                },
+                RateSpec { input: 0.4, output: 1.6, cache_read: 0.25, long: None, schedule: &[] },
             ),
             (
                 r"(?i)gpt-4\.1",
-                RateSpec {
-                    input: 2.0,
-                    output: 8.0,
-                    cache_read: 0.25,
-                    cache_write: None,
-                    long: None,
-                    schedule: &[],
-                },
+                RateSpec { input: 2.0, output: 8.0, cache_read: 0.25, long: None, schedule: &[] },
             ),
             (
                 r"(?i)gpt-4o-mini",
-                RateSpec {
-                    input: 0.15,
-                    output: 0.6,
-                    cache_read: 0.5,
-                    cache_write: None,
-                    long: None,
-                    schedule: &[],
-                },
+                RateSpec { input: 0.15, output: 0.6, cache_read: 0.5, long: None, schedule: &[] },
             ),
             (
                 r"(?i)gpt-5|gpt-4o",
-                RateSpec {
-                    input: 2.5,
-                    output: 10.0,
-                    cache_read: 0.5,
-                    cache_write: None,
-                    long: None,
-                    schedule: &[],
-                },
+                RateSpec { input: 2.5, output: 10.0, cache_read: 0.5, long: None, schedule: &[] },
             ),
             (
                 r"(?i)gemini-3[-.]8-flash",
@@ -323,65 +203,29 @@ fn pricing_table() -> &'static [CompiledRate] {
                     input: 0.75,
                     output: 3.75,
                     cache_read: 0.1,
-                    cache_write: None,
                     long: None,
                     schedule: GEMINI_3_8_SCHEDULE,
                 },
             ),
             (
                 r"(?i)gemini-(?:4[-.])?helium",
-                RateSpec {
-                    input: 1.5,
-                    output: 7.5,
-                    cache_read: 0.05,
-                    cache_write: Some(1.0),
-                    long: None,
-                    schedule: GEMINI_HELIUM_SCHEDULE,
-                },
+                RateSpec { input: 1.5, output: 7.5, cache_read: 0.05, long: None, schedule: &[] },
             ),
             (
                 r"(?i)gemini-3[-.]5-flash-lite",
-                RateSpec {
-                    input: 0.3,
-                    output: 2.5,
-                    cache_read: 0.1,
-                    cache_write: None,
-                    long: None,
-                    schedule: &[],
-                },
+                RateSpec { input: 0.3, output: 2.5, cache_read: 0.1, long: None, schedule: &[] },
             ),
             (
                 r"(?i)gemini.*flash-lite",
-                RateSpec {
-                    input: 0.1,
-                    output: 0.4,
-                    cache_read: 0.25,
-                    cache_write: None,
-                    long: None,
-                    schedule: &[],
-                },
+                RateSpec { input: 0.1, output: 0.4, cache_read: 0.25, long: None, schedule: &[] },
             ),
             (
                 r"(?i)gemini.*flash",
-                RateSpec {
-                    input: 0.3,
-                    output: 2.5,
-                    cache_read: 0.25,
-                    cache_write: None,
-                    long: None,
-                    schedule: &[],
-                },
+                RateSpec { input: 0.3, output: 2.5, cache_read: 0.25, long: None, schedule: &[] },
             ),
             (
                 r"(?i)gemini.*pro",
-                RateSpec {
-                    input: 1.25,
-                    output: 10.0,
-                    cache_read: 0.25,
-                    cache_write: None,
-                    long: None,
-                    schedule: &[],
-                },
+                RateSpec { input: 1.25, output: 10.0, cache_read: 0.25, long: None, schedule: &[] },
             ),
         ];
         defs.iter()
@@ -413,7 +257,7 @@ pub fn estimate_cost_usd(
     let cache_read = clean_num(usage.cache_read.or(usage.cache_read_input_tokens));
     let cache_write = clean_num(usage.cache_write.or(usage.cache_creation_input_tokens));
 
-    // Historical v1 run events (centinela-cloud).
+    // Historical v1 run events.
     if provider == Some("github-models") {
         return Some(CostEstimate {
             usd: Some(0.0),
@@ -437,15 +281,11 @@ pub fn estimate_cost_usd(
     let mut in_rate = entry.spec.input;
     let mut out_rate = entry.spec.output;
     let mut cache_read_mult = entry.spec.cache_read;
-    let mut cache_write_mult = entry.spec.cache_write.unwrap_or(1.25);
     for sched in entry.spec.schedule {
         if now_ms >= sched.effective_from_ms {
             in_rate = sched.input;
             out_rate = sched.output;
             cache_read_mult = sched.cache_read;
-            if let Some(cw) = sched.cache_write {
-                cache_write_mult = cw;
-            }
         }
     }
     if let Some(long) = entry.spec.long
@@ -456,7 +296,7 @@ pub fn estimate_cost_usd(
     }
 
     let usd = (input * in_rate
-        + cache_write * in_rate * cache_write_mult
+        + cache_write * in_rate * 1.25
         + cache_read * in_rate * cache_read_mult
         + output * out_rate)
         / 1_000_000.0;

@@ -45,29 +45,8 @@ test('summarizeUsage honors scheduled gemini-3.8-flash rate change', () => {
 
   assert.equal(summarizeUsage(calls, { now: before }).usd, 1.125);
   assert.equal(summarizeUsage(calls, { now: after }).usd, 2.25);
-});
-
-test('estimateCostUsd honors gemini-helium cache read and 2027-01-12 cache write schedule', () => {
-  const usage = {
-    input: 1_000_000,
-    output: 1_000_000,
-    cacheRead: 1_000_000,
-    cacheWrite: 1_000_000,
-  };
-  const before = Date.UTC(2027, 0, 11, 23, 59, 59, 999);
-  const atCutoff = Date.UTC(2027, 0, 12, 0, 0, 0);
-
   for (const model of ['gemini-helium', 'gemini-4-helium']) {
-    assert.equal(
-      estimateCostUsd({ model, provider: 'gemini', usage, now: before }).usd.toFixed(6),
-      '10.575000',
-      `${model} before cutoff`
-    );
-    assert.equal(
-      estimateCostUsd({ model, provider: 'gemini', usage, now: atCutoff }).usd.toFixed(6),
-      '10.950000',
-      `${model} at cutoff`
-    );
+    assert.equal(estimateCostUsd({ model, usage: { input: 1_000_000, cacheRead: 1_000_000 } }).usd, 1.575);
   }
 });
 
@@ -140,7 +119,7 @@ test('the packaged price table is the Rust core one, row for row', () => {
     const rows = [...source.matchAll(row)].map(([, model, rates]) => [
       model,
       ...rates
-        .replace(/schedule:[\s\S]*/, '')
+        .replace(/schedule: .*/, '')
         .replaceAll('_', '')
         .match(/\d+(?:\.\d+)?/g)
         .map(Number),
