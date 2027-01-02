@@ -402,10 +402,15 @@ async fn github_models_is_rejected_instead_of_replaced() {
 #[test]
 fn default_models_are_live_and_priced() {
     for (provider, deep, fast) in [
+        (
+            ProviderKind::Anthropic,
+            ("claude-opus-5-5", 4.0, 20.0, 0.2),
+            ("claude-sonnet-5-6", 2.0, 10.0, 0.1),
+        ),
         (ProviderKind::OpenAi, ("gpt-6.2-sol", 2.0, 10.0, 0.1), ("gpt-6-luna", 0.1, 0.5, 0.01)),
         (
             ProviderKind::Gemini,
-            ("gemini-3.8-flash", 0.75, 3.75, 0.075),
+            ("gemini-helium", 1.5, 7.5, 0.075),
             ("gemini-3.5-flash-lite", 0.3, 2.5, 0.03),
         ),
     ] {
@@ -423,6 +428,14 @@ fn default_models_are_live_and_priced() {
                 assert!((usd - rate / 10.0).abs() < 1e-9, "{model}: {usd} vs {rate}");
             }
         }
+    }
+    // The shipped config names the same Claude defaults as the client.
+    let config = resolve_config(&json!({})).unwrap();
+    let claude = provider_capabilities(ProviderKind::Anthropic);
+    assert_eq!(config["ai"]["model"], claude.default_model);
+    for key in ["/ai/fastModel", "/ai/verifierModel", "/conversation/model", "/issues/aiModel"] {
+        let model = config.pointer(key).and_then(|v| v.as_str());
+        assert_eq!(model, Some(claude.default_fast_model), "{key}");
     }
     // Long-context rates apply above 272K input tokens.
     let long = RawUsage { input: Some(300_000.0), output: Some(1_000.0), ..Default::default() };
@@ -504,7 +517,7 @@ async fn every_parallel_tool_call_gets_a_result() {
     let skipped = |r: &&Value| r["content"].as_str().unwrap().starts_with("Skipped");
     assert_eq!(results.iter().filter(skipped).count(), 2);
     assert_eq!(explored.steps, 4);
-    assert!(sent[0].get("output_config").is_none(), "Anthropic keeps its default effort");
+    assert_eq!(sent[0]["output_config"]["effort"], "high", "Claude keeps exploring at high");
 
     // The failed second call keeps what the first one cost.
     assert_eq!(explored.usages.len(), 1);
