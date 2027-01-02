@@ -189,6 +189,8 @@ fn callee_name(callee: Node<'_>, src: &[u8]) -> Option<String> {
             "attribute" => node.child_by_field_name("attribute"),
             "scoped_identifier" => node.child_by_field_name("name"),
             "generic_function" => node.child_by_field_name("function"),
+            // Go parses the type argument of `F[T]()` as an index.
+            "index_expression" => node.child_by_field_name("operand"),
             "parenthesized_expression" | "non_null_expression" => node.named_child(0),
             _ => None,
         };
@@ -666,6 +668,14 @@ mod tests {
                 "fn t() { assert_eq!(cfg.budget(1), x[0]); crate::load::<Config>(p); vec![a, b]; }"
             ),
             vec![by("budget", "t"), by("load", "t")]
+        );
+        assert_eq!(
+            calls("a.go", "package p\nfunc t() { load[int](); pkg.Load[T](a, b) }"),
+            vec![by("load", "t"), by("Load", "t")]
+        );
+        assert_eq!(
+            calls("a.js", "async function t() { await (two)(); using(run); }"),
+            vec![by("two", "t"), by("using", "t")]
         );
         for path in ["a.ts", "a.js"] {
             assert_eq!(

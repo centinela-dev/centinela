@@ -84,9 +84,13 @@ mod tests {
             cache_read: Some(1_000_000.0),
             ..Default::default()
         };
+        // From 2027-01-12 uncached input costs 1.25x; cached input and output do not change.
+        let cutoff = 1_799_712_000_000;
         for model in ["gemini-helium", "gemini-4-helium"] {
-            let res = estimate_cost_usd(model, Some(&usage), Some("gemini"), 0).unwrap();
-            assert!((res.usd.expect(model) - 9.075).abs() < 1e-12, "{model}: {:?}", res.usd);
+            for (now_ms, expected) in [(cutoff - 1, 9.075), (cutoff, 9.45)] {
+                let res = estimate_cost_usd(model, Some(&usage), Some("gemini"), now_ms).unwrap();
+                assert!((res.usd.expect(model) - expected).abs() < 1e-12, "{model}: {:?}", res.usd);
+            }
         }
     }
 

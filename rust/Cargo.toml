@@ -35,7 +35,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 tower = { version = "0.5", features = ["util"] }
 tree-sitter = "0.27"
 tree-sitter-go = "0.25"
-tree-sitter-javascript = "0.25"
+# 0.25 misreads `await (f)()` and a statement that starts with `using(...)`.
+tree-sitter-javascript = "0.23"
 tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
