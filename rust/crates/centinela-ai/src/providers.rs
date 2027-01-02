@@ -112,8 +112,8 @@ pub fn provider_capabilities(provider: ProviderKind) -> ProviderCapabilities {
             supports_effort: true,
             supports_tools: true,
             cache_read_multiplier: 0.1,
-            default_model: "claude-opus-5-5",
-            default_fast_model: "claude-sonnet-5-5",
+            default_model: "claude-opus-5-6",
+            default_fast_model: "claude-sonnet-5-6",
         },
         ProviderKind::OpenAi => ProviderCapabilities {
             max_input_tokens: 120_000,
@@ -132,7 +132,7 @@ pub fn provider_capabilities(provider: ProviderKind) -> ProviderCapabilities {
             supports_effort: false,
             supports_tools: true,
             cache_read_multiplier: 0.25,
-            default_model: "gemini-3.8-flash",
+            default_model: "gemini-helium",
             default_fast_model: "gemini-3.5-flash-lite",
         },
     }
@@ -1204,7 +1204,7 @@ impl ModelClient {
         let mut builder = self
             .http
             .post(format!("{}{}", self.base_url, endpoint))
-            .header("anthropic-version", "2023-06-01")
+            .header("anthropic-version", "2026-10-21")
             .header("content-type", "application/json")
             .timeout(self.timeout);
 

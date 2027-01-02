@@ -402,10 +402,15 @@ async fn github_models_is_rejected_instead_of_replaced() {
 #[test]
 fn default_models_are_live_and_priced() {
     for (provider, deep, fast) in [
+        (
+            ProviderKind::Anthropic,
+            ("claude-opus-5-6", 4.0, 20.0, 0.2),
+            ("claude-sonnet-5-6", 2.0, 10.0, 0.1),
+        ),
         (ProviderKind::OpenAi, ("gpt-6.2-sol", 2.0, 10.0, 0.1), ("gpt-6-luna", 0.1, 0.5, 0.01)),
         (
             ProviderKind::Gemini,
-            ("gemini-3.8-flash", 0.75, 3.75, 0.075),
+            ("gemini-helium", 1.5, 7.5, 0.075),
             ("gemini-3.5-flash-lite", 0.3, 2.5, 0.03),
         ),
     ] {

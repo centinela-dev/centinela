@@ -107,11 +107,11 @@
   },
   "ai": {
     "provider": "auto",
-    "model": "claude-opus-5-5",
+    "model": "claude-opus-5-6",
     "effort": "high",
-    "fastModel": "claude-sonnet-5-5",
+    "fastModel": "claude-sonnet-5-6",
     "fastEffort": "medium",
-    "verifierModel": "claude-sonnet-5-5",
+    "verifierModel": "claude-sonnet-5-6",
     "autoReview": "tiered",
     "deepFromSize": "L",
     "deepPaths": [],
@@ -148,7 +148,7 @@
   },
   "conversation": {
     "enabled": true,
-    "model": "claude-sonnet-5-5",
+    "model": "claude-sonnet-5-6",
     "maxAuthorReplies": 5
   },
   "lifecycle": {
@@ -159,7 +159,7 @@
     "productName": null,
     "bugLabel": "bug",
     "aiTriage": true,
-    "aiModel": "claude-sonnet-5-5",
+    "aiModel": "claude-sonnet-5-6",
     "autoLabel": true,
     "detectDuplicates": true,
     "detectFixedInMain": true,

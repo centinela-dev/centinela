@@ -3,7 +3,7 @@ use centinela_ai::budget::{
     estimate_max_review_cost_usd, read_ai_cost, sum_monthly_cost_usd,
 };
 use centinela_ai::providers::{
-    ModelAuth, ModelClient, ProviderEnv, ProviderKind, invalid_provider_setting,
+    ModelAuth, ModelClient, ModelRequest, ProviderEnv, ProviderKind, invalid_provider_setting,
     parse_anthropic_sse_str, resolve_model_for_provider, resolve_provider, sanitize_gemini_schema,
     sanitize_openai_strict_schema,
 };
@@ -69,7 +69,7 @@ async fn multi_provider_http_adapters_use_header_auth_sse_and_strict_schemas() {
     Mock::given(method("POST"))
         .and(path("/messages"))
         .and(header("x-api-key", "anth-secret"))
-        .and(header("anthropic-version", "2023-06-01"))
+        .and(header("anthropic-version", "2026-10-21"))
         .and(header("anthropic-beta", "server-side-fallback-2026-07-01"))
         .respond_with(
             ResponseTemplate::new(200).set_body_raw(sse_body, "text/event-stream"),
@@ -79,6 +79,7 @@ async fn multi_provider_http_adapters_use_header_auth_sse_and_strict_schemas() {
     Mock::given(method("POST"))
         .and(path("/messages/count_tokens"))
         .and(header("x-api-key", "anth-secret"))
+        .and(header("anthropic-version", "2026-10-21"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "input_tokens": 999 })))
         .mount(&anthropic_srv)
         .await;
@@ -171,6 +172,7 @@ async fn multi_provider_http_adapters_use_header_auth_sse_and_strict_schemas() {
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
         .and(header("authorization", "Bearer wif-access-1"))
+        .and(header("anthropic-version", "2026-10-21"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "model": "claude-sonnet-5-5",
             "stop_reason": "end_turn",
@@ -285,9 +287,82 @@ async fn multi_provider_http_adapters_use_header_auth_sse_and_strict_schemas() {
     assert_eq!(invalid_provider_setting(&bad_env).as_deref(), Some("bogus"));
     assert!(resolve_provider(&bad_env, None).is_none());
     assert_eq!(
-        resolve_model_for_provider(Some("claude-opus-5-5"), Some(ProviderKind::Gemini), None),
-        "gemini-3.8-flash"
+        resolve_model_for_provider(Some("claude-opus-5-6"), Some(ProviderKind::Gemini), None),
+        "gemini-helium"
     );
+}
+
+#[tokio::test]
+async fn anthropic_2026_10_21_omits_removed_sampling_parameters() {
+    let srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/messages/count_tokens"))
+        .and(header("x-api-key", "anth-secret"))
+        .and(header("anthropic-version", "2026-10-21"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "input_tokens": 42 })))
+        .mount(&srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .and(header("x-api-key", "anth-secret"))
+        .and(header("anthropic-version", "2026-10-21"))
+        .and(header("anthropic-beta", "server-side-fallback-2026-07-01"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "claude-opus-5-6",
+            "stop_reason": "end_turn",
+            "content": [{ "type": "text", "text": "ok" }],
+            "usage": { "input_tokens": 42, "output_tokens": 3 }
+        })))
+        .mount(&srv)
+        .await;
+
+    let client = ModelClient::new(
+        ProviderKind::Anthropic,
+        srv.uri(),
+        ModelAuth::ApiKey("anth-secret".to_owned()),
+    );
+    let messages = vec![json!({ "role": "user", "content": "review this diff" })];
+    let system = json!("You are a reviewer.");
+    let tokens = client
+        .count_tokens("claude-opus-5-6", Some(&system), &messages)
+        .await
+        .unwrap();
+    assert_eq!(tokens, Some(42));
+
+    let resp = client
+        .create(&ModelRequest {
+            model: "claude-opus-5-6".to_owned(),
+            max_tokens: 1024,
+            system: Some(system),
+            messages,
+            effort: Some("high".to_owned()),
+            output_schema: Some(json!({ "type": "object", "properties": {} })),
+            betas: vec!["server-side-fallback-2026-07-01".to_owned()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(resp.stop_reason, "end_turn");
+
+    let reqs = srv.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 2);
+    for req in &reqs {
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        for forbidden in ["temperature", "top_p", "top_k"] {
+            assert!(
+                body.get(forbidden).is_none(),
+                "{} must omit {forbidden}: {body}",
+                req.url.path()
+            );
+        }
+    }
+
+    let cfg = resolve_config(&json!({})).unwrap();
+    assert_eq!(cfg["ai"]["model"], "claude-opus-5-6");
+    assert_eq!(cfg["ai"]["fastModel"], "claude-sonnet-5-6");
+    assert_eq!(cfg["ai"]["verifierModel"], "claude-sonnet-5-6");
+    assert_eq!(cfg["conversation"]["model"], "claude-sonnet-5-6");
+    assert_eq!(cfg["issues"]["aiModel"], "claude-sonnet-5-6");
 }
 
 #[tokio::test]
