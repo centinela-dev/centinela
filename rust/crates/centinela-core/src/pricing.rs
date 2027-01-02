@@ -67,12 +67,22 @@ const GEMINI_3_8_SCHEDULE: &[ScheduledRate] = &[ScheduledRate {
     cache_read: 0.1,
 }];
 
+const GEMINI_4_CACHE_WRITES_MS: i64 = 1_799_712_000_000;
+
 // Gemini 4 bills cache writes at 1.25x the $1.50 input rate from 2027-01-12T00:00:00Z. Its API does not
 // report them, so all uncached input counts as written. Cached input stays at $0.075.
 const GEMINI_4_HELIUM_SCHEDULE: &[ScheduledRate] = &[ScheduledRate {
-    effective_from_ms: 1_799_712_000_000,
+    effective_from_ms: GEMINI_4_CACHE_WRITES_MS,
     input: 1.875,
     output: 7.5,
+    cache_read: 0.04,
+}];
+
+// Same change on the $4.00 input rate. Cached input stays at $0.20.
+const GEMINI_4_CARBON_SCHEDULE: &[ScheduledRate] = &[ScheduledRate {
+    effective_from_ms: GEMINI_4_CACHE_WRITES_MS,
+    input: 5.0,
+    output: 20.0,
     cache_read: 0.04,
 }];
 
@@ -224,6 +234,16 @@ fn pricing_table() -> &'static [CompiledRate] {
                     cache_read: 0.05,
                     long: None,
                     schedule: GEMINI_4_HELIUM_SCHEDULE,
+                },
+            ),
+            (
+                r"(?i)gemini-4-carbon",
+                RateSpec {
+                    input: 4.0,
+                    output: 20.0,
+                    cache_read: 0.05,
+                    long: None,
+                    schedule: GEMINI_4_CARBON_SCHEDULE,
                 },
             ),
             (

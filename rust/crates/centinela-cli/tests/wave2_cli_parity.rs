@@ -146,6 +146,36 @@ fn the_follow_up_workflow_waits_for_other_runs_and_gets_no_ai_credential() {
 }
 
 #[test]
+fn the_standalone_follow_up_workflow_matches_the_reusable_one() {
+    let read = |rel: &str| fs::read_to_string(repo_root().join(rel)).unwrap();
+    let standalone = read("examples/centinela-reviews-standalone.yml");
+    let (head, jobs) = standalone.split_once("\njobs:\n").unwrap();
+    let caller = read("examples/centinela-reviews.yml");
+    let triggers = |text: &str| text.split_once("\non:\n").unwrap().1.to_owned();
+    assert_eq!(triggers(head), triggers(caller.split_once("\njobs:\n").unwrap().0));
+    let reusable = read(".github/workflows/reusable-centinela-reviews.yml");
+    let tools = ["typos:", "ast-grep:"];
+    let without_tools = |jobs: &str| {
+        let skip = |l: &str| l.starts_with('#') || tools.iter().any(|t| l.starts_with(t));
+        jobs.lines().filter(|l| !skip(l.trim_start())).map(|l| format!("{l}\n")).collect::<String>()
+    };
+    assert_eq!(without_tools(jobs), without_tools(reusable.split_once("\njobs:\n").unwrap().1));
+    // Both examples must run the same tools, or the two runs give one commit different results.
+    let action = read("action.yml");
+    let main = read("examples/centinela.yml");
+    let main_review = main.split_once("\n  review:\n").unwrap().1.split_once("\n  lifecycle:\n").unwrap().0;
+    let effective = |job: &str, tool: &str| {
+        let set = job.lines().find_map(|l| l.trim_start().strip_prefix(tool));
+        let input = action.split_once(&format!("\n  {tool}\n")).unwrap().1;
+        let default = input.lines().find_map(|l| l.strip_prefix("    default:")).unwrap();
+        set.unwrap_or(default).trim().to_owned()
+    };
+    for tool in tools {
+        assert_eq!(effective(jobs, tool), effective(main_review, tool), "{tool}");
+    }
+}
+
+#[test]
 fn doctor_warns_when_fork_reviews_have_no_follow_up() {
     let missing = "no centinela-reviews.yml";
     let unnamed = "does not name this workflow";

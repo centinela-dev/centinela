@@ -52,6 +52,14 @@ test('summarizeUsage honors scheduled gemini-3.8-flash rate change', () => {
     assert.equal(cost(cutoff - 1), '1.575000');
     assert.equal(cost(cutoff), '1.950000');
   }
+  const carbon = now =>
+    estimateCostUsd({
+      model: 'gemini-4-carbon',
+      usage: { input: 1_000_000, output: 1_000_000, cacheRead: 1_000_000 },
+      now,
+    }).usd?.toFixed(6);
+  assert.equal(carbon(cutoff - 1), '24.200000');
+  assert.equal(carbon(cutoff), '25.200000');
 });
 
 test('validateRunEvent rejects extra fields (no code/prose/login leakage)', () => {
