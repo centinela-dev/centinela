@@ -320,13 +320,6 @@ pub fn is_gpt_5_6_or_later(model: &str) -> bool {
     })
 }
 
-/// Gemini 4, whose Helium model ID carries no version number.
-pub fn is_gemini_4(model: &str) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)gemini-(?:4\b|helium)").expect("gemini 4 re"))
-        .is_match(model)
-}
-
 /// The output limit a call that asks for `requested` tokens is sent with.
 pub fn output_token_limit(
     provider: ProviderKind,
@@ -1865,7 +1858,6 @@ impl ModelClient {
                 input_tokens: prompt_tokens.saturating_sub(cached_tokens),
                 output_tokens: candidates_tokens + thoughts_tokens,
                 cache_read_input_tokens: cached_tokens,
-                // Gemini reports no cache-write count, so the cost of Gemini 4 input can read up to 20% low.
                 cache_creation_input_tokens: 0,
             },
         })

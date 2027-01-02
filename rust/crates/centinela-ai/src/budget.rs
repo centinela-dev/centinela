@@ -1,7 +1,7 @@
 //! AI spending caps, monthly cost ledger, worst-case review estimates, and auto-review quotas.
 
 use crate::providers::{
-    ProviderKind, is_gemini_4, is_gpt_5_6_or_later, output_token_limit, provider_capabilities,
+    ProviderKind, is_gpt_5_6_or_later, output_token_limit, provider_capabilities,
     resolve_model_for_provider,
 };
 use centinela_core::pricing::{RawUsage, estimate_cost_usd};
@@ -135,9 +135,6 @@ pub fn sum_monthly_cost_usd(
     Some(round6(total))
 }
 
-/// 2027-01-12T00:00:00Z, when Gemini 4 starts to bill cache writes at 1.25x the input rate.
-const GEMINI_4_CACHE_WRITE_MS: i64 = 1_799_712_000_000;
-
 #[derive(Debug, Clone)]
 pub struct EstimateReviewCostInput<'a> {
     pub prompt_tokens: usize,
@@ -190,9 +187,7 @@ pub fn estimate_max_review_cost_usd(input: &EstimateReviewCostInput<'_>) -> Opti
         })
     };
     let cost_usd = |model: &str, mut usage: RawUsage| {
-        if is_gpt_5_6_or_later(model)
-            || (is_gemini_4(model) && input.now_ms >= GEMINI_4_CACHE_WRITE_MS)
-        {
+        if is_gpt_5_6_or_later(model) {
             // Any input can be billed as a cache write, even without cache breakpoints.
             let fresh = usage.input.take().unwrap_or(0.0);
             usage.cache_write = Some(usage.cache_write.unwrap_or(0.0) + fresh);
