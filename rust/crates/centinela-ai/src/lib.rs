@@ -87,4 +87,21 @@ mod tests {
         let res = estimate_cost_usd("gemini-4-helium", Some(&usage), Some("gemini"), 0).unwrap();
         assert!((res.usd.unwrap() - 9.15).abs() < 1e-12);
     }
+
+    #[test]
+    fn historical_github_models_prices_at_zero() {
+        let usage = RawUsage {
+            input: Some(1_000_000.0),
+            output: Some(500_000.0),
+            cache_read: Some(250_000.0),
+            cache_write: Some(100_000.0),
+            ..Default::default()
+        };
+        let res = estimate_cost_usd("gpt-4o", Some(&usage), Some("github-models"), 0).unwrap();
+        assert_eq!(res.usd, Some(0.0));
+        assert_eq!(res.input, 1_000_000.0);
+        assert_eq!(res.output, 500_000.0);
+        assert_eq!(res.cache_read, 250_000.0);
+        assert_eq!(res.cache_write, 100_000.0);
+    }
 }
