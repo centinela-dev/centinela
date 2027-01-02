@@ -12,11 +12,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub const ANTHROPIC_API: &str = "https://api.anthropic.com/v1";
 pub const OPENAI_API: &str = "https://api.openai.com/v1";
+const SCHEMA_ENFORCEMENT_FAILED: &str = "schema_enforcement_failed";
 pub const GEMINI_API: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const REQUEST_TIMEOUT_SECS: u64 = 8 * 60;
 const OAUTH_BETA: &str = "oauth-2025-04-20";
@@ -113,7 +114,7 @@ pub fn provider_capabilities(provider: ProviderKind) -> ProviderCapabilities {
             supports_tools: true,
             cache_read_multiplier: 0.1,
             default_model: "claude-opus-5-5",
-            default_fast_model: "claude-sonnet-5-5",
+            default_fast_model: "claude-sonnet-5-6",
         },
         ProviderKind::OpenAi => ProviderCapabilities {
             max_input_tokens: 120_000,
@@ -132,7 +133,7 @@ pub fn provider_capabilities(provider: ProviderKind) -> ProviderCapabilities {
             supports_effort: false,
             supports_tools: true,
             cache_read_multiplier: 0.25,
-            default_model: "gemini-3.8-flash",
+            default_model: "gemini-helium",
             default_fast_model: "gemini-3.5-flash-lite",
         },
     }
@@ -501,6 +502,15 @@ pub struct TokenUsage {
     pub output_tokens: u64,
     pub cache_read_input_tokens: u64,
     pub cache_creation_input_tokens: u64,
+}
+
+impl TokenUsage {
+    fn add(&mut self, other: &Self) {
+        self.input_tokens += other.input_tokens;
+        self.output_tokens += other.output_tokens;
+        self.cache_read_input_tokens += other.cache_read_input_tokens;
+        self.cache_creation_input_tokens += other.cache_creation_input_tokens;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1197,7 +1207,7 @@ impl ModelClient {
         let mut builder = self
             .http
             .post(format!("{}{}", self.base_url, endpoint))
-            .header("anthropic-version", "2023-06-01")
+            .header("anthropic-version", "2026-10-21")
             .header("content-type", "application/json")
             .timeout(self.timeout);
 
@@ -1254,8 +1264,39 @@ impl ModelClient {
             payload.insert("fallbacks".to_owned(), json!(fallbacks));
         }
 
+        let body = Value::Object(payload);
+        let started = Instant::now();
+        let mut response = self
+            .send_anthropic_messages(&body, &req.betas, stream, self.timeout)
+            .await?;
+        // One resend can succeed; it shares the request timeout and both calls are billed.
+        if response.stop_reason == SCHEMA_ENFORCEMENT_FAILED {
+            let left = self.timeout.saturating_sub(started.elapsed());
+            let retry = self
+                .send_anthropic_messages(&body, &req.betas, stream, left)
+                .await;
+            if let Ok(mut retry) = retry {
+                retry.usage.add(&response.usage);
+                response = retry;
+            }
+        }
+        // Output that misses its schema must not be parsed.
+        if response.stop_reason == SCHEMA_ENFORCEMENT_FAILED {
+            response.content.clear();
+        }
+        Ok(response)
+    }
+
+    async fn send_anthropic_messages(
+        &self,
+        body: &Value,
+        betas: &[String],
+        stream: bool,
+        timeout: Duration,
+    ) -> Result<ModelResponse, AiError> {
         let resp = self
-            .build_anthropic_post("/messages", &Value::Object(payload), &req.betas)
+            .build_anthropic_post("/messages", body, betas)
+            .timeout(timeout)
             .send()
             .await
             .map_err(|e| AiError::Transport(e.to_string()))?;

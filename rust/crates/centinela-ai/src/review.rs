@@ -1622,7 +1622,11 @@ pub async fn explore_context(
                 system: Some(Value::String(EXPLORER_SYSTEM.to_owned())),
                 messages: messages.clone(),
                 tools: tools.clone(),
-                effort: (model.provider() == ProviderKind::OpenAi).then(|| "low".to_owned()),
+                // Sonnet 5.6 defaults to medium; some older models reject the parameter.
+                effort: match model.provider() {
+                    ProviderKind::OpenAi => Some("low".to_owned()),
+                    _ => explore_model.contains("sonnet-5").then(|| "high".to_owned()),
+                },
                 ..Default::default()
             })
             .await;
