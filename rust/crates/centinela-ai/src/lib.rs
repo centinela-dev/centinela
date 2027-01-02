@@ -18,7 +18,8 @@ pub mod providers;
 pub mod review;
 
 pub use centinela_core::pricing::{
-    CostEstimate, GEMINI_3_8_FLASH_DOUBLING_MS, RawUsage, estimate_cost_usd,
+    CostEstimate, GEMINI_3_8_FLASH_DOUBLING_MS, GEMINI_HELIUM_CACHE_WRITE_MS, RawUsage,
+    estimate_cost_usd,
 };
 
 #[cfg(test)]
@@ -77,15 +78,32 @@ mod tests {
     }
 
     #[test]
-    fn gemini_4_helium_prices_at_1_50_and_7_50() {
+    fn gemini_helium_prices_and_schedules_cache_write_cutoff() {
         let usage = RawUsage {
             input: Some(1_000_000.0),
             output: Some(1_000_000.0),
             cache_read: Some(1_000_000.0),
+            cache_write: Some(1_000_000.0),
             ..Default::default()
         };
-        let res = estimate_cost_usd("gemini-4-helium", Some(&usage), Some("gemini"), 0).unwrap();
-        assert!((res.usd.unwrap() - 9.15).abs() < 1e-12);
+        for model in ["gemini-helium", "gemini-4-helium"] {
+            let pre = estimate_cost_usd(
+                model,
+                Some(&usage),
+                Some("gemini"),
+                GEMINI_HELIUM_CACHE_WRITE_MS - 1,
+            )
+            .unwrap();
+            let post = estimate_cost_usd(
+                model,
+                Some(&usage),
+                Some("gemini"),
+                GEMINI_HELIUM_CACHE_WRITE_MS,
+            )
+            .unwrap();
+            assert!((pre.usd.unwrap() - 10.575).abs() < 1e-12, "{model} pre: {:?}", pre.usd);
+            assert!((post.usd.unwrap() - 10.95).abs() < 1e-12, "{model} post: {:?}", post.usd);
+        }
     }
 
     #[test]

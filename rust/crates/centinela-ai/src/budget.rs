@@ -1,7 +1,7 @@
 //! AI spending caps, monthly cost ledger, worst-case review estimates, and auto-review quotas.
 
 use crate::providers::{
-    ProviderKind, is_gpt_5_6_or_later, output_token_limit, provider_capabilities,
+    ProviderKind, is_gemini_helium, is_gpt_5_6_or_later, output_token_limit, provider_capabilities,
     resolve_model_for_provider,
 };
 use centinela_core::pricing::{RawUsage, estimate_cost_usd};
@@ -187,7 +187,7 @@ pub fn estimate_max_review_cost_usd(input: &EstimateReviewCostInput<'_>) -> Opti
         })
     };
     let cost_usd = |model: &str, mut usage: RawUsage| {
-        if is_gpt_5_6_or_later(model) {
+        if is_gpt_5_6_or_later(model) || is_gemini_helium(model) {
             // Any input can be billed as a cache write, even without cache breakpoints.
             let fresh = usage.input.take().unwrap_or(0.0);
             usage.cache_write = Some(usage.cache_write.unwrap_or(0.0) + fresh);
@@ -465,4 +465,43 @@ pub fn format_usage_telemetry(
         "{} input, {} output{cache_part} tokens{usd_part}",
         cost.input as u64, cost.output as u64
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use centinela_core::pricing::GEMINI_HELIUM_CACHE_WRITE_MS;
+    use serde_json::json;
+
+    #[test]
+    fn gemini_helium_preflight_enforces_cache_write_cutoff() {
+        for model in ["gemini-helium", "gemini-4-helium"] {
+            let config = json!({ "ai": { "model": model, "verify": false } });
+            let pre = estimate_max_review_cost_usd(&EstimateReviewCostInput {
+                prompt_tokens: 100_000,
+                config: &config,
+                provider: Some(ProviderKind::Gemini),
+                responses_api: false,
+                tier: "deep",
+                agentic: false,
+                max_input_tokens: 180_000,
+                now_ms: GEMINI_HELIUM_CACHE_WRITE_MS - 1,
+            })
+            .unwrap();
+            let post = estimate_max_review_cost_usd(&EstimateReviewCostInput {
+                prompt_tokens: 100_000,
+                config: &config,
+                provider: Some(ProviderKind::Gemini),
+                responses_api: false,
+                tier: "deep",
+                agentic: false,
+                max_input_tokens: 180_000,
+                now_ms: GEMINI_HELIUM_CACHE_WRITE_MS,
+            })
+            .unwrap();
+            // 100k input at 1.0x ($0.15) vs 1.25x ($0.1875), plus 64k output at $7.50 ($0.48).
+            assert!((pre - 0.63).abs() < 1e-9, "{model} pre: {pre}");
+            assert!((post - 0.6675).abs() < 1e-9, "{model} post: {post}");
+        }
+    }
 }

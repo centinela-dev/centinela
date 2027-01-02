@@ -319,6 +319,13 @@ pub fn is_gpt_5_6_or_later(model: &str) -> bool {
     })
 }
 
+/// Gemini Helium (`gemini-helium` or `gemini-4-helium`) bills cache writes on its own after cutoff.
+pub fn is_gemini_helium(model: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?i)gemini-(?:4[-.])?helium").expect("gemini helium re"));
+    re.is_match(model)
+}
+
 /// The output limit a call that asks for `requested` tokens is sent with.
 pub fn output_token_limit(
     provider: ProviderKind,
@@ -1817,6 +1824,7 @@ impl ModelClient {
                 input_tokens: prompt_tokens.saturating_sub(cached_tokens),
                 output_tokens: candidates_tokens + thoughts_tokens,
                 cache_read_input_tokens: cached_tokens,
+                // Gemini usageMetadata omits cache-write tokens, so post-cutoff input cost may under-report up to 25%.
                 cache_creation_input_tokens: 0,
             },
         })

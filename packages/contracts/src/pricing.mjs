@@ -60,7 +60,25 @@ const MODEL_PRICING = [
       schedule: [{ effectiveFrom: Date.UTC(2027, 0, 1), in: 1.5, out: 7.5, cacheRead: 0.1 }],
     },
   ],
-  [/gemini-4[-.]helium/i, { in: 1.5, out: 7.5, cacheRead: 0.1 }],
+  // Conservative guard: documented 1.25x Gemini 4 cache-write surcharge starts 2027-01-12 UTC.
+  [
+    /gemini-(?:4[-.])?helium/i,
+    {
+      in: 1.5,
+      out: 7.5,
+      cacheRead: 0.05,
+      cacheWrite: 1.0,
+      schedule: [
+        {
+          effectiveFrom: Date.UTC(2027, 0, 12),
+          in: 1.5,
+          out: 7.5,
+          cacheRead: 0.05,
+          cacheWrite: 1.25,
+        },
+      ],
+    },
+  ],
   [/gemini-3[-.]5-flash-lite/i, { in: 0.3, out: 2.5, cacheRead: 0.1 }],
   [/gemini.*flash-lite/i, { in: 0.1, out: 0.4, cacheRead: 0.25 }],
   [/gemini.*flash/i, { in: 0.3, out: 2.5, cacheRead: 0.25 }],
@@ -103,9 +121,10 @@ export function estimateCostUsd({ model = '', usage = null, provider = null, now
   const rates = isLong ? { ...scheduled, ...scheduled.long } : scheduled;
   const cacheReadMult =
     rates.cacheRead ?? DEFAULT_CACHE_READ_MULTIPLIERS[provider] ?? 0.1;
+  const cacheWriteMult = rates.cacheWrite ?? 1.25;
   const usd =
     (input * rates.in +
-      cacheWrite * rates.in * 1.25 +
+      cacheWrite * rates.in * cacheWriteMult +
       cacheRead * rates.in * cacheReadMult +
       output * rates.out) /
     1_000_000;
