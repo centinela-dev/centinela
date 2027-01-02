@@ -67,6 +67,15 @@ const GEMINI_3_8_SCHEDULE: &[ScheduledRate] = &[ScheduledRate {
     cache_read: 0.1,
 }];
 
+// Gemini 4 bills cache writes at 1.25x the $1.50 input rate from 2027-01-12T00:00:00Z. Its API does not
+// report them, so all uncached input counts as written. Cached input stays at $0.075.
+const GEMINI_4_HELIUM_SCHEDULE: &[ScheduledRate] = &[ScheduledRate {
+    effective_from_ms: 1_799_712_000_000,
+    input: 1.875,
+    output: 7.5,
+    cache_read: 0.04,
+}];
+
 fn pricing_table() -> &'static [CompiledRate] {
     static TABLE: OnceLock<Vec<CompiledRate>> = OnceLock::new();
     TABLE.get_or_init(|| {
@@ -208,8 +217,14 @@ fn pricing_table() -> &'static [CompiledRate] {
                 },
             ),
             (
-                r"(?i)gemini-4[-.]helium",
-                RateSpec { input: 1.5, output: 7.5, cache_read: 0.1, long: None, schedule: &[] },
+                r"(?i)gemini-(?:4[-.])?helium",
+                RateSpec {
+                    input: 1.5,
+                    output: 7.5,
+                    cache_read: 0.05,
+                    long: None,
+                    schedule: GEMINI_4_HELIUM_SCHEDULE,
+                },
             ),
             (
                 r"(?i)gemini-3[-.]5-flash-lite",

@@ -45,7 +45,13 @@ test('summarizeUsage honors scheduled gemini-3.8-flash rate change', () => {
 
   assert.equal(summarizeUsage(calls, { now: before }).usd, 1.125);
   assert.equal(summarizeUsage(calls, { now: after }).usd, 2.25);
-  assert.equal(estimateCostUsd({ model: 'gemini-4-helium', usage: { input: 1_000_000 } }).usd, 1.5);
+  const cutoff = Date.UTC(2027, 0, 12);
+  for (const model of ['gemini-helium', 'gemini-4-helium']) {
+    const cost = now =>
+      estimateCostUsd({ model, usage: { input: 1_000_000, cacheRead: 1_000_000 }, now }).usd.toFixed(6);
+    assert.equal(cost(cutoff - 1), '1.575000');
+    assert.equal(cost(cutoff), '1.950000');
+  }
 });
 
 test('validateRunEvent rejects extra fields (no code/prose/login leakage)', () => {

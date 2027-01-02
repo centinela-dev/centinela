@@ -1,7 +1,7 @@
 //! Constant-time webhook signature and bearer token verification.
 
 use axum::http::uri::Authority;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::net::IpAddr;
 

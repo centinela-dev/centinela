@@ -77,15 +77,21 @@ mod tests {
     }
 
     #[test]
-    fn gemini_4_helium_prices_at_1_50_and_7_50() {
+    fn gemini_helium_prices_at_1_50_and_7_50() {
         let usage = RawUsage {
             input: Some(1_000_000.0),
             output: Some(1_000_000.0),
             cache_read: Some(1_000_000.0),
             ..Default::default()
         };
-        let res = estimate_cost_usd("gemini-4-helium", Some(&usage), Some("gemini"), 0).unwrap();
-        assert!((res.usd.unwrap() - 9.15).abs() < 1e-12);
+        // From 2027-01-12 uncached input costs 1.25x; cached input and output do not change.
+        let cutoff = 1_799_712_000_000;
+        for model in ["gemini-helium", "gemini-4-helium"] {
+            for (now_ms, expected) in [(cutoff - 1, 9.075), (cutoff, 9.45)] {
+                let res = estimate_cost_usd(model, Some(&usage), Some("gemini"), now_ms).unwrap();
+                assert!((res.usd.expect(model) - expected).abs() < 1e-12, "{model}: {:?}", res.usd);
+            }
+        }
     }
 
     #[test]

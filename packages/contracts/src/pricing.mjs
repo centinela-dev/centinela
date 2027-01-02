@@ -60,7 +60,16 @@ const MODEL_PRICING = [
       schedule: [{ effectiveFrom: Date.UTC(2027, 0, 1), in: 1.5, out: 7.5, cacheRead: 0.1 }],
     },
   ],
-  [/gemini-4[-.]helium/i, { in: 1.5, out: 7.5, cacheRead: 0.1 }],
+  // Gemini 4 cache writes cost 1.25x from 2027-01-12 but are not reported, so all uncached input counts as written.
+  [
+    /gemini-(?:4[-.])?helium/i,
+    {
+      in: 1.5,
+      out: 7.5,
+      cacheRead: 0.05,
+      schedule: [{ effectiveFrom: Date.UTC(2027, 0, 12), in: 1.875, out: 7.5, cacheRead: 0.04 }],
+    },
+  ],
   [/gemini-3[-.]5-flash-lite/i, { in: 0.3, out: 2.5, cacheRead: 0.1 }],
   [/gemini.*flash-lite/i, { in: 0.1, out: 0.4, cacheRead: 0.25 }],
   [/gemini.*flash/i, { in: 0.3, out: 2.5, cacheRead: 0.25 }],
