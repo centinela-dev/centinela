@@ -70,6 +70,15 @@ const MODEL_PRICING = [
       schedule: [{ effectiveFrom: Date.UTC(2027, 0, 12), in: 1.875, out: 7.5, cacheRead: 0.04 }],
     },
   ],
+  [
+    /gemini-4-carbon/i,
+    {
+      in: 4,
+      out: 20,
+      cacheRead: 0.05,
+      schedule: [{ effectiveFrom: Date.UTC(2027, 0, 12), in: 5, out: 20, cacheRead: 0.04 }],
+    },
+  ],
   [/gemini-3[-.]5-flash-lite/i, { in: 0.3, out: 2.5, cacheRead: 0.1 }],
   [/gemini.*flash-lite/i, { in: 0.1, out: 0.4, cacheRead: 0.25 }],
   [/gemini.*flash/i, { in: 0.3, out: 2.5, cacheRead: 0.25 }],

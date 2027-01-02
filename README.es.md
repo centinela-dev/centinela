@@ -196,7 +196,7 @@ jobs:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
 
-Este workflow reusable ejecuta `centinela-dev/centinela@v2`, así que fijarlo a un SHA no congela las actualizaciones. Para revisar usted mismo cada actualización de un workflow con `pull_request_target`, use [examples/centinela.yml](./examples/centinela.yml) y fije sus pasos `centinela-dev/centinela` a un SHA completo. `centinela-reviews.yml`, que la instalación también agrega, sigue ejecutando el `@v2` móvil aunque fije su línea `uses:` a un SHA.
+Este workflow reusable ejecuta `centinela-dev/centinela@v2`, así que fijarlo a un SHA no congela las actualizaciones. Para revisar usted mismo cada actualización de un workflow con `pull_request_target`, use [examples/centinela.yml](./examples/centinela.yml) y fije sus pasos `centinela-dev/centinela` a un SHA completo. `centinela-reviews.yml`, que la instalación también agrega, sigue ejecutando el `@v2` móvil aunque fije su línea `uses:` a un SHA: reemplácelo por [examples/centinela-reviews-standalone.yml](./examples/centinela-reviews-standalone.yml), conserve el nombre `centinela-reviews.yml` y fije también su paso `centinela-dev/centinela`.
 Pase solo los secretos que use: `CENTINELA_APP_PRIVATE_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` o `GEMINI_API_KEY`. Evite `secrets: inherit`, pensado para entregar todos los secretos del repositorio.
 
 Cada línea sigue [`schema/run-event.schema.json`](./schema/run-event.schema.json): números de repositorio y de pull request, resultado, conteos por grupo, ids de reglas, una huella acotada al repositorio por hallazgo, las etiquetas que Centinela aplicó, versión del motor, si la configuración salió de la rama principal, tokens y costo estimado.

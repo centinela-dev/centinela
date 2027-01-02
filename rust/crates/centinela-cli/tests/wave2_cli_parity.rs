@@ -146,6 +146,24 @@ fn the_follow_up_workflow_waits_for_other_runs_and_gets_no_ai_credential() {
 }
 
 #[test]
+fn the_standalone_follow_up_workflow_matches_the_reusable_one() {
+    let read = |rel: &str| fs::read_to_string(repo_root().join(rel)).unwrap();
+    let standalone = read("examples/centinela-reviews-standalone.yml");
+    let (head, jobs) = standalone.split_once("\njobs:\n").unwrap();
+    let caller = read("examples/centinela-reviews.yml");
+    let triggers = |text: &str| text.split_once("\non:\n").unwrap().1.to_owned();
+    assert_eq!(triggers(head), triggers(caller.split_once("\njobs:\n").unwrap().0));
+    let reusable = read(".github/workflows/reusable-centinela-reviews.yml");
+    let expected = reusable
+        .split_once("\njobs:\n")
+        .unwrap()
+        .1
+        .replace("${{ inputs.typos }}", "'true'")
+        .replace("${{ inputs.ast-grep }}", "'true'");
+    assert_eq!(jobs, expected);
+}
+
+#[test]
 fn doctor_warns_when_fork_reviews_have_no_follow_up() {
     let missing = "no centinela-reviews.yml";
     let unnamed = "does not name this workflow";

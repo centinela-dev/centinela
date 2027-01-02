@@ -186,26 +186,26 @@ runs:
       if: ${{ inputs.typos == 'true' }}
       shell: bash
       env:
-        TYPOS_VERSION: v1.54.0
+        TYPOS_VERSION: v1.54.1
       run: |
         os="$(uname -s)"
         arch="$(uname -m)"
         case "${os}/${arch}" in
           Linux/x86_64)
             target="x86_64-unknown-linux-musl"
-            expected="12111285386a5aac0785547f4472f20d82194b95fe0db5bdf525eae20bb9c52b"
+            expected="35f9abe76a0aa880fec9c7a26534382802481387c1e17635b0988eb76690d295"
             ;;
           Linux/aarch64|Linux/arm64)
             target="aarch64-unknown-linux-musl"
-            expected="a3a39e4f0c108e27ec38a984f9b0c7fab28f2beca5152b764c9df7e77b3c9242"
+            expected="714fb318cfb536f31919d11b9876207ee2eae12b60f9d1ed6e9ca457e0ee273a"
             ;;
           Darwin/arm64|Darwin/aarch64)
             target="aarch64-apple-darwin"
-            expected="eecafd50439ba793156a847aaef03595e8b9f3484229a903f7f9052eb9151687"
+            expected="22741acbf3a9f9b7d70bac5219a93594840f32ec646653eb15b86b9ec3d3ac57"
             ;;
           Darwin/x86_64)
             target="x86_64-apple-darwin"
-            expected="519380682edb203636deb7636b17c1afc328544f213f4ca6e136ba4368df0616"
+            expected="cb87c4f7f191911392c6a4f192ce1ca97eeeeb7ad6f7e7a1b898848ec8512fe3"
             ;;
           *)
             echo "::warning::Skipping typos install on unsupported runner platform (${os}/${arch}); spelling check will be skipped."
