@@ -133,6 +133,13 @@ async fn multi_provider_http_adapters_use_header_auth_sse_and_strict_schemas() {
     assert_eq!(outcome.usage.output_tokens, 18);
     assert_eq!(outcome.usage.cache_read_input_tokens, 40);
     assert_eq!(outcome.result.as_ref().unwrap()["summary"], "clean");
+    // API version 2026-10-21 rejects sampling parameters.
+    for req in anthropic_srv.received_requests().await.unwrap() {
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        for removed in ["temperature", "top_p", "top_k"] {
+            assert!(body.get(removed).is_none(), "{} sends {removed}", req.url.path());
+        }
+    }
 
     // SSE tool_use JSON reconstruction and stream error surfacing.
     let tool_sse = concat!(
@@ -293,76 +300,23 @@ async fn multi_provider_http_adapters_use_header_auth_sse_and_strict_schemas() {
 }
 
 #[tokio::test]
-async fn anthropic_2026_10_21_omits_removed_sampling_parameters() {
+async fn anthropic_output_that_misses_its_schema_is_discarded() {
     let srv = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/messages/count_tokens"))
-        .and(header("x-api-key", "anth-secret"))
-        .and(header("anthropic-version", "2026-10-21"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "input_tokens": 42 })))
-        .mount(&srv)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/messages"))
-        .and(header("x-api-key", "anth-secret"))
-        .and(header("anthropic-version", "2026-10-21"))
-        .and(header("anthropic-beta", "server-side-fallback-2026-07-01"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "model": "claude-opus-5-6",
-            "stop_reason": "end_turn",
-            "content": [{ "type": "text", "text": "ok" }],
+            "stop_reason": "schema_enforcement_failed",
+            "content": [{ "type": "text", "text": "{\"findings\":[]}" }],
             "usage": { "input_tokens": 42, "output_tokens": 3 }
         })))
         .mount(&srv)
         .await;
+    let auth = ModelAuth::ApiKey("anth-secret".to_owned());
+    let client = ModelClient::new(ProviderKind::Anthropic, srv.uri(), auth);
 
-    let client = ModelClient::new(
-        ProviderKind::Anthropic,
-        srv.uri(),
-        ModelAuth::ApiKey("anth-secret".to_owned()),
-    );
-    let messages = vec![json!({ "role": "user", "content": "review this diff" })];
-    let system = json!("You are a reviewer.");
-    let tokens = client
-        .count_tokens("claude-opus-5-6", Some(&system), &messages)
-        .await
-        .unwrap();
-    assert_eq!(tokens, Some(42));
+    let resp = client.create(&ModelRequest::default()).await.unwrap();
 
-    let resp = client
-        .create(&ModelRequest {
-            model: "claude-opus-5-6".to_owned(),
-            max_tokens: 1024,
-            system: Some(system),
-            messages,
-            effort: Some("high".to_owned()),
-            output_schema: Some(json!({ "type": "object", "properties": {} })),
-            betas: vec!["server-side-fallback-2026-07-01".to_owned()],
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(resp.stop_reason, "end_turn");
-
-    let reqs = srv.received_requests().await.unwrap();
-    assert_eq!(reqs.len(), 2);
-    for req in &reqs {
-        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
-        for forbidden in ["temperature", "top_p", "top_k"] {
-            assert!(
-                body.get(forbidden).is_none(),
-                "{} must omit {forbidden}: {body}",
-                req.url.path()
-            );
-        }
-    }
-
-    let cfg = resolve_config(&json!({})).unwrap();
-    assert_eq!(cfg["ai"]["model"], "claude-opus-5-6");
-    assert_eq!(cfg["ai"]["fastModel"], "claude-sonnet-5-6");
-    assert_eq!(cfg["ai"]["verifierModel"], "claude-sonnet-5-6");
-    assert_eq!(cfg["conversation"]["model"], "claude-sonnet-5-6");
-    assert_eq!(cfg["issues"]["aiModel"], "claude-sonnet-5-6");
+    assert_eq!(resp.first_text(), None);
+    assert_eq!(resp.usage.output_tokens, 3);
 }
 
 #[tokio::test]

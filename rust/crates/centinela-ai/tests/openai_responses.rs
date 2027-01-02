@@ -429,6 +429,14 @@ fn default_models_are_live_and_priced() {
             }
         }
     }
+    // The shipped config names the same Claude defaults as the client.
+    let config = resolve_config(&json!({})).unwrap();
+    let claude = provider_capabilities(ProviderKind::Anthropic);
+    assert_eq!(config["ai"]["model"], claude.default_model);
+    for key in ["/ai/fastModel", "/ai/verifierModel", "/conversation/model", "/issues/aiModel"] {
+        let model = config.pointer(key).and_then(|v| v.as_str());
+        assert_eq!(model, Some(claude.default_fast_model), "{key}");
+    }
     // Long-context rates apply above 272K input tokens.
     let long = RawUsage { input: Some(300_000.0), output: Some(1_000.0), ..Default::default() };
     for (model, expected) in [("gpt-6.2-sol", 1.215), ("gpt-6-luna", 0.06075)] {

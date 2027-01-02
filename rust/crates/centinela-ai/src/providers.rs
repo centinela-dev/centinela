@@ -1273,15 +1273,20 @@ impl ModelClient {
                 "centinela: Anthropic API /messages failed with {status}: {text}"
             )));
         }
-        if stream {
-            parse_anthropic_sse_response(resp).await
+        let mut response = if stream {
+            parse_anthropic_sse_response(resp).await?
         } else {
             let data: Value = resp
                 .json()
                 .await
                 .map_err(|e| AiError::Decode(e.to_string()))?;
-            Ok(parse_anthropic_json_response(data))
+            parse_anthropic_json_response(data)
+        };
+        // Output that misses its schema must not be parsed, but is still billed.
+        if response.stop_reason == "schema_enforcement_failed" {
+            response.content.clear();
         }
+        Ok(response)
     }
 
     pub fn uses_responses_api(&self) -> bool {
