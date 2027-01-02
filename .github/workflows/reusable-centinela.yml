@@ -64,6 +64,8 @@ jobs:
     concurrency:
       group: centinela-${{ github.event.pull_request.number || github.event.issue.number }}
       cancel-in-progress: "${{ github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment' && github.event_name != 'pull_request_review' && !contains(fromJSON('[\"centinela: ai-review\", \"centinela: triage\", \"centinela: learn\"]'), github.event.label.name) }}"
+      # Without `max`, a later command takes the place of a waiting review and a withdrawn approval stays green.
+      queue: "${{ (github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment' && github.event_name != 'pull_request_review' && !contains(fromJSON('[\"centinela: ai-review\", \"centinela: triage\", \"centinela: learn\"]'), github.event.label.name)) && 'single' || 'max' }}"
     runs-on: ubuntu-latest
     timeout-minutes: 12
     permissions:

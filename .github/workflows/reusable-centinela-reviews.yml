@@ -85,7 +85,7 @@ jobs:
       matrix:
         number: ${{ fromJSON(needs.find.outputs.numbers) }}
     # The group of centinela.yml, so two runs never write on one pull request at the same time.
-    # `queue: max` waits next to a waiting command instead of taking its place.
+    # `queue: max` waits next to a waiting command; centinela.yml needs it too, or its commands cancel this.
     concurrency:
       group: centinela-${{ matrix.number }}
       queue: max
